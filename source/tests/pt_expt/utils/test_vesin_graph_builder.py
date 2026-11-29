@@ -27,16 +27,11 @@ from ...common.dpmodel.test_neighbor_graph import (
 )
 
 vesin_builder = pytest.importorskip("deepmd.pt_expt.utils.vesin_graph_builder")
-from deepmd.pt_expt.utils.vesin_neighbor_list import (
-    is_vesin_torch_available,
-)
 from deepmd.pt_expt.utils.vesin_search import (
     VesinNeighborSearch,
 )
 
-pytestmark = pytest.mark.skipif(
-    not is_vesin_torch_available(), reason="vesin[torch] not installed"
-)
+pytest.importorskip("vesin_torch")
 
 
 def _sets(ng, nloc):
