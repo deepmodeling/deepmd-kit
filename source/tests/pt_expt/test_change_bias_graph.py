@@ -36,6 +36,7 @@ from ..dpa4_fixtures import (
         (False, "pt2", True),
         (True, "pt2", True),
         (True, "pte", True),
+        (False, "pte", True),
     ],
 )
 def test_graph_round_trip(tmp_path, spin, suffix, with_comm):
