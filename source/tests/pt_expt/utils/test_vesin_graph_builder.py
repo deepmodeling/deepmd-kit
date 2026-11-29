@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import importlib.util
 from dataclasses import (
     replace,
 )
@@ -28,12 +27,15 @@ from ...common.dpmodel.test_neighbor_graph import (
 )
 
 vesin_builder = pytest.importorskip("deepmd.pt_expt.utils.vesin_graph_builder")
+from deepmd.pt_expt.utils.vesin_neighbor_list import (
+    is_vesin_torch_available,
+)
 from deepmd.pt_expt.utils.vesin_search import (
     VesinNeighborSearch,
 )
 
 pytestmark = pytest.mark.skipif(
-    importlib.util.find_spec("vesin_torch") is None, reason="vesin_torch not installed"
+    not is_vesin_torch_available(), reason="vesin[torch] not installed"
 )
 
 
