@@ -406,6 +406,7 @@ def test_switching_requests_leaves_no_state() -> None:
 @pytest.mark.parametrize("capability", [False, True, None])
 def test_real_vesin_request_sequence_packs_source_csr(capability) -> None:
     """Real searches and ABI packing follow each request on one evaluator."""
+    pytest.importorskip("vesin_torch")
     from deepmd.pt_expt.utils.vesin_search import (
         VesinNeighborSearch,
     )
