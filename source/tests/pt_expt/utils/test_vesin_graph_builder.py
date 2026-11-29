@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import importlib.util
 from dataclasses import (
     replace,
 )
@@ -31,7 +32,9 @@ from deepmd.pt_expt.utils.vesin_search import (
     VesinNeighborSearch,
 )
 
-pytest.importorskip("vesin_torch")
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("vesin_torch") is None, reason="vesin_torch not installed"
+)
 
 
 def _sets(ng, nloc):
