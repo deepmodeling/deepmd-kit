@@ -2,14 +2,22 @@
 """Exact geometry and differentiable fallback contracts for NV fusion."""
 
 import importlib.util
-from unittest import mock
+from unittest import (
+    mock,
+)
 
 import pytest
 import torch
 
-from deepmd.dpmodel.utils.exclude_mask import PairExcludeMask
-from deepmd.dpmodel.utils.neighbor_graph import GraphLayout
-from deepmd.pt.utils.nv_nlist import is_nv_available
+from deepmd.dpmodel.utils.exclude_mask import (
+    PairExcludeMask,
+)
+from deepmd.dpmodel.utils.neighbor_graph import (
+    GraphLayout,
+)
+from deepmd.pt.utils.nv_nlist import (
+    is_nv_available,
+)
 from deepmd.pt_expt.utils import nv_graph_builder as builder
 
 
