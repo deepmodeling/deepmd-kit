@@ -88,6 +88,8 @@ def test_nv_batches_frames_without_python_loop():
 @pytest.mark.parametrize("edges", [0, 1, 33, 8192, 8193])
 def test_fused_periodic_geometry_matches_eager_bits(edges: int) -> None:
     """Use the original broadcast sum as the independent FP64 reference."""
+    if nv_builder._compiled_periodic_edge_vectors is None:
+        pytest.skip("FP64 fusion requires compiler precision emulation")
     generator = torch.Generator(device="cuda").manual_seed(17)
     coord = torch.randn(11, 3, dtype=torch.float64, device="cuda", generator=generator)
     cell = torch.randn(2, 3, 3, dtype=torch.float64, device="cuda", generator=generator)
