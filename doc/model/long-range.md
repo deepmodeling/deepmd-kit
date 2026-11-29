@@ -262,7 +262,6 @@ multi-rank (domain-decomposed) inference of a model that the dedicated
 operator does not evaluate, such as an uncompressed one, spin models, the
 tabulated ZBL potential, and short-range bridging.
 
-
 ### Mesh backends, force modes, and distributed z-slab solve
 
 The CUDA operator `deepmd::latent_charge_sum` selects its periodic mesh solver with

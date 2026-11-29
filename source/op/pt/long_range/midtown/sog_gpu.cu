@@ -5811,7 +5811,8 @@ extern "C" int sog_gpu_green_form_a(
   cufftComplex* spec = reinterpret_cast<cufftComplex*>(s->f_rho_fx);
   const size_t nspec = (size_t)nh * ny * nz;
   const size_t ng = s->ngrid;
-  const double xi = (nord == 6) ? sog_spline::kCubes2Xi6 : sog_spline::kCubes2Xi4;
+  const double xi =
+      (nord == 6) ? sog_spline::kCubes2Xi6 : sog_spline::kCubes2Xi4;
   const int nn =
       (nord == 6) ? sog_spline::kCubes2NumNodes6 : sog_spline::kCubes2NumNodes4;
   const sog_spline::CubeS2Node4* nodes =
@@ -5906,7 +5907,8 @@ extern "C" int sog_gpu_measure_window(int nx,
   const size_t ng = (size_t)nx * ny * nz;
   const int nh = nx / 2 + 1;
   const size_t nspec = (size_t)nh * ny * nz;
-  const double xi = (nord == 6) ? sog_spline::kCubes2Xi6 : sog_spline::kCubes2Xi4;
+  const double xi =
+      (nord == 6) ? sog_spline::kCubes2Xi6 : sog_spline::kCubes2Xi4;
   const int nn =
       (nord == 6) ? sog_spline::kCubes2NumNodes6 : sog_spline::kCubes2NumNodes4;
   const sog_spline::CubeS2Node4* nodes =

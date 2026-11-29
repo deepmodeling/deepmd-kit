@@ -12,7 +12,9 @@ Kokkos leg is a second test that additionally needs ``WATER_SCAN0_PLUGIN_KK``,
 the 192-atom two-block compact canonical archive.
 """
 
-from __future__ import annotations
+from __future__ import (
+    annotations,
+)
 
 import os
 import re

@@ -7,7 +7,9 @@ so the pt optimizer and the checkpoint serializer see them like any other
 parameter of the model.
 """
 
-from __future__ import annotations
+from __future__ import (
+    annotations,
+)
 
 from typing import (
     Any,
@@ -15,12 +17,8 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.long_range.kernel import (
-    LESKernel as LESKernelDP,
-)
-from deepmd.dpmodel.long_range.kernel import (
-    SOGKernel as SOGKernelDP,
-)
+from deepmd.dpmodel.long_range.kernel import LESKernel as LESKernelDP
+from deepmd.dpmodel.long_range.kernel import SOGKernel as SOGKernelDP
 
 
 def _torch_kernel(kernel_dp: type) -> type:

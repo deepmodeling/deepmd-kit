@@ -26,12 +26,12 @@ from deepmd.pt.long_range import (
 from deepmd.pt.model.model import (
     get_model,
 )
+from deepmd.pt.model.task.invar_fitting import (
+    InvarFitting,
+)
 from deepmd.pt.utils.compile_compat import (
     SUPPORTED_COMPILE_TORCH,
     _torch_release,
-)
-from deepmd.pt.model.task.invar_fitting import (
-    InvarFitting,
 )
 
 

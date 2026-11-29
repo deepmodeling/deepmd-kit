@@ -1598,7 +1598,9 @@ class SeZMModel(DPModelCommon, SeZMModel_):
                 "the pt long-range host evaluates single-domain frames; use "
                 "the pt_expt `.pt2` path for multi-rank inference"
             )
-        from deepmd.dpmodel.utils.neighbor_graph import build_topologies
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_topologies,
+        )
 
         nf = coord.shape[0]
         dtype = fit_ret["energy"].dtype

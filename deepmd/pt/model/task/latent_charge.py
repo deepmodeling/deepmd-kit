@@ -8,7 +8,9 @@ module constrains and pairs them, and the potential energy is the only
 quantity they are trained through.
 """
 
-from __future__ import annotations
+from __future__ import (
+    annotations,
+)
 
 from typing import (
     TYPE_CHECKING,

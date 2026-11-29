@@ -2,9 +2,9 @@
 """Primitives of the long-range modules: pair topology, kernels and constraint."""
 
 import itertools
+import math
 import pathlib
 
-import math
 import numpy as np
 import pytest
 from scipy.integrate import (
@@ -989,7 +989,9 @@ def test_pme_mesh_follows_the_cells_of_the_batch() -> None:
     # The module sizes the mesh from the measured error law of its own backend
     # and spline order, not from the legacy ``0.75 pi / k_max`` fraction: assert
     # it is exactly that law evaluated at the module's own parameters.
-    from deepmd.dpmodel.long_range import grid_rule
+    from deepmd.dpmodel.long_range import (
+        grid_rule,
+    )
 
     expected = grid_rule.spacing(
         long_range.mesh_backend,
@@ -1071,7 +1073,9 @@ def test_mesh_spacing_threads_the_force_mode() -> None:
     admits a coarser mesh than the weight-differentiated (AD) force; the
     module must pass its ``force_mode`` through to :mod:`grid_rule`.
     """
-    from deepmd.dpmodel.long_range import grid_rule
+    from deepmd.dpmodel.long_range import (
+        grid_rule,
+    )
 
     ik = _pme_long_range(mesh_backend="midtown", force_mode="ik")
     expected = grid_rule.spacing(

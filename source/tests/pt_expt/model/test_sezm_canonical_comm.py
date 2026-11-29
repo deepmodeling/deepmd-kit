@@ -21,9 +21,7 @@ torch = pytest.importorskip("torch")
 from deepmd.dpmodel.utils.neighbor_graph import (
     build_neighbor_graph,
 )
-from deepmd.pt_expt.kernels.long_range import (
-    op_available as long_range_op_available,
-)
+from deepmd.pt_expt.kernels.long_range import op_available as long_range_op_available
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )

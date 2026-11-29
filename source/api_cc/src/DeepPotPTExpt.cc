@@ -151,8 +151,7 @@ at::Tensor cell_tensor(const std::vector<double>& box) {
   // while a CUDA graph is being captured.
   const bool pin = torch::cuda::is_available();
   auto cell = torch::zeros(
-      {1, 9},
-      torch::TensorOptions().dtype(torch::kFloat64).pinned_memory(pin));
+      {1, 9}, torch::TensorOptions().dtype(torch::kFloat64).pinned_memory(pin));
   if (!box.empty()) {
     std::copy(box.begin(), box.begin() + 9, cell.data_ptr<double>());
   }

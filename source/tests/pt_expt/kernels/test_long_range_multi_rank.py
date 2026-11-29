@@ -93,7 +93,9 @@ def _visible_devices() -> int:
 def _handles(mpi):
     """The world communicator and the double datatype, through any MPI."""
     try:
-        from mpi4py import MPI
+        from mpi4py import (
+            MPI,
+        )
     except ImportError:
         MPI = None
     if MPI is not None and hasattr(mpi, "MPI_Comm_f2c"):

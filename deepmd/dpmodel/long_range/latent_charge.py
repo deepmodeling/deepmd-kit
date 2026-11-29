@@ -40,11 +40,11 @@ from deepmd.utils.version import (
     check_version_compatibility,
 )
 
-from .base_long_range import (
-    BaseLongRange,
-)
 from . import (
     grid_rule,
+)
+from .base_long_range import (
+    BaseLongRange,
 )
 from .kernel import (
     COULOMB_CONSTANT,

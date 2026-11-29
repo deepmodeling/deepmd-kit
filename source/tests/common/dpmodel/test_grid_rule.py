@@ -12,7 +12,9 @@ import math
 
 import pytest
 
-from deepmd.dpmodel.long_range import grid_rule
+from deepmd.dpmodel.long_range import (
+    grid_rule,
+)
 
 
 class TestRuleTable:

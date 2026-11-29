@@ -7,7 +7,9 @@ from the pt fitting classes, and makes the module a ``torch.nn.Module`` so its
 parameters are trained and serialized with the model.
 """
 
-from __future__ import annotations
+from __future__ import (
+    annotations,
+)
 
 from typing import (
     Any,
@@ -20,14 +22,16 @@ from deepmd.dpmodel.long_range.latent_charge import (
     CHARGE_NET_NEURON,
     CHARGE_NET_SEED_INDEX,
     SOG_DEFAULT_M,
-    sog_default_ladder,
 )
 from deepmd.dpmodel.long_range.latent_charge import (
     LatentChargeLongRange as LatentChargeLongRangeDP,
 )
+from deepmd.dpmodel.long_range.latent_charge import (
+    sog_default_ladder,
+)
 from deepmd.dpmodel.long_range.reciprocal import (
-    mesh_energy,
     kspace_energy,
+    mesh_energy,
 )
 from deepmd.dpmodel.utils.neighbor_graph import (
     K_GRID,

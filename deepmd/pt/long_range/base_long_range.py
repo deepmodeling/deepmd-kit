@@ -6,7 +6,9 @@ gives the backend its own registry, so a configuration builds the long-range
 module native to the backend that reads it.
 """
 
-from __future__ import annotations
+from __future__ import (
+    annotations,
+)
 
 import torch
 
