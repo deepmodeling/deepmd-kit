@@ -70,6 +70,38 @@ def _assert_graph_equal(left, right):
 
 
 @_CUDA
+def test_geometry_reuses_one_graph_across_frame_counts():
+    """Frame count stays dynamic rather than exhausting the recompilation limit."""
+    if builder._compiled_periodic_edge_vectors is None:
+        pytest.skip("FP64 fusion requires compiler precision emulation")
+    torch._dynamo.reset()
+    counters = torch._dynamo.utils.counters
+    before = counters["stats"]["unique_graphs"]
+    generator = torch.Generator(device="cuda").manual_seed(29)
+    coord = torch.randn(17, 3, device="cuda", dtype=torch.float64, generator=generator)
+    indices = torch.arange(33, device="cuda")
+    center, source = indices % 17, (indices + 1) % 17
+    shift = torch.randint(-2, 3, (33, 3), device="cuda", generator=generator).double()
+    try:
+        # Ten sizes exceed Torch's default eight-specialization limit.
+        for frames in range(2, 12):
+            cell = torch.randn(
+                frames, 3, 3, device="cuda", dtype=torch.float64, generator=generator
+            )
+            frame = indices % frames
+            expected = (coord[source] - coord[center]) + (
+                shift[:, :, None] * cell[frame]
+            ).sum(1)
+            actual = builder._compiled_periodic_edge_vectors(
+                coord, center, source, shift, cell, frame
+            )
+            assert torch.equal(actual.view(torch.int64), expected.view(torch.int64))
+        assert counters["stats"]["unique_graphs"] - before == 1
+    finally:
+        torch._dynamo.reset()
+
+
+@_CUDA
 @pytest.mark.parametrize("csr", ["none", "views", "canonical"])
 @pytest.mark.parametrize("filtering", ["ordinary", "virtual", "exclusion"])
 def test_multiframe_geometry_matches_same_raw_search(csr, filtering):

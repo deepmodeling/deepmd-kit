@@ -62,7 +62,7 @@ def _periodic_edge_vectors(
     """Reproduce the FP64 gather, subtract and ordered periodic sum."""
     torch._dynamo.mark_static(coord, 1)
     torch._dynamo.mark_static(shift, 1)
-    for axis in range(3):
+    for axis in (1, 2):
         torch._dynamo.mark_static(cell, axis)
     delta = coord.index_select(0, source) - coord.index_select(0, center)
     selected = cell.index_select(0, frame)
