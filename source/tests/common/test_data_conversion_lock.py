@@ -80,7 +80,9 @@ def test_competing_recovery_cannot_unlink_live_successor(tmp_path):
         assert acquired.wait(10)
         owner = json.loads(path.read_text())
         assert owner["pid"] == second.pid
-        assert data_conversion._lock_owner_is_alive(owner)
+        # Without a process start token, the fresh heartbeat protects the
+        # successor even though its identity cannot be verified.
+        assert data_conversion._lock_owner_is_alive(owner) is not False
         assert not data_conversion._recover_stale_conversion_lock(path)
         with pytest.raises(FileExistsError):
             data_conversion._ConversionLock(path)

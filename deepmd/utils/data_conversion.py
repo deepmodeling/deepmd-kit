@@ -229,7 +229,7 @@ def _source_signature(source: Path, output: Path) -> str:
             # An incomplete scan must never validate an old conversion.
             raise error
 
-        visited: set[tuple[int, int]] = set()
+        visited: set[Path] = set()
         for root, dirs, files in os.walk(
             source, onerror=raise_walk_error, followlinks=True
         ):
@@ -237,8 +237,9 @@ def _source_signature(source: Path, output: Path) -> str:
             stat = directory.stat()
             identity = (stat.st_dev, stat.st_ino)
             relative_root = directory.relative_to(source)
-            # Track both retargeting and edits below directory links. Inode
-            # deduplication prevents cycles and repeated scans of aliases.
+            # Resolve aliases and symlink back edges without conflating
+            # distinct directories on filesystems that reuse inode numbers.
+            resolved = directory.resolve()
             digest.update(
                 json.dumps(
                     [
@@ -248,16 +249,16 @@ def _source_signature(source: Path, output: Path) -> str:
                     ]
                 ).encode()
             )
-            if identity in visited:
+            if resolved in visited:
                 dirs[:] = []
                 continue
-            visited.add(identity)
+            visited.add(resolved)
             dirs[:] = sorted(
-                name for name in dirs if (Path(root) / name).resolve() != cache_dir
+                name for name in dirs if (directory / name).resolve() != cache_dir
             )
             digest.update(json.dumps([str(relative_root), dirs]).encode())
             for name in sorted(files):
-                add_file(Path(root) / name, str(relative_root / name))
+                add_file(directory / name, str(relative_root / name))
     else:
         raise FileNotFoundError(f"dpdata input does not exist: {source}")
     return digest.hexdigest()
@@ -400,7 +401,7 @@ class _ConversionLock:
 
 
 def _lock_owner_is_alive(payload: dict[str, Any]) -> bool | None:
-    """Return owner liveness locally, or None for another host/invalid data."""
+    """Return verified local owner liveness, or None if it cannot be verified."""
     if payload.get("hostname") != socket.gethostname():
         return None
     try:
@@ -422,8 +423,10 @@ def _lock_owner_is_alive(payload: dict[str, Any]) -> bool | None:
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
-    return True
+        pass
+    # A process with the same PID may be unrelated. Without a start token,
+    # wait on the heartbeat lease instead of assuming the owner is alive.
+    return None
 
 
 def _recover_stale_conversion_lock(lock_path: Path) -> bool:

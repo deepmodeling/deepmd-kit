@@ -558,15 +558,12 @@ def _replace_items(
         )
         return
     if isinstance(path, DPH5Path):
-        try:
-            _replace_h5_items(
-                path.root,
-                path._connect_path,
-                requested_names,
-                ordered_items,
-            )
-        finally:
-            path._invalidate_keys()
+        _replace_h5_items(
+            path.root,
+            path._connect_path,
+            requested_names,
+            ordered_items,
+        )
         return
     if isinstance(path, DPOSPath):
         _replace_os_items(

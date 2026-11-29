@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1131,6 +1132,43 @@ class TestDpdataFormatConversion(unittest.TestCase):
             (original / "set.000" / "energy.npy").load_numpy(), [[1.0]]
         )
 
+    @unittest.skipIf(os.name == "nt", "Windows may not replace an open HDF5 file")
+    def test_hdf5_reader_refresh_with_constant_inode(self) -> None:
+        """Exercise refresh when stat cannot distinguish HDF5 files by inode."""
+        options = {"fmt": "extxyz", "out_fmt": "deepmd/hdf5"}
+        output = data_conversion._conversion_cache_path(
+            self.source, "extxyz", "deepmd/hdf5"
+        ).resolve()
+        original_stat = os.stat
+
+        def stat_with_constant_inode(path, *args, **kwargs):
+            info = original_stat(path, *args, **kwargs)
+            if path != str(output):
+                return info
+            return types.SimpleNamespace(
+                st_mode=info.st_mode,
+                st_dev=info.st_dev,
+                st_ino=1,
+                st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns,
+                st_ctime_ns=info.st_ctime_ns,
+            )
+
+        frame = (
+            "1\nProperties=species:S:1:pos:R:3:forces:R:3 energy=1.0\nH 0 0 0 0 0 0\n"
+        )
+        self.source.write_text(frame)
+        with patch("deepmd.utils.path.os.stat", side_effect=stat_with_constant_inode):
+            (system,) = process_systems(str(self.source), **options)
+            original = DPPath(system)
+            self.source.write_text(frame.replace("energy=1.0", "energy=42.0"))
+            self.assertEqual(process_systems(str(self.source), **options), [system])
+            refreshed = DPPath(system)
+
+        for path, expected in ((original, 1.0), (refreshed, 42.0)):
+            energy = path / "set.000" / "energy.npy"
+            np.testing.assert_array_equal(energy.load_numpy(), [[expected]])
+
     def test_discovery_sees_systems_published_by_another_process(self) -> None:
         """A disk-cache hit must discover the publisher's current systems."""
         metadata = "Properties=species:S:1:pos:R:3:forces:R:3 energy=1.0\n"
@@ -1258,6 +1296,28 @@ class TestDpdataFormatConversion(unittest.TestCase):
         self.assertNotEqual(first, data_conversion._source_signature(self.root, output))
         child.unlink()
         self.assertEqual(first, data_conversion._source_signature(self.root, output))
+
+    def test_source_signature_tracks_subtrees_with_duplicate_inodes(self) -> None:
+        output = self.root / ".deepmd_dpdata_cache" / "cached.lmdb"
+        nested = self.root / "systems" / "second" / "input.extxyz"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("old input")
+        original_stat = Path.stat
+
+        def stat_with_constant_inode(path, **kwargs):
+            info = original_stat(path, **kwargs)
+            if stat.S_ISDIR(info.st_mode) and path.is_relative_to(self.root):
+                return types.SimpleNamespace(
+                    st_mode=info.st_mode, st_dev=info.st_dev, st_ino=0
+                )
+            return info
+
+        with patch.object(Path, "stat", stat_with_constant_inode):
+            first = data_conversion._source_signature(self.root, output)
+            nested.write_text("new input")
+            self.assertNotEqual(
+                first, data_conversion._source_signature(self.root, output)
+            )
 
     def test_directory_conversion_tracks_dangling_symlinks(self) -> None:
         """Unrelated broken links do not block conversion or hide later changes."""
@@ -1463,8 +1523,8 @@ class TestDpdataFormatConversion(unittest.TestCase):
             ):
                 self.assertFalse(data_conversion._lock_owner_is_alive(payload))
         for error, expected in (
-            (None, True),
-            (PermissionError(), True),
+            (None, None),
+            (PermissionError(), None),
             (ProcessLookupError(), False),
         ):
             with (
@@ -1478,6 +1538,39 @@ class TestDpdataFormatConversion(unittest.TestCase):
                 self.assertEqual(
                     data_conversion._lock_owner_is_alive(payload), expected
                 )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX PID liveness fallback")
+    def test_waiter_reports_stalled_lock_if_pid_identity_is_unknown(self) -> None:
+        """A reused PID without a start token cannot override the lease."""
+        lock_path = self.root / "reused-pid.lock"
+        lock_path.write_text(
+            json.dumps(
+                {
+                    "hostname": data_conversion.socket.gethostname(),
+                    "pid": os.getpid(),
+                    "process_start": None,
+                }
+            )
+        )
+        last_heartbeat = lock_path.stat().st_mtime
+        expired = last_heartbeat + data_conversion._CONVERSION_LOCK_STALE_SECONDS + 1
+
+        with (
+            patch.object(data_conversion, "_process_start_time", return_value=None),
+            patch.object(
+                data_conversion, "time", Mock(wraps=data_conversion.time)
+            ) as clock,
+        ):
+            clock.time.side_effect = [last_heartbeat, expired]
+            clock.sleep.side_effect = [
+                None,
+                AssertionError("wait continued after lease expiry"),
+            ]
+            with self.assertRaisesRegex(RuntimeError, "Cannot verify the local owner"):
+                data_conversion._wait_for_conversion(self.source, self.root, lock_path)
+
+        clock.sleep.assert_called_once()
+        self.assertTrue(lock_path.exists())
 
     def test_windows_lock_recovery_never_signals_the_owner(self) -> None:
         """Even an expired heartbeat does not justify probing or evicting a PID."""

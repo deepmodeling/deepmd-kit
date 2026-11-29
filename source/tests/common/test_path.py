@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import tempfile
 import unittest
+import weakref
 from pathlib import (
     Path,
 )
@@ -55,6 +56,27 @@ class TestH5Path(PathTest, unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tempdir.cleanup()
+
+    def test_reader_sees_written_dataset_after_writer_is_collected(self) -> None:
+        """Lookup and glob reflect flushed names, even with separate handles."""
+        assert isinstance(self.path, DPH5Path)
+        self.path.root.create_dataset("existing", data=[0])
+        reader = DPH5Path(self.path.root_path)
+        with reader.root:
+            writer_handle = weakref.ref(self.path.root)
+            self.assertIsNot(self.path.root, reader.root)
+            self.assertTrue((reader / "existing").is_file())
+
+            (self.path / "new_data").save_numpy(np.ones(1))
+            entry = reader / "new_data"
+            self.assertTrue(entry.is_file())
+            del self.path
+            self.assertIsNone(writer_handle())
+
+            self.assertTrue(entry.is_file())
+            self.assertEqual(
+                [match.name for match in reader.glob("new_*")], ["new_data"]
+            )
 
 
 class TestH5PathReadOnly(unittest.TestCase):

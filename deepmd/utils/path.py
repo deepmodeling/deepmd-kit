@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import itertools
 import os
 from abc import (
     ABC,
@@ -16,7 +15,6 @@ from typing import (
     ClassVar,
 )
 from weakref import (
-    WeakKeyDictionary,
     WeakValueDictionary,
 )
 
@@ -319,9 +317,9 @@ class DPH5Path(DPPath):
     def __getnewargs__(self) -> tuple[str, str]:
         return (self.root_path, self.mode)
 
-    _open_files: ClassVar[WeakValueDictionary[tuple[str, str, int, int], h5py.File]] = (
-        WeakValueDictionary()
-    )
+    _open_files: ClassVar[
+        WeakValueDictionary[tuple[str, str, int, int, tuple[int, ...]], h5py.File]
+    ] = WeakValueDictionary()
     _open_lock = Lock()
 
     @classmethod
@@ -330,8 +328,17 @@ class DPH5Path(DPPath):
         path = os.path.realpath(path)
         with cls._open_lock:
             info = os.stat(path)
-            # Atomic publication replaces the inode, not the existing handle.
-            key = (path, mode, info.st_dev, info.st_ino)
+            # A zero inode does not identify a snapshot. Other filesystems
+            # may reuse a nonzero inode, so readers also check file metadata.
+            if mode == "r" and info.st_ino == 0:
+                return h5py.File(path, mode)
+            # Writable handles stay shared across their own in-place writes.
+            revision = (
+                (info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+                if mode == "r"
+                else ()
+            )
+            key = (path, mode, info.st_dev, info.st_ino, revision)
             file = cls._open_files.get(key)
             if file is None or not file:
                 file = h5py.File(path, mode)
@@ -380,11 +387,10 @@ class DPH5Path(DPPath):
         """
         if self.mode == "r":
             raise ValueError("Cannot save to read-only path")
-        if self._name in self._keys:
+        if self._name in self.root:
             del self.root[self._name]
         self.root.create_dataset(self._name, data=arr)
         self.root.flush()
-        self._new_keys.append(self._name)
 
     def glob(self, pattern: str) -> list["DPPath"]:
         """Search path using the glob pattern.
@@ -399,12 +405,13 @@ class DPH5Path(DPPath):
         list[DPPath]
             list of paths
         """
-        # got paths starts with current path first, which is faster
-        subpaths = [
-            ii
-            for ii in itertools.chain(self._keys, self._new_keys)
-            if ii.startswith(self._name)
-        ]
+        group = self.root.get(self._name)
+        if not isinstance(group, h5py.Group):
+            return []
+        # Traverse only this subtree. A cached name list can miss flushed
+        # edits made through another handle to the same HDF5 snapshot.
+        subpaths: list[str] = []
+        group.visit(lambda name: subpaths.append(self._connect_path(name)))
         return [
             self._with_name(pp)
             for pp in globfilter(subpaths, self._connect_path(pattern), flags=GLOBSTAR)
@@ -426,43 +433,13 @@ class DPH5Path(DPPath):
         """
         return self.glob("**/" + pattern)
 
-    @property
-    def _keys(self) -> list[str]:
-        """Walk all groups and dataset."""
-        if self.root not in self._file_keys:
-            keys = []
-            self.root.visit(lambda name: keys.append("/" + name))
-            self._file_keys[self.root] = keys
-        return self._file_keys[self.root]
-
-    _file_keys: ClassVar[WeakKeyDictionary[h5py.File, list[str]]] = WeakKeyDictionary()
-    _file_new_keys: ClassVar[WeakKeyDictionary[h5py.File, list[str]]] = (
-        WeakKeyDictionary()
-    )
-
-    @property
-    def _new_keys(self) -> list[str]:
-        """New keys that haven't been cached."""
-        return self._file_new_keys.setdefault(self.root, [])
-
-    def _invalidate_keys(self) -> None:
-        """Forget cached names after a direct edit through the HDF5 handle."""
-        self._file_keys.pop(self.root, None)
-        self._file_new_keys.pop(self.root, None)
-
     def is_file(self) -> bool:
         """Check if self is file."""
-        if self._name not in self._keys and self._name not in self._new_keys:
-            return False
-        return isinstance(self.root[self._name], h5py.Dataset)
+        return isinstance(self.root.get(self._name), h5py.Dataset)
 
     def is_dir(self) -> bool:
         """Check if self is directory."""
-        if self._name == "/":
-            return True
-        if self._name not in self._keys and self._name not in self._new_keys:
-            return False
-        return isinstance(self.root[self._name], h5py.Group)
+        return isinstance(self.root.get(self._name), h5py.Group)
 
     def __truediv__(self, key: str) -> "DPPath":
         """Used for / operator."""
@@ -501,7 +478,7 @@ class DPH5Path(DPPath):
         """
         if self.mode == "r":
             raise ValueError("Cannot mkdir to read-only path")
-        if self._name in self._keys:
+        if self._name in self.root:
             if not exist_ok:
                 raise FileExistsError(f"{self} already exists")
             return
@@ -509,4 +486,3 @@ class DPH5Path(DPPath):
             self.root.require_group(self._name)
         else:
             self.root.create_group(self._name)
-        self._new_keys.append(self._name)
