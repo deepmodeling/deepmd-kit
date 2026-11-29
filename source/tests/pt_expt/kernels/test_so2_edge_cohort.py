@@ -215,8 +215,16 @@ def test_native_fallback_matches_native(monkeypatch, reason) -> None:
         torch.testing.assert_close(got, reference, atol=0, rtol=0)
 
 
-def test_frozen_dispatch(monkeypatch) -> None:
-    """The production dispatcher must enter ECS, not an equal native fallback."""
+@pytest.fixture(params=["device", "sm80"])
+def expect_cohort(monkeypatch, request) -> bool:
+    """Exercise the real device policy and SM80 fallback on CUDA runners."""
+    if request.param == "sm80":
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
+    return torch.cuda.get_device_capability(torch.cuda.current_device()) != (8, 0)
+
+
+def test_frozen_dispatch(monkeypatch, expect_cohort) -> None:
+    """Require ECS on eligible devices and allow the native SM80 fallback."""
     args = operands(37)
     go, out, z, uf, alpha, w0t, w1t, gw, *_ = args
     ctx = SimpleNamespace(
@@ -247,17 +255,18 @@ def test_frozen_dispatch(monkeypatch) -> None:
         raise AssertionError("supported inference silently used the native fallback")
 
     monkeypatch.setattr(ecs, "cohort_backward", observed)
-    monkeypatch.setattr(sv, "_mixing_stack_bwd_op", forbidden)
+    if expect_cohort:
+        monkeypatch.setattr(sv, "_mixing_stack_bwd_op", forbidden)
     with torch.no_grad():
         actual = sv._mixing_stack_backward(ctx, go, None, None)
-    assert calls == [True]
+    assert calls == ([True] if expect_cohort else [])
     for a, b in zip(actual[:2], expected, strict=True):
         torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
-def test_production_value_path_enters_cohort(monkeypatch, backend):
-    """A real level-2 convolution must use cohorts on frozen first backward."""
+def test_production_value_path_enters_cohort(monkeypatch, backend, expect_cohort):
+    """Real level-2 convolutions follow the device policy on first backward."""
     for name in (
         "DP_TRITON_TRAIN",
         "DP_CUDA_INFER",
@@ -313,7 +322,7 @@ def test_production_value_path_enters_cohort(monkeypatch, backend):
     monkeypatch.setattr(ecs, "cohort_backward", observe)
     output = conv._triton_value_path(x, cache, radial)[0]
     gradient = torch.autograd.grad(output.square().sum(), x)[0]
-    assert calls == [True]
+    assert calls == ([True] if expect_cohort else [])
     assert torch.isfinite(gradient).all()
 
 
