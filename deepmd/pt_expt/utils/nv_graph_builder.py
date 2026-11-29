@@ -73,16 +73,22 @@ def _periodic_edge_vectors(
     return delta + torch.where(periodic == 0, 0.0, periodic)
 
 
-_compiled_periodic_edge_vectors = torch.compile(
-    _periodic_edge_vectors,
-    fullgraph=True,
-    dynamic=True,
-    options={
-        # Inductor must not contract the original separate multiply and add.
-        "emulate_precision_casts": True,
-        "triton.autotune_pointwise": False,
-        "triton.cudagraphs": False,
-    },
+# Older Torch installations can still import/use the original graph builder.
+# Fusion requires the compiler option that preserves separate FP64 operations.
+_compiled_periodic_edge_vectors = (
+    torch.compile(
+        _periodic_edge_vectors,
+        fullgraph=True,
+        dynamic=True,
+        options={
+            # Inductor must not contract the original separate multiply and add.
+            "emulate_precision_casts": True,
+            "triton.autotune_pointwise": False,
+            "triton.cudagraphs": False,
+        },
+    )
+    if "emulate_precision_casts" in torch._inductor.list_options()
+    else None
 )
 
 
@@ -336,7 +342,8 @@ def build_neighbor_graph_nv(
     nf, nloc = atype.shape[:2]
     coord = coord.reshape(nf, nloc, 3)
     fuse_geometry = (
-        type(coord) is torch.Tensor
+        _compiled_periodic_edge_vectors is not None
+        and type(coord) is torch.Tensor
         and type(box) is torch.Tensor
         and coord.is_cuda
         and coord.device == box.device
