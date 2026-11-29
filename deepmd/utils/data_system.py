@@ -363,7 +363,6 @@ class DeepmdDataSystem:
                     "output_natoms_for_type_sel", False
                 ),
                 special_shape=adict[kk].get("special_shape"),
-                length_scale=adict[kk].get("length_scale", "absolute"),
             )
 
     def add_data_requirements(
@@ -385,7 +384,6 @@ class DeepmdDataSystem:
         dtype: np.dtype | None = None,
         output_natoms_for_type_sel: bool = False,
         special_shape: str | None = None,
-        length_scale: str = "absolute",
     ) -> None:
         """Add a data item that to be loaded.
 
@@ -416,9 +414,6 @@ class DeepmdDataSystem:
             If True and type_sel is True, the atomic dimension will be natoms instead of nsel
         special_shape : str, optional
             Name of a loader-defined non-standard shape contract.
-        length_scale : str, optional
-            Per-element length scale a derived geometric item measures its
-            default against, either ``"absolute"`` or ``"covalent"``.
         """
         for ii in self.data_systems:
             ii.add(
@@ -433,7 +428,6 @@ class DeepmdDataSystem:
                 dtype=dtype,
                 output_natoms_for_type_sel=output_natoms_for_type_sel,
                 special_shape=special_shape,
-                length_scale=length_scale,
             )
 
     def reduce(self, key_out: str, key_in: str) -> None:
@@ -682,6 +676,15 @@ class DeepmdDataSystem:
                     )
                 b_data[kk] = merged.reshape(len(batch_data), -1)
             elif not vv["atomic"]:
+                if vv.get("special_shape") == "frame_major":
+                    extents = {bb[kk].shape[1:] for bb in batch_data}
+                    if len(extents) > 1:
+                        raise ValueError(
+                            f"The frame-major data {kk} has inconsistent "
+                            f"extents {sorted(extents)} across systems; "
+                            "mixed batching requires the same extent in "
+                            "every system"
+                        )
                 b_data[kk] = np.concatenate([bb[kk] for bb in batch_data], axis=0)
             else:
                 b_data[kk] = np.zeros(

@@ -73,6 +73,42 @@ def test_capture_and_vjp(edges: int, rank: int, branch: str, zero: bool) -> None
         torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("layout", ["strided", "padded"])
+def test_noncontiguous_wigner_matches_reference(capture: bool, layout: str) -> None:
+    """Both launch modes honor edge/row/column strides and preserve the VJP."""
+    args = list(_inputs(17, 1))
+    original = args[4]
+    width = 20 if layout == "padded" else 16
+    storage = original.new_zeros((34, width * 2, width * 2))
+    wigner = storage[::2, ::2, ::2]
+    wigner[:, :16, :16].copy_(original.detach())
+    args[4] = wigner.requires_grad_()
+    assert not args[4].is_contiguous()
+    assert all(s != t for s, t in zip(args[4].stride(), (256, 16, 1), strict=True))
+    # Off-degree entries are structural zeros, not independent variables.
+    mask = torch.zeros_like(wigner)
+    for degree in range(4):
+        mask[:, degree**2 : (degree + 1) ** 2, degree**2 : (degree + 1) ** 2] = 1
+    reference = vp._rotate_mix_reference(
+        args[0], args[1], args[4] * mask, args[5], args[6], 3, 2, 1
+    )
+    if capture:
+        actual = vp._rotate_mix_scalar_op(*args)
+        expected = (reference, reference[:, :, :32].permute(1, 0, 2))
+    else:
+        actual, expected = (vp._rotate_mix_op(*args),), (reference,)
+    for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-5)
+    upstream = tuple(torch.randn_like(t) for t in expected)
+    leaves = tuple(args[i] for i in (0, 4, 5, 6))
+    actual_grad = torch.autograd.grad(actual, leaves, upstream)
+    expected_grad = torch.autograd.grad(expected, leaves, upstream)
+    for a, b in zip(actual_grad, expected_grad, strict=True):
+        assert torch.isfinite(a).all()
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-5)
+
+
 def test_vjp_can_be_differentiated() -> None:
     """Preserve the existing rotation's differentiable backward contract."""
     args = _inputs(17, 1, False)
