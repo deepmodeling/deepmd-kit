@@ -716,7 +716,7 @@ def change_bias(
     Parameters
     ----------
     input_file : str
-        Path to the model file (.pt checkpoint or .pte frozen model).
+        Path to the model file (.pt training checkpoint).
     mode : str
         ``"change"`` or ``"set"``.
     bias_value : list or None
@@ -732,6 +732,14 @@ def change_bias(
     output : str or None
         Output file path.
     """
+    if not input_file.endswith(".pt"):
+        raise ValueError(
+            "dp --pt-expt change-bias requires a .pt training checkpoint. "
+            "Frozen .pte and .pt2 inputs are unsupported. Run dp --pt-expt "
+            "change-bias on the original .pt checkpoint, then run "
+            "dp --pt-expt freeze on the updated checkpoint."
+        )
+
     import torch
 
     from deepmd.common import (
@@ -748,52 +756,25 @@ def change_bias(
     from deepmd.pt_expt.train.wrapper import (
         ModelWrapper,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
-        CANONICAL_LOWER_KIND,
-    )
     from deepmd.pt_expt.utils.env import (
         DEVICE,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        _resolve_target_lower_kind,
-        deserialize_to_file,
-        serialize_from_file,
     )
     from deepmd.pt_expt.utils.stat import (
         make_stat_input,
     )
 
-    if input_file.endswith(".pt"):
-        old_state_dict = torch.load(input_file, map_location=DEVICE, weights_only=True)
-        if "model" in old_state_dict:
-            model_state_dict = old_state_dict["model"]
-        else:
-            model_state_dict = old_state_dict
-        extra_state = model_state_dict.get("_extra_state")
-        if not isinstance(extra_state, dict) or "model_params" not in extra_state:
-            raise ValueError(
-                f"Unsupported checkpoint format at '{input_file}': missing "
-                "'_extra_state.model_params' in model state dict."
-            )
-        model_params = extra_state["model_params"]
-    elif input_file.endswith((".pte", ".pt2")):
-        pte_data = serialize_from_file(input_file)
-        if pte_data["lower_input_kind"] == "edge_vec":
-            raise ValueError(
-                "pt_expt change-bias cannot reproduce the edge_vec input ABI; "
-                "change the bias on the training checkpoint before PT freeze."
-            )
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
-        )
-
-        model_to_change = BaseModel.deserialize(pte_data["model"])
-        model_params = pte_data.get("model_def_script")
+    old_state_dict = torch.load(input_file, map_location=DEVICE, weights_only=True)
+    if "model" in old_state_dict:
+        model_state_dict = old_state_dict["model"]
     else:
-        raise RuntimeError(
-            "The model provided must be a checkpoint file with a .pt extension "
-            "or a frozen model with a .pte/.pt2 extension"
+        model_state_dict = old_state_dict
+    extra_state = model_state_dict.get("_extra_state")
+    if not isinstance(extra_state, dict) or "model_params" not in extra_state:
+        raise ValueError(
+            f"Unsupported checkpoint format at '{input_file}': missing "
+            "'_extra_state.model_params' in model state dict."
         )
+    model_params = extra_state["model_params"]
 
     if mode == "change":
         bias_adjust_mode = "change-by-statistic"
@@ -802,22 +783,18 @@ def change_bias(
     else:
         raise ValueError(f"Unsupported mode '{mode}'. Expected 'change' or 'set'.")
 
-    if input_file.endswith(".pt"):
-        branches = model_params.get("model_dict")
-        if branches is not None and model_branch not in branches:
-            raise ValueError(
-                "A multi-task checkpoint requires --task to select the model to "
-                f"change. Available tasks: {list(branches)}"
-            )
-        # The branch of a multi-task checkpoint; a single-task one has none.
-        branch = model_branch if branches is not None else None
-        if branch is not None:
-            log.info(f"Changing out bias for model {branch}.")
-        model_to_change, branch_params = load_checkpoint_model(model_state_dict, branch)
-        type_map = branch_params["type_map"]
-
-    if input_file.endswith((".pte", ".pt2")):
-        type_map = model_to_change.get_type_map()
+    branches = model_params.get("model_dict")
+    if branches is not None and model_branch not in branches:
+        raise ValueError(
+            "A multi-task checkpoint requires --task to select the model to "
+            f"change. Available tasks: {list(branches)}"
+        )
+    # The branch of a multi-task checkpoint; a single-task one has none.
+    branch = model_branch if branches is not None else None
+    if branch is not None:
+        log.info(f"Changing out bias for model {branch}.")
+    model_to_change, branch_params = load_checkpoint_model(model_state_dict, branch)
+    type_map = branch_params["type_map"]
 
     if bias_value is not None:
         if "energy" not in model_to_change.model_output_type():
@@ -870,45 +847,16 @@ def change_bias(
             preset_out_bias={},
         )
 
-    if input_file.endswith(".pt"):
-        output_path = (
-            output if output is not None else input_file.replace(".pt", "_updated.pt")
-        )
-        # The wrapper names the tensors of the model as the checkpoint does,
-        # so the other branches of a multi-task checkpoint stay as they are.
-        wrapper = ModelWrapper(
-            model_to_change if branch is None else {branch: model_to_change}
-        )
-        _update_changed_model_tensors(model_state_dict, wrapper.state_dict())
-        torch.save(old_state_dict, output_path)
-    elif input_file.endswith((".pte", ".pt2")):
-        output_path = (
-            output
-            if output is not None
-            else input_file.replace(".pte", "_updated.pte").replace(
-                ".pt2", "_updated.pt2"
-            )
-        )
-        model_dict = model_to_change.serialize()
-        lower_kind = pte_data["lower_input_kind"]
-        export_data = {"model": model_dict, "model_def_script": model_params}
-        if lower_kind == CANONICAL_LOWER_KIND and (
-            DEVICE.type != "cuda"
-            or _resolve_target_lower_kind(output_path, export_data, "auto")
-            != lower_kind
-        ):
-            raise ValueError(
-                f"Cannot preserve the {lower_kind} ABI on this export target"
-            )
-        if pte_data.get("has_comm_artifact") and not output_path.endswith(".pt2"):
-            raise ValueError("Preserving the with-comm artifact requires a .pt2 output")
-        deserialize_to_file(
-            output_path,
-            export_data,
-            do_atomic_virial=pte_data["do_atomic_virial"],
-            lower_kind=lower_kind,
-            with_comm=pte_data.get("has_comm_artifact", False),
-        )
+    output_path = (
+        output if output is not None else input_file.replace(".pt", "_updated.pt")
+    )
+    # The wrapper names the tensors of the model as the checkpoint does,
+    # so the other branches of a multi-task checkpoint stay as they are.
+    wrapper = ModelWrapper(
+        model_to_change if branch is None else {branch: model_to_change}
+    )
+    _update_changed_model_tensors(model_state_dict, wrapper.state_dict())
+    torch.save(old_state_dict, output_path)
     log.info(f"Saved model to {output_path}")
 
 

@@ -8,8 +8,12 @@ from copy import (
 )
 
 import numpy as np
+import pytest
 import torch
 
+from deepmd.infer import (
+    DeepPot,
+)
 from deepmd.main import (
     main,
 )
@@ -164,21 +168,7 @@ def _make_subset_dataset(src_system: str, dst_system: str, n_frames: int) -> Non
     """Copy ``type{,_map}.raw`` and the first ``n_frames`` of every ``.npy``
     in ``set.000`` from ``src_system`` to ``dst_system``.
 
-    Used by ``TestChangeBias`` to shrink the water/data_0 example (80
-    frames) down to a tiny subset so that ``dp change-bias`` enumerates
-    over only ``n_frames`` frames.  Why this matters: the in-process
-    ``main(cmds)`` path runs the model forward over ``nbatches`` frames
-    via ``compute_output_stats``, and each frame leaks ~50 MB into
-    torch's caching allocator.  At ``n_frames=80`` (the default,
-    ``min(data.get_nbatches()) = 80``) peak RSS hits ~5 GB which OOMs
-    the 7 GB GitHub-hosted CI runner.  Shrinking to ``n_frames=5`` keeps
-    peak at ~800 MB while preserving **determinism**: the test
-    ``test_change_bias_pt2_pte_consistency`` asserts ``atol=1e-10``
-    between two .pte and .pt2 calls in the same process, which requires
-    every frame to be seen on each call regardless of the
-    shuffle-based ``_load_batch_set`` order.  ``nbatches == total
-    frames`` makes the forward enumerate every frame and so the
-    aggregate bias is invariant under shuffle.
+    Limiting the number of frames bounds the memory used by the statistics tests.
     """
     src_set = os.path.join(src_system, "set.000")
     dst_set = os.path.join(dst_system, "set.000")
@@ -248,24 +238,6 @@ class TestChangeBias(unittest.TestCase):
         checkpoint["model"] = trainer.wrapper.state_dict()
         torch.save(checkpoint, cls.model_path)
         cls.original_bias = to_numpy(model.get_out_bias()).copy()
-
-        # Pre-freeze shared .pte and .pt2 files so individual tests don't
-        # each pay the AOTInductor compilation cost (~82s per .pt2).
-        from deepmd.pt_expt.entrypoints.main import (
-            freeze,
-        )
-
-        cls.shared_pte = os.path.join(cls.tmpdir, "shared.pte")
-        freeze(model=cls.model_path, output=cls.shared_pte)
-        cls.shared_pt2 = os.path.join(cls.tmpdir, "shared.pt2")
-        # Clear default device: tests/pt/__init__.py may set a fake device
-        # for CPU fallback, which poisons AOTInductor compilation.
-        saved_device = torch.get_default_device()
-        torch.set_default_device(None)
-        try:
-            freeze(model=cls.model_path, output=cls.shared_pt2)
-        finally:
-            torch.set_default_device(saved_device)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -371,6 +343,17 @@ class TestChangeBias(unittest.TestCase):
         expected_bias = np.array(user_bias).reshape(updated_bias.shape)
         np.testing.assert_allclose(updated_bias, expected_bias)
 
+        coords = np.array([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+        types = [0, 1, 1]
+        energies = []
+        for checkpoint in (self.model_path, output_path):
+            frozen = checkpoint + ".pte"
+            run_dp(f"dp --pt-expt freeze -c {checkpoint} -o {frozen}")
+            energy, _, _ = DeepPot(frozen).eval(coords, None, types)
+            energies.append(energy)
+        shift = (expected_bias - self.original_bias).ravel()[types].sum()
+        np.testing.assert_allclose(energies[1] - energies[0], shift, atol=1e-6)
+
     def test_change_bias_preserves_checkpoint_storage_aliases(self) -> None:
         alias_path = os.path.join(self.tmpdir, "model_alias.pt")
         output_path = os.path.join(self.tmpdir, "model_alias_user_bias.pt")
@@ -401,185 +384,34 @@ class TestChangeBias(unittest.TestCase):
         ).view(updated_bias.shape)
         torch.testing.assert_close(updated_bias, expected_bias)
 
-    def test_change_bias_frozen_pte(self) -> None:
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
+
+@pytest.mark.parametrize("suffix", [".pte", ".pt2"])
+@pytest.mark.parametrize("output_suffix", [".pt", ".pte", ".pt2"])
+@pytest.mark.parametrize("exists", [False, True])
+def test_change_bias_rejects_frozen_input(tmp_path, suffix, output_suffix, exists):
+    frozen = tmp_path / f"input{suffix}"
+    frozen.write_bytes(b"invalid archive")
+    output = tmp_path / f"output{output_suffix}"
+    if exists:
+        output.write_bytes(b"existing content")
+    with pytest.raises(
+        ValueError, match=r"original \.pt checkpoint.*dp --pt-expt freeze"
+    ):
+        main(
+            [
+                "--pt-expt",
+                "change-bias",
+                str(frozen),
+                "-f",
+                str(tmp_path / "missing-data"),
+                "-o",
+                str(output),
+            ]
         )
-        from deepmd.pt_expt.utils.serialization import (
-            serialize_from_file,
-        )
-
-        # Get original bias from shared frozen file
-        original_data = serialize_from_file(self.shared_pte)
-        original_model = BaseModel.deserialize(original_data["model"])
-        original_bias = to_numpy(original_model.get_out_bias())
-
-        # Run change-bias on the frozen model
-        output_pte = os.path.join(self.tmpdir, "frozen_updated.pte")
-        run_dp(
-            f"dp --pt-expt change-bias {self.shared_pte} "
-            f"-s {self.data_file[0]} -o {output_pte}"
-        )
-
-        # Load updated model and verify bias changed
-        updated_data = serialize_from_file(output_pte)
-        updated_model = BaseModel.deserialize(updated_data["model"])
-        updated_bias = to_numpy(updated_model.get_out_bias())
-        self._assert_preset_bias_update(updated_model)
-        self.assertEqual(
-            updated_data["model_def_script"]["preset_out_bias"],
-            self.config["model"]["preset_out_bias"],
-        )
-
-        # Bias should have changed
-        self.assertFalse(
-            np.allclose(original_bias, updated_bias),
-            "Bias should have changed after change-bias on frozen model",
-        )
-
-    def test_change_bias_frozen_pt2(self) -> None:
-        """Change-bias on a .pt2 frozen model."""
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
-        )
-        from deepmd.pt_expt.utils.serialization import (
-            serialize_from_file,
-        )
-
-        original_data = serialize_from_file(self.shared_pt2)
-        original_model = BaseModel.deserialize(original_data["model"])
-        original_bias = to_numpy(original_model.get_out_bias())
-
-        output_pt2 = os.path.join(self.tmpdir, "frozen_updated.pt2")
-        run_dp(
-            f"dp --pt-expt change-bias {self.shared_pt2} "
-            f"-s {self.data_file[0]} -o {output_pt2}"
-        )
-
-        updated_data = serialize_from_file(output_pt2)
-        updated_model = BaseModel.deserialize(updated_data["model"])
-        updated_bias = to_numpy(updated_model.get_out_bias())
-        self._assert_preset_bias_update(updated_model)
-        self.assertEqual(
-            updated_data["model_def_script"]["preset_out_bias"],
-            self.config["model"]["preset_out_bias"],
-        )
-
-        self.assertFalse(
-            np.allclose(original_bias, updated_bias),
-            "Bias should have changed after change-bias on .pt2 model",
-        )
-
-    def test_change_bias_frozen_pt2_user_defined(self) -> None:
-        """Change-bias with user-defined values on a .pt2 model."""
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
-        )
-        from deepmd.pt_expt.utils.serialization import (
-            serialize_from_file,
-        )
-
-        output_pt2 = os.path.join(self.tmpdir, "frozen_ud_updated.pt2")
-        run_dp(f"dp --pt-expt change-bias {self.shared_pt2} -b 1.0 2.0 -o {output_pt2}")
-
-        updated_data = serialize_from_file(output_pt2)
-        updated_model = BaseModel.deserialize(updated_data["model"])
-        updated_bias = to_numpy(updated_model.get_out_bias())
-
-        expected = np.array([[1.0], [2.0]])
-        np.testing.assert_allclose(updated_bias.squeeze(0), expected, atol=1e-10)
-
-    def test_change_bias_pt2_pte_consistency(self) -> None:
-        """Change-bias on .pte and .pt2 should produce same bias values."""
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
-        )
-        from deepmd.pt_expt.utils.serialization import (
-            serialize_from_file,
-        )
-
-        output_pte = os.path.join(self.tmpdir, "cons_updated.pte")
-        output_pt2 = os.path.join(self.tmpdir, "cons_updated.pt2")
-        run_dp(
-            f"dp --pt-expt change-bias {self.shared_pte} "
-            f"-s {self.data_file[0]} -o {output_pte}"
-        )
-        run_dp(
-            f"dp --pt-expt change-bias {self.shared_pt2} "
-            f"-s {self.data_file[0]} -o {output_pt2}"
-        )
-
-        pte_data = serialize_from_file(output_pte)
-        pt2_data = serialize_from_file(output_pt2)
-        pte_bias = to_numpy(BaseModel.deserialize(pte_data["model"]).get_out_bias())
-        pt2_bias = to_numpy(BaseModel.deserialize(pt2_data["model"]).get_out_bias())
-
-        np.testing.assert_allclose(pte_bias, pt2_bias, atol=1e-10)
-
-    def test_change_bias_pte_preserves_model_def_script(self) -> None:
-        """change_bias on .pte should preserve model_def_script (training config)."""
-        from deepmd.pt_expt.utils.serialization import (
-            serialize_from_file,
-        )
-
-        # Verify training config is present in shared frozen file
-        original_data = serialize_from_file(self.shared_pte)
-        self.assertIn("model_def_script", original_data)
-        original_mds = original_data["model_def_script"]
-        self.assertIn("type_map", original_mds)  # training config has model params
-
-        # Run change-bias with user-defined values
-        output_pte = os.path.join(self.tmpdir, "frozen_mds_updated.pte")
-        run_dp(f"dp --pt-expt change-bias {self.shared_pte} -b 0.1 3.2 -o {output_pte}")
-
-        # Verify model_def_script is preserved in the output
-        updated_data = serialize_from_file(output_pte)
-        self.assertIn("model_def_script", updated_data)
-        self.assertEqual(updated_data["model_def_script"], original_mds)
-
-    def test_change_bias_keeps_the_per_atom_virial(self) -> None:
-        """change_bias keeps the per-atom virial of a dense-lower archive."""
-        from deepmd.pt_expt.utils.serialization import (
-            deserialize_to_file,
-            serialize_from_file,
-        )
-
-        data = serialize_from_file(self.shared_pte)
-        self.assertEqual(data["lower_input_kind"], "nlist")
-        self.assertFalse(data["do_atomic_virial"])
-        with_virial = os.path.join(self.tmpdir, "frozen_atomic_virial.pte")
-        deserialize_to_file(
-            with_virial,
-            {"model": data["model"], "model_def_script": data["model_def_script"]},
-            do_atomic_virial=True,
-            lower_kind="nlist",
-        )
-        output_pte = os.path.join(self.tmpdir, "frozen_atomic_virial_updated.pte")
-        run_dp(f"dp --pt-expt change-bias {with_virial} -b 0.1 3.2 -o {output_pte}")
-        updated = serialize_from_file(output_pte)
-        self.assertEqual(updated["lower_input_kind"], "nlist")
-        self.assertTrue(updated["do_atomic_virial"])
-
-    def test_change_bias_pt2_preserves_model_def_script(self) -> None:
-        """change_bias on .pt2 should preserve model_def_script (training config)."""
-        from deepmd.pt_expt.utils.serialization import (
-            serialize_from_file,
-        )
-
-        # Verify training config is present in shared frozen file
-        original_data = serialize_from_file(self.shared_pt2)
-        self.assertIn("model_def_script", original_data)
-        original_mds = original_data["model_def_script"]
-        self.assertIn("type_map", original_mds)  # training config has model params
-
-        # Run change-bias with user-defined values
-        output_pt2 = os.path.join(self.tmpdir, "frozen_mds_updated.pt2")
-        run_dp(f"dp --pt-expt change-bias {self.shared_pt2} -b 0.1 3.2 -o {output_pt2}")
-
-        # Verify model_def_script is preserved in the output
-        updated_data = serialize_from_file(output_pt2)
-        self.assertIn("model_def_script", updated_data)
-        self.assertEqual(updated_data["model_def_script"], original_mds)
+    if exists:
+        assert output.read_bytes() == b"existing content"
+    else:
+        assert not output.exists()
 
 
 class TestChangeBiasFittingStats(unittest.TestCase):

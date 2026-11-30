@@ -25,9 +25,6 @@ from deepmd.dpmodel.utils.neighbor_graph import (
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.pt_expt.entrypoints.main import (
-    change_bias,
-)
 from deepmd.pt_expt.kernels import long_range as long_range_kernels
 from deepmd.pt_expt.kernels.dpa4c import canonical as dpa4c_canonical
 from deepmd.pt_expt.model.get_model import (
@@ -936,55 +933,6 @@ def test_frozen_model_matches_direct_forward(
                 atol=1e-10,
                 err_msg=name,
             )
-
-
-@pytest.mark.parametrize(
-    ("suffix", "recorded"), [(".pte", "graph"), (".pt2", "dpa_canonical")]
-)
-def test_change_bias_keeps_the_graph_lower(
-    tmp_path, monkeypatch, suffix: str, recorded: str
-) -> None:
-    """change-bias rewrites a frozen long-range model on its graph lower.
-
-    An archive marked canonical cannot be regenerated on that ABI from this
-    uncompressed model. Refuse it before creating a different output.
-    """
-    config = _config("les")
-    model = get_model(config).to(env.DEVICE).eval()
-    frozen = tmp_path / f"long_range{suffix}"
-    deserialize_to_file(
-        str(frozen),
-        {"model": model.serialize(), "model_def_script": config},
-        lower_kind="graph",
-    )
-    if recorded != "graph":
-        read = serialization.serialize_from_file
-        monkeypatch.setattr(
-            serialization,
-            "serialize_from_file",
-            lambda path: {**read(path), "lower_input_kind": recorded},
-        )
-    bias = [0.5, -1.25]
-    updated = tmp_path / f"long_range_updated{suffix}"
-    if recorded != "graph":
-        with pytest.raises(ValueError, match=f"Cannot preserve the {recorded} ABI"):
-            change_bias(str(frozen), bias_value=bias, output=str(updated))
-        assert not updated.exists()
-        return
-    change_bias(str(frozen), bias_value=bias, output=str(updated))
-    before = DeepPot(str(frozen), auto_batch_size=False)
-    after = DeepPot(str(updated), auto_batch_size=False)
-    assert after.deep_eval.metadata["lower_input_kind"] == "graph"
-    coord, atype = _batch(seed=7)
-    coord, atype = coord.cpu().numpy(), atype.cpu().numpy()
-    energy, force, _ = before.eval(coord, None, atype, mixed_type=True)
-    new_energy, new_force, _ = after.eval(coord, None, atype, mixed_type=True)
-    old_bias = model.get_out_bias().detach().cpu().numpy().reshape(-1)
-    # The padding atoms, of type -1, carry no bias.
-    delta = np.asarray(bias) - old_bias
-    shift = np.where(atype >= 0, delta[atype], 0.0).sum(axis=-1)
-    np.testing.assert_allclose(new_energy.reshape(-1), energy.reshape(-1) + shift)
-    np.testing.assert_allclose(new_force, force, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize(

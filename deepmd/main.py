@@ -907,7 +907,8 @@ def main_parser() -> argparse.ArgumentParser:
         ),
     )
     parser_change_bias.add_argument(
-        "INPUT", help="The input checkpoint file or frozen model file"
+        "INPUT",
+        help="The input model file. The --pt-expt backend requires a .pt training checkpoint.",
     )
     parser_change_bias_source = parser_change_bias.add_mutually_exclusive_group()
     parser_change_bias_source.add_argument(
