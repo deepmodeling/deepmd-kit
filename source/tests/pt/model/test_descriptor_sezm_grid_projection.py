@@ -1587,7 +1587,7 @@ class TestGridLayoutSwitch(unittest.TestCase):
             make_fx,
         )
 
-        import deepmd.pt.model.descriptor.sezm_nn.grid_net as gn_mod
+        from deepmd.pt.model.descriptor.sezm_nn import grid_net as gn_mod
         from deepmd.pt.model.descriptor.sezm_nn.grid_net import (
             S2GridNet,
         )
