@@ -90,6 +90,17 @@ def _visible_devices() -> int:
     return int(os.environ.get("DP_VISIBLE_GPUS", torch.cuda.device_count()) or 1)
 
 
+def _require_slab() -> bool:
+    """Whether the caller requires the z-slab NCCL cases to execute."""
+    return os.environ.get("DP_REQUIRE_LONG_RANGE_SLAB", "0") == "1"
+
+
+def _skip_or_fail_slab(reason: str, *, require: bool) -> None:
+    if require:
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
 def _handles(mpi):
     """The world communicator and the double datatype, through any MPI."""
     try:
@@ -153,16 +164,25 @@ def test_rank_shares_add_up_to_the_frame_virial(
         monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")
     mpi, world, mpi_double = _mpi()
     if mpi is None:
-        pytest.skip("the test needs an MPI world communicator (mpi4py or OpenMPI)")
+        _skip_or_fail_slab(
+            "the test needs an MPI world communicator (mpi4py or OpenMPI)",
+            require=slab and _require_slab(),
+        )
     rank = ctypes.c_int()
     size = ctypes.c_int()
     mpi.MPI_Comm_rank(world, ctypes.byref(rank))
     mpi.MPI_Comm_size(world, ctypes.byref(size))
     rank, size = rank.value, size.value
     if size < 2:
-        pytest.skip("the test needs at least two MPI ranks (mpirun -np 2)")
+        _skip_or_fail_slab(
+            "the test needs at least two MPI ranks (mpirun -np 2)",
+            require=slab and _require_slab(),
+        )
     if slab and _visible_devices() < size:
-        pytest.skip("the slab solve needs one GPU per rank")
+        _skip_or_fail_slab(
+            f"the slab solve needs one GPU per rank (got {_visible_devices()} for {size} ranks)",
+            require=_require_slab(),
+        )
     torch.cuda.set_device(rank % torch.cuda.device_count())
 
     coord, charge, mask, n_node, total, box = _system()
@@ -274,16 +294,25 @@ def test_an_empty_rank_joins_the_slab_collective(
     """
     mpi, world, mpi_double = _mpi()
     if mpi is None:
-        pytest.skip("the test needs an MPI world communicator (mpi4py or OpenMPI)")
+        _skip_or_fail_slab(
+            "the test needs an MPI world communicator (mpi4py or OpenMPI)",
+            require=_require_slab(),
+        )
     rank = ctypes.c_int()
     size = ctypes.c_int()
     mpi.MPI_Comm_rank(world, ctypes.byref(rank))
     mpi.MPI_Comm_size(world, ctypes.byref(size))
     rank, size = rank.value, size.value
     if size < 2:
-        pytest.skip("the test needs at least two MPI ranks (mpirun -np 2)")
+        _skip_or_fail_slab(
+            "the test needs at least two MPI ranks (mpirun -np 2)",
+            require=_require_slab(),
+        )
     if _visible_devices() < size:
-        pytest.skip("the slab solve needs one GPU per rank")
+        _skip_or_fail_slab(
+            f"the slab solve needs one GPU per rank (got {_visible_devices()} for {size} ranks)",
+            require=_require_slab(),
+        )
     torch.cuda.set_device(rank % torch.cuda.device_count())
 
     coord, charge, mask, n_node, total, box = _system()

@@ -15,12 +15,18 @@
 #   * a multi-GPU runner spreads the ranks over the devices it sees.
 #
 # Environment:
-#   DP_LONG_RANGE_RANKS    rank counts to run, default "2 4"
-#   DP_LONG_RANGE_TIMEOUT  per-run timeout in seconds, default 1800
-#   WATER_SCAN0_*          optional LAMMPS fixture, see
-#                          examples/lammps/water_scan0_lr/README.md; when unset
-#                          only the Python legs run
-#   LMP / LMP_KK           LAMMPS executables of the host and Kokkos builds
+#   DP_LONG_RANGE_RANKS        rank counts to run, default "2 4"
+#   DP_LONG_RANGE_TIMEOUT      per-run timeout in seconds, default 1800
+#   DP_REQUIRE_LONG_RANGE_SLAB if "1", fail unless the slab cases execute with
+#                              one GPU per rank (default "0": allow single-GPU
+#                              replicated-only runs to skip slab cases)
+#   DP_MIN_GPUS                minimum visible GPUs required when
+#                              DP_REQUIRE_LONG_RANGE_SLAB=1 (defaults to the
+#                              largest rank count in DP_LONG_RANGE_RANKS)
+#   WATER_SCAN0_*              optional LAMMPS fixture, see
+#                              examples/lammps/water_scan0_lr/README.md; when
+#                              unset only the Python legs run
+#   LMP / LMP_KK               LAMMPS executables of the host and Kokkos builds
 #
 # Usage (inside the CUDA job, after the build and the fixture generators):
 #   source/install/test_long_range_mpi.sh
@@ -40,8 +46,23 @@ fi
 
 # Device count of this process, so the per-rank binding never names a device
 # the launcher cannot see.
-GPU_COUNT=$("${PYTHON}" -c 'import torch; print(max(torch.cuda.device_count(), 1))')
-echo "Launching ${RANKS} ranks over ${GPU_COUNT} visible device(s) with ${MPIEXEC}"
+REQUIRE_SLAB=${DP_REQUIRE_LONG_RANGE_SLAB:-0}
+GPU_COUNT=$("${PYTHON}" -c 'import torch; print(torch.cuda.device_count())')
+if [[ "${REQUIRE_SLAB}" == "1" ]]; then
+	MAX_RANKS=1
+	for ranks in ${RANKS}; do
+		if ((ranks > MAX_RANKS)); then
+			MAX_RANKS=${ranks}
+		fi
+	done
+	MIN_GPUS=${DP_MIN_GPUS:-${MAX_RANKS}}
+	if ((GPU_COUNT < MIN_GPUS)); then
+		echo "ERROR: DP_REQUIRE_LONG_RANGE_SLAB=1 requires at least ${MIN_GPUS} visible GPU(s), but found ${GPU_COUNT}." >&2
+		exit 1
+	fi
+fi
+GPU_COUNT=$((GPU_COUNT > 0 ? GPU_COUNT : 1))
+echo "Launching ${RANKS} ranks over ${GPU_COUNT} visible device(s) with ${MPIEXEC} (require_slab=${REQUIRE_SLAB})"
 
 TEST_ARGS=(
 	-q -p no:cacheprovider
@@ -51,7 +72,7 @@ TEST_ARGS=(
 run_ranks() {
 	local ranks=$1
 	if ! timeout "${TIMEOUT}" "${MPIEXEC}" -n "${ranks}" \
-		bash -c "r=\${OMPI_COMM_WORLD_LOCAL_RANK:-\${MPI_LOCALRANKID:-\${SLURM_LOCALID:-0}}}; export CUDA_VISIBLE_DEVICES=\$((r % ${GPU_COUNT})); export DP_VISIBLE_GPUS=${GPU_COUNT}; exec \"\$@\"" \
+		bash -c "r=\${OMPI_COMM_WORLD_LOCAL_RANK:-\${MPI_LOCALRANKID:-\${SLURM_LOCALID:-0}}}; export CUDA_VISIBLE_DEVICES=\$((r % ${GPU_COUNT})); export DP_VISIBLE_GPUS=${GPU_COUNT}; export DP_REQUIRE_LONG_RANGE_SLAB=${REQUIRE_SLAB}; exec \"\$@\"" \
 		bash "${PYTHON}" -m pytest "${TEST_ARGS[@]}"; then
 		echo "multi-rank Python leg failed at ${ranks} ranks" >&2
 		return 1
