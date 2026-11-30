@@ -938,7 +938,9 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
 
     def test_show_model_branch(self) -> None:
         """Exercise the shared show entrypoint with real pt_expt checkpoints."""
-        from deepmd.entrypoints.show import show
+        from deepmd.entrypoints.show import (
+            show,
+        )
 
         for path in (self.pt_path, self.pt_path_compiled):
             with self.subTest(path=path):
