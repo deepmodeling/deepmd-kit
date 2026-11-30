@@ -35,6 +35,12 @@ ComputeDeepmdThermo::ComputeDeepmdThermo(LAMMPS* lmp, int narg, char** arg)
 ComputeDeepmdThermo::~ComputeDeepmdThermo() = default;
 
 void ComputeDeepmdThermo::init() {
+#ifndef DP_USE_CXX_API
+  if (thermo_type != FREE_ENERGY) {
+    error->all(FLERR,
+               "Electronic thermodynamic outputs require the DeePMD C++ API");
+  }
+#endif
   if (!force->pair) {
     error->all(FLERR, "No pair style is defined for compute deepmd/thermo");
   }
@@ -48,18 +54,25 @@ void ComputeDeepmdThermo::init() {
 double ComputeDeepmdThermo::compute_scalar() {
   invoked_scalar = update->ntimestep;
 
-  double one = 0.0;
-  switch (thermo_type) {
-    case FREE_ENERGY:
-      one = pair->get_free_energy_LAMMPS();
-      break;
-    case ELE_ENTROPY:
-      one = pair->get_ele_entropy_LAMMPS();
-      break;
-    case INTERNAL_ENERGY:
-      one = pair->get_internal_energy_LAMMPS();
-      break;
+  if (thermo_type == FREE_ENERGY) {
+    const double local = pair->get_free_energy_LAMMPS();
+    MPI_Allreduce(&local, &scalar, 1, MPI_DOUBLE, MPI_SUM, world);
+    return scalar;
   }
-  MPI_Allreduce(&one, &scalar, 1, MPI_DOUBLE, MPI_SUM, world);
+
+  // A rank without model output contributes zero. Check availability across
+  // all ranks so empty ranks neither reject a valid model nor imply support.
+  const double local[2] = {thermo_type == ELE_ENTROPY
+                               ? pair->get_ele_entropy_LAMMPS()
+                               : pair->get_internal_energy_LAMMPS(),
+                           pair->has_electronic_thermo() ? 1.0 : 0.0};
+  double global[2];
+  MPI_Allreduce(local, global, 2, MPI_DOUBLE, MPI_SUM, world);
+  if (global[1] == 0.0) {
+    error->all(FLERR,
+               "Electronic thermodynamic outputs require an "
+               "electronic-temperature model");
+  }
+  scalar = global[0];
   return scalar;
 }

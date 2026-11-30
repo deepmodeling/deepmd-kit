@@ -12,11 +12,11 @@ from deepmd.dpmodel import (
     ModelOutputDef,
 )
 from deepmd.dpmodel.output_def import (
+    FittingOutputDef,
     OutputVariableCategory,
+    OutputVariableDef,
     OutputVariableOperation,
     check_operation_applied,
-    OutputVariableDef,
-    FittingOutputDef,
 )
 from deepmd.pt.model.atomic_model.base_atomic_model import (
     BaseAtomicModel,

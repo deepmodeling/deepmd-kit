@@ -452,19 +452,20 @@ void PairDeepMD::compute(int eflag, int vflag) {
 
   double reported_energy = dener;
   free_energy_val = scale[1][1] * dener * ener_unit_cvt_factor;
-  internal_energy_val = free_energy_val;
+  internal_energy_val = 0.0;
 #ifdef DP_USE_CXX_API
   const auto& entropy = deep_pot.get_ele_entropy();
   const auto& internal = deep_pot.get_internal_energy();
-  if (out_internal_energy && nlocal > 0 && internal.empty()) {
+  electronic_thermo_available = !entropy.empty() && !internal.empty();
+  if (out_internal_energy && nlocal > 0 && !electronic_thermo_available) {
     error->one(FLERR,
                "out_internal_energy requires an electronic-temperature model");
   }
   ele_entropy_val =
       entropy.empty() ? 0.0 : scale[1][1] * entropy[0] * ener_unit_cvt_factor;
-  internal_energy_val = internal.empty()
-                            ? free_energy_val
-                            : scale[1][1] * internal[0] * ener_unit_cvt_factor;
+  if (!internal.empty()) {
+    internal_energy_val = scale[1][1] * internal[0] * ener_unit_cvt_factor;
+  }
   if (out_internal_energy && !internal.empty()) {
     reported_energy = internal[0];
   }

@@ -53,6 +53,7 @@ class PairDeepMD : public PairDeepBaseModel {
   double eval_energy_with_fparam(const std::vector<double>& fparam_override);
 
   double get_free_energy_LAMMPS() const { return free_energy_val; }
+  bool has_electronic_thermo() const { return electronic_thermo_available; }
   double get_ele_entropy_LAMMPS() const { return ele_entropy_val; }
   double get_internal_energy_LAMMPS() const { return internal_energy_val; }
 
@@ -72,6 +73,7 @@ class PairDeepMD : public PairDeepBaseModel {
  private:
   CommBrickDeepMD* commdata_;
   bool out_internal_energy = false;
+  bool electronic_thermo_available = false;
   double free_energy_val = 0.0;
   double ele_entropy_val = 0.0;
   double internal_energy_val = 0.0;
