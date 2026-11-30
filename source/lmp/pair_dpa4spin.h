@@ -32,18 +32,10 @@ namespace deepmd_compat = deepmd::hpp;
 #include <string>
 #include <vector>
 
-#include "comm_brick.h"
 #include "model_deviation.h"
 #include "pair.h"
 
 namespace LAMMPS_NS {
-
-// Opens the ghost-swap metadata that CommBrick keeps protected. The host
-// neighbor-list interface of the model carries it so that a domain-decomposed
-// run can describe its halo to the backend.
-class CommBrickDPA4Spin : public CommBrick {
-  friend class PairDPA4Spin;
-};
 
 // Host pair style for native-spin models, where the magnetic moment enters the
 // descriptor as an equivariant input and there are no virtual atoms. Either
@@ -121,9 +113,6 @@ class PairDPA4Spin : public Pair {
   double ener_unit_cvt_factor, dist_unit_cvt_factor, force_unit_cvt_factor;
   // The run continues a restart, whose model-deviation file it appends to.
   bool is_restart;
-
- private:
-  CommBrickDPA4Spin* commdata_;
 };
 
 }  // namespace LAMMPS_NS

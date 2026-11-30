@@ -32,14 +32,10 @@ namespace deepmd_compat = deepmd::hpp;
 #include <iostream>
 #include <map>
 
-#include "comm_brick.h"
 #include "pair_base.h"
 #define FLOAT_PREC double
 
 namespace LAMMPS_NS {
-class CommBrickDeepMD : public CommBrick {
-  friend class PairDeepMD;
-};
 class PairDeepMD : public PairDeepBaseModel {
  public:
   PairDeepMD(class LAMMPS*);
@@ -64,9 +60,6 @@ class PairDeepMD : public PairDeepBaseModel {
   // The model carries a long-range module, which reads the cell of a
   // periodic system and no cell for a non-periodic one.
   bool long_range = false;
-
- private:
-  CommBrickDeepMD* commdata_;
 };
 
 }  // namespace LAMMPS_NS

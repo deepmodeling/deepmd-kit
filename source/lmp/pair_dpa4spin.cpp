@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "atom.h"
+#include "brick_neighbor_list.h"
 #include "citeme.h"
 #include "comm.h"
 #include "deepmd_version.h"
@@ -122,8 +123,7 @@ PairDPA4Spin::PairDPA4Spin(LAMMPS* lmp)
       model_deviation(lmp),
       scale(nullptr),
       cutoff(0.0),
-      is_restart(false),
-      commdata_(nullptr) {
+      is_restart(false) {
   if (lmp->citeme) {
     lmp->citeme->add(cite_user_deepmd_package);
   }
@@ -450,11 +450,6 @@ void PairDPA4Spin::coeff(int narg, char** arg) {
 }
 
 void PairDPA4Spin::init_style() {
-  if (comm->style != Comm::BRICK) {
-    error->all(FLERR,
-               "DeepMD pair styles do not support comm_style tiled; "
-               "use comm_style brick");
-  }
   neighbor->add_request(this, NeighConst::REQ_FULL);
   model_deviation.start_run();
 
@@ -549,12 +544,8 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   dbox[6] = domain->h[4] / dist_unit_cvt_factor;  // zx
   dbox[3] = domain->h[5] / dist_unit_cvt_factor;  // yx
 
-  commdata_ = (CommBrickDPA4Spin*)comm;
-  deepmd_compat::InputNlist lmp_list(
-      list->inum, list->ilist, list->numneigh, list->firstneigh,
-      commdata_->nswap, commdata_->sendnum, commdata_->recvnum,
-      commdata_->firstrecv, commdata_->sendlist, commdata_->sendproc,
-      commdata_->recvproc, &world, comm->nprocs);
+  auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
+      comm, error, &world, list);
   lmp_list.set_mask(NEIGHMASK);
   // A single rank folds every ghost onto the local atom that owns it, an
   // ownership the atom map resolves. Domain decomposition gives each ghost a
