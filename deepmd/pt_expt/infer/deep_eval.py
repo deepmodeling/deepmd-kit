@@ -725,6 +725,8 @@ class DeepEval(DeepEvalBackend):
                 )
             head = aliases[head]
 
+        # Preserve the resolved checkpoint branch for downstream exporters.
+        self._selected_head = head
         model, model_params = load_checkpoint_model(state_dict, head)
         model = model.to(self._device).eval()
 

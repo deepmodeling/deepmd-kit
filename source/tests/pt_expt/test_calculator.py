@@ -524,6 +524,73 @@ def test_automatic_freeze_reuses_kernel_policy(
     )
 
 
+@pytest.mark.parametrize(
+    "head", ["MaterialAlias", "materialalias", "BRANCH", "Default", None]
+)
+def test_pt_expt_freeze_reuses_resolved_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head: str | None
+) -> None:
+    """Graph checkpoint aliases must remain resolved when eager becomes frozen."""
+    config = _config("dpa1")
+    config["model_branch_alias"] = ["MaterialAlias", "Default"]
+    checkpoint = _write_checkpoint(
+        tmp_path / "model.pt", "dpa1", head="branch", config=config
+    )
+    from deepmd.pt_expt.entrypoints.main import (
+        freeze,
+    )
+
+    def write_artifact(output: str, *args: object, **kwargs: object) -> None:
+        Path(output).write_bytes(b"export")
+
+    # Keep the real freezer (including canonical-key validation and model
+    # selection), replacing only compilation and the subsequent artifact load.
+    monkeypatch.setattr(serialization, "_deserialize_to_file_pt2", write_artifact)
+
+    def load(model_file: str, **kwargs: object) -> object:
+        if model_file.endswith(".pt"):
+            result = DeepPot(model_file, **kwargs)
+            assert result.deep_eval.metadata["lower_input_kind"] == "graph"
+            return result
+        result = mock.Mock()
+        result.get_type_map.return_value = ["O", "H"]
+        result.get_ntypes.return_value = 2
+        return result
+
+    with (
+        mock.patch("deepmd.calculator.DeepPot", side_effect=load),
+        mock.patch("deepmd.pt_expt.entrypoints.main.freeze", wraps=freeze) as export,
+    ):
+        DP(checkpoint, head=head, freeze=True)
+    assert export.call_count == 1
+    assert export.call_args.kwargs["head"] == "branch"
+    assert checkpoint.with_name("model-ase_single.pt2").read_bytes() == b"export"
+
+
+def test_pt_expt_alias_frozen_artifact_matches_eager(tmp_path: Path) -> None:
+    """A real graph export selected by alias retains the eager predictions."""
+    config = _config("dpa1")
+    config["model_branch_alias"] = ["MaterialAlias"]
+    checkpoint = _write_checkpoint(
+        tmp_path / "model.pt", "dpa1", head="branch", config=config
+    )
+    atoms = Atoms(
+        "OH2",
+        positions=[[0, 0, 0], [0.9, 0, 0], [-0.3, 0.8, 0]],
+        cell=[8, 8, 8],
+        pbc=True,
+    )
+    atoms.calc = DP(checkpoint, head="branch")
+    expected = (atoms.get_potential_energy(), atoms.get_forces())
+    atoms.calc.dp.close()
+    atoms.calc = DP(checkpoint, head="MaterialAlias", freeze=True)
+    actual = (atoms.get_potential_energy(), atoms.get_forces())
+    for reference, result in zip(expected, actual, strict=True):
+        np.testing.assert_allclose(result, reference, rtol=1e-6, atol=1e-8)
+    assert checkpoint.with_name("model-ase_single.pt2").is_file()
+    atoms.calc.dp.close()
+
+
 @pytest.mark.parametrize("kind", ["pt-dense", "dense", "dpa3"])
 @pytest.mark.parametrize("freeze", [False, True])
 def test_ineligible_checkpoint_keeps_eager_inference(
