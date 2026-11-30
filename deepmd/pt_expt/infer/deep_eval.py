@@ -725,9 +725,13 @@ class DeepEval(DeepEvalBackend):
                 )
             head = aliases[head]
 
-        # Preserve the resolved checkpoint branch for downstream exporters.
-        self._selected_head = head
+        else:
+            # Single-task checkpoints have no branch to select or export.
+            head = None
+
         model, model_params = load_checkpoint_model(state_dict, head)
+        # Preserve the canonical branch actually loaded for downstream exporters.
+        self._selected_head = head
         model = model.to(self._device).eval()
 
         from deepmd.pt_expt.model.graph_lower import (
