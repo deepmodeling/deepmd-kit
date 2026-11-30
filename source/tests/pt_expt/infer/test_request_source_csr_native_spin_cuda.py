@@ -108,6 +108,7 @@ def test_native_spin_request_sequence(
     with monkeypatch.context() as patch:
         patch.setattr(evaluator, "_wants_source_csr", lambda atomic: True)
         reference = dp.eval(coord, None, atype, atomic=True, spin=spin)
+    assert all(np.isfinite(value).all() for value in reference)
 
     packed = []
     runner = evaluator._pt2_runner
