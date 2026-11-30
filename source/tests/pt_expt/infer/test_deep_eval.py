@@ -1291,6 +1291,60 @@ class TestDeepEvalEnerPt2(unittest.TestCase):
             )
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "requires a visible CUDA device")
+class TestDeepEvalCpuPackageOnCuda(unittest.TestCase):
+    """A ``.pt2`` compiled for the CPU runs on the CPU beside a CUDA device."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        ds = DescrptSeA(4.0, 0.5, [8, 6])
+        ft = EnergyFittingNet(
+            2, ds.get_dim_out(), mixed_types=ds.mixed_types(), seed=GLOBAL_SEED
+        )
+        cls.model = EnergyModel(ds, ft, type_map=["foo", "bar"]).to(torch.float64)
+        cls.model.eval()
+        model_data = {"model": cls.model.serialize()}
+        cls.pt2 = tempfile.NamedTemporaryFile(suffix=".pt2", delete=False)
+        cls.pt2.close()
+        cls.pte = tempfile.NamedTemporaryFile(suffix=".pte", delete=False)
+        cls.pte.close()
+        # Freezing compiles for the device of the environment, here the CPU.
+        torch.set_default_device(None)
+        try:
+            with mock.patch("deepmd.pt_expt.utils.env.DEVICE", torch.device("cpu")):
+                deserialize_to_file(cls.pt2.name, model_data, do_atomic_virial=True)
+        finally:
+            torch.set_default_device("cuda:9999999")
+        deserialize_to_file(cls.pte.name, model_data, do_atomic_virial=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        os.unlink(cls.pt2.name)
+        os.unlink(cls.pte.name)
+
+    def test_eval_matches_reference(self) -> None:
+        """The CPU package evaluates as the exported program on the CUDA device."""
+        dp = DeepPot(self.pt2.name)
+        self.assertEqual(dp.deep_eval._device.type, "cpu")
+        rng = np.random.default_rng(GLOBAL_SEED)
+        coords = rng.random((1, 5, 3)) * 8.0
+        cells = np.eye(3).reshape(1, 9) * 10.0
+        atom_types = np.array([0, 1, 0, 1, 0], dtype=np.int32)
+        reference = DeepPot(self.pte.name)
+        actual = dp.eval(coords, cells, atom_types, atomic=True)
+        expected = reference.eval(coords, cells, atom_types, atomic=True)
+        for value, ref in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(value, ref, rtol=1e-10, atol=1e-10)
+        # The deserialized model, which the introspection routes evaluate,
+        # follows the package to the CPU.
+        np.testing.assert_allclose(
+            dp.eval_descriptor(coords, cells, atom_types),
+            reference.eval_descriptor(coords, cells, atom_types),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+
 class TestDeepEvalEnerDefaultFparam(unittest.TestCase):
     """Test .pte inference with default fparam (non-spin model)."""
 
@@ -2565,18 +2619,43 @@ class TestCompressedChargeStateSwitch(unittest.TestCase):
             np.testing.assert_allclose(value, reference, rtol=1e-6, atol=1e-6)
 
 
+class TestGraphInputLayout(unittest.TestCase):
+    """A graph archive answers for broadcast inputs as for contiguous ones."""
+
+    def test_broadcast_frames_match_their_copies(self) -> None:
+        """Frames given as zero-stride views evaluate like their copies.
+
+        A batch of identical cells is naturally a broadcast view, whose zero
+        frame stride survives the conversion to a tensor.
+        """
+        model = _charge_state_model(resnet_dt=True)
+        rng = np.random.default_rng(GLOBAL_SEED)
+        nframes = 3
+        coords = np.broadcast_to(rng.random((1, 5, 3)) * 6.0, (nframes, 5, 3))
+        cells = np.broadcast_to(np.eye(3).reshape(1, 9) * 12.0, (nframes, 9))
+        atom_types = np.array([0, 1, 0, 1, 0], dtype=np.int32)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "model.pt2")
+            deserialize_to_file(
+                path, {"model": model.serialize()}, lower_kind="graph", with_comm=False
+            )
+            dp = DeepPot(path)
+            actual = dp.eval(coords, cells, atom_types)
+            expected = dp.eval(coords.copy(), cells.copy(), atom_types)
+        for value, reference in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(value, reference, rtol=1e-6, atol=1e-6)
+
+
 @unittest.skipUnless(
-    torch.cuda.is_available() and dpa4c_op_available(),
-    "CUDA and the compiled DPA4C operator are required",
+    dpa4c_op_available(),
+    "the compiled DPA4C operator of the backend device is required",
 )
 class TestCompressedChargeStateRoutes(unittest.TestCase):
     """A compressed archive must serve one charge state to all of its routes.
 
-    Compression folds the condition into frozen tables that only the fused
-    kernel behind the compiled lower reads, while ``eval_descriptor`` and
-    ``eval_fitting_last_layer`` evaluate the model deserialized beside that
-    lower, which reads the condition as an argument. Both routes have to
-    answer for the state the caller asked for.
+    Compression folds the condition into frozen tables. The compiled lower
+    and the model deserialized beside it must both receive the requested
+    state, including descriptor and fitting-layer introspection.
     """
 
     lower_kind = "graph"
@@ -2592,6 +2671,7 @@ class TestCompressedChargeStateRoutes(unittest.TestCase):
 
         cls.tmpfile = tempfile.NamedTemporaryFile(suffix=".pt2", delete=False)
         cls.tmpfile.close()
+        previous_device = torch.get_default_device()
         torch.set_default_device(None)
         try:
             deserialize_to_file(
@@ -2605,7 +2685,7 @@ class TestCompressedChargeStateRoutes(unittest.TestCase):
             cls.dp = DeepPot(cls.tmpfile.name)
             assert cls.dp.deep_eval.metadata["lower_input_kind"] == cls.lower_kind
         finally:
-            torch.set_default_device("cuda:9999999")
+            torch.set_default_device(previous_device)
 
         rng = np.random.default_rng(GLOBAL_SEED)
         natoms = 5
@@ -2663,10 +2743,14 @@ class TestCompressedChargeStateRoutes(unittest.TestCase):
         np.testing.assert_allclose(self._routes([0.0, 1.0]), first, rtol=1e-6)
 
 
+@unittest.skipUnless(
+    DEVICE.type == "cuda" and dpa4c_op_available(),
+    "CUDA and the compiled DPA4C operator are required",
+)
 class TestCanonicalChargeStateRoutes(TestCompressedChargeStateRoutes):
     """Canonical archives retain charge folding and both graph input paths."""
 
-    lower_kind = "dpa4c_canonical"
+    lower_kind = "dpa_canonical"
 
     def test_canonical_inputs_match_eager(self) -> None:
         from deepmd.pt.utils.nv_nlist import (
