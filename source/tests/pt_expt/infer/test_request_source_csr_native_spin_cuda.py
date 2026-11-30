@@ -96,9 +96,9 @@ def test_native_spin_request_sequence(
     )
     evaluator = dp.deep_eval
     assert evaluator._is_spin and evaluator._is_pt2
-    # Canonicalize the search order, so this isolates the CSR decision rather
-    # than independent CUDA neighbor-search permutations.
-    evaluator._vesin_search = VesinNeighborSearch(skin=0.0, sorted=True)
+    # Reuse one cached neighbor order, so this isolates the CSR decision
+    # rather than independent CUDA neighbor-search permutations.
+    evaluator._vesin_search = VesinNeighborSearch(skin=1.0, sorted=True)
     if capability is None:
         evaluator.metadata.pop("canonical_requires_source_csr")
     else:
