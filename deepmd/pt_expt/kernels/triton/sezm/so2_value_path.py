@@ -1161,12 +1161,19 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
         rank-1 update ``w[col] * g_row`` whose segment sum is one
         ``tl.sum`` over the edge axis.
 
-        ``gw``/``gkc`` are stored per edge with the same math as the
-        edge-block kernel (identical values up to instruction scheduling,
-        i.e. fp32 rounding); ``gx`` accumulates in chunk order with a
-        ``tl.sum`` inside each chunk, so it differs from the unfused path
-        only at fp32 rounding level.  Masked edges contribute exactly zero
-        (their Wigner scalars load as 0).
+        For fp32 operands, ``gw``/``gkc`` are stored per edge with the same
+        math as the edge-block kernel (identical values up to instruction
+        scheduling, i.e. fp32 rounding); ``gx`` accumulates in chunk order
+        with a ``tl.sum`` inside each chunk, so it differs from the unfused
+        path only at fp32 rounding level.  Masked edges contribute exactly
+        zero (their Wigner scalars load as 0).
+
+        Precision: every product is typed at the operand precision before
+        its fp32 accumulator, as in the edge-block kernel -- the per-edge
+        kernel upcasts its operands first.  fp32 is therefore the only
+        precision at which the three gradients agree with the unfused pair
+        at fp32 rounding, and the autograd backward dispatches here for
+        fp32 operands only (see :func:`_rotate_mix_backward`).
         """
         NS0: tl.constexpr = L + 1
         DIM: tl.constexpr = (L + 1) * (L + 1)
@@ -1183,9 +1190,8 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
             cmask = chan < CW
             chan_c = tl.where(cmask, chan, 0)
         else:
-            # CP == CW here; a real always-true mask keeps the variable
-            # uniformly defined instead of a None placeholder.
-            cmask = chan < CP
+            # CP == CW: every lane is a channel, so no channel mask exists
+            # and the edge mask alone suffices.
             chan_c = chan
         didx = tl.arange(0, DP)
         # Every edge of the segment shares this source row, so ``x`` is
@@ -4346,9 +4352,26 @@ def _rotate_mix_backward(ctx, grad_u):
     # current train/eval mode -- so the backward retains exactly the
     # selection the forward made and never rereads the ambient environment
     # (which may have been restored between construction and evaluation).
+    #
+    # Precision: the fused kernel types each product at the operand
+    # precision before its fp32 accumulators, like the edge-block kernel
+    # and unlike the per-edge kernel that serves the shapes outside the
+    # edge-block win list (the production C_wide = 128, lmax = 3 among
+    # them), which upcasts every operand first.  The forward registers a
+    # CUDA autocast rule to BF16, so an autocast region hands this
+    # backward low-precision operands, and there the two compositions no
+    # longer agree at fp32 rounding (about 4e-3 relative under BF16 and
+    # 5e-4 under FP16, against 1e-7 in fp32).  No BF16/FP16 regression
+    # establishes parity of grad_x, grad_wigner and grad_kc, so the fused
+    # path serves fp32 operands only; any other precision keeps the
+    # unfused pair the level selected before this kernel existed.
+    operands_are_fp32 = all(
+        tensor.dtype is torch.float32 for tensor in (grad_u, x, wigner, kc, cb)
+    )
     if (
         int(ctx.level) >= 1
         and int(ctx.rank) <= 1
+        and operands_are_fp32
         and not torch.is_grad_enabled()
         and not grad_u.requires_grad
     ):

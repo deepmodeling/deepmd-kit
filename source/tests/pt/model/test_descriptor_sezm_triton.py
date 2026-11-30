@@ -2700,6 +2700,130 @@ class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
                 grads[1][i], grads[0][i], atol=1e-6 * max(s_i, 1.0), rtol=1e-5
             )
 
+    def test_low_precision_operands_keep_the_unfused_pair(self):
+        """Low-precision operands never reach the fused backward.
+
+        The forward registers a CUDA autocast rule to BF16, so an autocast
+        region hands this backward low-precision operands.  The fused kernel
+        types each product at the operand precision, unlike the per-edge
+        kernel it replaces outside the edge-block win list (the production
+        ``C_wide = 128, lmax = 3`` key among them), which upcasts every
+        operand first; under BF16 or FP16 the two no longer agree at
+        fp32-rounding level.  The backward therefore serves fp32 operands
+        only.  Every other precision keeps the unfused pair it selected
+        before the fused kernel existed -- for operands an autocast region
+        cast and for operands that are already low precision alike.
+        """
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        self._clear_and_restore_levels()
+        # (lmax, channels, n_focus, rank): the production shape (C_wide = 128,
+        # served by the per-edge kernel), a C_wide = 64 shape (the edge-block
+        # kernel where the device table lists it) and the rank-0 arm.
+        for case in ((3, 64, 2, 1), (2, 32, 1, 1), (3, 32, 1, 0)):
+            lmax, channels, n_focus, rank = case
+            grad_u, x, src, wigner, kc, cb = self._inputs(*case)
+            src_order, src_rowptr = self._csr(src)
+
+            def forward(xg, wg, kg, basis):
+                return vp._rotate_mix_op(
+                    xg,
+                    src,
+                    src_order,
+                    src_rowptr,
+                    wg,
+                    kg,
+                    basis,
+                    lmax,
+                    n_focus,
+                    rank,
+                    1,
+                )
+
+            def pair(cotangent, xg, wg, kg, basis):
+                """The unfused pair, launched directly."""
+                grad_x_edge, grad_wigner, grad_kc = vp._rotate_mix_bwd_op(
+                    cotangent, xg, src, wg, kg, basis, lmax, n_focus, rank
+                )
+                return (
+                    vp._segment_sum_op(grad_x_edge, src_order, src_rowptr),
+                    grad_wigner,
+                    grad_kc,
+                )
+
+            # Control: fp32 operands at level 1 do take the fused path.
+            leaves = tuple(t.clone().requires_grad_(True) for t in (x, wigner, kc))
+            out = forward(*leaves, cb)
+            counts, _grads = self._record_backward(
+                lambda: torch.autograd.grad(out, list(leaves), grad_u)
+            )
+            self.assertEqual(counts, self.FUSED_ONLY, "precondition: fp32 fuses")
+
+            for dtype in (torch.bfloat16, torch.float16):
+                with self.subTest(case=case, dtype=dtype, entry="operands"):
+                    low = tuple(t.to(dtype) for t in (x, wigner, kc))
+                    basis, cotangent = cb.to(dtype), grad_u.to(dtype)
+
+                    # Why the gate exists: on the same low-precision values the
+                    # fused kernel and the per-edge kernel disagree far beyond
+                    # fp32 rounding (about 4e-3 relative under BF16 and 5e-4
+                    # under FP16, against 1e-7 in fp32).  Should this ever
+                    # fail, the fused kernel has started to upcast and the
+                    # fp32 gate in ``_rotate_mix_backward`` can be lifted.
+                    with mock.patch.object(
+                        vp, "rotate_mix_bwd_block_config", return_value=None
+                    ):
+                        reference = pair(cotangent, *low, basis)
+                    fused = vp._rotate_mix_bwd_fused_op(
+                        cotangent,
+                        low[0],
+                        src,
+                        low[1],
+                        low[2],
+                        basis,
+                        src_order,
+                        src_rowptr,
+                        lmax,
+                        n_focus,
+                        rank,
+                    )
+                    magnitude = max(float(t.float().abs().max()) for t in reference)
+                    discrepancy = max(
+                        float((a.float() - b.float()).abs().max())
+                        for a, b in zip(fused, reference, strict=True)
+                    )
+                    self.assertGreater(discrepancy, 1e-4 * magnitude)
+
+                    low_leaves = tuple(t.requires_grad_(True) for t in low)
+                    out = forward(*low_leaves, basis)
+                    counts, grads = self._record_backward(
+                        lambda: torch.autograd.grad(out, list(low_leaves), cotangent)
+                    )
+                    self.assertEqual(counts, self.UNFUSED_PAIR)
+                    for got, want in zip(
+                        grads, pair(cotangent, *low_leaves, basis), strict=True
+                    ):
+                        self.assertEqual(got.dtype, dtype)
+                        self.assertTrue(bool(torch.isfinite(got).all()))
+                        self.assertTrue(torch.equal(got, want))
+
+            # The real entry: inside a CUDA autocast region the forward's
+            # registered rule hands the backward BF16 operands.
+            with self.subTest(case=case, entry="autocast"):
+                leaves = tuple(t.clone().requires_grad_(True) for t in (x, wigner, kc))
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    out = forward(*leaves, cb)
+                self.assertEqual(
+                    out.dtype, torch.bfloat16, "precondition: autocast did cast"
+                )
+                counts, grads = self._record_backward(
+                    lambda: torch.autograd.grad(out, list(leaves), grad_u.to(out.dtype))
+                )
+                self.assertEqual(counts, self.UNFUSED_PAIR)
+                for got in grads:
+                    self.assertEqual(got.dtype, torch.float32)
+                    self.assertTrue(bool(torch.isfinite(got).all()))
+
     @_GPU_KERNELS
     def test_traced_force_loss_keeps_the_unfused_path(self):
         """Traced force loss: the backward runs as a plain compiled function.
