@@ -21,9 +21,32 @@ if [[ "$run_kk" == 1 ]]; then
 fi
 
 # Kokkos reads the device LAMMPS was launched on, so the harness binds one
-# GPU per rank; modulo the visible devices keeps a single-GPU runner working.
-gpu_count=$(nvidia-smi -L 2>/dev/null | wc -l)
-[ "$gpu_count" -gt 0 ] || gpu_count=1
+# GPU per rank; selecting from the inherited CUDA_VISIBLE_DEVICES list when set
+# (falling back to 0..gpu_count-1 when unset) preserves scheduler/UUID masks.
+gpu_devices=()
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+	IFS=',' read -r -a _raw_devices <<<"${CUDA_VISIBLE_DEVICES}"
+	for _dev in "${_raw_devices[@]}"; do
+		_dev="${_dev#"${_dev%%[![:space:]]*}"}"
+		_dev="${_dev%"${_dev##*[![:space:]]}"}"
+		if [[ -n "${_dev}" ]]; then
+			gpu_devices+=("${_dev}")
+		fi
+	done
+elif [[ -z "${CUDA_VISIBLE_DEVICES+x}" ]]; then
+	gpu_count=$(nvidia-smi -L 2>/dev/null | wc -l)
+	[ "$gpu_count" -gt 0 ] || gpu_count=1
+	for ((_i = 0; _i < gpu_count; _i++)); do
+		gpu_devices+=("${_i}")
+	done
+fi
+gpu_devices_csv=""
+if ((${#gpu_devices[@]} > 0)); then
+	gpu_devices_csv=$(
+		IFS=','
+		echo "${gpu_devices[*]}"
+	)
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -53,9 +76,16 @@ for np in ${WATER_SCAN0_RANKS:-1 2 4}; do
 		run_env "$tmp/kk$np.log" \
 			"DP_BACKEND_PLUGIN_PATH=${WATER_SCAN0_BACKEND_PLUGIN_KK:-$DP_BACKEND_PLUGIN_PATH}" \
 			"LD_LIBRARY_PATH=$kk_ld" \
-			mpirun -np "$np" bash -c \
-			'export CUDA_VISIBLE_DEVICES=$(( ${OMPI_COMM_WORLD_LOCAL_RANK:-${MPI_LOCALRANKID:-${SLURM_LOCALID:-0}}} % '"${gpu_count}"' )); exec "$@"' \
-			bash "$LMP_KK" -k on g 1 -sf kk \
+			mpirun -np "$np" bash -c '
+				r=${OMPI_COMM_WORLD_LOCAL_RANK:-${MPI_LOCALRANKID:-${SLURM_LOCALID:-0}}}
+				devices_csv=$1
+				shift
+				if [[ -n "${devices_csv}" ]]; then
+					IFS="," read -r -a devices <<<"${devices_csv}"
+					export CUDA_VISIBLE_DEVICES="${devices[$((r % ${#devices[@]}))]}"
+				fi
+				exec "$@"
+			' bash "$gpu_devices_csv" "$LMP_KK" -k on g 1 -sf kk \
 			-var DATA "$WATER_SCAN0_LMP_DATA" -var MODEL "$WATER_SCAN0_MODEL" \
 			-var PLUGIN "$WATER_SCAN0_PLUGIN_KK" -log none -in "$here/in.water.lammps"
 	fi

@@ -62,6 +62,34 @@ if [[ "${REQUIRE_SLAB}" == "1" ]]; then
 	fi
 fi
 GPU_COUNT=$((GPU_COUNT > 0 ? GPU_COUNT : 1))
+# Build the per-rank device selector list from the inherited mask when set
+# (e.g. scheduler allocations like CUDA_VISIBLE_DEVICES=4,5,6,7 or GPU UUIDs),
+# falling back to integer ordinals 0..GPU_COUNT-1 only when unset.
+GPU_DEVICES=()
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+	IFS=',' read -r -a _raw_devices <<<"${CUDA_VISIBLE_DEVICES}"
+	for _dev in "${_raw_devices[@]}"; do
+		_dev="${_dev#"${_dev%%[![:space:]]*}"}"
+		_dev="${_dev%"${_dev##*[![:space:]]}"}"
+		if [[ -n "${_dev}" ]]; then
+			GPU_DEVICES+=("${_dev}")
+		fi
+	done
+elif [[ -z "${CUDA_VISIBLE_DEVICES+x}" ]]; then
+	for ((_i = 0; _i < GPU_COUNT; _i++)); do
+		GPU_DEVICES+=("${_i}")
+	done
+fi
+if ((${#GPU_DEVICES[@]} > GPU_COUNT)); then
+	GPU_DEVICES=("${GPU_DEVICES[@]:0:GPU_COUNT}")
+fi
+GPU_DEVICES_CSV=""
+if ((${#GPU_DEVICES[@]} > 0)); then
+	GPU_DEVICES_CSV=$(
+		IFS=','
+		echo "${GPU_DEVICES[*]}"
+	)
+fi
 echo "Launching ${RANKS} ranks over ${GPU_COUNT} visible device(s) with ${MPIEXEC} (require_slab=${REQUIRE_SLAB})"
 
 TEST_ARGS=(
@@ -72,8 +100,21 @@ TEST_ARGS=(
 run_ranks() {
 	local ranks=$1
 	if ! timeout "${TIMEOUT}" "${MPIEXEC}" -n "${ranks}" \
-		bash -c "r=\${OMPI_COMM_WORLD_LOCAL_RANK:-\${MPI_LOCALRANKID:-\${SLURM_LOCALID:-0}}}; export CUDA_VISIBLE_DEVICES=\$((r % ${GPU_COUNT})); export DP_VISIBLE_GPUS=${GPU_COUNT}; export DP_REQUIRE_LONG_RANGE_SLAB=${REQUIRE_SLAB}; exec \"\$@\"" \
-		bash "${PYTHON}" -m pytest "${TEST_ARGS[@]}"; then
+		bash -c '
+			r=${OMPI_COMM_WORLD_LOCAL_RANK:-${MPI_LOCALRANKID:-${SLURM_LOCALID:-0}}}
+			devices_csv=$1
+			gpu_count=$2
+			require_slab=$3
+			shift 3
+			if [[ -n "${devices_csv}" ]]; then
+				IFS="," read -r -a devices <<<"${devices_csv}"
+				export CUDA_VISIBLE_DEVICES="${devices[$((r % ${#devices[@]}))]}"
+			fi
+			export DP_VISIBLE_GPUS="${gpu_count}"
+			export DP_REQUIRE_LONG_RANGE_SLAB="${require_slab}"
+			exec "$@"
+		' \
+		bash "${GPU_DEVICES_CSV}" "${GPU_COUNT}" "${REQUIRE_SLAB}" "${PYTHON}" -m pytest "${TEST_ARGS[@]}"; then
 		echo "multi-rank Python leg failed at ${ranks} ranks" >&2
 		return 1
 	fi
