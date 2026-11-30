@@ -9,11 +9,11 @@
 
 ## units
 
-All units in LAMMPS except `lj` are supported. `lj` is not supported.
+The `deepmd` pair style supports physical LAMMPS unit styles, including `metal`, `real`, and `si`. The reduced `lj` units are unsupported. The native-spin pair styles `dpa4spin` and `dpa4spin/kk` require `units metal`.
 
 The most commonly used units are `metal`, since the internal units of distance, energy, force, and charge in DeePMD-kit are `\AA`, `eV`, `eV / \AA`, and `proton charge`, respectively. These units are consistent with the `metal` units in LAMMPS.
 
-If one wants to use other units like `real` or `si`, it is welcome to do so. There is no need to do the unit conversion manually. The unit conversion is done automatically by LAMMPS.
+For the `deepmd` pair style, LAMMPS converts quantities automatically when using `real` or `si`.
 
 The only thing that one needs to take care is the unit of the output of `compute deeptensor/atom`. Working with `metal` units for `compute deeptensor/atom` is totally fine, since there is no unit conversion. For other unit styles, we currently assume that the output of the `compute deeptensor/atom` command has the unit of distance and have applied the unit conversion factor of distance. If a user wants to infer quantities with units other than distance, the user is encouraged to open a GitHub feature request, so that the unit conversion factor can be added.
 
