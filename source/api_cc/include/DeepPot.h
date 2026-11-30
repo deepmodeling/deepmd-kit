@@ -1117,9 +1117,10 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
    * DeepPot::has_long_range().
    **/
   bool has_long_range() const {
-    return std::any_of(dps.begin(), dps.end(), [](const auto& model) {
-      return model->has_long_range();
-    });
+    return std::any_of(dps.begin(), dps.end(),
+                       [](const std::shared_ptr<DeepPot>& model) {
+                         return model->has_long_range();
+                       });
   };
 
   /**
