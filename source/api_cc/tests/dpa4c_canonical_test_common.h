@@ -468,14 +468,16 @@ class TestInferDpa4cCanonicalPtExpt : public ::testing::Test {
   /// alone, as one rank builds it; an unfolded one gives every ghost atom a
   /// node of its own, as domain decomposition does, which carries the moment
   /// of its owner.
-  Graph build_graph(const Configuration& config, const bool fold) const {
+  Graph build_graph(const Configuration& config,
+                    const bool fold,
+                    double skin = 0) const {
     std::vector<std::vector<int>> nlist;
     std::vector<double> coord_cpy;
     std::vector<int> atype_cpy;
     std::vector<int> mapping;
     _build_nlist<double>(nlist, coord_cpy, atype_cpy, mapping, config.coord,
                          config.atype, config.box,
-                         static_cast<float>(dp.cutoff()));
+                         static_cast<float>(dp.cutoff() + skin));
     const std::vector<std::int64_t> mapping_64(mapping.begin(), mapping.end());
     const torch::Device device(torch::kCUDA, 0);
     deepmd::GraphTensorPack graph = deepmd::buildGraphTensors(
@@ -843,7 +845,11 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
   // host entry points up to the summation order of the run, which the node
   // count of the graph configures. An archive whose blocks read features of
   // halo nodes refreshes them through the swaps of the self exchange.
-  const auto graph = this->build_graph(this->system, /*fold=*/false);
+  // Give the single-block fixture a halo wider than its owned-row bucket.
+  // Graph construction still filters physical edges at the model cutoff.
+  const auto graph =
+      this->build_graph(this->system, /*fold=*/false,
+                        TypeParam::kSourceCsrOptional ? this->dp.cutoff() : 0.);
   this->use_graph(graph);
   ASSERT_GT(this->nodes, this->natoms);
   this->allocate_outputs();
@@ -875,18 +881,35 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
       EXPECT_DOUBLE_EQ(value, 0.0);
     }
     ASSERT_GT(max_difference(small.force, large.force), 1e-8);
+    deepmd::CanonicalNodeBucket bucket;
+    const auto owned_rows = bucket.update(full, this->nodes);
+    ASSERT_LT(owned_rows, this->nodes);
+    static thread_local std::int64_t launch_rows;
     static thread_local int replays;
     replays = 0;
     const auto handle = at::addThreadLocalCallback(
         at::RecordFunctionCallback([](const at::RecordFunction& event)
                                        -> std::unique_ptr<at::ObserverContext> {
-          if (std::string(event.name()) == "deepmd::canonical_graph_replay") {
+          if (std::string(event.name()) == "deepmd::canonical_local_run") {
+            launch_rows += event.inputs()[0].toInt();
+          } else if (std::string(event.name()) ==
+                     "deepmd::canonical_graph_replay") {
             ++replays;
           }
           return nullptr;
-        }).scopes({at::RecordScope::USER_SCOPE}));
+        })
+            .needsInputs(true)
+            .scopes({at::RecordScope::USER_SCOPE}));
     const auto cleanup =
         c10::make_scope_exit([&]() { at::removeCallback(handle); });
+    // New output buffers force an eager launch and then a fresh capture.
+    this->natoms = full;
+    this->allocate_outputs();
+    for (int call = 0; call < 2; ++call) {
+      launch_rows = 0;
+      this->run_device_entry(nullptr);
+      EXPECT_EQ(launch_rows, owned_rows);
+    }
     for (const int count : {full - 1, full}) {
       const int before = replays;
       this->natoms = count;

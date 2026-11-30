@@ -3069,8 +3069,8 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
     // node extent, and owned bucket stay stable. Their exact ownership mask
     // and final copy length are updated outside capture. Models that exchange
     // halo features or long-range messages between kernels still run eagerly.
-    bool replay = (execution.domain() || nloc == nall_nodes) &&
-                  halo == nullptr && !(long_range && world != nullptr);
+    bool replay = execution.can_replay(nloc, nall_nodes, halo) &&
+                  !(long_range && world != nullptr);
     std::array<std::int64_t, 3> mesh = {};
     if (long_range) {
       if (!long_range_box.empty()) {

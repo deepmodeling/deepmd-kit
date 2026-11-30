@@ -12,6 +12,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAEvent.h>
 #include <ATen/ops/_assert_async.h>
+#include <ATen/record_function.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -2933,6 +2934,9 @@ dpa4c_canonical_compress_energy_force(
     for (long begin = 0; begin < owned; begin += run) {
       const long count = std::min(run, owned - begin);
       Arguments arguments = first_arguments(begin, count);
+      RECORD_USER_SCOPE_WITH_INPUTS(
+          "deepmd::canonical_local_run",
+          c10::ArrayRef<c10::IValue>({arguments.node_count}));
       dispatch(channels, false, arguments, stream);
 
       // The cotangent replaces the descriptor, which the run no longer needs.

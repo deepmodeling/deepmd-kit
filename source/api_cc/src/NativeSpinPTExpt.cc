@@ -1574,7 +1574,7 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
             .copy_(output["atom_virial"].reshape({nall_nodes, 9}));
       }
     };
-    if ((!execution.domain() && nloc != nall_nodes) || halo != nullptr) {
+    if (!execution.can_replay(nloc, nall_nodes, halo)) {
       evaluate();
     } else {
       auto key =

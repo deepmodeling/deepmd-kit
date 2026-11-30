@@ -577,6 +577,12 @@ class CanonicalExecution {
 
   bool domain() const { return domain_; }
 
+  bool can_replay(std::int64_t local,
+                  std::int64_t total,
+                  const DP_HaloExchange* halo) const {
+    return (domain_ || local == total) && halo == nullptr;
+  }
+
   template <class Evaluate>
   void run(GraphReplay::Key key,
            std::int64_t total,

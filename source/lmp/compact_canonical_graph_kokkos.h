@@ -1341,7 +1341,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     // Keep the extended-node axis stable across small changes to a domain.
     // Only the model sees the extra rows; physical neighbor construction and
     // the scatter back to LAMMPS still use the exact node count.
-    const std::size_t capacity =
+    const std::size_t model_rows =
         independent_domain && !source_csr && nloc_model < nnode_model
             ? node_bucket.update(node_count_int,
                                  std::numeric_limits<int>::max())
@@ -1353,10 +1353,10 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     atomKK->sync(execution_space, TYPE_MASK);
     auto type = atomKK->k_type.template view<DeviceType>();
     auto type_map = d_type_map;
-    if (d_model_type.extent(0) < capacity) {
+    if (d_model_type.extent(0) < model_rows) {
       d_model_type = Kokkos::View<std::int64_t*, DeviceType>(
           "compact_canonical:model_type",
-          std::max<std::size_t>(nall, capacity));
+          std::max<std::size_t>(nall, model_rows));
     }
     auto model_type = d_model_type;
 
@@ -1364,17 +1364,17 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     auto x = atomKK->k_x.template view<DeviceType>();
     auto tag = atomKK->k_tag.template view<DeviceType>();
 
-    if (d_destination_row_ptr.extent(0) < capacity + 1) {
+    if (d_destination_row_ptr.extent(0) < model_rows + 1) {
       d_destination_row_ptr = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:destination_row_ptr", capacity + 1);
+          "compact_canonical:destination_row_ptr", model_rows + 1);
     }
-    if (source_csr && d_source_row_ptr.extent(0) < capacity + 1) {
+    if (source_csr && d_source_row_ptr.extent(0) < model_rows + 1) {
       d_source_counts = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:source_counts", capacity);
+          "compact_canonical:source_counts", model_rows);
       d_source_row_ptr = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:source_row_ptr", capacity + 1);
+          "compact_canonical:source_row_ptr", model_rows + 1);
       d_source_cursor = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:source_cursor", capacity);
+          "compact_canonical:source_cursor", model_rows);
     }
     if (source_csr) {
       Kokkos::deep_copy(typename DeviceType::execution_space(), d_source_counts,
@@ -1756,18 +1756,18 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     }
     reserve_edges(edge_count);
     storage_count = static_cast<std::int64_t>(edge_capacity);
-    if (capacity > node_count) {
+    if (model_rows > node_count) {
       Kokkos::parallel_for(
           "compact_canonical:pad_nodes",
           Kokkos::RangePolicy<DeviceType>(node_count_int,
-                                          static_cast<int>(capacity)),
+                                          static_cast<int>(model_rows)),
           KOKKOS_LAMBDA(const int m) {
             model_type(m) = -1;
             destination_row_ptr(m + 1) = destination_row_ptr(node_count_int);
           });
     }
     if (!source_csr) {
-      return static_cast<int>(capacity);
+      return static_cast<int>(model_rows);
     }
 
     // === Source-major CSR and the permutation into source order ===
@@ -1861,16 +1861,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
             source_order(edge) = edge;
           });
     }
-    if (capacity > node_count) {
-      Kokkos::parallel_for(
-          "compact_canonical:pad_source_rows",
-          Kokkos::RangePolicy<DeviceType>(node_count_int,
-                                          static_cast<int>(capacity)),
-          KOKKOS_LAMBDA(const int m) {
-            source_row_ptr(m + 1) = source_row_ptr(node_count_int);
-          });
-    }
-    return static_cast<int>(capacity);
+    return static_cast<int>(model_rows);
   }
 
   // CUDA requires a named public enclosing function for an extended lambda.
