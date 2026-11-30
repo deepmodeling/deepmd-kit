@@ -25,6 +25,7 @@ from deepmd.pt_expt.model.get_model import (
 )
 from deepmd.pt_expt.utils.canonical_graph import (
     CANONICAL_LOWER_KIND,
+    canonical_index_words,
 )
 from deepmd.pt_expt.utils.vesin_search import (
     VesinNeighborSearch,
@@ -87,8 +88,13 @@ def native_spin_archive(tmp_path_factory):
 
 
 @pytest.mark.parametrize("capability", [False, True, None])
+@pytest.mark.parametrize("periodic", [False, True])
 def test_native_spin_request_sequence(
-    native_spin_archive, capability, monkeypatch: pytest.MonkeyPatch, tf32_disabled
+    native_spin_archive,
+    capability,
+    periodic,
+    monkeypatch: pytest.MonkeyPatch,
+    tf32_disabled,
 ) -> None:
     """Inspect the actual GPU ABI and compare to the same runner with full CSR."""
     dp = DeepPot(
@@ -96,30 +102,37 @@ def test_native_spin_request_sequence(
     )
     evaluator = dp.deep_eval
     assert evaluator._is_spin and evaluator._is_pt2
-    # Reuse one cached neighbor order, so this isolates the CSR decision
-    # rather than independent CUDA neighbor-search permutations.
+    # Reuse the search storage; CUDA searches can still permute edge order.
     evaluator._vesin_search = VesinNeighborSearch(skin=1.0, sorted=True)
     if capability is None:
         evaluator.metadata.pop("canonical_requires_source_csr")
     else:
         evaluator.metadata["canonical_requires_source_csr"] = capability
     coord, atype, spin, _ = four_atom_spin_inputs()
-
-    with monkeypatch.context() as patch:
-        patch.setattr(evaluator, "_wants_source_csr", lambda atomic: True)
-        reference = dp.eval(coord, None, atype, atomic=True, spin=spin)
-    assert all(np.isfinite(value).all() for value in reference)
+    cell = np.eye(3).reshape(1, 9) * 20.0 if periodic else None
 
     packed = []
+    references = []
     runner = evaluator._pt2_runner
 
     def inspect_inputs(*inputs):
         packed.append(tuple(value.clone() for value in inputs[:9]))
+        # Compare the actual packed graph, not a separate neighbor search.
+        full = list(inputs)
+        source = canonical_index_words(inputs[3])
+        full[7] = torch.argsort(source, stable=True)
+        full[6] = torch.searchsorted(
+            source.index_select(0, full[7]),
+            torch.arange(inputs[5].numel(), device=source.device),
+        )
+        reference = runner(*full)
+        assert all(torch.isfinite(value).all() for value in reference.values())
+        references.append(reference)
         return runner(*inputs)
 
     monkeypatch.setattr(evaluator, "_pt2_runner", inspect_inputs)
     results = [
-        dp.eval(coord, None, atype, atomic=atomic, spin=spin)
+        dp.eval(coord, cell, atype, atomic=atomic, spin=spin)
         for atomic in (False, True, False)
     ]
     assert [int(inputs[5][-1]) for inputs in packed] == [12, 12, 12]
@@ -131,14 +144,26 @@ def test_native_spin_request_sequence(
     )
     for inputs in packed:
         assert all(value.is_cuda for value in inputs)
-        for index in (*range(6), 8):
-            assert torch.equal(inputs[index], packed[0][index])
-    for result, atomic in zip(results, (False, True, False), strict=True):
+    keys = (
+        "energy",
+        "force",
+        "virial",
+        "atom_energy",
+        "atom_virial",
+        "force_mag",
+        "mask_mag",
+    )
+    for result, atomic, reference in zip(
+        results, (False, True, False), references, strict=True
+    ):
         indices = range(7) if atomic else (0, 1, 2, 5, 6)
         for value, index in zip(result, indices, strict=True):
-            np.testing.assert_array_equal(value, reference[index])
+            expected = (
+                reference[keys[index]].detach().cpu().numpy().reshape(value.shape)
+            )
+            np.testing.assert_array_equal(value, expected)
     # Both geometry and active magnetic response must be nontrivial.
-    assert np.max(np.abs(reference[1])) > 0
-    assert np.max(np.abs(reference[5])) > 1e-8
-    assert np.max(np.abs(reference[4])) > 0
-    assert np.count_nonzero(reference[5][0, atype[0] == 1]) == 0
+    assert np.max(np.abs(results[1][1])) > 0
+    assert np.max(np.abs(results[1][5])) > 1e-8
+    assert np.max(np.abs(results[1][4])) > 0
+    assert np.count_nonzero(results[1][5][0, atype[0] == 1]) == 0
