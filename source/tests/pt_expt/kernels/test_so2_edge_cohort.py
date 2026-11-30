@@ -231,7 +231,7 @@ def expect_cohort(monkeypatch, request) -> bool:
 
 def test_frozen_dispatch(monkeypatch, expect_cohort) -> None:
     """Require ECS on eligible devices and allow the native SM80 fallback."""
-    args = operands(65536)
+    args = operands(max(ecs._MIN_COHORT_GRAPH_EDGES.values()))
     go, out, z, uf, alpha, w0t, w1t, gw, *_ = args
     ctx = SimpleNamespace(
         saved_tensors=(
@@ -409,9 +409,11 @@ def test_compiled_production_vjp_uses_runtime_edges(monkeypatch):
         )
     for edges in (37, 8193, threshold - 1, threshold, threshold + 1, 37):
         args = inputs(edges)
+        snapshots = [value.detach().clone() for value in args]
         with monkeypatch.context() as reference_path:
             reference_path.setattr(ecs, "_compiled_native_input_backward", native)
             reference_path.setattr(ecs, "cohort_input_backward_impl", cohort)
+            reference_path.setattr(ecs, "_MIN_COHORT_GRAPH_EDGES", {})
             reference = model_vjp(*args)
         # An already-differentiated force/VJP graph, not a second derivative.
         with torch.no_grad():
@@ -419,6 +421,8 @@ def test_compiled_production_vjp_uses_runtime_edges(monkeypatch):
         assert routes[-1] == ("cohort" if edges >= threshold else "native", edges)
         for got, expected in zip(actual, reference, strict=True):
             torch.testing.assert_close(got, expected, atol=0, rtol=0)
+        for value, snapshot in zip(args, snapshots, strict=True):
+            torch.testing.assert_close(value, snapshot, atol=0, rtol=0)
     assert len(routes) == 6
 
 

@@ -21,10 +21,14 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt.utils.compile_compat import (
+    build_inductor_compile_options,
+)
+
 COHORT_EDGES = 8192
 # Profitability is separate from workspace capacity. Qualified on RTX5090;
 # unmeasured architectures retain native backward, including SM80.
-_MIN_COHORT_GRAPH_EDGES = {(12, 0): 32768}
+_MIN_COHORT_GRAPH_EDGES = {(12, 0): 131072}
 
 
 def supports_edge_cohort(
@@ -323,7 +327,10 @@ def _native_input_backward(
 # preserves its launch scheduling instead of replaying Python wrap_triton calls
 # inside the opaque operator. Dynamic E shares that compiled native graph.
 _compiled_native_input_backward = torch.compile(
-    _native_input_backward, fullgraph=True, dynamic=True
+    _native_input_backward,
+    fullgraph=True,
+    dynamic=True,
+    options=build_inductor_compile_options(inference=True),
 )
 
 
