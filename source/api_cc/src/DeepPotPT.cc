@@ -167,6 +167,31 @@ DeepPotPT::~DeepPotPT() {
   }
 }
 
+void DeepPotPT::update_electronic_thermo(
+    const c10::impl::GenericDict& outputs,
+    const std::vector<double>& free_energy) {
+  free_energy_ = free_energy;
+  ele_entropy_.clear();
+  internal_energy_.clear();
+  if (!outputs.contains(c10::IValue("ele_entropy"))) {
+    return;
+  }
+  const auto entropy = outputs.at("ele_entropy")
+                           .toTensor()
+                           .reshape({-1})
+                           .to(torch::kCPU, torch::kFloat64);
+  ele_entropy_.assign(entropy.data_ptr<double>(),
+                      entropy.data_ptr<double>() + entropy.numel());
+  if (outputs.contains(c10::IValue("internal_energy"))) {
+    const auto internal = outputs.at("internal_energy")
+                              .toTensor()
+                              .reshape({-1})
+                              .to(torch::kCPU, torch::kFloat64);
+    internal_energy_.assign(internal.data_ptr<double>(),
+                            internal.data_ptr<double>() + internal.numel());
+  }
+}
+
 template <typename VALUETYPE, typename ENERGYVTYPE>
 void DeepPotPT::compute(ENERGYVTYPE& ener,
                         std::vector<VALUETYPE>& force,
@@ -334,7 +359,8 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   c10::IValue energy_ = outputs.at("energy");
   c10::IValue force_ = outputs.at("extended_force");
   c10::IValue virial_ = outputs.at("virial");
-  torch::Tensor flat_energy_ = energy_.toTensor().view({-1});
+  torch::Tensor flat_energy_ =
+      energy_.toTensor().reshape({-1}).to(torch::kFloat64);
   torch::Tensor cpu_energy_ = flat_energy_.to(torch::kCPU);
   ener.assign(cpu_energy_.data_ptr<ENERGYTYPE>(),
               cpu_energy_.data_ptr<ENERGYTYPE>() + cpu_energy_.numel());
@@ -346,6 +372,7 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   torch::Tensor cpu_virial_ = flat_virial_.to(torch::kCPU);
   virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
                 cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
+  update_electronic_thermo(outputs, ener);
 
   // bkw map
   force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
@@ -355,7 +382,7 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
     c10::IValue atom_virial_ = outputs.at("extended_virial");
     c10::IValue atom_energy_ = outputs.at("atom_energy");
     torch::Tensor flat_atom_energy_ =
-        atom_energy_.toTensor().view({-1}).to(floatType);
+        atom_energy_.toTensor().reshape({-1}).to(torch::kFloat64);
     torch::Tensor cpu_atom_energy_ = flat_atom_energy_.to(torch::kCPU);
     datom_energy.resize(nall_real,
                         0.0);  // resize to nall to be consistenet with TF.
@@ -517,7 +544,8 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   c10::IValue energy_ = outputs.at("energy");
   c10::IValue force_ = outputs.at("force");
   c10::IValue virial_ = outputs.at("virial");
-  torch::Tensor flat_energy_ = energy_.toTensor().view({-1});
+  torch::Tensor flat_energy_ =
+      energy_.toTensor().reshape({-1}).to(torch::kFloat64);
   torch::Tensor cpu_energy_ = flat_energy_.to(torch::kCPU);
   ener.assign(cpu_energy_.data_ptr<ENERGYTYPE>(),
               cpu_energy_.data_ptr<ENERGYTYPE>() + cpu_energy_.numel());
@@ -529,11 +557,12 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   torch::Tensor cpu_virial_ = flat_virial_.to(torch::kCPU);
   virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
                 cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
+  update_electronic_thermo(outputs, ener);
   if (atomic) {
     c10::IValue atom_virial_ = outputs.at("atom_virial");
     c10::IValue atom_energy_ = outputs.at("atom_energy");
     torch::Tensor flat_atom_energy_ =
-        atom_energy_.toTensor().view({-1}).to(floatType);
+        atom_energy_.toTensor().reshape({-1}).to(torch::kFloat64);
     torch::Tensor cpu_atom_energy_ = flat_atom_energy_.to(torch::kCPU);
     atom_energy.assign(
         cpu_atom_energy_.data_ptr<VALUETYPE>(),

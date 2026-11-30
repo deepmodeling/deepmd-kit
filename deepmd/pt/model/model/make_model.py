@@ -12,10 +12,11 @@ from deepmd.dpmodel import (
     ModelOutputDef,
 )
 from deepmd.dpmodel.output_def import (
-    FittingOutputDef,
     OutputVariableCategory,
     OutputVariableOperation,
     check_operation_applied,
+    OutputVariableDef,
+    FittingOutputDef,
 )
 from deepmd.pt.model.atomic_model.base_atomic_model import (
     BaseAtomicModel,
@@ -26,6 +27,7 @@ from deepmd.pt.model.model.model import (
 from deepmd.pt.model.model.transform_output import (
     communicate_extended_output,
     fit_output_to_model_output,
+    take_deriv_fparam,
 )
 from deepmd.pt.utils.env import (
     GLOBAL_PT_ENER_FLOAT_PRECISION,
@@ -78,6 +80,7 @@ def make_model(T_AtomicModel: type[BaseAtomicModel]) -> type:
                 self.atomic_model: T_AtomicModel = atomic_model_  # type: ignore
             else:
                 self.atomic_model: T_AtomicModel = T_AtomicModel(*args, **kwargs)  # type: ignore
+            self.electronic_temperature = False
             self.precision_dict = PRECISION_DICT
             self.reverse_precision_dict = RESERVED_PRECISION_DICT
             self.global_pt_float_precision = GLOBAL_PT_FLOAT_PRECISION
@@ -91,7 +94,13 @@ def make_model(T_AtomicModel: type[BaseAtomicModel]) -> type:
 
         def model_output_def(self) -> ModelOutputDef:
             """Get the output def for the model."""
-            return ModelOutputDef(self.atomic_output_def())
+            atomic_def = self.atomic_output_def()
+            if self.electronic_temperature:
+                outputs = list(atomic_def.get_data().values())
+                outputs.append(OutputVariableDef("ele_entropy", [1], atomic=False))
+                outputs.append(OutputVariableDef("internal_energy", [1], atomic=False))
+                return ModelOutputDef(FittingOutputDef(outputs))
+            return ModelOutputDef(atomic_def)
 
         @torch.jit.export
         def model_output_type(self) -> list[str]:
@@ -430,6 +439,14 @@ def make_model(T_AtomicModel: type[BaseAtomicModel]) -> type:
             if self.atomic_model.do_grad_r() or self.atomic_model.do_grad_c():
                 if not force_coord.requires_grad:
                     force_coord = force_coord.clone().requires_grad_(True)
+            if self.electronic_temperature:
+                if fp is None:
+                    fp = self.get_default_fparam()
+                    if fp is None:
+                        raise ValueError("An electronic temperature is required.")
+                    fp = fp.to(cc_ext).reshape(1, 1).expand(nframes, 1)
+                if not fp.requires_grad:
+                    fp = fp.clone().requires_grad_(True)
             atomic_ret = self.atomic_model.forward_common_atomic(
                 force_coord,
                 extended_atype,
@@ -449,6 +466,12 @@ def make_model(T_AtomicModel: type[BaseAtomicModel]) -> type:
                 mask=atomic_ret["mask"] if "mask" in atomic_ret else None,
                 extended_coord_corr=extended_coord_corr,
             )
+            if self.electronic_temperature:
+                assert fp is not None
+                free_energy = model_predict["energy_redu"]
+                entropy = take_deriv_fparam(free_energy, fp, create_graph=self.training)
+                model_predict["ele_entropy"] = entropy
+                model_predict["internal_energy"] = free_energy + fp * entropy
             model_predict = self._output_type_cast(model_predict, input_prec)
             return model_predict
 

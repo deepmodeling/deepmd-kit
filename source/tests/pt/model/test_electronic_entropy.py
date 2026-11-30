@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import numpy as np
+import pytest
+import torch
+
+from deepmd.infer import (
+    DeepPot,
+)
+from deepmd.pt.loss.ener import (
+    EnergyStdLoss,
+)
+from deepmd.pt.model.model import (
+    get_model,
+)
+from deepmd.pt.utils.env import (
+    DEVICE,
+)
+
+
+def make_model(electronic_temperature=True, numb_fparam=1):
+    return get_model(
+        {
+            "type_map": ["W"],
+            "electronic_temperature": electronic_temperature,
+            "descriptor": {
+                "type": "se_e2_a",
+                "sel": [8],
+                "rcut": 4.0,
+                "rcut_smth": 3.5,
+                "neuron": [8, 16],
+                "axis_neuron": 4,
+                "seed": 19,
+            },
+            "fitting_net": {
+                "type": "ener",
+                "neuron": [16, 16],
+                "numb_fparam": numb_fparam,
+                "seed": 19,
+            },
+        }
+    ).to(DEVICE)
+
+
+@pytest.fixture
+def model_input():
+    return {
+        "coord": torch.tensor(
+            [[5.0, 1.0, 1.0, 7.0, 1.0, 1.0]], dtype=torch.float64, device=DEVICE
+        ),
+        "atype": torch.tensor([[0, 0]], device=DEVICE),
+        "box": torch.eye(3, dtype=torch.float64, device=DEVICE).reshape(1, 9) * 12,
+        "fparam": torch.tensor([[700.0]], dtype=torch.float64, device=DEVICE),
+    }
+
+
+def test_entropy_derivative_and_internal_energy(model_input):
+    model = make_model().eval()
+    prediction = model(**model_input)
+    temperature = model_input["fparam"]
+    step = 0.01
+    plus = model(**(model_input | {"fparam": temperature + step}))["energy"]
+    minus = model(**(model_input | {"fparam": temperature - step}))["energy"]
+    torch.testing.assert_close(
+        prediction["ele_entropy"], (minus - plus) / (2 * step), atol=1e-8, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        prediction["internal_energy"],
+        prediction["energy"] + temperature * prediction["ele_entropy"],
+    )
+    restored = type(model).deserialize(model.serialize()).to(DEVICE).eval()
+    torch.testing.assert_close(restored(**model_input), prediction)
+
+
+def test_relative_ts_loss_and_checkpoint(model_input):
+    model = make_model().train()
+    loss = EnergyStdLoss(
+        0.001,
+        start_pref_e=0.0,
+        limit_pref_e=0.0,
+        start_pref_f=0.0,
+        limit_pref_f=0.0,
+        start_pref_ts=600.0,
+        limit_pref_ts=600.0,
+        relative_ts=0.01,
+    )
+    versioned = loss.serialize()
+    assert versioned["@version"] == 6
+    assert EnergyStdLoss.deserialize(versioned).serialize() == versioned
+
+    label = {
+        "ele_entropy": torch.full_like(model_input["fparam"], 0.001),
+        "find_ele_entropy": 1.0,
+    }
+    prediction, value, _ = loss(model_input, model, label, 2, 0.001)
+    temperature = model_input["fparam"]
+    residual = temperature * (prediction["ele_entropy"] - label["ele_entropy"])
+    expected = (
+        600.0 / 2 * (residual / (temperature * label["ele_entropy"] + 0.01)).square()
+    )
+    torch.testing.assert_close(value, expected.mean())
+    value.backward()
+    assert any(
+        parameter.grad is not None and parameter.grad.abs().sum() > 0
+        for parameter in model.parameters()
+    )
+    _, missing, _ = loss(
+        model_input, model, label | {"find_ele_entropy": 0.0}, 2, 0.001
+    )
+    assert missing.item() == 0.0
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_frozen_inference_preserves_eval_tuple(tmp_path, model_input, enabled):
+    model = make_model(electronic_temperature=enabled).eval()
+    path = tmp_path / "model.pth"
+    torch.jit.save(torch.jit.script(model), str(path))
+    potential = DeepPot(str(path), nlist_backend="native")
+    coords = model_input["coord"].cpu().numpy()
+    cells = model_input["box"].cpu().numpy()
+    temperature = model_input["fparam"].cpu().numpy()
+    energy, _, _ = potential.eval(coords, cells, [0, 0], fparam=temperature)
+    outputs = potential.eval_full(coords, cells, [0, 0], fparam=temperature)
+    assert potential.has_electronic_entropy == enabled
+    assert ("ele_entropy" in outputs) == enabled
+    if enabled:
+        np.testing.assert_allclose(
+            outputs["internal_energy"],
+            energy + temperature * outputs["ele_entropy"],
+        )
+
+
+def test_only_scalar_frame_parameter_can_be_temperature():
+    with pytest.raises(ValueError, match="one frame parameter"):
+        make_model(numb_fparam=2)

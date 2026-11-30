@@ -4446,6 +4446,14 @@ def standard_model_args() -> Argument:
                 default={},
                 doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2") + doc_info,
             ),
+            Argument(
+                "electronic_temperature",
+                bool,
+                optional=True,
+                default=False,
+                doc=supported_backends("pt")
+                + "Interpret the single frame parameter as electronic temperature in K.",
+            ),
             long_range_args(),
             *_bridging_method_args(),
         ],
@@ -5638,6 +5646,21 @@ def loss_ener() -> list[Argument]:
         "so this flag may have limited or no effect for those terms. "
         "The default is false for backward compatibility with models trained using deepmd-kit <= 3.1.3."
     )
+    doc_start_pref_se = start_pref("electronic entropy", abbr="se")
+    doc_limit_pref_se = limit_pref("electronic entropy")
+    doc_start_pref_ts = start_pref(
+        "entropy contribution (T*S)", label="ele_entropy", abbr="ts"
+    )
+    doc_limit_pref_ts = limit_pref("entropy contribution (T*S)")
+    doc_relative_ts = (
+        "If provided, relative error will be used for the T*S loss. The difference "
+        "of T*S will be normalized by the magnitude of the T*S label with a shift "
+        "given by `relative_ts`, i.e. D(TS) / ( |TS| + relative_ts ) with D(TS) "
+        "denoting the difference between prediction and label and |TS| denoting "
+        "the absolute value of the T*S label. This helps balance the loss "
+        "contribution across wide temperature ranges where T*S spans multiple "
+        "orders of magnitude."
+    )
     return [
         symm_virial_argument("pt_expt", "jax", "tf2"),
         Argument(
@@ -5795,6 +5818,35 @@ def loss_ener() -> list[Argument]:
             default=False,
             doc=doc_intensive_ener_virial,
         ),
+        Argument(
+            "start_pref_se",
+            [float, int],
+            optional=True,
+            default=0.00,
+            doc=supported_backends("pt") + doc_start_pref_se,
+        ),
+        Argument(
+            "limit_pref_se",
+            [float, int],
+            optional=True,
+            default=0.00,
+            doc=supported_backends("pt") + doc_limit_pref_se,
+        ),
+        Argument(
+            "start_pref_ts",
+            [float, int],
+            optional=True,
+            default=0.00,
+            doc=supported_backends("pt") + doc_start_pref_ts,
+        ),
+        Argument(
+            "limit_pref_ts",
+            [float, int],
+            optional=True,
+            default=0.00,
+            doc=supported_backends("pt") + doc_limit_pref_ts,
+        ),
+        Argument("relative_ts", [float, None], optional=True, doc=doc_relative_ts),
     ]
 
 

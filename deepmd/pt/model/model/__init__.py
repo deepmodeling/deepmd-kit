@@ -459,6 +459,10 @@ def get_standard_model(model_params: dict) -> BaseModel:
         preset_out_bias=preset_out_bias,
         data_stat_protect=data_stat_protect,
     )
+    if model_params.get("electronic_temperature"):
+        if not isinstance(model, EnergyModel):
+            raise ValueError("Electronic temperature requires a standard energy model.")
+        model.enable_electronic_temperature()
     if model_params.get("hessian_mode"):
         model.enable_hessian()
     model.model_def_script = json.dumps(model_params_old)

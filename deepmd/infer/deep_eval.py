@@ -80,6 +80,8 @@ class DeepEvalBackend(ABC):
         "global_polar": "global_polar",
         "wfc": "wfc",
         "energy_derv_r_derv_r": "hessian",
+        "ele_entropy": "ele_entropy",
+        "internal_energy": "internal_energy",
     }
 
     @abstractmethod
@@ -434,6 +436,10 @@ class DeepEvalBackend(ABC):
             Empty list if the model does not have spin.
         """
         return []
+
+    def get_has_electronic_entropy(self) -> bool:
+        """Whether the backend model provides electronic thermodynamic outputs."""
+        return False
 
     def get_has_hessian(self) -> bool:
         """Check if the model has hessian."""

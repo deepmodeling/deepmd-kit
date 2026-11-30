@@ -52,6 +52,10 @@ class PairDeepMD : public PairDeepBaseModel {
   void unpack_reverse_comm(int, int*, double*) override;
   double eval_energy_with_fparam(const std::vector<double>& fparam_override);
 
+  double get_free_energy_LAMMPS() const { return free_energy_val; }
+  double get_ele_entropy_LAMMPS() const { return ele_entropy_val; }
+  double get_internal_energy_LAMMPS() const { return internal_energy_val; }
+
  protected:
   // The first model of the ensemble, which drives the dynamics, and the
   // others, evaluated at the steps that write the model deviation.
@@ -67,6 +71,10 @@ class PairDeepMD : public PairDeepBaseModel {
 
  private:
   CommBrickDeepMD* commdata_;
+  bool out_internal_energy = false;
+  double free_energy_val = 0.0;
+  double ele_entropy_val = 0.0;
+  double internal_energy_val = 0.0;
 };
 
 }  // namespace LAMMPS_NS
