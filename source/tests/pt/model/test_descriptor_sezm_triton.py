@@ -37,7 +37,7 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-import deepmd.pt.model.descriptor.sezm_nn.wignerd as wignerd_mod
+from deepmd.pt.model.descriptor.sezm_nn import wignerd as wignerd_mod
 from deepmd.pt.model.descriptor.sezm_nn.indexing import (
     build_m_major_index,
     get_so3_dim_of_lmax,
@@ -2711,35 +2711,95 @@ class TestSeZMWignerDAssembleOp(unittest.TestCase):
         self.assertTrue(seen["holder_while_other_inside"])
         self.assertFalse(seen["holder_after_exit"])
 
+    @staticmethod
+    def _without_profiling_ranges():
+        """Disable the nvtx ranges of the degree ladder for one trace.
+
+        The ranges break Dynamo's graph and stop the strict exporter on
+        some torch releases.  They are no part of the property under test,
+        so the traces below run without them.
+        """
+        import contextlib
+
+        return mock.patch.object(
+            wignerd_mod, "nvtx_range", lambda name: contextlib.nullcontext()
+        )
+
     @unittest.skipIf(
         Version(torch.__version__).release < (2, 7),
         "the schema is only accepted from torch 2.7",
     )
-    def test_traced_export_keeps_the_operator_unless_suppressed(self):
-        """A Dynamo-traced export keeps the operator; the export seam drops it.
+    def test_strict_export_keeps_the_operator_unless_suppressed(self):
+        """A strict export keeps the operator; the export seam drops it.
 
         The production freeze traces through make_fx, which has its own
-        graph-node test.  This one goes through ``torch.export`` (non-strict,
-        Dynamo-traced), so the compiled route is pinned there as well: the
-        node must be present, and must be gone inside the export suppression.
-        The two terms of the probe are not separated here;
-        ``test_is_compiling_half_of_the_probe_selects_the_operator`` pins the
-        ``is_compiling`` term on its own.
+        graph-node test.  This one goes through ``torch.export`` with
+        ``strict=True``: the node must be present, and gone inside the
+        export suppression, and the exported module must reproduce the
+        eager forward.  Dynamo itself is covered by
+        ``test_dynamo_captures_the_operator_unless_suppressed``.
         """
         calc = wignerd_mod.WignerDCalculator(lmax=3, dtype=torch.float32).cpu()
         calc.eval()
         quat = torch.randn(8, 4, dtype=torch.float32, device="cpu")
         quat = quat / quat.norm(dim=-1, keepdim=True)
 
-        exported = torch.export.export(calc, (quat,), strict=False)
-        with wignerd_mod.assemble_op_suppressed_for_export():
-            suppressed = torch.export.export(calc, (quat,), strict=False)
+        with self._without_profiling_ranges():
+            exported = torch.export.export(calc, (quat,), strict=True)
+            with wignerd_mod.assemble_op_suppressed_for_export():
+                suppressed = torch.export.export(calc, (quat,), strict=True)
         self.assertIn("sezm_nn.wigner_d_assemble", str(exported.graph_module.code))
         self.assertNotIn("sezm_nn.wigner_d_assemble", str(suppressed.graph_module.code))
         d_eager, dt_eager = calc.forward(quat)
         d_traced, dt_traced = exported.module()(quat)
         torch.testing.assert_close(d_traced, d_eager, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(dt_traced, dt_eager, atol=1e-5, rtol=1e-5)
+
+    @unittest.skipIf(
+        Version(torch.__version__).release < (2, 7),
+        "the schema is only accepted from torch 2.7",
+    )
+    def test_dynamo_captures_the_operator_unless_suppressed(self):
+        """Dynamo itself captures the assembly operator in a compiled graph.
+
+        ``torch.compile`` runs with a recording backend, so the graphs it
+        hands over are inspected directly: the node must sit in a compiled
+        graph, and in none under the export suppression.  Two controls show
+        that the assertion can fail: with the ``is_compiling`` term forced
+        off, or with the operator unregistered, no compiled graph carries
+        the node.  Each run takes a fresh calculator, so Dynamo's code cache
+        cannot hand back an earlier graph.
+        """
+        import contextlib
+
+        def compiled_graph_nodes(**conditions):
+            calc = wignerd_mod.WignerDCalculator(lmax=3, dtype=torch.float32).cpu()
+            calc.eval()
+            quat = torch.randn(8, 4, dtype=torch.float32, device="cpu")
+            quat = quat / quat.norm(dim=-1, keepdim=True)
+            nodes = []
+
+            def record(graph_module, example_inputs):
+                nodes.append("sezm_nn.wigner_d_assemble" in graph_module.code)
+                return graph_module.forward
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(self._without_profiling_ranges())
+                if conditions:
+                    stack.enter_context(mock.patch.multiple(wignerd_mod, **conditions))
+                torch.compile(calc.forward, backend=record, dynamic=False)(quat)
+            return nodes
+
+        with wignerd_mod.assemble_op_suppressed_for_export():
+            suppressed = compiled_graph_nodes()
+        self.assertIn(True, compiled_graph_nodes(), "Dynamo must capture the operator")
+        self.assertNotIn(True, suppressed, "the export seam must keep it out")
+        # Controls: either way of taking the operator route removes the node.
+        self.assertNotIn(
+            True,
+            compiled_graph_nodes(_COMPILER_IS_COMPILING=lambda: False),
+        )
+        self.assertNotIn(True, compiled_graph_nodes(_wigner_d_assemble_op=None))
 
     @unittest.skipUnless(
         _WIGNER_OP_REGISTERED,
@@ -2753,8 +2813,8 @@ class TestSeZMWignerDAssembleOp(unittest.TestCase):
         real (non-fake) tensors routes the assembly through the operator,
         which a dropped disjunct or a broken callable lookup silently
         reverts to the scatter.  The mock pins the mechanism on every torch
-        release; ``test_traced_export_keeps_the_operator_unless_suppressed``
-        inspects a real traced graph without separating the two terms.
+        release; ``test_dynamo_captures_the_operator_unless_suppressed``
+        inspects real compiled graphs and separates the two terms.
         """
         calls = []
         real_op = wignerd_mod._wigner_d_assemble_op
@@ -2772,7 +2832,7 @@ class TestSeZMWignerDAssembleOp(unittest.TestCase):
             mock.patch.object(wignerd_mod, "_COMPILER_IS_COMPILING", lambda: True),
             mock.patch.object(wignerd_mod, "_wigner_d_assemble_op", _spy),
         ):
-            out = calc.forward(quat)
+            calc.forward(quat)
         self.assertTrue(
             bool(calls),
             "a truthy is_compiling must route the assembly through the operator",
