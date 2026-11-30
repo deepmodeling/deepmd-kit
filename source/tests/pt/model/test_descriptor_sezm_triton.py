@@ -2992,6 +2992,10 @@ class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
         hands the backward the training level in training mode and the
         inference level otherwise, so each mode is checked against both
         captured levels: the level of the other mode must not leak in.
+        The Wigner cache is one degree wider than the block, so the entry
+        the model calls is checked handing a wider cache to the fused
+        kernel, and the fused and unfused selections of each mode must
+        agree on it.
         """
         from types import (
             SimpleNamespace,
@@ -3003,7 +3007,9 @@ class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
         # even when a subTest assertion fails.
         self._clear_and_restore_levels()
         lmax, channels, n_focus, rank = 3, 32, 2, 0
-        grad_u, x, src, wigner, kc, cb = self._inputs(lmax, channels, n_focus, rank)
+        grad_u, x, src, wigner, kc, cb = self._inputs(
+            lmax, channels, n_focus, rank, wigner_lmax=lmax + 1
+        )
         src_order, src_rowptr = self._csr(src)
         edge_cache = SimpleNamespace(
             src=src,
@@ -3011,6 +3017,7 @@ class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
             csr_cache={"src": (src_order, src_rowptr)},
         )
         radial_feat = kc
+        node_grads = {}
 
         # (mode, captured training level, captured inference level)
         for training, train_level, infer_level in (
@@ -3036,7 +3043,7 @@ class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
                 wrapper = vp._TritonRotateMix(conv)
                 xg = x.clone().requires_grad_(True)
                 out, _rad = wrapper(xg, edge_cache, radial_feat)
-                counts, _grads = self._record_backward(
+                counts, grads = self._record_backward(
                     lambda: torch.autograd.grad(
                         out, xg, grad_u.reshape(out.shape), retain_graph=True
                     )
@@ -3048,6 +3055,17 @@ class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
                 self.assertEqual(
                     counts, self.FUSED_ONLY if selected >= 1 else self.UNFUSED_PAIR
                 )
+                node_grads[(training, train_level, infer_level)] = grads[0]
+
+        for fused_key, unfused_key in (
+            ((False, 0, 1), (False, 0, 0)),
+            ((True, 1, 0), (True, 0, 1)),
+        ):
+            fused, unfused = node_grads[fused_key], node_grads[unfused_key]
+            scale = unfused.abs().max().item()
+            torch.testing.assert_close(
+                fused, unfused, atol=1e-5 * max(scale, 1.0), rtol=1e-5
+            )
 
     def test_fused_serves_a_wider_wigner_cache(self):
         """A Wigner cache built at a higher degree serves the same way.
