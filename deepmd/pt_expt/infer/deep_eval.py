@@ -2143,8 +2143,18 @@ class DeepEval(DeepEvalBackend):
         ABI.
         Both forwards return local public outputs directly.
         """
+        do_atomic_virial = any(
+            x.category == OutputVariableCategory.DERV_C for x in request_defs
+        )
         model_inputs, nframes, natoms = self._prepare_graph_inputs(
-            coords, cells, atom_types, fparam, aparam, charge_spin, spins=spins
+            coords,
+            cells,
+            atom_types,
+            fparam,
+            aparam,
+            charge_spin,
+            spins=spins,
+            do_atomic_virial=do_atomic_virial,
         )
         if self._is_pt2:
             model_ret = self._pt2_runner(*model_inputs)
@@ -2330,7 +2340,7 @@ class DeepEval(DeepEvalBackend):
         field always keeps the complete graph.
 
         The remaining gates narrow this first version to the short-range
-        single-block non-spin case: DPA1, generic graphs, spin, long-range
+        single-block case, including native spin: DPA1, generic graphs, long-range
         topologies, and further message-passing blocks all keep the complete
         graph.
 
@@ -2343,7 +2353,7 @@ class DeepEval(DeepEvalBackend):
         Returns
         -------
         bool
-            ``False`` only for a short-range single-block non-spin DPA4C
+            ``False`` only for a short-range single-block DPA4C
             compact graph whose export declines the source CSR and whose
             request asks for no per-atom virial.
         """
@@ -2351,7 +2361,6 @@ class DeepEval(DeepEvalBackend):
             self.metadata.get("lower_input_kind") == CANONICAL_LOWER_KIND
             and self.metadata.get("canonical_requires_source_csr", True) is False
             and not do_atomic_virial
-            and not getattr(self, "_is_spin", False)
             and not self.metadata.get("topologies", ())
             and not self.metadata.get("has_message_passing", False)
         )

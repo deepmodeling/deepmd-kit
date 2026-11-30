@@ -271,13 +271,15 @@ def test_ineligible_layouts_keep_source_csr(metadata: dict) -> None:
     assert evaluator._wants_source_csr(True) is True
 
 
-def test_spin_keeps_source_csr() -> None:
-    """The spin path keeps the default builder behaviour."""
-    evaluator = _make_evaluator(
-        lower_input_kind=CANONICAL_LOWER_KIND, canonical_requires_source_csr=False
-    )
+@pytest.mark.parametrize("capability", [False, True, None])
+def test_native_spin_follows_capability_and_request(capability) -> None:
+    """Native spin uses the same conservative capability gate as ordinary calls."""
+    evaluator = _make_evaluator(lower_input_kind=CANONICAL_LOWER_KIND)
     evaluator._is_spin = True
-    assert evaluator._wants_source_csr(False) is True
+    if capability is not None:
+        evaluator.metadata["canonical_requires_source_csr"] = capability
+    assert evaluator._wants_source_csr(False) is (capability is not False)
+    assert evaluator._wants_source_csr(True) is True
 
 
 @pytest.mark.parametrize(
@@ -311,8 +313,9 @@ def test_only_explicit_false_is_a_grant(capability) -> None:
     assert evaluator._wants_source_csr(False) is True
 
 
-def test_spin_entry_point_never_asks_for_omission() -> None:
-    """``_eval_model_graph_spin`` leaves ``do_atomic_virial`` at its default."""
+@pytest.mark.parametrize("request_defs", [[_OUT], [_OUT, _DERV_C], [_DERV_C_REDU]])
+def test_spin_entry_point_forwards_current_request(request_defs) -> None:
+    """The spin entry point forwards the current request, not a cached flag."""
     evaluator = _make_evaluator(lower_input_kind=CANONICAL_LOWER_KIND)
     evaluator._is_spin = True
     evaluator._is_pt2 = False
@@ -330,10 +333,10 @@ def test_spin_entry_point_never_asks_for_omission() -> None:
             np.zeros((nframes, natoms, 3)),
             None,
             None,
-            [_OUT],
+            request_defs,
             None,
         )
-    assert "do_atomic_virial" not in prepare.call_args.kwargs
+    assert prepare.call_args.kwargs["do_atomic_virial"] is (_DERV_C in request_defs)
 
 
 def test_short_range_dpa4c_follows_the_request() -> None:
