@@ -2743,7 +2743,41 @@ class DeepEval(DeepEvalBackend):
         """Get model definition script (training config)."""
         return self._model_def_script
 
+    def get_model_size(self) -> dict[str, int]:
+        """Count unique parameters in the selected branch, excluding buffers."""
+        self._require_dpmodel("get_model_size")
+        parameters = dict(self._dpmodel.named_parameters())
+        return {
+            "descriptor": sum(
+                value.numel()
+                for name, value in parameters.items()
+                if "descriptor" in name
+            ),
+            "fitting-net": sum(
+                value.numel() for name, value in parameters.items() if "fitting" in name
+            ),
+            "total": sum(value.numel() for value in parameters.values()),
+        }
+
+    def get_observed_types(self) -> dict:
+        """Read selected-branch metadata, falling back to the model's bias mask."""
+        from deepmd.utils.econf_embd import (
+            sort_element_type,
+        )
+
+        params = self._model_def_script
+        if "model_dict" in params:
+            params = params["model_dict"][self._selected_head]
+        observed = params.get("info", {}).get("observed_type")
+        if observed is None:
+            self._require_dpmodel("get_observed_types")
+            observed = sort_element_type(self._dpmodel.get_observed_type_list())
+        return {"type_num": len(observed), "observed_type": observed}
+
     def serialize(self) -> dict[str, Any]:
+        if self.model_path.endswith(".pt"):
+            return self._dpmodel.serialize()
+        self._require_dpmodel("serialize")
         from deepmd.pt_expt.utils.serialization import (
             serialize_from_file,
         )

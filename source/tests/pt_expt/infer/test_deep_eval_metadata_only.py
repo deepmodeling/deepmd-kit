@@ -192,6 +192,21 @@ class TestDeepEvalMetadataOnlyPte(unittest.TestCase):
 
     # ----- dpmodel-only hooks must degrade to NotImplementedError ---
 
+    def test_full_archive_parameter_count(self) -> None:
+        counts = self.dp_full.get_model_size()
+        self.assertEqual(
+            counts["total"], sum(p.numel() for p in self.model.parameters())
+        )
+        self.assertEqual(
+            self.dp_full.get_observed_types(), {"type_num": 0, "observed_type": []}
+        )
+
+    def test_inspection_requires_model_json(self) -> None:
+        for method in ("get_model_size", "get_observed_types", "serialize"):
+            with self.subTest(method=method):
+                with self.assertRaisesRegex(NotImplementedError, "metadata-only"):
+                    getattr(self.dp_meta, method)()
+
     def test_eval_descriptor_requires_dpmodel(self) -> None:
         with self.assertRaises(NotImplementedError):
             self.dp_meta.deep_eval.eval_descriptor(self.coord, self.cell, self.atype)
