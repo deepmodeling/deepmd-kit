@@ -2470,7 +2470,14 @@ class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
     N_NODE = 512
     N_EDGE = 20000
 
-    def _inputs(self, lmax, channels, n_focus, rank):
+    def _inputs(self, lmax, channels, n_focus, rank, wigner_lmax=None):
+        """Random operands; ``wigner_lmax`` builds a wider Wigner cache.
+
+        A block below the working degree of its descriptor receives Wigner
+        matrices built at the working degree and reads their leading
+        ``(lmax + 1) ** 2`` rows and columns; ``wigner_lmax > lmax`` builds
+        such a cache, higher-degree blocks populated.
+        """
         generator = torch.Generator(device="cuda").manual_seed(1234 + lmax)
         dim = (lmax + 1) ** 2
         c_wide = channels * n_focus
@@ -2504,17 +2511,13 @@ class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
             cb = torch.randn(rank, c_wide, device="cuda", generator=generator) * 0.1
         # Structural block-diagonal Wigner-D values (zeros elsewhere), so
         # the gw comparison covers exactly the stored entries.
-        wigner = torch.zeros(self.N_EDGE, dim, dim, device="cuda")
-        for l in range(lmax + 1):
-            base = l * l
-            block = torch.randn(
-                self.N_EDGE,
-                2 * l + 1,
-                2 * l + 1,
-                device="cuda",
-                generator=generator,
-            )
-            wigner[:, base : base + 2 * l + 1, base : base + 2 * l + 1] = block
+        wigner = _block_diagonal_wigner(
+            self.N_EDGE,
+            lmax if wigner_lmax is None else wigner_lmax,
+            "cuda",
+            torch.float32,
+            generator,
+        )
         return grad_u, x, src, wigner, kc, cb
 
     def test_fused_matches_unfused_across_family(self):
@@ -2586,6 +2589,93 @@ class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
                 torch.testing.assert_close(
                     gx_fused, gx_ref, atol=1e-5 * max(scale, 1.0), rtol=1e-5
                 )
+
+    def test_fused_serves_a_wider_wigner_cache(self):
+        """A Wigner cache built at a higher degree serves the same way.
+
+        A block below the working degree of its descriptor receives Wigner
+        matrices of the working degree and reads their leading
+        ``(lmax + 1) ** 2`` rows and columns.  The fused kernel addresses
+        the cache by its strides like the other rotate-mix kernels, so the
+        higher-degree blocks around the leading one must change nothing:
+        every gradient equals the unfused pair's, and the Wigner gradient
+        stays zero outside the leading block.
+        """
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        for case in self.CASES:
+            lmax, channels, n_focus, rank = case
+            if rank > 1:
+                continue
+            with self.subTest(case=case):
+                grad_u, x, src, wigner, kc, cb = self._inputs(
+                    *case, wigner_lmax=lmax + 1
+                )
+                src_order = torch.argsort(src)
+                boundaries = torch.arange(
+                    self.N_NODE + 1, device="cuda", dtype=src.dtype
+                )
+                src_rowptr = torch.searchsorted(
+                    src.index_select(0, src_order), boundaries
+                )
+                dim = (lmax + 1) ** 2
+                # Preconditions: the cache is wider, its higher-degree
+                # blocks are populated and the model's structural zeros
+                # separate them from the leading block.
+                self.assertEqual(wigner.shape[1:], ((lmax + 2) ** 2,) * 2)
+                self.assertGreater(float(wigner[:, dim:, dim:].abs().max()), 0.0)
+                self.assertEqual(float(wigner[:, :dim, dim:].abs().max()), 0.0)
+
+                gxe, gw_ref, gkc_ref = vp._rotate_mix_bwd_op(
+                    grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank
+                )
+                gx_ref = vp._segment_sum_op(gxe, src_order, src_rowptr)
+                gx_fused, gw_fused, gkc_fused = vp._rotate_mix_bwd_fused_op(
+                    grad_u,
+                    x,
+                    src,
+                    wigner,
+                    kc,
+                    cb,
+                    src_order,
+                    src_rowptr,
+                    lmax,
+                    n_focus,
+                    rank,
+                )
+
+                self.assertEqual(gw_fused.shape, wigner.shape)
+                self.assertEqual(float(gw_fused[:, dim:, :].abs().max()), 0.0)
+                self.assertEqual(float(gw_fused[:, :, dim:].abs().max()), 0.0)
+                self.assertTrue(bool(torch.isfinite(gw_fused).all()))
+                for got, want, tol in (
+                    (gw_fused, gw_ref, 1e-6),
+                    (gkc_fused, gkc_ref, 1e-6),
+                    (gx_fused, gx_ref, 1e-5),
+                ):
+                    scale = want.abs().max().item()
+                    torch.testing.assert_close(
+                        got, want, atol=tol * max(scale, 1.0), rtol=1e-5
+                    )
+                # An independent anchor: the eager reference slices the
+                # leading block of the cache itself.  Its Wigner gradient is
+                # dense, so the comparison is masked to the structural blocks;
+                # its node gradient is scattered with float atomics.
+                gxe_eager, gw_eager, gkc_eager = vp._rotate_mix_backward_reference(
+                    grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank
+                )
+                mask = torch.zeros_like(wigner, dtype=torch.bool)
+                mask[:, :dim, :dim] = _block_mask(lmax, "cuda")
+                gx_eager = torch.zeros_like(x).index_add_(0, src, gxe_eager)
+                for got, want, tol in (
+                    (gw_fused * mask, gw_eager * mask, 1e-5),
+                    (gkc_fused, gkc_eager, 1e-5),
+                    (gx_fused, gx_eager, 1e-4),
+                ):
+                    scale = want.abs().max().item()
+                    torch.testing.assert_close(
+                        got, want, atol=tol * max(scale, 1.0), rtol=tol
+                    )
 
     def _record_fused_backward(self, run):
         """Run ``run()`` while counting fused-backward launches; pass through."""
