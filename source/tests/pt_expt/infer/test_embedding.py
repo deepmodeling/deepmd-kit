@@ -32,6 +32,9 @@ from deepmd.infer.deep_eval import (
 )
 from deepmd.pt.model.model import get_model as pt_get_model
 from deepmd.pt.train.wrapper import ModelWrapper as PtModelWrapper
+from deepmd.pt.utils.auto_batch_size import (
+    AutoBatchSize,
+)
 from deepmd.pt_expt.kernels.dpa4c import (
     graph_compress,
 )
@@ -105,8 +108,6 @@ _DPA4C_BRIDGED_CONFIG = {
     **_DPA4C_CONFIG,
     "atom_exclude_types": [2],
     "bridging_method": "zbl",
-    "bridging_r_inner": 0.5,
-    "bridging_r_outer": 0.8,
 }
 
 # Two frames of a water-like box. The second frame pads its last slot with a
@@ -528,7 +529,7 @@ class TestDPA4CEmbedding:
             bridged, self.bridged_params, os.path.join(tmp_path, "bridged.pt")
         )
         # A jittered cubic lattice holding every type, whose pairs all lie
-        # beyond the bridging window.
+        # beyond the data edges of the contact clamp.
         grid = np.stack(np.meshgrid(*(np.arange(2),) * 3, indexing="ij"), axis=-1)
         jitter = np.random.default_rng(1).uniform(-0.3, 0.3, (8, 3))
         self.coord = ((grid.reshape(8, 3) + 0.5) * 3.0 + jitter).reshape(1, 8, 3)
@@ -575,9 +576,10 @@ class TestDPA4CEmbedding:
     def test_bridged_model_takes_the_learned_child(self) -> None:
         """A bridged composition reports the embeddings of its learned child.
 
-        Beyond the bridging window the learned child evaluates the plain
-        model, so the per-atom embeddings agree, and the atom type the
-        composition excludes leaves the structural feature only.
+        At and beyond its data edges the contact clamp of the learned child
+        is the identity, so the child evaluates the plain model and the
+        per-atom embeddings agree, and the atom type the composition excludes
+        leaves the structural feature only.
         """
         plain = DeepPot(self.plain_path).eval_embedding(
             self.coord, self.cell, self.atype, dtype="fp64"
@@ -664,18 +666,45 @@ def test_compressed_charge_state(
             )
             _assert_embeddings_close(actual, expected[name], rtol=1e-4, atol=1e-5)
     assert kernel.call_count == len(states)
-    # The folded tables hold one state, which all frames of a call share.
-    with pytest.raises(ValueError, match="single state"):
-        frozen.eval_embedding(
-            np.tile(_COORDS[:1], (2, 1, 1)),
-            np.tile(_CELLS[:1], (2, 1)),
-            atype,
-            charge_spin=np.concatenate(list(states.values())),
-        )
+    # The whole call shares one folded state even when batching splits frames.
+    for batch_size in (None, AutoBatchSize(initial_batch_size=len(atype))):
+        monkeypatch.setattr(frozen.deep_eval, "auto_batch_size", batch_size)
+        with pytest.raises(ValueError, match="single state"):
+            frozen.eval_embedding(
+                np.tile(_COORDS[:1], (2, 1, 1)),
+                np.tile(_CELLS[:1], (2, 1)),
+                atype,
+                charge_spin=np.concatenate(list(states.values())),
+            )
     assert (
         np.abs(expected["other"][1] - expected["default"][1]).max()
         > 1e-2 * np.abs(expected["default"][1]).max()
     )
+
+
+def test_multiblock_canonical_metadata_keeps_the_embedding_graph_generic(
+    tmp_path: "os.PathLike[str]",
+) -> None:
+    """The archive's energy ABI does not change the embedding graph layout."""
+    config = copy.deepcopy(_DPA4C_CONFIG)
+    config["descriptor"].update(n_blocks=2, precision="float32")
+    config["fitting_net"]["precision"] = "float32"
+    model_params = _normalize_model(config)
+    model = get_model(copy.deepcopy(model_params)).eval()
+    _perturb(model, seed=5)
+    dp = DeepPot(
+        _save_checkpoint(model, model_params, os.path.join(tmp_path, "model.pt"))
+    )
+    dp.deep_eval._dpmodel.get_descriptor().enable_compression(0.5)
+    expected = dp.eval_embedding(_COORDS[:1], _CELLS[:1], _ATYPES[0])
+    # Canonical archive metadata is sufficient to exercise the CPU embedding
+    # path: no compiled energy/force entry point is called by this API.
+    dp.deep_eval.metadata.update(
+        lower_input_kind="dpa_canonical", has_message_passing=True
+    )
+    actual = dp.eval_embedding(_COORDS[:1], _CELLS[:1], _ATYPES[0])
+    # The fp32 graph reductions need not be bitwise repeatable on CUDA.
+    _assert_embeddings_close(actual, expected, rtol=1e-6, atol=1e-6)
 
 
 def test_rejects_a_model_without_graph_forward(tmp_path: "os.PathLike[str]") -> None:
