@@ -6,6 +6,9 @@ import unittest
 from copy import (
     deepcopy,
 )
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
@@ -353,6 +356,26 @@ class TestChangeBias(unittest.TestCase):
             energies.append(energy)
         shift = (expected_bias - self.original_bias).ravel()[types].sum()
         np.testing.assert_allclose(energies[1] - energies[0], shift, atol=1e-6)
+
+    def test_change_bias_rejects_frozen_output(self) -> None:
+        for suffix in (".pte", ".pt2"):
+            with self.subTest(suffix=suffix):
+                output = Path(self.tmpdir) / ("existing" + suffix)
+                output.write_bytes(b"existing deployment")
+                with self.assertRaisesRegex(ValueError, "dp --pt-expt freeze"):
+                    main(
+                        [
+                            "--pt-expt",
+                            "change-bias",
+                            self.model_path,
+                            "-b",
+                            "0.1",
+                            "3.2",
+                            "-o",
+                            str(output),
+                        ]
+                    )
+                self.assertEqual(output.read_bytes(), b"existing deployment")
 
     def test_change_bias_preserves_checkpoint_storage_aliases(self) -> None:
         alias_path = os.path.join(self.tmpdir, "model_alias.pt")

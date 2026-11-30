@@ -740,6 +740,12 @@ def change_bias(
             "dp --pt-expt freeze on the updated checkpoint."
         )
 
+    if output is not None and output.endswith((".pte", ".pt2")):
+        raise ValueError(
+            "change-bias writes a training checkpoint. Use a .pt output, "
+            "then run dp --pt-expt freeze to create a .pte or .pt2 model."
+        )
+
     import torch
 
     from deepmd.common import (
