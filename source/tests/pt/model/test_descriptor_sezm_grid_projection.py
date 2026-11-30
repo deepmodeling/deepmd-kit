@@ -1583,11 +1583,11 @@ class TestGridLayoutSwitch(unittest.TestCase):
             mock,
         )
 
-        import deepmd.pt.model.descriptor.sezm_nn.grid_net as gn_mod
         from torch.fx.experimental.proxy_tensor import (
             make_fx,
         )
 
+        import deepmd.pt.model.descriptor.sezm_nn.grid_net as gn_mod
         from deepmd.pt.model.descriptor.sezm_nn.grid_net import (
             S2GridNet,
         )

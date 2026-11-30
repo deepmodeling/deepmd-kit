@@ -20,7 +20,6 @@ from __future__ import (
 )
 
 import functools
-
 from typing import (
     TYPE_CHECKING,
     Literal,
