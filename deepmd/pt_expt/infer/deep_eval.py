@@ -2775,9 +2775,10 @@ class DeepEval(DeepEvalBackend):
         return {"type_num": len(observed), "observed_type": observed}
 
     def serialize(self) -> dict[str, Any]:
-        if self.model_path.endswith(".pt"):
-            return self._dpmodel.serialize()
-        self._require_dpmodel("serialize")
+        if hasattr(self, "_dpmodel"):
+            self._require_dpmodel("serialize")
+            if self.model_path.endswith(".pt"):
+                return self._dpmodel.serialize()
         from deepmd.pt_expt.utils.serialization import (
             serialize_from_file,
         )
