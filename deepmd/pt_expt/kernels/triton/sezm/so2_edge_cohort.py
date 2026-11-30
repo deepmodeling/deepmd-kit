@@ -22,6 +22,9 @@ from torch.library import (
 )
 
 COHORT_EDGES = 8192
+# Profitability is separate from workspace capacity. Qualified on RTX5090;
+# unmeasured architectures retain native backward, including SM80.
+_MIN_COHORT_GRAPH_EDGES = {(12, 0): 32768}
 
 
 def supports_edge_cohort(
@@ -190,8 +193,19 @@ def _cohort_input_backward(
     gw: Tensor,
     gwt: Tensor,
     cohort_edges: int,
+    minimum_edges: int = 0,
 ) -> Tensor:
-    """Keep the runtime edge loop opaque without retaining x_local/u_final."""
+    """Dispatch from runtime E without retaining x_local/u_final."""
+    if grad_out.shape[0] < minimum_edges:
+        if (
+            not supports_edge_cohort(grad_out, z_all, 3, 32, True)
+            or cohort_edges <= 0
+            or not all(t.is_contiguous() for t in (alpha, w0t, w1t, gw, gwt))
+        ):
+            raise ValueError("unsupported native inference input-gradient operands")
+        return _compiled_native_input_backward(
+            grad_out, z_all, alpha, w0t, w1t, gw, gwt
+        )
     return cohort_input_backward_impl(
         grad_out, z_all, alpha, w0t, w1t, gw, gwt, cohort_edges
     )
@@ -207,6 +221,7 @@ def _cohort_input_backward_fake(
     gw: Tensor,
     gwt: Tensor,
     cohort_edges: int,
+    minimum_edges: int = 0,
 ) -> Tensor:
     """Preserve full input-gradient shape under FakeTensor tracing."""
     return grad_out.new_empty(z_all.shape[1:])
@@ -261,5 +276,113 @@ def cohort_backward(
     # so its loop always uses the actual edge count, not the tracing example.
     grad_u0 = _cohort_input_backward(
         grad_out, z_all, alpha, w0t, w1t, gw, gwt, COHORT_EDGES
+    )
+    return grad_u0, grad_alpha
+
+
+@torch.library.triton_op("sezm_triton::so2_native_input_bwd", mutates_args=())
+def _native_input_backward(
+    grad_out: Tensor,
+    z_all: Tensor,
+    alpha: Tensor,
+    w0t: Tensor,
+    w1t: Tensor,
+    gw: Tensor,
+    gwt: Tensor,
+) -> Tensor:
+    """Compile the small-graph native traversal without forward-output inputs."""
+    from . import so2_value_path as sv
+
+    if sv._has_no_edges(grad_out.shape[0]):
+        return grad_out.new_empty(z_all.shape[1:])
+    # Alpha is computed separately; these first-order kernels do not read
+    # x_local/u_final. Avoid retaining them through another operator signature.
+    return sv._stack_backward_traversal(
+        grad_out,
+        None,
+        z_all,
+        None,
+        alpha,
+        w0t,
+        w1t,
+        gw,
+        gwt,
+        None,
+        None,
+        3,
+        32,
+        True,
+        with_weights=False,
+        keep=False,
+        need_alpha=False,
+    )[0]
+
+
+# Called only with real runtime tensors, never during FakeTensor tracing.
+# The cached callable captures no model tensors. Compiling the native branch
+# preserves its launch scheduling instead of replaying Python wrap_triton calls
+# inside the opaque operator. Dynamic E shares that compiled native graph.
+_compiled_native_input_backward = torch.compile(
+    _native_input_backward, fullgraph=True, dynamic=True
+)
+
+
+def inference_backward(
+    grad_out: Tensor,
+    x_local: Tensor,
+    z_all: Tensor,
+    u_final: Tensor,
+    alpha: Tensor,
+    w0: Tensor,
+    w1: Tensor,
+    gw: Tensor,
+    lmax: int,
+    focus_dim: int,
+    apply_alpha: bool,
+) -> tuple[Tensor, Tensor]:
+    """Shared PT/PT-expt eligibility; runtime E decides profitability.
+
+    A small make_fx example cannot bake the traversal choice into a larger
+    graph. The alpha contraction remains visible, so its forward output can
+    die before the opaque input-gradient traversal.
+    """
+    from . import so2_value_path as sv
+
+    eligible = (
+        supports_edge_cohort(grad_out, z_all, lmax, focus_dim, apply_alpha)
+        and w1.shape[-1] == 2 * lmax * focus_dim
+        and all(
+            value.dtype == torch.float32
+            and value.device == grad_out.device
+            and value.is_contiguous()
+            for value in (alpha, w0, w1, gw)
+        )
+    )
+    minimum = (
+        _MIN_COHORT_GRAPH_EDGES.get(torch.cuda.get_device_capability(grad_out.device))
+        if eligible
+        else None
+    )
+    w0t = w0.transpose(2, 3).contiguous()
+    w1t = w1.transpose(2, 3).contiguous()
+    gwt = gw.transpose(2, 3).contiguous()
+    if minimum is None:
+        return sv._mixing_stack_bwd_op(
+            grad_out,
+            x_local,
+            z_all,
+            u_final,
+            alpha,
+            w0t,
+            w1t,
+            gw,
+            gwt,
+            lmax,
+            focus_dim,
+            apply_alpha,
+        )
+    grad_alpha = _cohort_alpha_backward(grad_out, x_local, alpha)
+    grad_u0 = _cohort_input_backward(
+        grad_out, z_all, alpha, w0t, w1t, gw, gwt, COHORT_EDGES, minimum
     )
     return grad_u0, grad_alpha

@@ -113,19 +113,37 @@ def test_device_dispatch_keeps_sm80_native(monkeypatch, capability, parity):
             calls.append("native")
             return torch.empty_like(u), torch.empty_like(alpha)
 
-        def cohort(*args):
-            calls.append("cohort")
-            return torch.empty_like(u), torch.empty_like(alpha)
-
         monkeypatch.setattr(sv, "_mixing_stack_bwd_op", native)
-        monkeypatch.setattr(ecs, "cohort_backward", cohort)
+        # Inspect centralized policy directly; FakeTensor kernels do not run.
+        original = ecs.inference_backward
+
+        def inference(*args):
+            if capability in ecs._MIN_COHORT_GRAPH_EDGES and not parity:
+                result = original(*args)
+                calls.append("dynamic")
+                return result
+            return original(*args)
+
+        # This contract checks static eligibility, not CUDA execution. Runtime
+        # branch selection and numeric kernels are tested in the GPU joint VJP.
+        monkeypatch.setattr(
+            ecs, "_cohort_alpha_backward", lambda *args: torch.empty_like(alpha)
+        )
+        monkeypatch.setattr(
+            ecs, "_cohort_input_backward", lambda *args: torch.empty_like(u)
+        )
+        monkeypatch.setattr(ecs, "inference_backward", inference)
         with torch.no_grad():
             result = sv._mixing_stack_backward(
                 ctx, torch.empty(37, 2, 320, device="cuda:0"), None, None
             )
         assert result[0].shape == u.shape
         assert result[1].shape == alpha.shape
-    assert calls == ["native" if capability == (8, 0) or parity else "cohort"]
+    assert calls == [
+        "native"
+        if capability not in ecs._MIN_COHORT_GRAPH_EDGES or parity
+        else "dynamic"
+    ]
 
 
 class _LaunchRecorder:

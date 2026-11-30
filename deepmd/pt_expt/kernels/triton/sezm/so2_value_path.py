@@ -3218,9 +3218,9 @@ class _StackBackwardState(NamedTuple):
 
 def _stack_backward_traversal(
     grad_out: Tensor,
-    x_local: Tensor,
+    x_local: Tensor | None,
     z_all: Tensor,
-    u_final: Tensor,
+    u_final: Tensor | None,
     alpha: Tensor,
     w0t_all: Tensor,
     w1t_all: Tensor,
@@ -5067,50 +5067,44 @@ def _mixing_stack_backward(ctx, grad_out, grad_z, grad_u):
             None,
             None,
         )
-    backward_op = _mixing_stack_bwd_op
-    # The fused FP32 stack is selected by the existing Triton inference
-    # controls. Only its validated layout uses cohort-sized scratch; weight,
-    # saved-state and higher-order requests have already taken the train path.
+    # Weight/state/higher-order requests already took the training path.
+    # One shared PT/PT-expt wrapper owns inference eligibility and keeps the
+    # actual-edge profitability choice inside its runtime input-gradient op.
     # CPU/reference callers must not import the CUDA-only launcher, especially
     # when Triton is absent. Keep the existing optional-dependency fallback.
     if SO2_VALUE_PATH_TRITON_AVAILABLE and grad_out.is_cuda:
         from .so2_edge_cohort import (
-            cohort_backward,
-            supports_edge_cohort,
+            inference_backward,
         )
 
-        if (
-            supports_edge_cohort(
-                grad_out, z_all, ctx.lmax, ctx.focus_dim, ctx.apply_alpha
-            )
-            # Cohorts use the full m=+/-1 block, not master's half-width
-            # parity weights, which retain the native traversal.
-            and w1_all.shape[-1] == 2 * ctx.lmax * ctx.focus_dim
-            and all(
-                value.dtype == torch.float32
-                and value.device == grad_out.device
-                and value.is_contiguous()
-                for value in (alpha, w0_all, w1_all, gw_all)
-            )
-            # Paired A800 measurements regress with cohorts. Keep SM80 on
-            # native backward while retaining the existing path on other GPUs.
-            and torch.cuda.get_device_capability(grad_out.device) != (8, 0)
-        ):
-            backward_op = cohort_backward
-    grad_u0, grad_alpha = backward_op(
-        grad_out,
-        x_local,
-        z_all,
-        u_final,
-        alpha,
-        w0_all.transpose(2, 3).contiguous(),
-        w1_all.transpose(2, 3).contiguous(),
-        gw_all,
-        gw_all.transpose(2, 3).contiguous(),
-        ctx.lmax,
-        ctx.focus_dim,
-        ctx.apply_alpha,
-    )
+        grad_u0, grad_alpha = inference_backward(
+            grad_out,
+            x_local,
+            z_all,
+            u_final,
+            alpha,
+            w0_all,
+            w1_all,
+            gw_all,
+            ctx.lmax,
+            ctx.focus_dim,
+            ctx.apply_alpha,
+        )
+    else:
+        grad_u0, grad_alpha = _mixing_stack_bwd_op(
+            grad_out,
+            x_local,
+            z_all,
+            u_final,
+            alpha,
+            w0_all.transpose(2, 3).contiguous(),
+            w1_all.transpose(2, 3).contiguous(),
+            gw_all,
+            gw_all.transpose(2, 3).contiguous(),
+            ctx.lmax,
+            ctx.focus_dim,
+            ctx.apply_alpha,
+        )
     return (
         grad_u0,
         grad_alpha if ctx.apply_alpha else None,

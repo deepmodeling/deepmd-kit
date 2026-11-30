@@ -215,17 +215,23 @@ def test_native_fallback_matches_native(monkeypatch, reason) -> None:
         torch.testing.assert_close(got, reference, atol=0, rtol=0)
 
 
-@pytest.fixture(params=["device", "sm80"])
+@pytest.fixture(params=["device", "sm80", "unqualified"])
 def expect_cohort(monkeypatch, request) -> bool:
-    """Exercise the real device policy and SM80 fallback on CUDA runners."""
-    if request.param == "sm80":
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
-    return torch.cuda.get_device_capability(torch.cuda.current_device()) != (8, 0)
+    """Exercise real, SM80 and unqualified-architecture device policies."""
+    if request.param != "device":
+        capability = (8, 0) if request.param == "sm80" else (9, 0)
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda device: capability
+        )
+    return (
+        torch.cuda.get_device_capability(torch.cuda.current_device())
+        in ecs._MIN_COHORT_GRAPH_EDGES
+    )
 
 
 def test_frozen_dispatch(monkeypatch, expect_cohort) -> None:
     """Require ECS on eligible devices and allow the native SM80 fallback."""
-    args = operands(37)
+    args = operands(65536)
     go, out, z, uf, alpha, w0t, w1t, gw, *_ = args
     ctx = SimpleNamespace(
         saved_tensors=(
@@ -244,7 +250,7 @@ def test_frozen_dispatch(monkeypatch, expect_cohort) -> None:
         apply_alpha=True,
     )
     expected = sv._mixing_stack_bwd_impl(*args)
-    original = ecs.cohort_backward
+    original = ecs.cohort_input_backward_impl
     calls = []
 
     def observed(*inputs):
@@ -254,7 +260,7 @@ def test_frozen_dispatch(monkeypatch, expect_cohort) -> None:
     def forbidden(*unused):
         raise AssertionError("supported inference silently used the native fallback")
 
-    monkeypatch.setattr(ecs, "cohort_backward", observed)
+    monkeypatch.setattr(ecs, "cohort_input_backward_impl", observed)
     if expect_cohort:
         monkeypatch.setattr(sv, "_mixing_stack_bwd_op", forbidden)
     with torch.no_grad():
@@ -265,8 +271,8 @@ def test_frozen_dispatch(monkeypatch, expect_cohort) -> None:
 
 
 @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
-def test_production_value_path_enters_cohort(monkeypatch, backend, expect_cohort):
-    """Real level-2 convolutions follow the device policy on first backward."""
+def test_small_production_value_path_stays_native(monkeypatch, backend):
+    """Real level-2 convolutions do not partition a small graph."""
     for name in (
         "DP_TRITON_TRAIN",
         "DP_CUDA_INFER",
@@ -313,17 +319,107 @@ def test_production_value_path_enters_cohort(monkeypatch, backend, expect_cohort
         D_full=torch.eye(16, device="cuda").repeat(17, 1, 1),
     )
     calls = []
-    original = ecs.cohort_backward
+    original = ecs.cohort_input_backward_impl
 
     def observe(*args):
         calls.append(True)
         return original(*args)
 
-    monkeypatch.setattr(ecs, "cohort_backward", observe)
+    monkeypatch.setattr(ecs, "cohort_input_backward_impl", observe)
     output = conv._triton_value_path(x, cache, radial)[0]
     gradient = torch.autograd.grad(output.square().sum(), x)[0]
-    assert calls == ([True] if expect_cohort else [])
+    assert calls == []
     assert torch.isfinite(gradient).all()
+
+
+def test_compiled_production_vjp_uses_runtime_edges(monkeypatch):
+    """One compiled forward/VJP graph routes small→large→small correctly."""
+    from torch._functorch.aot_autograd import (
+        aot_module_simplified,
+    )
+    from torch._inductor.compile_fx import (
+        compile_fx_inner,
+    )
+    from torch._inductor.decomposition import (
+        select_decomp_table,
+    )
+    from torch.fx.experimental.proxy_tensor import (
+        make_fx,
+    )
+
+    capability = torch.cuda.get_device_capability()
+    if capability not in ecs._MIN_COHORT_GRAPH_EDGES:
+        pytest.skip("requires an architecture qualified for cohort execution")
+    threshold = ecs._MIN_COHORT_GRAPH_EDGES[capability]
+    routes = []
+    native = ecs._compiled_native_input_backward
+    cohort = ecs.cohort_input_backward_impl
+
+    def observe_native(*args):
+        routes.append(("native", args[0].shape[0]))
+        return native(*args)
+
+    def observe_cohort(*args):
+        routes.append(("cohort", args[0].shape[0]))
+        return cohort(*args)
+
+    monkeypatch.setattr(ecs, "_compiled_native_input_backward", observe_native)
+    monkeypatch.setattr(ecs, "cohort_input_backward_impl", observe_cohort)
+
+    def model_vjp(u, alpha, w0, w1, gw, upstream):
+        output = sv._mixing_stack_op(u, alpha, w0, w1, gw, 3, 32, True)[0]
+        return torch.autograd.grad(output, (u, alpha), upstream)
+
+    def inputs(edges):
+        go, _, _, u, alpha, w0t, w1t, gw, *_ = operands(edges)
+        return (
+            u.detach().requires_grad_(),
+            alpha.detach().requires_grad_(),
+            w0t.transpose(2, 3).contiguous(),
+            w1t.transpose(2, 3).contiguous(),
+            gw,
+            go,
+        )
+
+    graph = make_fx(model_vjp, tracing_mode="symbolic")(*inputs(37))
+    op_nodes = [
+        node
+        for node in graph.graph.nodes
+        if node.target == torch.ops.sezm_triton.so2_cohort_input_bwd.default
+    ]
+    assert len(op_nodes) == 1
+    # Neither forward x_local nor u_final is an input of this opaque operator.
+    assert len(op_nodes[0].args) == 9
+    examples = [
+        node.meta["val"] for node in graph.graph.nodes if node.op == "placeholder"
+    ]
+
+    def lower(gm, args):
+        return compile_fx_inner(gm, args, is_inference=True)
+
+    # Match the production model's make_fx→AOT inference→Inductor lowering;
+    # do not retrace the already differentiated joint graph with Dynamo.
+    with torch.no_grad():
+        compiled = aot_module_simplified(
+            graph,
+            examples,
+            fw_compiler=lower,
+            inference_compiler=lower,
+            decompositions=select_decomp_table(),
+        )
+    for edges in (37, 8193, threshold - 1, threshold, threshold + 1, 37):
+        args = inputs(edges)
+        with monkeypatch.context() as reference_path:
+            reference_path.setattr(ecs, "_compiled_native_input_backward", native)
+            reference_path.setattr(ecs, "cohort_input_backward_impl", cohort)
+            reference = model_vjp(*args)
+        # An already-differentiated force/VJP graph, not a second derivative.
+        with torch.no_grad():
+            actual = compiled(*args)
+        assert routes[-1] == ("cohort" if edges >= threshold else "native", edges)
+        for got, expected in zip(actual, reference, strict=True):
+            torch.testing.assert_close(got, expected, atol=0, rtol=0)
+    assert len(routes) == 6
 
 
 def test_short_force_loss_training_matches_reference(monkeypatch):
