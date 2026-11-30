@@ -1558,6 +1558,119 @@ class TestGridLayoutSwitch(unittest.TestCase):
                     traced = compiled(query)
                 torch.testing.assert_close(traced, eager, atol=1e-5, rtol=1e-5)
 
+    def test_traced_and_exported_routed_net_is_dispatch_and_value_sensitive(
+        self,
+    ) -> None:
+        """A traced/exported routed net must expose both failure classes.
+
+        After the Nov 30 review, two independent properties are pinned on a
+        real routed net with two differently weighted branches:
+
+        - Dispatch: the grid-major lowering eliminates bmm-shaped operators
+          from the traced graph, so the level-on trace must have strictly
+          fewer of them than the level-off trace.  Forcing the layout
+          predicate off erases the difference, which is what makes the
+          marker meaningful.
+        - Values: an exported (Dynamo-traced, level-on) replay must agree
+          with the eager forward at both levels.  The fixture is checked to
+          be able to fail: zeroing the from-grid projection moves the eager
+          output, so a broken inverse cannot hide behind an inert path (the
+          failure mode the review demonstrated on the tiny full-model
+          fixture, whose energy provably ignores the grid modules).
+        """
+        import os
+        from unittest import (
+            mock,
+        )
+
+        import deepmd.pt.model.descriptor.sezm_nn.grid_net as gn_mod
+        from torch.fx.experimental.proxy_tensor import (
+            make_fx,
+        )
+
+        from deepmd.pt.model.descriptor.sezm_nn.grid_net import (
+            S2GridNet,
+        )
+
+        torch.manual_seed(11)
+        net = (
+            S2GridNet(
+                lmax=2,
+                channels=8,
+                n_focus=1,
+                mode="self",
+                op_type="branch",
+                dtype=torch.float64,
+                layout="ndfc",
+                grid_branches=2,
+                trainable=True,
+                seed=13,
+            )
+            .cpu()
+            .eval()
+        )
+        # Two branches with different weights: the router actually routes.
+        router_w = net.grid_op.router.weight
+        self.assertFalse(
+            torch.allclose(router_w[0], router_w[1]),
+            "the routed fixture needs branch weights that differ",
+        )
+        query = torch.randn(5, 9, 1, 16, dtype=torch.float64, device="cpu")
+
+        # Fixture adequacy: the observable must depend on the inverse
+        # projection, otherwise no value comparison can see a broken one.
+        # The stand-in keeps the layout keyword the owning net threads.
+        real_from_grid = net._from_grid
+        with mock.patch.object(
+            net,
+            "_from_grid",
+            lambda grid, **kwargs: real_from_grid(grid, **kwargs) * 0.0,
+        ):
+            zeroed = net(query)
+        clean_on = net(query)
+        self.assertGreater(
+            float((zeroed - clean_on).abs().max()),
+            0.0,
+            "zeroing the from-grid projection must move the output",
+        )
+
+        outs, traced = {}, {}
+        for flag in ("1", "0"):
+            with mock.patch.dict(os.environ, {"DP_TRITON_INFER": flag}, clear=False):
+                outs[flag] = net(query)
+                traced[flag] = make_fx(
+                    net, tracing_mode="symbolic", _allow_non_fake_inputs=True
+                )(query)
+        torch.testing.assert_close(outs["1"], outs["0"], atol=1e-12, rtol=1e-12)
+
+        # Dispatch marker: the grid-major lowering removes bmm-shaped work.
+        bmm_on = traced["1"].code.count("bmm")
+        bmm_off = traced["0"].code.count("bmm")
+        self.assertLess(
+            bmm_on,
+            bmm_off,
+            "the level-on trace must drop the bmm-shaped operators",
+        )
+        with (
+            mock.patch.dict(os.environ, {"DP_TRITON_INFER": "1"}, clear=False),
+            mock.patch.object(gn_mod, "_grid_layout_infer", lambda module: False),
+        ):
+            forced_off = make_fx(
+                net, tracing_mode="symbolic", _allow_non_fake_inputs=True
+            )(query)
+        self.assertEqual(
+            forced_off.code.count("bmm"),
+            bmm_off,
+            "with the layout predicate off the trace is node-major again",
+        )
+
+        # Values: the exported replay agrees with the eager forward.
+        with mock.patch.dict(os.environ, {"DP_TRITON_INFER": "1"}, clear=False):
+            exported = torch.export.export(net, (query,), strict=False)
+        replay = exported.module()(query)
+        torch.testing.assert_close(replay, outs["1"], atol=1e-12, rtol=1e-12)
+        torch.testing.assert_close(replay, outs["0"], atol=1e-12, rtol=1e-12)
+
     def test_the_layout_follows_the_triton_level_and_training_mode(self) -> None:
         """The layout rides the cumulative level and never trains.
 

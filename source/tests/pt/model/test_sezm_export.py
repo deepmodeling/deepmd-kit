@@ -1091,10 +1091,16 @@ class TestSeZMGridLayoutExport(_ClearDefaultDeviceTestCase):
     ``grid_branch > 0`` constructs the routed ``GridBranch`` this PR
     optimizes; the tiny export fixtures default it off, so the switch is
     inert there.  This class traces and ``torch.export``-exports a
-    routing-enabled model under ``DP_TRITON_INFER=1`` and replays
-    the exported module: the baked level-on graph must agree with the
-    level-off trace (values are mathematically identical) and with its
-    own traced module.
+    routing-enabled model under ``DP_TRITON_INFER=1`` and replays the
+    exported module: the baked level-on graph must agree with the level-off
+    trace (values are mathematically identical) and with the eager forward.
+
+    The tiny fixture's energy provably does not depend on its grid modules
+    (zeroing a whole ``S2GridNet`` leaves the energies bit-identical), so
+    the value-sensitive controls -- zeroing the from-grid projection, or
+    forcing the layout predicate off -- live in
+    ``test_descriptor_sezm_grid_projection.py::TestGridLayoutSwitch::test_traced_and_exported_routed_net_is_dispatch_and_value_sensitive``;
+    this class pins the model-level dispatch and the export/replay parity.
     """
 
     def test_export_replays_with_grid_branch_and_flag_on(self) -> None:
@@ -1105,10 +1111,11 @@ class TestSeZMGridLayoutExport(_ClearDefaultDeviceTestCase):
         )
 
         params = copy.deepcopy(_tiny_sezm_model_params())
-        params["descriptor"]["grid_branch"] = 1
+        params["descriptor"]["grid_branch"] = 2
         model = get_model(params).to(_CPU).eval()
         sample_inputs = _make_sample(model, nloc=7, start=2)
 
+        traced_on = None
         with mock.patch.dict(os.environ, {"DP_TRITON_INFER": "1"}, clear=False):
             traced_on = model.forward_common_lower_exportable(*sample_inputs)
         exported = torch.export.export(
@@ -1133,3 +1140,23 @@ class TestSeZMGridLayoutExport(_ClearDefaultDeviceTestCase):
                 rtol=1e-10,
                 msg=key,
             )
+        # An eager anchor independent of both traced arms.
+        eager = _eager_forward(model, sample_inputs)
+        for key in replay_on:
+            torch.testing.assert_close(
+                replay_on[key],
+                eager[key],
+                atol=1e-10,
+                rtol=1e-10,
+                msg=key,
+            )
+
+        # Dispatch marker: the grid-major lowering removes bmm-shaped
+        # operators from the traced graph, so the level-on trace carries
+        # strictly fewer of them.  (Forcing the layout predicate off makes
+        # the two counts equal, which is pinned at the net level.)
+        self.assertLess(
+            traced_on.code.count("bmm"),
+            traced_off.code.count("bmm"),
+            "the level-on trace must drop the bmm-shaped operators",
+        )

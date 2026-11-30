@@ -158,6 +158,8 @@ def test_gridbranch_s2_regression(n_branches) -> None:
     identity, so the output stays byte-identical to the previous S2-only
     specialization (which this generalization replaces).
     """
+    import functools
+
     import torch
 
     from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import S2GridNet as DPS2GridNet
@@ -231,10 +233,15 @@ def test_gridbranch_s2_regression(n_branches) -> None:
         torch.from_numpy(left),
         torch.from_numpy(right),
         torch.from_numpy(scalar_pair),
-        to_grid=pt_net._to_grid,
-        from_grid=pt_net._from_grid,
-        # State the layout the net's own projectors produce, rather than
-        # relying on the net still being in training mode.
+        # State the layout the net's own projectors produce and thread the
+        # same decision into them, rather than relying on the net still
+        # being in training mode.
+        to_grid=functools.partial(
+            pt_net._to_grid, grid_major=_grid_layout_infer(pt_net)
+        ),
+        from_grid=functools.partial(
+            pt_net._from_grid, grid_major=_grid_layout_infer(pt_net)
+        ),
         grid_major=_grid_layout_infer(pt_net),
     )
     assert dp_out.shape == (5, coeff_dim, n_focus, channels)

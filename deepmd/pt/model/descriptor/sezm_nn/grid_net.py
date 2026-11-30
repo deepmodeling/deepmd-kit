@@ -19,6 +19,8 @@ from __future__ import (
     annotations,
 )
 
+import functools
+
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -513,10 +515,12 @@ class GridBranch(nn.Module):
                 self.channels,
             )
             router = torch.softmax(self.router(scalar_pair), dim=-1)
-            if _grid_layout_infer(self):
+            if grid_major:
                 # The branch axis is tiny: a broadcast product plus a sum
                 # fuses into one kernel, while the einsum lowers to a bmm
-                # whose output then needs a full-tensor layout copy.
+                # whose output then needs a full-tensor layout copy.  The
+                # form follows the layout the caller stated, like the
+                # projected path above.
                 coeff = (value * router.unsqueeze(1).unsqueeze(-1)).sum(dim=3)
             else:
                 coeff = torch.einsum("ndfhc,nfh->ndfc", value, router)
@@ -912,22 +916,31 @@ class BaseGridNet(nn.Module):
         left, right, scalar_pair = self._prepare_pair(query_ndfc, context)
 
         # === Step 2. Select the static projection plan and apply the grid op ===
+        # The layout is decided exactly once per forward; the projectors and
+        # the routed consumer below all consume this one decision instead of
+        # re-reading the inference level at each call site.
+        grid_major = _grid_layout_infer(self)
         direct_scalar = scalar_only and self._scalar_product_weight is not None
         coeff_out = self.grid_op(
             left.to(dtype=self.dtype),
             right.to(dtype=self.dtype),
             scalar_pair,
-            to_grid=self._to_grid,
+            to_grid=functools.partial(self._to_grid, grid_major=grid_major),
             project_pair=(
-                self._project_pair_in_one_transform
+                functools.partial(
+                    self._project_pair_in_one_transform, grid_major=grid_major
+                )
                 if not direct_scalar
                 and (scalar_only or (self.training and self._combine_grid_projection))
                 else None
             ),
-            from_grid=self._from_grid_scalar if scalar_only else self._from_grid,
+            from_grid=functools.partial(
+                self._from_grid_scalar if scalar_only else self._from_grid,
+                grid_major=grid_major,
+            ),
             pair_grid=None if scalar_only else self._pair_grid,
             scalar_product=self._scalar_so3_product if direct_scalar else None,
-            grid_major=_grid_layout_infer(self),
+            grid_major=grid_major,
         )
 
         # === Step 3. Apply scalar gating and contract Wigner-D frames ===
@@ -1145,16 +1158,20 @@ class BaseGridNet(nn.Module):
         self,
         left: torch.Tensor,
         right: torch.Tensor,
+        *,
+        grid_major: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project scalar-output operands with one shared linear transform."""
         return _project_pair_in_one_transform(
             left,
             right,
             n_frames=self.n_frames,
-            to_grid=self._to_grid,
+            to_grid=functools.partial(self._to_grid, grid_major=grid_major),
         )
 
-    def _to_grid(self, coeff: torch.Tensor) -> torch.Tensor:
+    def _to_grid(
+        self, coeff: torch.Tensor, *, grid_major: bool = False
+    ) -> torch.Tensor:
         # Derive the per-frame width from the channel axis so empty batches
         # and widened operands (e.g. ``n_branches * C``) are both valid.
         n_batch, coeff_dim, n_focus, n_channels = coeff.shape
@@ -1167,7 +1184,7 @@ class BaseGridNet(nn.Module):
             coeff_dim,
             self.n_frames,
         )
-        if _grid_layout_infer(self):
+        if grid_major:
             # Grid-major output: the projector GEMM writes (G, N*F*C) rows
             # directly, so no full-tensor output transpose is needed. The
             # pair product and the routed combination are layout agnostic,
@@ -1175,9 +1192,11 @@ class BaseGridNet(nn.Module):
             return torch.einsum("gdk,ndfkc->gnfc", to_grid, coeff_view)
         return torch.einsum("gdk,ndfkc->ngfc", to_grid, coeff_view)
 
-    def _from_grid(self, grid: torch.Tensor) -> torch.Tensor:
+    def _from_grid(
+        self, grid: torch.Tensor, *, grid_major: bool = False
+    ) -> torch.Tensor:
         # Channel width is inferred to match the (possibly widened) grid field.
-        if _grid_layout_infer(self):
+        if grid_major:
             # Grid-major input (G, N, F, C): the flattened (G, N*F*C) view has
             # contiguous rows and serves the projector GEMM directly, leaving
             # one fused transpose copy on the coefficient side.
@@ -1199,9 +1218,11 @@ class BaseGridNet(nn.Module):
         coeff = torch.einsum("dkg,ngfc->ndfkc", from_grid, grid)
         return coeff.reshape(n_batch, coeff_dim, n_focus, self.n_frames * n_channels)
 
-    def _from_grid_scalar(self, grid: torch.Tensor) -> torch.Tensor:
+    def _from_grid_scalar(
+        self, grid: torch.Tensor, *, grid_major: bool = False
+    ) -> torch.Tensor:
         """Project a grid field to the ``l=0`` coefficient only."""
-        if _grid_layout_infer(self):
+        if grid_major:
             g_size, n_batch, n_focus, n_channels = grid.shape
             proj = self.projector.from_grid_mat[
                 0 : self.n_frames
