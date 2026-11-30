@@ -911,6 +911,45 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
             if os.path.exists(p):
                 os.unlink(p)
 
+    def test_integer_head_selects_first_branch(self) -> None:
+        """The integer sentinel used by show selects the first named task."""
+        for path in (self.pt_path, self.pt_path_compiled):
+            with self.subTest(path=path):
+                selected = DeepPot(path, head=0)
+                named = DeepPot(path, head="head_a")
+                self.assertEqual(selected.get_model_def_script(), self.model_params)
+                for key, value in selected.deep_eval._dpmodel.state_dict().items():
+                    torch.testing.assert_close(
+                        value,
+                        named.deep_eval._dpmodel.state_dict()[key],
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_named_head_preserves_all_branch_definitions(self) -> None:
+        """Selecting a task must not discard the other tasks' metadata."""
+        for path in (self.pt_path, self.pt_path_compiled):
+            for head in self.models:
+                with self.subTest(path=path, head=head):
+                    self.assertEqual(
+                        DeepPot(path, head=head).get_model_def_script(),
+                        self.model_params,
+                    )
+
+    def test_show_model_branch(self) -> None:
+        """Exercise the shared show entrypoint with real pt_expt checkpoints."""
+        from deepmd.entrypoints.show import show
+
+        for path in (self.pt_path, self.pt_path_compiled):
+            with self.subTest(path=path):
+                with self.assertLogs("deepmd.entrypoints.show", level="INFO") as logs:
+                    show(INPUT=path, ATTRIBUTES=["model-branch"])
+                output = "\n".join(logs.output)
+                self.assertIn("This is a multitask model", output)
+                self.assertIn("head_a", output)
+                self.assertIn("head_b", output)
+                self.assertIn("RANDOM", output)
+
     def test_select_head_matches_single_task_forward(self) -> None:
         rng = np.random.default_rng(GLOBAL_SEED + 1)
         natoms = 4

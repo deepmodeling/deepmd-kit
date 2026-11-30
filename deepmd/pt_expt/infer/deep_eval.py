@@ -4,6 +4,9 @@ import warnings
 from collections.abc import (
     Callable,
 )
+from copy import (
+    deepcopy,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -627,7 +630,7 @@ class DeepEval(DeepEvalBackend):
             model_file, self.metadata, self._pt2_runner, self._device
         )
 
-    def _load_pt(self, model_file: str, head: str | None = None) -> None:
+    def _load_pt(self, model_file: str, head: str | int | None = None) -> None:
         """Load a `.pt` training checkpoint (eager mode, no torch.export)."""
         from deepmd.pt_expt.entrypoints.main import (
             load_checkpoint_model,
@@ -694,6 +697,10 @@ class DeepEval(DeepEvalBackend):
         if "model_dict" in params:
             # Multi-task: pick the requested task (defaults to "Default" if present).
             heads = list(params["model_dict"].keys())
+            # Match the regular PT loader: show passes an integer sentinel
+            # to load the first branch while inspecting all model metadata.
+            if isinstance(head, int):
+                head = heads[0]
             if head is None:
                 if "Default" in heads:
                     head = "Default"
@@ -743,7 +750,9 @@ class DeepEval(DeepEvalBackend):
             )
         else:
             self._model_output_def = ModelOutputDef(model.atomic_output_def())
-        self._model_def_script = model_params
+        # Keep every branch for show/model-branch; inference still uses only
+        # the selected model and its branch-specific metadata below.
+        self._model_def_script = deepcopy(params)
         # Populate metadata so eval helpers (e.g. default_fparam fallback)
         # behave the same as the .pt2/.pte path.  Mirrors the fields that
         # `_collect_metadata` writes into metadata.json.
