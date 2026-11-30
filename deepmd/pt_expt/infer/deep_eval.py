@@ -693,27 +693,37 @@ class DeepEval(DeepEvalBackend):
             cleaned[key] = value
         state_dict = cleaned
 
+        from deepmd.utils.model_branch_dict import (
+            get_model_dict,
+        )
+
         params = extra["model_params"]
         if "model_dict" in params:
             # Multi-task: pick the requested task (defaults to "Default" if present).
             heads = list(params["model_dict"].keys())
+            aliases, _ = get_model_dict(params["model_dict"])
             # Match the regular PT loader: show passes an integer sentinel
             # to load the first branch while inspecting all model metadata.
             if isinstance(head, int):
                 head = heads[0]
             if head is None:
-                if "Default" in heads:
+                if "Default" in aliases:
                     head = "Default"
                 else:
                     raise ValueError(
                         f"Multi-task checkpoint '{model_file}' has tasks "
                         f"{heads}; pass --task to select one."
                     )
-            if head not in heads:
+            if head not in aliases:
+                head = next(
+                    (name for name in aliases if name.lower() == head.lower()), head
+                )
+            if head not in aliases:
                 raise ValueError(
                     f"Task '{head}' not found in checkpoint '{model_file}'. "
-                    f"Available tasks: {heads}."
+                    f"Available tasks: {heads}; aliases: {list(aliases)}."
                 )
+            head = aliases[head]
 
         model, model_params = load_checkpoint_model(state_dict, head)
         model = model.to(self._device).eval()
