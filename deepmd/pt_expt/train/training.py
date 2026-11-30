@@ -3656,7 +3656,7 @@ class Trainer(AbstractTrainer):
         if idx < 0:
             return
         groups = self.optimizer.param_groups
-        if not 0 <= idx < len(groups):
+        if idx >= len(groups):
             return
         start = int(getattr(self, "kernel_train_start_step", 0) or 0)
         if start <= 0:
@@ -3685,7 +3685,7 @@ class Trainer(AbstractTrainer):
         if idx < 0:
             return
         groups = self.optimizer.param_groups
-        if not 0 <= idx < len(groups):
+        if idx >= len(groups):
             return
         end = getattr(self, "kernel_lr_scale", 1.0)
         start = getattr(self, "kernel_lr_scale_start", end)

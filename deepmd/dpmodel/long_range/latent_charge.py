@@ -758,7 +758,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
                     self.pme_order,
                     want_potential=want_potential,
                 )
-                if want_potential:
+                if phi is not None:
                     reciprocal, phi_rec = reciprocal
                     phi = phi + xp.astype(phi_rec, phi.dtype)
             else:
@@ -772,20 +772,20 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
                 )
                 if want_derivatives:
                     reciprocal, phi_rec, force, box = reciprocal
-                    if want_potential:
+                    if phi is not None:
                         phi = phi + xp.astype(phi_rec, phi.dtype)
                     force = xp.astype(force, energy.dtype)
                     box = xp.astype(box, energy.dtype)
-                elif want_potential:
+                elif phi is not None:
                     reciprocal, phi_rec = reciprocal
                     phi = phi + xp.astype(phi_rec, phi.dtype)
             energy = energy + xp.astype(reciprocal, energy.dtype)
         energy = xp.reshape(energy, (n, 1))
         if want_derivatives:
-            if want_potential:
+            if phi is not None:
                 return energy, phi, force, box
             return energy, force, box
-        if want_potential:
+        if phi is not None:
             return energy, phi
         return energy
 

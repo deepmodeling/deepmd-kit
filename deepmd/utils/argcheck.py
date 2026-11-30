@@ -4075,15 +4075,6 @@ def long_range_latent_charge() -> list[Argument]:
         "`mesh_backend: midtown` or `mesh_backend: quads`. Requires "
         "`periodic: true`."
     )
-    doc_force_mode = (
-        "How the periodic force is differentiated on the mesh: `ad` (weight "
-        "differentiation, the default) gathers the derivatives of the "
-        "assignment weights, so the force is exactly the gradient of the mesh "
-        "energy; `ik` differentiates the potential in Fourier space, one order "
-        "more accurate in the mesh spacing but at three extra inverse "
-        "transforms and without the exact-gradient property. `ik` requires "
-        "`mesh_backend: midtown`. Requires `periodic: true`."
-    )
     return [
         Argument("channels", int, optional=True, default=1, doc=doc_channels),
         Argument(
