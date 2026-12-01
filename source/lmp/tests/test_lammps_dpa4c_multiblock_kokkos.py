@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Kokkos halo exchange for active two-block canonical energy models.
+"""Kokkos domain-decomposition regressions for canonical energy models.
 
-The fused operators of a compressed DPA4C evaluate one fixture and the graph
-forward of a DPA4 the other.
+The multi-block cases exchange halo features; the single-block case pads the
+extended graph without exchanging model features.
 """
 
 import json
@@ -86,3 +86,31 @@ def test_multiblock_halo_survives_neighbor_rebuild(
         rtol=1e-4,
         atol=1e-5,
     )
+
+
+def test_single_block_padded_rows(tmp_path: Path) -> None:
+    if os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
+        pytest.skip("requires the CUDA Kokkos plugin")
+    model = (
+        Path(__file__).resolve().parents[2] / "tests/infer/deeppot_dpa4c_canonical.pt2"
+    )
+    system = read_expected_ref(model.with_suffix(".expected"))["system"]
+    lx, ly, lz = np.diag(system["box"].reshape(3, 3))
+    data = tmp_path / "lattice.lmp"
+    write_lmp_data(
+        [0, lx, 0, ly, 0, lz, 0, 0, 0],
+        system["coord"].reshape(-1, 3),
+        system["atype"].astype(int) + 1,
+        data,
+    )
+    result = run_mpi_pair_runner(
+        Path(__file__).with_name("run_mpi_pair_deepmd_dpa3_pt2.py"),
+        data,
+        model,
+        nprocs=2,
+        processors="2 1 1",
+        runner_args=["--kokkos", "--neigh-every", "1", "--check-padded-rows"],
+        capture=True,
+        timeout=180,
+    )
+    assert result["returncode"] == 0, result["stdout"] + result["stderr"]
