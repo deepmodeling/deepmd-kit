@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import os
+import re
 import shutil
 import subprocess
 from pathlib import (
@@ -27,16 +28,19 @@ def test_two_rank_graph_communication(tmp_path, style, model_name, comm):
             pytest.fail(f"Missing fixture {model}, mpirun or LAMMPS")
         pytest.skip("requires the DPA4 graph fixtures, mpirun and LAMMPS")
     is_spin = style in ("deepspin", "dpa4spin")
+    sparse = style == "dpa4spin"
+    x = 16 if sparse else 6
     commands = [
         "units metal",
         f"comm_style {comm}",
         "processors 2 1 1",
         f"atom_style {'spin' if is_spin else 'atomic'}",
         "atom_modify map yes",
-        "region cell block 0 13 0 13 0 13 units box",
+        # Leave the second rank without local or ghost atoms for the host spin check.
+        f"region cell block 0 {64 if sparse else 13} 0 13 0 13 units box",
         "create_box 2 cell",
-        "create_atoms 1 single 6 6 6 units box",
-        f"create_atoms {2 if style == 'dpa4spin' else 1} single 7 6 6 units box",
+        f"create_atoms 1 single {x} 6 6 units box",
+        f"create_atoms {2 if sparse else 1} single {x + 1} 6 6 units box",
         "mass * 12",
     ]
     if is_spin:
@@ -66,6 +70,9 @@ def test_two_rank_graph_communication(tmp_path, style, model_name, comm):
     if comm == "brick":
         assert result.returncode == 0, result.stdout
         assert "Loop time" in result.stdout
+        if sparse:
+            for label in ["Nlocal", "Nghost"]:
+                assert re.search(rf"^{label}:.*\s0 min$", result.stdout, re.MULTILINE)
     else:
         assert result.returncode != 0, result.stdout
         assert "use comm_style brick" in result.stdout

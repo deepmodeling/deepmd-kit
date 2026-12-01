@@ -502,6 +502,8 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   const int nlocal = atom->nlocal;
   const int nghost = atom->nghost;
   const int nall = nlocal + nghost;
+  auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
+      comm, error, &world, list);
   if (nall == 0) {
     // A rank holding no atom at all contributes nothing to any output; at a
     // step that writes the model deviation it takes part in its reductions
@@ -544,8 +546,6 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   dbox[6] = domain->h[4] / dist_unit_cvt_factor;  // zx
   dbox[3] = domain->h[5] / dist_unit_cvt_factor;  // yx
 
-  auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
-      comm, error, &world, list);
   lmp_list.set_mask(NEIGHMASK);
   // A single rank folds every ghost onto the local atom that owns it, an
   // ownership the atom map resolves. Domain decomposition gives each ghost a
