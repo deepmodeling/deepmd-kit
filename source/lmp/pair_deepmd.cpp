@@ -660,6 +660,11 @@ void PairDeepMD::settings(int narg, char** arg) {
     } else if (string(arg[iarg]) == string("spin_norm")) {
       parse_spin_vector_option(spin_norm, "spin_norm", iarg, narg, arg, is_key);
     } else if (string(arg[iarg]) == string("out_internal_energy")) {
+      if (!supports_thermo()) {
+        error->all(FLERR,
+                   "out_internal_energy requires a deepmd pair style with "
+                   "thermodynamic output support");
+      }
 #ifdef DP_USE_CXX_API
       out_internal_energy = true;
 #else

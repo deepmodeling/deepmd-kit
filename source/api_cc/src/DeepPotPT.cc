@@ -382,7 +382,7 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
     c10::IValue atom_virial_ = outputs.at("extended_virial");
     c10::IValue atom_energy_ = outputs.at("atom_energy");
     torch::Tensor flat_atom_energy_ =
-        atom_energy_.toTensor().reshape({-1}).to(torch::kFloat64);
+        atom_energy_.toTensor().reshape({-1}).to(floatType);
     torch::Tensor cpu_atom_energy_ = flat_atom_energy_.to(torch::kCPU);
     datom_energy.resize(nall_real,
                         0.0);  // resize to nall to be consistenet with TF.
@@ -562,7 +562,7 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
     c10::IValue atom_virial_ = outputs.at("atom_virial");
     c10::IValue atom_energy_ = outputs.at("atom_energy");
     torch::Tensor flat_atom_energy_ =
-        atom_energy_.toTensor().reshape({-1}).to(torch::kFloat64);
+        atom_energy_.toTensor().reshape({-1}).to(floatType);
     torch::Tensor cpu_atom_energy_ = flat_atom_energy_.to(torch::kCPU);
     atom_energy.assign(
         cpu_atom_energy_.data_ptr<VALUETYPE>(),

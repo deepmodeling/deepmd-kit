@@ -379,6 +379,8 @@ def _get_bridged_linear_model(model_params: dict) -> BaseModel:
 
 
 def get_zbl_model(model_params: dict) -> DPZBLModel:
+    if model_params.get("electronic_temperature"):
+        raise ValueError("Electronic temperature is not supported with use_srtab.")
     _reject_long_range(model_params)
     model_params = copy.deepcopy(model_params)
     ntypes = len(model_params["type_map"])

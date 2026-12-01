@@ -52,6 +52,7 @@ class PairDeepMD : public PairDeepBaseModel {
   void unpack_reverse_comm(int, int*, double*) override;
   double eval_energy_with_fparam(const std::vector<double>& fparam_override);
 
+  virtual bool supports_thermo() const { return true; }
   double get_free_energy_LAMMPS() const { return free_energy_val; }
   bool has_electronic_thermo() const { return electronic_thermo_available; }
   double get_ele_entropy_LAMMPS() const { return ele_entropy_val; }

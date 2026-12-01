@@ -132,3 +132,50 @@ def test_frozen_inference_preserves_eval_tuple(tmp_path, model_input, enabled):
 def test_only_scalar_frame_parameter_can_be_temperature():
     with pytest.raises(ValueError, match="one frame parameter"):
         make_model(numb_fparam=2)
+
+
+def test_electronic_temperature_rejects_srtab():
+    with pytest.raises(ValueError, match="not supported with use_srtab"):
+        get_model({"use_srtab": "table.txt", "electronic_temperature": True})
+
+
+@pytest.mark.parametrize("loss_func", ["mse", "mae"])
+def test_entropy_loss_uses_real_atom_counts(loss_func):
+    loss = EnergyStdLoss(
+        0.001,
+        start_pref_e=0.0,
+        limit_pref_e=0.0,
+        start_pref_f=0.0,
+        limit_pref_f=0.0,
+        start_pref_se=1.0,
+        limit_pref_se=1.0,
+        start_pref_ts=1.0,
+        limit_pref_ts=1.0,
+        loss_func=loss_func,
+    )
+    temperature = torch.tensor([[2.0], [4.0]], dtype=torch.float64, device=DEVICE)
+    entropy = torch.full_like(temperature, 2.0)
+    mask = torch.tensor([[True, True], [True, False]], device=DEVICE)
+
+    def predict(**kwargs):
+        return {"ele_entropy": entropy, "mask": mask}
+
+    _, value, metrics = loss(
+        {"fparam": temperature},
+        predict,
+        {"ele_entropy": torch.zeros_like(entropy), "find_ele_entropy": 1.0},
+        2,
+        0.001,
+    )
+    inverse_counts = torch.tensor([[0.5], [1.0]], dtype=torch.float64, device=DEVICE)
+    if loss_func == "mse":
+        expected = (
+            (temperature * entropy.square() + (temperature * entropy).square())
+            * inverse_counts
+        ).mean()
+        metric = (entropy * inverse_counts).square().mean().sqrt()
+        torch.testing.assert_close(metrics["rmse_se"], metric)
+    else:
+        expected = (2.0 * temperature * entropy * inverse_counts).mean()
+        torch.testing.assert_close(metrics["mae_se"], (entropy * inverse_counts).mean())
+    torch.testing.assert_close(value, expected)

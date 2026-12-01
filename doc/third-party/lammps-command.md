@@ -158,6 +158,8 @@ thermo_style custom step pe c_a c_u c_se
 Requesting `ele_entropy` or `internal_energy` raises an error if the
 interface was built with the C API or the model lacks electronic thermodynamic
 outputs. The `free_energy` compute remains available.
+The `deepmd/kk` pair style does not support `compute deepmd/thermo` or
+`out_internal_energy`.
 
 The computes sum the model contributions over MPI ranks in the active LAMMPS
 energy units (energy per K for `ele_entropy`). The `out_internal_energy` keyword

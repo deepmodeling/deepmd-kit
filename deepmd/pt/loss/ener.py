@@ -860,34 +860,30 @@ class EnergyStdLoss(TaskLoss):
 
         if (self.has_se or self.has_ts) and "ele_entropy" not in model_pred:
             raise ValueError("Entropy fitting requires model.electronic_temperature.")
+        entropy_atom_norm = inv.reshape(-1, 1) if maskf is not None else atom_norm
         if self.has_se and "ele_entropy" in model_pred and "ele_entropy" in label:
             fparam = input_dict.get("fparam")
             if fparam is not None:
                 find_se = label.get("find_ele_entropy", 0.0)
                 pref_se = pref_se * find_se
                 se_pred = model_pred["ele_entropy"]
-                se_label = label["ele_entropy"]
+                diff_se = se_pred - label["ele_entropy"].reshape_as(se_pred)
                 if self.loss_func == "mse":
-                    l2_se_loss = torch.mean(
-                        fparam.to(se_pred.dtype) * torch.square(se_pred - se_label)
-                    )
+                    weighted_se = fparam.to(se_pred) * diff_se.square()
                     if not self.inference:
                         more_loss["l2_se_loss"] = self.display_if_exist(
-                            l2_se_loss.detach(), find_se
+                            weighted_se.mean().detach(), find_se
                         )
-                    loss += atom_norm**norm_exp * (pref_se * l2_se_loss)
-                    rmse_se = l2_se_loss.sqrt() * atom_norm
+                    loss += pref_se * (weighted_se * entropy_atom_norm**norm_exp).mean()
+                    rmse_se = (diff_se * entropy_atom_norm).square().mean().sqrt()
                     more_loss["rmse_se"] = self.display_if_exist(
                         rmse_se.detach(), find_se
                     )
                 elif self.loss_func == "mae":
-                    diff_se = se_pred - se_label
-                    l1_se_loss = torch.mean(
-                        fparam.to(se_pred.dtype) * torch.abs(diff_se)
-                    )
-                    loss += atom_norm * (pref_se * l1_se_loss)
+                    abs_se = diff_se.abs() * entropy_atom_norm
+                    loss += pref_se * (fparam.to(se_pred) * abs_se).mean()
                     more_loss["mae_se"] = self.display_if_exist(
-                        l1_se_loss.detach() * atom_norm,
+                        abs_se.mean().detach(),
                         find_se,
                     )
                 else:
@@ -907,21 +903,24 @@ class EnergyStdLoss(TaskLoss):
             if self.relative_ts is not None:
                 residual = residual / (ts_label.abs() + self.relative_ts)
             if self.loss_func == "mse":
-                ts_loss = residual.square().mean()
-                loss += atom_norm**norm_exp * pref_ts * find_ts * ts_loss
+                squared_ts = residual.square()
+                loss += (
+                    pref_ts
+                    * find_ts
+                    * (squared_ts * entropy_atom_norm**norm_exp).mean()
+                )
                 if not self.inference:
                     more_loss["l2_ts_loss"] = self.display_if_exist(
-                        ts_loss.detach(), find_ts
+                        squared_ts.mean().detach(), find_ts
                     )
                 more_loss["rmse_ts"] = self.display_if_exist(
-                    ts_loss.detach().sqrt() * atom_norm, find_ts
+                    (residual.detach() * entropy_atom_norm).square().mean().sqrt(),
+                    find_ts,
                 )
             elif self.loss_func == "mae":
-                ts_loss = residual.abs().mean()
-                loss += atom_norm * pref_ts * find_ts * ts_loss
-                more_loss["mae_ts"] = self.display_if_exist(
-                    ts_loss.detach() * atom_norm, find_ts
-                )
+                ts_loss = (residual.abs() * entropy_atom_norm).mean()
+                loss += pref_ts * find_ts * ts_loss
+                more_loss["mae_ts"] = self.display_if_exist(ts_loss.detach(), find_ts)
             else:
                 raise NotImplementedError(
                     f"Loss type {self.loss_func} is not implemented for entropy fitting."

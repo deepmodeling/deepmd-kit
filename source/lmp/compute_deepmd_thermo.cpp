@@ -45,9 +45,10 @@ void ComputeDeepmdThermo::init() {
     error->all(FLERR, "No pair style is defined for compute deepmd/thermo");
   }
   pair = dynamic_cast<PairDeepMD*>(force->pair);
-  if (!pair) {
+  if (!pair || !pair->supports_thermo()) {
     error->all(FLERR,
-               "compute deepmd/thermo requires a pair style of type deepmd");
+               "compute deepmd/thermo requires a deepmd pair style with "
+               "thermodynamic output support");
   }
 }
 

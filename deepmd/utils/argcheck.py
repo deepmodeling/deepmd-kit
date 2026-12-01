@@ -5646,7 +5646,7 @@ def loss_ener() -> list[Argument]:
         "so this flag may have limited or no effect for those terms. "
         "The default is false for backward compatibility with models trained using deepmd-kit <= 3.1.3."
     )
-    doc_start_pref_se = start_pref("electronic entropy", abbr="se")
+    doc_start_pref_se = start_pref("electronic entropy", label="ele_entropy", abbr="se")
     doc_limit_pref_se = limit_pref("electronic entropy")
     doc_start_pref_ts = start_pref(
         "entropy contribution (T*S)", label="ele_entropy", abbr="ts"
