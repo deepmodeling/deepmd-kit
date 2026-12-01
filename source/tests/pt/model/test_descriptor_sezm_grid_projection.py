@@ -3,9 +3,7 @@ import os
 import unittest
 
 import torch
-from packaging.version import (
-    parse as parse_version,
-)
+from packaging.version import parse as parse_version
 
 from deepmd.pt.model.descriptor.sezm_nn import (
     S2GridNet,
