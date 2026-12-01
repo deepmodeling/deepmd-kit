@@ -82,6 +82,7 @@ def native_spin_archive(tmp_path_factory):
         name = next(n for n in package.namelist() if n.endswith("extra/metadata.json"))
         metadata = json.loads(package.read(name))
     assert metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
+    assert metadata["canonical_evaluator"] == "dpa4c"
     assert metadata["spin_scheme"] == "native"
     assert metadata["canonical_requires_source_csr"] is False
     return archive
@@ -131,10 +132,19 @@ def test_native_spin_request_sequence(
         return runner(*inputs)
 
     monkeypatch.setattr(evaluator, "_pt2_runner", inspect_inputs)
-    results = [
-        dp.eval(coord, cell, atype, atomic=atomic, spin=spin)
-        for atomic in (False, True, False)
-    ]
+    # The generic edge_force_virial needs full CSR even without atom virials.
+    # Record actual AOTI dispatch, not just the export's capability metadata.
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        results = [
+            dp.eval(coord, cell, atype, atomic=atomic, spin=spin)
+            for atomic in (False, True, False)
+        ]
+        torch.cuda.synchronize()
+    operators = {event.key: event.count for event in profile.key_averages()}
+    assert operators["deepmd::dpa4c_canonical_compress_energy_force"] == 6
+    assert not any("edge_force_virial" in name for name in operators)
     assert [int(inputs[5][-1]) for inputs in packed] == [12, 12, 12]
     assert [inputs[7].numel() for inputs in packed] == (
         [2, 12, 2] if capability is False else [12, 12, 12]
