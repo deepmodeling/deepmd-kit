@@ -654,16 +654,19 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     const int nx = midtown_axis(lens[0], spacing);
     const int ny = midtown_axis(lens[1], spacing);
     const int nz = midtown_axis(lens[2], spacing);
-    // The green tables and the metric depend on the cell, but an NPT step
-    // changes it by ~1e-4: rebuilding them every step costs milliseconds.
-    // Rebuild only when the cell drifts past a tolerance (the box_tol idea of
-    // the old solver) or the grid, the spline or the kernel changes.
-    double cell_drift = 0.0;
-    if (local.ready) {
+    // The green tables and the metric depend on the exact cell (1/V and k(L));
+    // reusing them after even a 5e-4 cell change shifts the reciprocal energy
+    // by ~4.7% and the virial by ~2.5% due to E_k - E_self cancellation and
+    // introduces history dependence in variable-cell runs.  Reuse the cache
+    // only when all nine cell entries match exactly (zero overhead in fixed-
+    // cell NVT/NVE, zero history dependence in NPT/variable-cell).
+    bool same_cell = local.ready;
+    if (same_cell) {
       for (int k = 0; k < 9; ++k) {
-        const double scale = std::max(std::fabs(local.cell[k]), 1.0);
-        cell_drift =
-            std::max(cell_drift, std::fabs(local.cell[k] - c[k]) / scale);
+        if (local.cell[k] != c[k]) {
+          same_cell = false;
+          break;
+        }
       }
     }
     // Must mirror the default chosen at the rebuild below, or a rebuild in one
@@ -685,8 +688,7 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     const bool same = local.ready && !local.slab && local.form == want_form &&
                       local.nx == nx && local.ny == ny && local.nz == nz &&
                       local.spline == spline && local.amp == amp &&
-                      local.bw == bw && local.tilted == tilted &&
-                      cell_drift <= 1e-3;
+                      local.bw == bw && local.tilted == tilted && same_cell;
     if (!same) {
       if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
         fprintf(stderr, "[midtown] rebuild grid %dx%dx%d tilted=%d bands=%zu\n",
@@ -963,23 +965,23 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
   const int nx = midtown_axis(lx, spacing);
   const int ny = midtown_axis(ly, spacing);
   const int nz = midtown_axis(lz, spacing);
-  // The green tables depend on the cell, and an MD barostat moves it by ~1e-4
-  // per step: rebuilding them every call cost 11 ms at a 100^3 mesh, which is
-  // more than the whole solve.  Rebuild only when the cell drifts past the
-  // tolerance, or the grid, the spline or the kernel changes.
+  // Reuse the green tables only when the cell matches exactly, avoiding
+  // history-dependent energy/virial drift in variable-cell runs while keeping
+  // full reuse for fixed-cell trajectories.
   (void)lx;
-  double cell_drift = 0.0;
-  if (local.ready) {
+  bool same_cell = local.ready;
+  if (same_cell) {
     for (int k = 0; k < 9; ++k) {
-      const double scale = std::max(std::fabs(local.cell[k]), 1.0);
-      cell_drift =
-          std::max(cell_drift, std::fabs(local.cell[k] - c[k]) / scale);
+      if (local.cell[k] != c[k]) {
+        same_cell = false;
+        break;
+      }
     }
   }
   const bool same = local.ready && !local.slab && local.form == 0 &&
                     local.nx == nx && local.ny == ny && local.nz == nz &&
                     local.spline == spline && local.amp == amp &&
-                    local.bw == bw && !local.tilted && cell_drift <= 1e-3;
+                    local.bw == bw && !local.tilted && same_cell;
   if (!same) {
     static const double kZero[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     std::vector<double> ge, gf, gv;
@@ -1270,14 +1272,15 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
   }
 
-  // Green tables: rebuilt only when the cell drifts, as in the shared-memory
+  // Green tables: rebuilt whenever the cell changes, as in the replicated
   // path, and sliced to this rank's y-pencils.
-  double cell_drift = 0.0;
-  if (local.ready) {
+  bool same_cell = local.ready;
+  if (same_cell) {
     for (int k = 0; k < 9; ++k) {
-      const double scale = std::max(std::fabs(local.cell[k]), 1.0);
-      cell_drift =
-          std::max(cell_drift, std::fabs(local.cell[k] - c[k]) / scale);
+      if (local.cell[k] != c[k]) {
+        same_cell = false;
+        break;
+      }
     }
   }
   const bool is_quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);
@@ -1296,7 +1299,7 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
                     local.nx == nx && local.ny == ny && local.nz == nz &&
                     local.spline == spline && local.amp == amp &&
                     local.bw == bw && local.slab_ylo == ylo &&
-                    local.slab_YL == YL && cell_drift <= 1e-3;
+                    local.slab_YL == YL && same_cell;
   if (!same) {
     // The slab tables are the COMPACT x half-spectrum (Nh = nx/2+1) of this
     // rank's y-slice, laid out as kh + Nh*(iyl + YL*iz) -- exactly the index

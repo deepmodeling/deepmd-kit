@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Mesh spacing from the measured force-relative error law.
+"""Mesh spacing from the measured grid-error laws.
 
 The mesh error of a periodic frame has three terms,
 
@@ -134,10 +134,11 @@ IK_FORCE_RULE = {
 #: ``6.161e-3`` vs ``6.167e-3`` under ``|E_k|`` (<0.1%).  The values below are
 #: the ``|E_k|`` refit at ``p = 2 nu`` on the worse of the two kernels.
 #:
-#: Only the ``ik`` force mode consults this table (there the energy and the
-#: force share an exponent and either can bind); the AD and B-spline grids stay
-#: force-only, so the B-spline rows below are not used to size a grid but are
-#: kept on the same ``|E_k|`` normalisation for the paper's comparison table.
+#: :func:`spacing` uses this table by default (``metric="energy"``) for every
+#: backend and force mode so that AD and ``ik`` share one grid at a given
+#: ``pme_accuracy``.  Callers that want a force-relative guarantee pass
+#: ``metric="force"`` (or ``pme_accuracy_metric: "force"`` in model config),
+#: which switches to :data:`FORCE_RULE` (AD) or :data:`IK_FORCE_RULE` (``ik``).
 ENERGY_RULE = {
     ("bspline", 4): (3.33e-2, 4.0, "measured"),
     ("bspline", 5): (1.53e-2, 5.0, "interpolated"),
@@ -214,6 +215,7 @@ def spacing(
     k_max: float,
     accuracy: float = DEFAULT_ACCURACY,
     force_mode: str = "ad",
+    metric: str = "energy",
 ) -> float:
     """Largest mesh spacing, in angstrom, that reaches ``accuracy``.
 
@@ -226,22 +228,25 @@ def spacing(
     ``sigma_min / (sqrt(2) xi)``, beyond which the variance subtraction has an
     on-grid variance that is no longer positive.
 
-    The grid is sized by the **energy** law of :func:`energy_rule` for every
-    backend and force mode, so ``accuracy`` is an energy-relative target.  The
-    energy law is kernel independent under its ``|E_k|`` normalisation and is the
-    single convention the paper's equal-accuracy table uses.  ``force_mode`` is
-    accepted for API compatibility but does not change the spacing: the energy
-    law is independent of how the force is differentiated.  Note that the AD
-    force exponent is one lower than the energy exponent, so an AD grid sized
-    this way meets the energy target but leaves the force error above it
-    (measured 7-60x the target across the backends); a caller that needs a
-    force-relative guarantee must size from :data:`FORCE_RULE` /
-    :data:`IK_FORCE_RULE` directly.
+    ``metric="energy"`` (the default) sizes the grid from the k-space-normalised
+    reciprocal-energy law :func:`energy_rule` (``|dE| / |E_k|``) for every
+    backend and force mode, so AD and ``ik`` share one grid at a given
+    ``accuracy``.  ``metric="force"`` sizes from the measured force-relative
+    law :func:`rule` for the selected ``(backend, order, force_mode)``
+    (:data:`FORCE_RULE` for ``"ad"``, :data:`IK_FORCE_RULE` for ``"ik"``).
     """
     if not (accuracy > 0.0) or not math.isfinite(accuracy):
         raise ValueError(f"accuracy must be finite and positive, got {accuracy}")
-    ce, pe, _ = energy_rule(backend, order)
-    d = float(sigma_min) * (float(accuracy) / ce) ** (1.0 / float(pe))
+    metric = str(metric)
+    if metric == "energy":
+        c, p, _ = energy_rule(backend, order)
+    elif metric == "force":
+        c, p, _ = rule(backend, order, force_mode=force_mode)
+    else:
+        raise ValueError(
+            f"pme_accuracy_metric must be 'energy' or 'force', got {metric!r}"
+        )
+    d = float(sigma_min) * (float(accuracy) / c) ** (1.0 / float(p))
     if str(backend) == "midtown":
         xi = CUBES2_XI.get(int(order))
         if xi is not None:

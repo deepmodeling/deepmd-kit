@@ -256,6 +256,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         pme_spacing: float | None = None,
         pme_order: int | None = None,
         pme_accuracy: float | None = None,
+        pme_accuracy_metric: str = "energy",
         mesh_backend: str = "bspline",
         force_mode: str = "ad",
     ) -> None:
@@ -352,11 +353,21 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             self.k_grid_bounds = None
         # The mesh of a periodic frame, on which training in the "pme" mode
         # and every frozen model evaluate the reciprocal sum.
+        self.pme_accuracy_metric = str(pme_accuracy_metric)
+        if self.pme_accuracy_metric not in ("energy", "force"):
+            raise ValueError(
+                "`pme_accuracy_metric` must be 'energy' or 'force', got "
+                f"{self.pme_accuracy_metric!r}"
+            )
         if not self.periodic and (
-            pme_spacing is not None or pme_order is not None or pme_accuracy is not None
+            pme_spacing is not None
+            or pme_order is not None
+            or pme_accuracy is not None
+            or self.pme_accuracy_metric != "energy"
         ):
             raise ValueError(
-                "`pme_spacing`, `pme_order` and `pme_accuracy` require `periodic=True`"
+                "`pme_spacing`, `pme_order`, `pme_accuracy` and "
+                "`pme_accuracy_metric` require `periodic=True`"
             )
         self.mesh_backend = str(mesh_backend)
         if self.mesh_backend not in ("bspline", "midtown", "quads"):
@@ -387,8 +398,10 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
                     f"`pme_spacing` must be finite and positive, got {pme_spacing}"
                 )
         self.pme_spacing = pme_spacing
-        # Target force-relative accuracy of the spacing rule; ``None`` uses the
-        # module default.  See :mod:`deepmd.dpmodel.long_range.grid_rule`.
+        # Target grid error of the spacing rule (reciprocal-energy relative by
+        # default, or force-relative when ``pme_accuracy_metric='force'``);
+        # ``None`` uses the module default.  See
+        # :mod:`deepmd.dpmodel.long_range.grid_rule`.
         if pme_accuracy is not None:
             pme_accuracy = float(pme_accuracy)
             if not np.isfinite(pme_accuracy) or pme_accuracy <= 0.0:
@@ -512,6 +525,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             pme_spacing=config.get("pme_spacing"),
             pme_order=config.get("pme_order"),
             pme_accuracy=config.get("pme_accuracy"),
+            pme_accuracy_metric=config.get("pme_accuracy_metric", "energy"),
             mesh_backend=config.get("mesh_backend", "bspline"),
             force_mode=config.get("force_mode", "ad"),
         )
@@ -531,14 +545,16 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         r"""The largest spacing of the mesh of a periodic frame, in Å.
 
         The spacing that reaches the configured ``pme_accuracy`` under the
-        measured error law, so an explicit accuracy wins over an explicit
-        ``pme_spacing``; with only ``pme_spacing`` configured, that spacing is
-        used.  Otherwise the spacing that reaches the
-        target force-relative accuracy under the measured error law of
-        :mod:`deepmd.dpmodel.long_range.grid_rule`.  The law alone sizes the
-        grid; there is no extra Nyquist ceiling (the fitted law is measured at
-        1e-4 spacings well inside its band).  A kernel whose width the rule
-        does not know falls back to ``PME_SPACING_FRACTION * pi / k_max``.
+        measured error law of :mod:`deepmd.dpmodel.long_range.grid_rule`
+        (reciprocal-energy relative ``|dE| / |E_k|`` by default when
+        ``pme_accuracy_metric='energy'``, or force-relative for the selected
+        backend, order, and force mode when ``pme_accuracy_metric='force'``).
+        An explicit ``pme_accuracy`` wins over an explicit ``pme_spacing``;
+        with only ``pme_spacing`` configured, that spacing is used.  The law
+        alone sizes the grid; there is no extra Nyquist ceiling (the fitted
+        law is measured at 1e-4 spacings well inside its band).  A kernel
+        whose width the rule does not know falls back to
+        ``PME_SPACING_FRACTION * pi / k_max``.
         """
         if self.pme_accuracy is None and self.pme_spacing is not None:
             return self.pme_spacing
@@ -556,6 +572,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             k_max,
             accuracy,
             force_mode=self.force_mode,
+            metric=self.pme_accuracy_metric,
         )
         if self.mesh_backend == "bspline" and self.effective_order() >= 8:
             # The measured law stops at order 4/6; its order-8 extrapolation
@@ -1006,6 +1023,8 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
                 data["pme_spacing"] = self.pme_spacing
             if self.pme_accuracy is not None:
                 data["pme_accuracy"] = self.pme_accuracy
+            if self.pme_accuracy_metric != "energy":
+                data["pme_accuracy_metric"] = self.pme_accuracy_metric
         if self.charge_state is not None:
             data["charge_state"] = to_numpy_array(self.charge_state).tolist()
         return data
@@ -1030,6 +1049,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             pme_spacing=data.get("pme_spacing"),
             pme_order=data.get("pme_order"),
             pme_accuracy=data.get("pme_accuracy"),
+            pme_accuracy_metric=data.get("pme_accuracy_metric", "energy"),
         )
         if data.get("frozen_k_max") is not None:
             # The constructor derives the frozen cutoff from the (possibly

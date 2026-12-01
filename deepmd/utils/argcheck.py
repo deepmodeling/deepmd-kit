@@ -4038,17 +4038,29 @@ def long_range_latent_charge() -> list[Argument]:
         "`pme_accuracy` wins over it. Requires `periodic: true`."
     )
     doc_pme_accuracy = (
-        "Target force-relative grid error of a periodic frame, 1e-4 by "
-        "default. The spacing is solved from the measured error law "
-        "eps = C (Delta / sigma_min)^p, with `C` and `p` per (backend, spline "
-        "order) -- see `deepmd/dpmodel/long_range/grid_rule.py`. The force "
-        "exponent is one lower than the energy's for a merely continuous "
-        "assignment window, which is why CubeS2 order 6 uses p = 5. The law "
-        "alone sizes the grid: it is measured at the target spacings "
-        "themselves, so there is no additional Nyquist ceiling and a high "
-        "spline order improves accuracy at the same grid rather than shrinking "
-        "it. An explicit `pme_accuracy` wins over an explicit `pme_spacing`. "
-        "Requires `periodic: true`."
+        "Target grid error of a periodic frame, 1e-4 by default. The spacing "
+        "is solved from the measured error law eps = C (Delta / sigma_min)^p "
+        "in `deepmd/dpmodel/long_range/grid_rule.py`. By default "
+        "(`pme_accuracy_metric: 'energy'`), this is the reciprocal-energy "
+        "relative error |dE| / |E_k| (normalised by the k-space energy, "
+        "p = 2*nu = 6 for order-6 CubeS2/QuadS/B-spline), which gives one "
+        "consistent grid for both `ad` and `ik` force modes. Set "
+        "`pme_accuracy_metric: 'force'` to size against the measured "
+        "force-relative error law for the selected `(mesh_backend, pme_order, "
+        "force_mode)` instead. The law alone sizes the grid: it is measured at "
+        "the target spacings themselves, so there is no additional Nyquist "
+        "ceiling (other than the order>=8 B-spline extrapolation guard) and a "
+        "high spline order improves accuracy at the same grid rather than "
+        "shrinking it. An explicit `pme_accuracy` wins over an explicit "
+        "`pme_spacing`. Requires `periodic: true`."
+    )
+    doc_pme_accuracy_metric = (
+        "Which measured error metric `pme_accuracy` targets: `'energy'` (the "
+        "default, k-space-normalised reciprocal-energy error |dE| / |E_k|, "
+        "giving the same grid for `ad` and `ik` force modes) or `'force'` "
+        "(force-relative error for the selected `mesh_backend`, `pme_order`, "
+        "and `force_mode`, using `FORCE_RULE` for `ad` and `IK_FORCE_RULE` "
+        "for `ik`). Requires `periodic: true` when set to `'force'`."
     )
     doc_pme_order = (
         "The order of the B-splines that spread the charges to the mesh, 8 "
@@ -4165,6 +4177,15 @@ def long_range_latent_charge() -> list[Argument]:
             optional=True,
             default=None,
             doc=doc_pme_accuracy,
+        ),
+        Argument(
+            "pme_accuracy_metric",
+            str,
+            optional=True,
+            default="energy",
+            doc=doc_pme_accuracy_metric,
+            extra_check=lambda x: x in ("energy", "force"),
+            extra_check_errmsg="must be 'energy' or 'force'",
         ),
         Argument(
             "pme_order",

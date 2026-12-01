@@ -1067,28 +1067,136 @@ def test_pme_round_trip() -> None:
 
 
 def test_mesh_spacing_threads_the_force_mode() -> None:
-    """The mesh spacing rule reads the force mode: an ik grid is never finer.
+    """Default energy sizing shares one grid across AD/ik; force sizing separates them.
 
-    In ik mode the force keeps the energy exponent, so the same accuracy target
-    admits a coarser mesh than the weight-differentiated (AD) force; the
-    module must pass its ``force_mode`` through to :mod:`grid_rule`.
+    Under the default ``pme_accuracy_metric="energy"`` (k-space-normalised
+    ``|dE| / |E_k|``), ``ad`` and ``ik`` receive the same grid spacing from
+    ``ENERGY_RULE``.  Under ``pme_accuracy_metric="force"``, the module sizes
+    from ``FORCE_RULE`` (AD) or ``IK_FORCE_RULE`` (ik), so AD is strictly finer
+    than ik and both differ from the energy-sized grid.
     """
     from deepmd.dpmodel.long_range import (
         grid_rule,
     )
 
-    ik = _pme_long_range(mesh_backend="midtown", force_mode="ik")
-    expected = grid_rule.spacing(
+    ad_energy = _pme_long_range(mesh_backend="midtown", force_mode="ad")
+    ik_energy = _pme_long_range(mesh_backend="midtown", force_mode="ik")
+    expected_energy = grid_rule.spacing(
         "midtown",
-        ik.effective_order(),
-        ik._sigma_min(),
-        ik._k_max(),
+        ad_energy.effective_order(),
+        ad_energy._sigma_min(),
+        ad_energy._k_max(),
+        grid_rule.DEFAULT_ACCURACY,
+        force_mode="ad",
+        metric="energy",
+    )
+    assert ad_energy.mesh_spacing() == pytest.approx(expected_energy)
+    assert ik_energy.mesh_spacing() == pytest.approx(ad_energy.mesh_spacing())
+
+    ad_force = _pme_long_range(
+        mesh_backend="midtown", force_mode="ad", pme_accuracy_metric="force"
+    )
+    ik_force = _pme_long_range(
+        mesh_backend="midtown", force_mode="ik", pme_accuracy_metric="force"
+    )
+    expected_ad_force = grid_rule.spacing(
+        "midtown",
+        ad_force.effective_order(),
+        ad_force._sigma_min(),
+        ad_force._k_max(),
+        grid_rule.DEFAULT_ACCURACY,
+        force_mode="ad",
+        metric="force",
+    )
+    expected_ik_force = grid_rule.spacing(
+        "midtown",
+        ik_force.effective_order(),
+        ik_force._sigma_min(),
+        ik_force._k_max(),
         grid_rule.DEFAULT_ACCURACY,
         force_mode="ik",
+        metric="force",
     )
-    assert ik.mesh_spacing() == pytest.approx(expected)
-    ad = _pme_long_range(mesh_backend="midtown", force_mode="ad")
-    assert ik.mesh_spacing() >= ad.mesh_spacing()
+    assert ad_force.mesh_spacing() == pytest.approx(expected_ad_force)
+    assert ik_force.mesh_spacing() == pytest.approx(expected_ik_force)
+    assert ad_force.mesh_spacing() < ik_force.mesh_spacing() < ad_energy.mesh_spacing()
+
+
+def test_model_config_distinguishes_energy_and_force_grid_metrics() -> None:
+    """Normal model configuration routes pme_accuracy_metric to ENERGY_RULE vs FORCE_RULE/IK_FORCE_RULE."""
+    from types import (
+        SimpleNamespace,
+    )
+
+    from deepmd.dpmodel.long_range import (
+        grid_rule,
+    )
+
+    args = long_range_args()
+    descriptor = SimpleNamespace(
+        get_dim_out=lambda: 4,
+        get_ntypes=lambda: 2,
+        get_rcut=lambda: 6.0,
+        mixed_types=lambda: False,
+    )
+    fitting = SimpleNamespace(
+        activation_function="tanh",
+        resnet_dt=True,
+        precision="float64",
+        dim_case_embd=0,
+        use_aparam_as_mask=False,
+        get_dim_fparam=lambda: 0,
+        get_dim_aparam=lambda: 0,
+        get_default_fparam=lambda: None,
+        get_type_map=lambda: ["O", "H"],
+    )
+
+    def build(force_mode: str, metric: str | None = None) -> LatentChargeLongRange:
+        raw: dict = {
+            "type": "latent_charge",
+            "periodic": True,
+            "mesh_backend": "midtown",
+            "force_mode": force_mode,
+            "pme_order": 6,
+            "pme_accuracy": 1e-4,
+            "kernel": {"type": "sog", "width": [1.2, 2.4], "amplitude": [0.7, 0.3]},
+        }
+        if metric is not None:
+            raw["pme_accuracy_metric"] = metric
+        cfg = args.normalize_value(raw, trim_pattern="_*")
+        return LatentChargeLongRange.from_config(cfg, descriptor, fitting)
+
+    ad_default = build("ad")
+    ik_default = build("ik")
+    ad_force = build("ad", "force")
+    ik_force = build("ik", "force")
+
+    assert ad_default.pme_accuracy_metric == "energy"
+    assert ad_default.mesh_spacing() == pytest.approx(ik_default.mesh_spacing())
+    assert ad_default.mesh_spacing() == pytest.approx(
+        grid_rule.spacing("midtown", 6, 1.2, ad_default._k_max(), 1e-4, metric="energy")
+    )
+    assert ad_force.mesh_spacing() == pytest.approx(
+        grid_rule.spacing(
+            "midtown", 6, 1.2, ad_force._k_max(), 1e-4, force_mode="ad", metric="force"
+        )
+    )
+    assert ik_force.mesh_spacing() == pytest.approx(
+        grid_rule.spacing(
+            "midtown", 6, 1.2, ik_force._k_max(), 1e-4, force_mode="ik", metric="force"
+        )
+    )
+    assert ad_force.mesh_spacing() < ik_force.mesh_spacing() < ad_default.mesh_spacing()
+
+    # Round-trip preserves pme_accuracy_metric="force".
+    record = ad_force.serialize()
+    assert record["pme_accuracy_metric"] == "force"
+    restored = LatentChargeLongRange.deserialize(record)
+    assert restored.pme_accuracy_metric == "force"
+    assert restored.mesh_spacing() == pytest.approx(ad_force.mesh_spacing())
+
+    with pytest.raises(ValueError, match="pme_accuracy_metric"):
+        _periodic_long_range(pme_accuracy_metric="virial")
 
 
 @pytest.mark.parametrize("n", [6, 10, 20])

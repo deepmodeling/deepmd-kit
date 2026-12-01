@@ -211,6 +211,7 @@ class LatentChargeLongRange(LatentChargeLongRangeDP, torch.nn.Module):
             pme_spacing=config.get("pme_spacing"),
             pme_order=config.get("pme_order"),
             pme_accuracy=config.get("pme_accuracy"),
+            pme_accuracy_metric=config.get("pme_accuracy_metric", "energy"),
         )
 
     @classmethod
@@ -242,6 +243,7 @@ class LatentChargeLongRange(LatentChargeLongRangeDP, torch.nn.Module):
             pme_spacing=data.get("pme_spacing"),
             pme_order=data.get("pme_order"),
             pme_accuracy=data.get("pme_accuracy"),
+            pme_accuracy_metric=data.get("pme_accuracy_metric", "energy"),
         )
         if data.get("frozen_k_max") is not None:
             obj.frozen_k_max = float(data["frozen_k_max"])

@@ -155,8 +155,12 @@ selects how training evaluates the sum:
   whose transform gives the sum; the cost grows nearly linearly with the
   number of atoms. By default the mesh spacing is the largest spacing that
   reaches {ref}`pme_accuracy <model[standard]/long_range[latent_charge]/pme_accuracy>`
-  under the measured error law of `deepmd.dpmodel.long_range.grid_rule` for the
-  selected mesh backend, spline order, and force mode; an explicit
+  under the measured reciprocal-energy error law (`|dE| / |E_k|`,
+  `pme_accuracy_metric: "energy"`) of `deepmd.dpmodel.long_range.grid_rule`,
+  giving one consistent grid for both `ad` and `ik` force modes; set
+  {ref}`pme_accuracy_metric <model[standard]/long_range[latent_charge]/pme_accuracy_metric>`
+  to `"force"` to size against the measured force-relative law for the
+  selected mesh backend, spline order, and force mode. An explicit
   {ref}`pme_spacing <model[standard]/long_range[latent_charge]/pme_spacing>` is
   used when `pme_accuracy` is left at its default, while an explicit
   `pme_accuracy` wins over `pme_spacing`.

@@ -616,3 +616,89 @@ def test_mixed_frames_are_rejected() -> None:
     box[1] = 0.0
     with pytest.raises(RuntimeError, match="periodic"):
         latent_charge_sum(*system, KERNELS["les"](), 0, COULOMB_CONSTANT, box=box)
+
+
+@pytest.mark.parametrize(
+    ("mesh_backend", "force_mode"),
+    [
+        ("midtown", "ad"),
+        ("midtown", "ik"),
+        ("quads", "ad"),
+        ("quads", "ik"),
+    ],
+)
+def test_midtown_variable_cell_cache_has_no_history_dependence(
+    mesh_backend: str,
+    force_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Fixed-mesh variable-cell calls rebuild on cell change and reuse on exact match.
+
+    Warm-priming at 23.988 A or 24.012 A (5e-4 drift, same 24^3 grid at
+    1.08 A spacing) and then evaluating the identical 24.0 A cube must match
+    a fresh 24.0 A evaluation bit for bit in energy, forces, charge gradient,
+    and virial, while a repeated identical 24.0 A call reuses the cache.
+    """
+    monkeypatch.setenv("SOG_MIDTOWN_DEBUG", "1")
+    length = 24.0
+    spacing = 1.08
+    n_atoms = 192
+    gen = torch.Generator(device="cpu").manual_seed(42)
+    coord = (torch.rand(n_atoms, 3, generator=gen, dtype=torch.float64) * length).cuda()
+    charge = torch.randn(n_atoms, 1, generator=gen, dtype=torch.float32).cuda()
+    charge = charge - charge.mean()
+    mask = torch.ones(n_atoms, dtype=torch.bool, device="cuda")
+    n_node = torch.tensor([n_atoms], dtype=torch.long, device="cuda")
+    total = torch.zeros(1, dtype=torch.float64, device="cuda")
+    kernel = SOGKernel(
+        amplitude=[0.7, -0.2, 0.1], width=[1.2, 2.2, 4.0], precision="float32"
+    ).to("cuda")
+
+    def cube(side: float) -> torch.Tensor:
+        return torch.tensor(
+            [[side, 0.0, 0.0, 0.0, side, 0.0, 0.0, 0.0, side]], dtype=torch.float64
+        )
+
+    for side in (23.988, length, 24.012):
+        assert _mesh_sizes(cube(side), spacing) == [(24, 24, 24)]
+
+    def run(side: float) -> tuple[torch.Tensor, ...]:
+        return latent_charge_sum(
+            coord,
+            charge,
+            mask,
+            n_node,
+            total,
+            kernel,
+            0,
+            COULOMB_CONSTANT,
+            box=cube(side),
+            order=6,
+            spacing=spacing,
+            mesh_backend=mesh_backend,
+            force_mode=force_mode,
+        )
+
+    # Force a fresh rebuild at 24.0 A by resetting the cached grid to 20^3 first.
+    run(20.0)
+    capfd.readouterr()
+    fresh = run(length)
+    assert "rebuild grid 24x24x24" in capfd.readouterr().err
+
+    # Repeated identical 24.0 A cell must reuse the cached table (no rebuild).
+    repeated = run(length)
+    assert "rebuild grid" not in capfd.readouterr().err
+    for got, ref in zip(repeated, fresh, strict=True):
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    # Warm-priming at 23.988 A and 24.012 A (same 24^3 mesh) must rebuild on
+    # returning to 24.0 A and match the fresh evaluation bit for bit.
+    for prime_length in (23.988, 24.012):
+        run(20.0)
+        run(prime_length)
+        capfd.readouterr()
+        warm = run(length)
+        assert "rebuild grid 24x24x24" in capfd.readouterr().err
+        for got, ref in zip(warm, fresh, strict=True):
+            torch.testing.assert_close(got, ref, rtol=0, atol=0)
