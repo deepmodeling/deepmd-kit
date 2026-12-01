@@ -119,7 +119,7 @@ def test_native_spin_request_sequence(
         packed.append(tuple(value.clone() for value in inputs[:9]))
         # Compare the actual packed graph, not a separate neighbor search.
         full = list(inputs)
-        source = canonical_index_words(inputs[3])
+        source = canonical_index_words(inputs[3]).to(torch.int64)
         full[7] = torch.argsort(source, stable=True)
         full[6] = torch.searchsorted(
             source.index_select(0, full[7]),
