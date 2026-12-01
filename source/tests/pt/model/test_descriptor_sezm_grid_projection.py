@@ -3,6 +3,9 @@ import os
 import unittest
 
 import torch
+from packaging.version import (
+    parse as parse_version,
+)
 
 from deepmd.pt.model.descriptor.sezm_nn import (
     S2GridNet,
@@ -16,6 +19,24 @@ from deepmd.pt.model.descriptor.sezm_nn import (
     quaternion_multiply,
     quaternion_z_rotation,
     resolve_s2_grid_resolution,
+)
+from deepmd.pt.utils.compile_compat import (
+    SUPPORTED_COMPILE_TORCH,
+)
+
+# Keep the export-test gate aligned with the runtime allowlist, as in
+# ``test_sezm_export.py``.  Non-strict export needs the ``strict`` argument,
+# which ``torch.export.export`` only accepts from PyTorch 2.2; SeZM's export
+# path is only supported on the allowlisted releases.
+_TORCH_VERSION = parse_version(torch.__version__)
+_SKIP_OFF_COMPILE_TORCH = (
+    _TORCH_VERSION.major,
+    _TORCH_VERSION.minor,
+) not in SUPPORTED_COMPILE_TORCH
+_SKIP_OFF_COMPILE_TORCH_REASON = (
+    "SeZM's torch.compile/export path is only supported on torch "
+    + ", ".join(f"{major}.{minor}.x" for major, minor in SUPPORTED_COMPILE_TORCH)
+    + f"; current torch is {torch.__version__}."
 )
 
 
@@ -1558,36 +1579,19 @@ class TestGridLayoutSwitch(unittest.TestCase):
                     traced = compiled(query)
                 torch.testing.assert_close(traced, eager, atol=1e-5, rtol=1e-5)
 
-    def test_traced_and_exported_routed_net_is_dispatch_and_value_sensitive(
-        self,
-    ) -> None:
-        """A traced/exported routed net must expose both failure classes.
+    def _two_branch_routed_net(self) -> tuple[S2GridNet, torch.Tensor]:
+        """Build a routed net with two differently weighted branches.
 
-        After the Nov 30 review, two independent properties are pinned on a
-        real routed net with two differently weighted branches:
-
-        - Dispatch: the grid-major lowering eliminates bmm-shaped operators
-          from the traced graph, so the level-on trace must have strictly
-          fewer of them than the level-off trace.  Forcing the layout
-          predicate off erases the difference, which is what makes the
-          marker meaningful.
-        - Values: an exported (Dynamo-traced, level-on) replay must agree
-          with the eager forward at both levels.  The fixture is checked to
-          be able to fail: zeroing the from-grid projection moves the eager
-          output, so a broken inverse cannot hide behind an inert path (the
-          failure mode the review demonstrated on the tiny full-model
-          fixture, whose energy provably ignores the grid modules).
+        The fixture is checked to be able to fail: zeroing the from-grid
+        projection must move the eager output, otherwise no value comparison
+        can see a broken inverse projection.  That is the failure mode the
+        Nov 30 review demonstrated on the tiny full-model fixture, whose
+        energy provably ignores the grid modules.
         """
-        import os
         from unittest import (
             mock,
         )
 
-        from torch.fx.experimental.proxy_tensor import (
-            make_fx,
-        )
-
-        from deepmd.pt.model.descriptor.sezm_nn import grid_net as gn_mod
         from deepmd.pt.model.descriptor.sezm_nn.grid_net import (
             S2GridNet,
         )
@@ -1617,8 +1621,6 @@ class TestGridLayoutSwitch(unittest.TestCase):
         )
         query = torch.randn(5, 9, 1, 16, dtype=torch.float64, device="cpu")
 
-        # Fixture adequacy: the observable must depend on the inverse
-        # projection, otherwise no value comparison can see a broken one.
         # The stand-in keeps the layout keyword the owning net threads.
         real_from_grid = net._from_grid
         with mock.patch.object(
@@ -1627,13 +1629,45 @@ class TestGridLayoutSwitch(unittest.TestCase):
             lambda grid, **kwargs: real_from_grid(grid, **kwargs) * 0.0,
         ):
             zeroed = net(query)
-        clean_on = net(query)
+        clean = net(query)
         self.assertGreater(
-            float((zeroed - clean_on).abs().max()),
+            float((zeroed - clean).abs().max()),
             0.0,
             "zeroing the from-grid projection must move the output",
         )
+        return net, query
 
+    def test_traced_routed_net_is_dispatch_and_value_sensitive(self) -> None:
+        """A traced routed net must expose both failure classes.
+
+        After the Nov 30 review, two independent properties are pinned on a
+        real routed net with two differently weighted branches:
+
+        - Dispatch: the grid-major lowering eliminates bmm-shaped operators
+          from the traced graph, so the level-on trace must have strictly
+          fewer of them than the level-off trace.  Forcing the layout
+          predicate off erases the difference, which is what makes the
+          marker meaningful.
+        - Values: the eager forward agrees at both levels to float64
+          rounding, on the fixture whose output the zeroed from-grid
+          projection is checked to move.
+
+        Only eager execution and ``make_fx`` run here, so this holds on
+        every supported PyTorch release; the non-strict export replay has
+        its own test.
+        """
+        import os
+        from unittest import (
+            mock,
+        )
+
+        from torch.fx.experimental.proxy_tensor import (
+            make_fx,
+        )
+
+        from deepmd.pt.model.descriptor.sezm_nn import grid_net as gn_mod
+
+        net, query = self._two_branch_routed_net()
         outs, traced = {}, {}
         for flag in ("1", "0"):
             with mock.patch.dict(os.environ, {"DP_TRITON_INFER": flag}, clear=False):
@@ -1664,7 +1698,30 @@ class TestGridLayoutSwitch(unittest.TestCase):
             "with the layout predicate off the trace is node-major again",
         )
 
-        # Values: the exported replay agrees with the eager forward.
+    @unittest.skipIf(_SKIP_OFF_COMPILE_TORCH, _SKIP_OFF_COMPILE_TORCH_REASON)
+    def test_grid_major_routed_branch_replays_under_non_strict_export(self) -> None:
+        """The non-strict export of the level-on routed net replays the eager forward.
+
+        Non-strict export records the net as the compiler sees it, so the
+        layout decision made in the net's forward is baked into the exported
+        graph; the replay must agree with the eager forward at both levels.
+        The replay check is kept apart from
+        :meth:`test_traced_routed_net_is_dispatch_and_value_sensitive` and
+        skipped on releases outside ``SUPPORTED_COMPILE_TORCH``: non-strict
+        export needs the ``strict`` argument, which ``torch.export.export``
+        only accepts from PyTorch 2.2, so on 2.1 the call raises before any
+        assertion runs.
+        """
+        import os
+        from unittest import (
+            mock,
+        )
+
+        net, query = self._two_branch_routed_net()
+        outs = {}
+        for flag in ("1", "0"):
+            with mock.patch.dict(os.environ, {"DP_TRITON_INFER": flag}, clear=False):
+                outs[flag] = net(query)
         with mock.patch.dict(os.environ, {"DP_TRITON_INFER": "1"}, clear=False):
             exported = torch.export.export(net, (query,), strict=False)
         replay = exported.module()(query)

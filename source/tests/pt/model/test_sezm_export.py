@@ -1099,8 +1099,11 @@ class TestSeZMGridLayoutExport(_ClearDefaultDeviceTestCase):
     (zeroing a whole ``S2GridNet`` leaves the energies bit-identical), so
     the value-sensitive controls -- zeroing the from-grid projection, or
     forcing the layout predicate off -- live in
-    ``test_descriptor_sezm_grid_projection.py::TestGridLayoutSwitch::test_traced_and_exported_routed_net_is_dispatch_and_value_sensitive``;
-    this class pins the model-level dispatch and the export/replay parity.
+    ``test_descriptor_sezm_grid_projection.py::TestGridLayoutSwitch``:
+    ``test_traced_routed_net_is_dispatch_and_value_sensitive`` for eager and
+    ``make_fx``, and ``test_grid_major_routed_branch_replays_under_non_strict_export``
+    for the non-strict export replay (gated like this class).  This class
+    pins the model-level dispatch and the export/replay parity.
     """
 
     def test_export_replays_with_grid_branch_and_flag_on(self) -> None:
