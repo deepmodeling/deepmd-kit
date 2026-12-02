@@ -1223,11 +1223,8 @@ inline void timing_mark(MeshTiming& tm,
   }
 }
 
-inline void timing_mark_frame(MeshTiming& tm,
-                              int frame,
-                              int slot,
-                              cudaStream_t stream,
-                              bool capturing) {
+inline void timing_mark_frame(
+    MeshTiming& tm, int frame, int slot, cudaStream_t stream, bool capturing) {
   if (tm.on && !capturing) {
     cudaEventRecord(tm.frame_ev[static_cast<std::size_t>(frame) * 4 + slot],
                     stream);

@@ -7087,8 +7087,7 @@ extern "C" void sog_gpu_gather_brick_dev_ik_ptr(SogGpuState* s,
   if (nlocal <= 0) {
     return;
   }
-  size_t nb =
-      (size_t)(nxhi - nxlo + 1) * (nyhi - nylo + 1) * (nzhi - nzlo + 1);
+  size_t nb = (size_t)(nxhi - nxlo + 1) * (nyhi - nylo + 1) * (nzhi - nzlo + 1);
   ensure_local_brick(s, nb);
   int tb = 256, gw = (nlocal + (tb / 32) - 1) / (tb / 32),
       ga = (nlocal + tb - 1) / tb;
@@ -7099,9 +7098,9 @@ extern "C" void sog_gpu_gather_brick_dev_ik_ptr(SogGpuState* s,
     }
     CK(cudaMemcpyAsync(s->d_boxlo, boxlo, 3 * sizeof(double),
                        cudaMemcpyHostToDevice, g_sog_stream));
-    k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(
-        nlocal, d_x, s->d_boxlo, 1.0 / lx, 1.0 / ly, 1.0 / lz, nx, ny, nz,
-        frac);
+    k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(nlocal, d_x, s->d_boxlo,
+                                                1.0 / lx, 1.0 / ly, 1.0 / lz,
+                                                nx, ny, nz, frac);
   }
   const float* ub = (u != nullptr) ? u : s->d_brick;
   const bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);
@@ -7300,13 +7299,13 @@ extern "C" void sog_gpu_spread_f(SogGpuState* s,
   const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
   if (nlocal > 0) {
     if (nord == 6) {
-      k_spread_cubes2_warp_fx<6><<<gw, tb, 0, stream>>>(
-          nlocal, x, s->d_boxlo, lx, ly, lz, q, rho_scale, s->nx, s->ny, s->nz,
-          s->f_rho_fx);
+      k_spread_cubes2_warp_fx<6>
+          <<<gw, tb, 0, stream>>>(nlocal, x, s->d_boxlo, lx, ly, lz, q,
+                                  rho_scale, s->nx, s->ny, s->nz, s->f_rho_fx);
     } else {
-      k_spread_cubes2_warp_fx<4><<<gw, tb, 0, stream>>>(
-          nlocal, x, s->d_boxlo, lx, ly, lz, q, rho_scale, s->nx, s->ny, s->nz,
-          s->f_rho_fx);
+      k_spread_cubes2_warp_fx<4>
+          <<<gw, tb, 0, stream>>>(nlocal, x, s->d_boxlo, lx, ly, lz, q,
+                                  rho_scale, s->nx, s->ny, s->nz, s->f_rho_fx);
     }
   }
 }

@@ -1178,7 +1178,8 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
        deepmd::long_range::domain_comm_matches_cached(communicator));
   // Cache reuse must be a collective decision across the MPI communicator: if
   // even one rank misses (e.g. switched CUDA devices), every rank must rebuild
-  // the NCCL communicator together rather than letting hit ranks skip MPI_Bcast.
+  // the NCCL communicator together rather than letting hit ranks skip
+  // MPI_Bcast.
   if (deepmd::long_range::domain_allreduce_and(communicator, local_hit)) {
     return true;
   }
@@ -1757,8 +1758,8 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
           local.state, static_cast<int>(count), c_f.data_ptr<double>(), boxlo,
           lx, ly, lz, q.data_ptr<double>(), prefactor, spline, nx, ny, nz, 0,
           nx - 1, 0, ny - 1, zb_lo, zb_hi, sog_gpu_potential_brick(local.state),
-          gbrick, axis, /*want_pot=*/0, /*upload=*/0, d_force.data_ptr<double>(),
-          d_vpot.data_ptr<double>());
+          gbrick, axis, /*want_pot=*/0, /*upload=*/0,
+          d_force.data_ptr<double>(), d_vpot.data_ptr<double>());
     }
   }
   mark(9);  // gather
