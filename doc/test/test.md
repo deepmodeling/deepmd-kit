@@ -30,6 +30,12 @@ columns and filenames are unchanged. The option is off by default and is not
 inferred from the model or its training input. It works with every backend
 supported by energy-model testing.
 
+## Evaluate stress
+
+For periodic energy-model test systems with reference virials, `dp test` reports stress MAE and RMSE in eV/Å³. It computes both tensors as $\sigma=-\mathrm{virial}/V$ using each frame's cell volume, with positive stress in tension.
+
+With `-d detail`, `detail.s.out` contains one row per frame. The first nine columns are the reference stress and the next nine are the prediction. Both use the order `xx xy xz yx yy yz zx zy zz`.
+
 ## Evaluate descriptors
 
 The descriptors of a model can be evaluated and saved using `dp eval-desc`. A typical usage of `dp eval-desc` is
