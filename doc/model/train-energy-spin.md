@@ -96,6 +96,10 @@ symmetries and configuration.
 > smooth spin contractions at zero moment and do not use this virtual-atom
 > protection parameter.
 
+## Frame charge and spin multiplicity
+
+DPA3 and DPA4 descriptors can condition their type embeddings on the total charge and spin multiplicity of a frame. Set `model.descriptor.add_chg_spin_ebd` to `true` and supply `charge_spin.npy` in each data set with shape `(nframes, 2)`, one `[charge, multiplicity]` pair per frame. Per-atom spin vectors remain a separate input. Set `model.descriptor.default_chg_spin` to supply a fallback at training or inference, for example `[0, 1]` for neutral singlets. For inference in LAMMPS, see the [`charge_spin` keyword](../third-party/lammps-command.md).
+
 ## Spin Loss
 
 The spin loss function $L$ for training energy is given by

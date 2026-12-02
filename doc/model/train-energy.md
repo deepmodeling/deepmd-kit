@@ -353,6 +353,32 @@ The {ref}`intensive_ener_virial <loss[ener]/intensive_ener_virial>` option (defa
 
 If one does not want to train with virial, then he/she may set the virial prefactors {ref}`start_pref_v <loss[ener]/start_pref_v>` and {ref}`limit_pref_v <loss[ener]/limit_pref_v>` to 0.
 
+### Vector force errors and Huber loss
+
+With MAE or Huber loss, `f_use_norm` applies the force loss to the Euclidean length of each atom's force error. The default evaluates the three Cartesian errors separately. For example, the following `loss` settings average the vector error lengths:
+
+```json
+{
+  "type": "ener",
+  "loss_func": "mae",
+  "f_use_norm": true
+}
+```
+
+For a quadratic penalty near zero and a linear penalty for larger errors, enable `use_huber` with the default `mse` setting. `huber_delta` sets the transition threshold. A scalar (default `0.01`) applies to all three terms. A list gives separate thresholds in energy, force, virial order:
+
+```json
+{
+  "type": "ener",
+  "use_huber": true,
+  "huber_delta": [
+    0.01,
+    0.1,
+    0.05
+  ]
+}
+```
+
 ### Symmetric virial labels
 
 For symmetric stress or virial labels, set `loss.symm_virial` to `true`.

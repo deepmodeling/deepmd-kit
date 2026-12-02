@@ -104,6 +104,14 @@ The sections {ref}`training_data <training/training_data>` and {ref}`validation_
     Filling batches also makes the *sampling weight* more faithful. Per-atom loss terms (force, atomic energy) pool over a batch's real labels, so a frame already counts in proportion to its atom count there. Frame-level terms (energy, virial) weigh the frames of a batch equally, so a frame counts for `1 / nframes`, and an atom budget makes `nframes` follow the atom count. `"max:N"` distorts that wherever an atom-count group is too small to fill a batch — its few frames form a short batch and each is over-weighted many times over — while `"mix:N"` packs them with their neighbours and lands much closer to the intended weighting.
 - The key {ref}`numb_batch <training/validation_data/numb_btch>` in {ref}`validate_data <training/validation_data>` gives the number of batches of model validation. Note that the batches may not be from the same system
 
+### Reusing data statistics
+
+Set `training.stat_file` to cache the statistics used to initialize a model. A `.h5` or `.hdf5` path selects an HDF5 file. Other paths select a directory of NumPy files. For example, `"stat_file": "water.h5"` reuses the statistics in later runs with the same data and model settings. Where `stat_file_mode` is supported, the default `update` writes missing entries. Once the cache is complete, set `"stat_file_mode": "read"` to let several training processes read the same file concurrently. Missing entries then raise an error.
+
+### Averaging model parameters
+
+Set `training.enable_ema` to `true` to maintain an exponential moving average of the parameters. Each update retains a fraction `ema_decay` of the previous average (default `0.999`). Periodic EMA checkpoints have `_ema` in their prefix. On the PyTorch backends, select the EMA checkpoint as the input to `dp freeze` to export the averaged weights. See the checkpoint settings below for `ema_ckpt_keep` and `ckpt_keep_ratio`.
+
 ### Data groups
 
 `training_data` accepts either the dictionary shown above or a nonempty list of dictionaries. Each dictionary defines a group with its own `systems`, `batch_size`, and within-group sampling options. The optional `prob` specifies the probability of drawing a training batch from the entire group, including every dataset found recursively under its paths:

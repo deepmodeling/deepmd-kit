@@ -198,6 +198,8 @@ You do not need to set `sel`: the neighbor search uses every atom within
 is the exception. There `sel` limits the neighbor list; use `auto` or choose a
 value large enough for your data.
 
+`so3_readout` controls how the final scalar descriptor uses angular information. `none` uses only the degree-zero channels. `glu` and `mlp` combine all degrees on the SO(3) grid before extracting the scalar, using a quadratic grid product or a pointwise polynomial MLP, respectively. The readout uses the final block’s degree and the `readout_kmax` frame order (defaults to `kmax`).
+
 ## Training
 
 Use `loss.type: "ener"` for energy, force and virial training. The model accepts

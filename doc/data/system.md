@@ -48,6 +48,10 @@ In general, we always use the following convention of units:
 | Hessian  | eV/Å^2 |
 | Pressure | Bar    |
 
+## LMDB datasets
+
+The PyTorch and PyTorch Exportable training loaders accept DeePMD LMDB datasets in `training_data.systems` and `validation_data.systems`. Point each entry at the dataset itself, for example `"systems": ["water_training.lmdb"]`. The loader recognizes a `.lmdb` path or a directory containing `data.mdb`. Frames are MessagePack records, with a `__metadata__` record describing the frame count and key format. See the [runnable water example](../../examples/lmdb_downsample_data/README.md) for matching training and validation inputs.
+
 ## Mixed type
 
 > [!NOTE]
