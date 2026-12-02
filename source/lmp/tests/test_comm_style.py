@@ -82,13 +82,19 @@ def test_two_rank_graph_communication(tmp_path, style, model_name, comm):
     os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1",
     reason="requires the CUDA Kokkos plugin and spin fixture",
 )
-def test_single_block_spin_kokkos_tiled(tmp_path):
+@pytest.mark.parametrize("spin", [False, True], ids=["deepmd", "dpa4spin"])
+def test_single_block_kokkos_tiled(tmp_path, spin):
     import numpy as np
     import torch
 
     model = (
         Path(__file__).resolve().parents[2]
-        / "tests/infer/deeppot_dpa4c_spin_lmp_kokkos.pt2"
+        / "tests/infer"
+        / (
+            "deeppot_dpa4c_spin_lmp_kokkos.pt2"
+            if spin
+            else "deeppot_dpa4c_canonical.pt2"
+        )
     )
     snapshots = []
     for comm in ("brick", "tiled"):
@@ -97,18 +103,18 @@ def test_single_block_spin_kokkos_tiled(tmp_path):
         infile.write_text(f"""units metal
 comm_style {comm}
 processors 2 1 1
-atom_style spin/kk
+atom_style {"spin" if spin else "atomic"}/kk
 atom_modify map yes
 region cell block 0 13 0 13 0 13 units box
 create_box 2 cell
 create_atoms 1 single 6 6 6 units box
 create_atoms 2 single 7 6 6 units box
 mass * 12
-set atom * spin/atom 1.2 0 0 1
-pair_style dpa4spin/kk "{model}"
-pair_coeff * * Ni O
-compute fm all property/atom fmx fmy fmz
-dump d all custom 1 {dump} id fx fy fz c_fm[1] c_fm[2] c_fm[3]
+{"set atom * spin/atom 1.2 0 0 1" if spin else ""}
+pair_style {"dpa4spin" if spin else "deepmd"}/kk "{model}"
+pair_coeff * * {"Ni O" if spin else ""}
+{"compute fm all property/atom fmx fmy fmz" if spin else ""}
+dump d all custom 1 {dump} id fx fy fz {"c_fm[1] c_fm[2] c_fm[3]" if spin else ""}
 dump_modify d sort id format float %.17g
 thermo_style custom step pe
 thermo_modify format float %.17g

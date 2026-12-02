@@ -556,7 +556,7 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   // compact the node set; otherwise the extended edge-input path is rejected.
   deepmd_compat::InputNlist comm_list;
   const deepmd_compat::InputNlist* comm_ptr = nullptr;
-  if (multi_rank && !compact_graph.has_null_types) {
+  if (!canonical_graph && multi_rank && !compact_graph.has_null_types) {
     comm_list = make_comm_nlist();
     comm_ptr = &comm_list;
   }

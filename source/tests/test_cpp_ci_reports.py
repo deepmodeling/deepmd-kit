@@ -315,7 +315,7 @@ def test_kokkos_report_commands_preserve_pytest_status(
         "assert {Path(a).name for a in sys.argv if a.endswith('.py')} == expected[report.name]\n"
         "if report.name == 'spin.xml':\n"
         "    assert os.environ['DEEPMD_KOKKOS_LMP'] == str(Path(os.environ['LAMMPS_BUILD_DIR']) / 'lmp')\n"
-        "    assert any(a.endswith('test_comm_style.py::test_single_block_spin_kokkos_tiled') for a in sys.argv)\n"
+        "    assert any(a.endswith('test_comm_style.py::test_single_block_kokkos_tiled') for a in sys.argv)\n"
         "report.write_text('<testsuites/>')\n"
         "sys.exit(17 if report.name == os.environ['MOCK_FAIL'] else 0)\n"
     )
