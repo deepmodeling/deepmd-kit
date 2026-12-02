@@ -140,29 +140,47 @@ def test_electronic_temperature_rejects_unsupported_models(feature, value):
         get_model({feature: value, "electronic_temperature": True})
 
 
+def test_linear_model_rejects_electronic_temperature():
+    with pytest.raises(ValueError, match="not supported in linear_ener sub-models"):
+        get_model(
+            {
+                "type": "linear_ener",
+                "models": [{"type": "standard", "electronic_temperature": True}],
+            }
+        )
+
+
 @pytest.mark.parametrize("term", ["se", "ts"])
-def test_entropy_supervision_validates_inputs(term):
+@pytest.mark.parametrize("loss_func, metric", [("mse", "rmse"), ("mae", "mae")])
+def test_entropy_supervision_validates_inputs(term, loss_func, metric):
     loss = EnergyStdLoss(
         0.001,
         start_pref_e=0.0,
         limit_pref_e=0.0,
         start_pref_f=0.0,
         limit_pref_f=0.0,
+        loss_func=loss_func,
         **{f"start_pref_{term}": 1.0, f"limit_pref_{term}": 1.0},
     )
     entropy = torch.zeros((2, 1), device=DEVICE)
+    energy = torch.ones_like(entropy, requires_grad=True)
     label = {"ele_entropy": entropy, "find_ele_entropy": 1.0}
     mask = torch.tensor([[True], [False]], device=DEVICE)
 
     def predict(**kwargs):
-        return {"ele_entropy": entropy, "mask": mask}
+        return {"energy": energy, "ele_entropy": entropy, "mask": mask}
 
     with pytest.raises(ValueError, match="electronic temperatures in fparam"):
         loss({}, predict, label, 1, 0.001)
     with pytest.raises(ValueError, match="at least one real atom per frame"):
         loss({"fparam": torch.ones_like(entropy)}, predict, label, 1, 0.001)
-    _, value, _ = loss({}, predict, label | {"find_ele_entropy": 0.0}, 1, 0.001)
+    _, value, metrics = loss({}, predict, label | {"find_ele_entropy": 0.0}, 1, 0.001)
     assert value.item() == 0.0
+    value.backward()
+    torch.testing.assert_close(energy.grad, torch.zeros_like(energy))
+    assert np.isnan(metrics[f"{metric}_{term}"])
+    if loss_func == "mse":
+        assert np.isnan(metrics[f"l2_{term}_loss"])
 
 
 @pytest.mark.parametrize("loss_func", ["mse", "mae"])

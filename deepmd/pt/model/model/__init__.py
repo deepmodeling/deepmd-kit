@@ -213,6 +213,10 @@ def get_spin_model(model_params: dict) -> SpinModel:
 
 def get_linear_model(model_params: dict) -> BaseModel:
     for sub in model_params.get("models", []):
+        if sub.get("electronic_temperature"):
+            raise ValueError(
+                "Electronic temperature is not supported in linear_ener sub-models."
+            )
         if str(sub.get("bridging_method", "none")).lower() not in ("none", ""):
             raise ValueError(
                 "`bridging_method` is not supported on a linear_ener "

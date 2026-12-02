@@ -879,6 +879,16 @@ class EnergyStdLoss(TaskLoss):
 
         if entropy_enabled and "ele_entropy" not in model_pred:
             raise ValueError("Entropy fitting requires model.electronic_temperature.")
+        if entropy_enabled and not entropy_supervised:
+            # Keep backward valid when entropy is the only enabled loss.
+            if not loss.requires_grad:
+                loss += model_pred["energy"].reshape(-1)[:0].sum()
+            prefix = "rmse" if self.loss_func == "mse" else "mae"
+            for term, enabled in (("se", self.has_se), ("ts", self.has_ts)):
+                if enabled:
+                    more_loss[f"{prefix}_{term}"] = torch.nan
+                    if self.loss_func == "mse" and not self.inference:
+                        more_loss[f"l2_{term}_loss"] = torch.nan
         entropy_atom_norm = inv.reshape(-1, 1) if maskf is not None else atom_norm
         if self.has_se and entropy_supervised:
             pref_se = pref_se * find_entropy
