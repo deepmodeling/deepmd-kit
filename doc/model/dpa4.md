@@ -408,6 +408,10 @@ using it.
 
 ## Mixture of experts (MoE)
 
+**Experimental:** MoE may introduce breaking changes in future releases.
+MoE training checkpoints are not guaranteed to load or resume training with
+newer versions of DeePMD-kit.
+
 A mixture of experts (MoE) lets one DPA4.5 model use different weights for
 different tasks, elements, and charge and spin states, where a model without
 it uses one set of weights for all. A task is a branch of a multi-task model;
