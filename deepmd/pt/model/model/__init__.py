@@ -175,6 +175,8 @@ def _normalize_spin_use_spin(model_params: dict) -> None:
 
 
 def get_spin_model(model_params: dict) -> SpinModel:
+    if model_params.get("electronic_temperature"):
+        raise ValueError("Electronic temperature is not supported with spin.")
     model_params = copy.deepcopy(model_params)
     if model_params["spin"].get("allow_missing_label", False):
         raise ValueError(

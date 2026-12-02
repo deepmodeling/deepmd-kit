@@ -134,9 +134,35 @@ def test_only_scalar_frame_parameter_can_be_temperature():
         make_model(numb_fparam=2)
 
 
-def test_electronic_temperature_rejects_srtab():
-    with pytest.raises(ValueError, match="not supported with use_srtab"):
-        get_model({"use_srtab": "table.txt", "electronic_temperature": True})
+@pytest.mark.parametrize("feature, value", [("use_srtab", "table.txt"), ("spin", {})])
+def test_electronic_temperature_rejects_unsupported_models(feature, value):
+    with pytest.raises(ValueError, match=f"not supported with {feature}"):
+        get_model({feature: value, "electronic_temperature": True})
+
+
+@pytest.mark.parametrize("term", ["se", "ts"])
+def test_entropy_supervision_validates_inputs(term):
+    loss = EnergyStdLoss(
+        0.001,
+        start_pref_e=0.0,
+        limit_pref_e=0.0,
+        start_pref_f=0.0,
+        limit_pref_f=0.0,
+        **{f"start_pref_{term}": 1.0, f"limit_pref_{term}": 1.0},
+    )
+    entropy = torch.zeros((2, 1), device=DEVICE)
+    label = {"ele_entropy": entropy, "find_ele_entropy": 1.0}
+    mask = torch.tensor([[True], [False]], device=DEVICE)
+
+    def predict(**kwargs):
+        return {"ele_entropy": entropy, "mask": mask}
+
+    with pytest.raises(ValueError, match="electronic temperatures in fparam"):
+        loss({}, predict, label, 1, 0.001)
+    with pytest.raises(ValueError, match="at least one real atom per frame"):
+        loss({"fparam": torch.ones_like(entropy)}, predict, label, 1, 0.001)
+    _, value, _ = loss({}, predict, label | {"find_ele_entropy": 0.0}, 1, 0.001)
+    assert value.item() == 0.0
 
 
 @pytest.mark.parametrize("loss_func", ["mse", "mae"])

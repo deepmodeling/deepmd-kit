@@ -275,6 +275,21 @@ class EnergyStdLoss(TaskLoss):
         more_loss: dict[str, torch.Tensor]
             Other losses for display.
         """
+        entropy_enabled = self.has_se or self.has_ts
+        find_entropy = (
+            label.get("find_ele_entropy", 0.0) if "ele_entropy" in label else 0.0
+        )
+        entropy_supervised = entropy_enabled and find_entropy != 0.0
+        fparam = input_dict.get("fparam")
+        if entropy_supervised and fparam is None:
+            raise ValueError(
+                "Entropy fitting requires electronic temperatures in fparam."
+            )
+        if entropy_supervised and natoms == 0:
+            raise ValueError(
+                "Entropy fitting requires at least one real atom per frame."
+            )
+
         model_pred = self._inject_atom_mask(model(**input_dict), input_dict)
         coef = learning_rate / self.starter_learning_rate
         pref_e = self.limit_pref_e + (self.start_pref_e - self.limit_pref_e) * coef
@@ -297,6 +312,10 @@ class EnergyStdLoss(TaskLoss):
         if "mask" in model_pred:
             maskf = model_pred["mask"]  # [nf, nloc], float
             real_natoms_f = torch.sum(maskf, dim=-1)  # [nf]
+            if entropy_supervised and torch.any(real_natoms_f == 0):
+                raise ValueError(
+                    "Entropy fitting requires at least one real atom per frame."
+                )
             inv = (1.0 / real_natoms_f).reshape(-1)  # [nf]
             _nf = maskf.shape[0]
             _nloc = maskf.shape[1]
@@ -858,45 +877,38 @@ class EnergyStdLoss(TaskLoss):
             if mae:
                 more_loss["mae_h"] = self.display_if_exist(mae_h.detach(), find_hessian)
 
-        if (self.has_se or self.has_ts) and "ele_entropy" not in model_pred:
+        if entropy_enabled and "ele_entropy" not in model_pred:
             raise ValueError("Entropy fitting requires model.electronic_temperature.")
         entropy_atom_norm = inv.reshape(-1, 1) if maskf is not None else atom_norm
-        if self.has_se and "ele_entropy" in model_pred and "ele_entropy" in label:
-            fparam = input_dict.get("fparam")
-            if fparam is not None:
-                find_se = label.get("find_ele_entropy", 0.0)
-                pref_se = pref_se * find_se
-                se_pred = model_pred["ele_entropy"]
-                diff_se = se_pred - label["ele_entropy"].reshape_as(se_pred)
-                if self.loss_func == "mse":
-                    weighted_se = fparam.to(se_pred) * diff_se.square()
-                    if not self.inference:
-                        more_loss["l2_se_loss"] = self.display_if_exist(
-                            weighted_se.mean().detach(), find_se
-                        )
-                    loss += pref_se * (weighted_se * entropy_atom_norm**norm_exp).mean()
-                    rmse_se = (diff_se * entropy_atom_norm).square().mean().sqrt()
-                    more_loss["rmse_se"] = self.display_if_exist(
-                        rmse_se.detach(), find_se
+        if self.has_se and entropy_supervised:
+            pref_se = pref_se * find_entropy
+            se_pred = model_pred["ele_entropy"]
+            diff_se = se_pred - label["ele_entropy"].reshape_as(se_pred)
+            if self.loss_func == "mse":
+                weighted_se = fparam.to(se_pred) * diff_se.square()
+                if not self.inference:
+                    more_loss["l2_se_loss"] = self.display_if_exist(
+                        weighted_se.mean().detach(), find_entropy
                     )
-                elif self.loss_func == "mae":
-                    abs_se = diff_se.abs() * entropy_atom_norm
-                    loss += pref_se * (fparam.to(se_pred) * abs_se).mean()
-                    more_loss["mae_se"] = self.display_if_exist(
-                        abs_se.mean().detach(),
-                        find_se,
-                    )
-                else:
-                    raise NotImplementedError(
-                        f"Loss type {self.loss_func} is not implemented for "
-                        "electronic entropy loss."
-                    )
+                loss += pref_se * (weighted_se * entropy_atom_norm**norm_exp).mean()
+                rmse_se = (diff_se * entropy_atom_norm).square().mean().sqrt()
+                more_loss["rmse_se"] = self.display_if_exist(
+                    rmse_se.detach(), find_entropy
+                )
+            elif self.loss_func == "mae":
+                abs_se = diff_se.abs() * entropy_atom_norm
+                loss += pref_se * (fparam.to(se_pred) * abs_se).mean()
+                more_loss["mae_se"] = self.display_if_exist(
+                    abs_se.mean().detach(),
+                    find_entropy,
+                )
+            else:
+                raise NotImplementedError(
+                    f"Loss type {self.loss_func} is not implemented for "
+                    "electronic entropy loss."
+                )
 
-        if self.has_ts and "ele_entropy" in label:
-            fparam = input_dict.get("fparam")
-            if fparam is None:
-                raise ValueError("Entropy fitting requires electronic temperatures.")
-            find_ts = label.get("find_ele_entropy", 0.0)
+        if self.has_ts and entropy_supervised:
             entropy = model_pred["ele_entropy"]
             ts_label = fparam.to(entropy) * label["ele_entropy"].reshape_as(entropy)
             residual = fparam.to(entropy) * entropy - ts_label
@@ -906,21 +918,23 @@ class EnergyStdLoss(TaskLoss):
                 squared_ts = residual.square()
                 loss += (
                     pref_ts
-                    * find_ts
+                    * find_entropy
                     * (squared_ts * entropy_atom_norm**norm_exp).mean()
                 )
                 if not self.inference:
                     more_loss["l2_ts_loss"] = self.display_if_exist(
-                        squared_ts.mean().detach(), find_ts
+                        squared_ts.mean().detach(), find_entropy
                     )
                 more_loss["rmse_ts"] = self.display_if_exist(
                     (residual.detach() * entropy_atom_norm).square().mean().sqrt(),
-                    find_ts,
+                    find_entropy,
                 )
             elif self.loss_func == "mae":
                 ts_loss = (residual.abs() * entropy_atom_norm).mean()
-                loss += pref_ts * find_ts * ts_loss
-                more_loss["mae_ts"] = self.display_if_exist(ts_loss.detach(), find_ts)
+                loss += pref_ts * find_entropy * ts_loss
+                more_loss["mae_ts"] = self.display_if_exist(
+                    ts_loss.detach(), find_entropy
+                )
             else:
                 raise NotImplementedError(
                     f"Loss type {self.loss_func} is not implemented for entropy fitting."
