@@ -106,7 +106,7 @@ The sections {ref}`training_data <training/training_data>` and {ref}`validation_
 
 ### Reusing data statistics
 
-Set `training.stat_file` to cache the statistics used to initialize a model. A `.h5` or `.hdf5` path selects an HDF5 file. Other paths select a directory of NumPy files. For example, `"stat_file": "water.h5"` reuses the statistics in later runs with the same data and model settings. Where `stat_file_mode` is supported, the default `update` writes missing entries. Once the cache is complete, set `"stat_file_mode": "read"` to let several training processes read the same file concurrently. Missing entries then raise an error.
+On TensorFlow, TensorFlow 2, Paddle, JAX and both PyTorch backends, set `training.stat_file` to cache the statistics used to initialize a model. A `.h5` or `.hdf5` path selects an HDF5 file. Other paths select a directory of NumPy files. For example, `"stat_file": "water.h5"` reuses the statistics in later runs with the same data and model settings. JAX, TensorFlow 2, PyTorch and PyTorch Exportable also accept `stat_file_mode`. Its default, `update`, writes missing entries. Once the cache is complete, set `"stat_file_mode": "read"` to let several training processes read the same file concurrently. Missing entries then raise an error.
 
 ### Averaging model parameters
 

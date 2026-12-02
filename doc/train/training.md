@@ -6,7 +6,7 @@ Several examples of training can be found in the `examples` directory:
 cd $deepmd_source_dir/examples/water/se_e2_a/
 ```
 
-For PyTorch training with an [LMDB dataset](../data/system.md#lmdb-datasets), point the training configuration at the LMDB paths.
+For JAX, PyTorch or PyTorch Exportable training with an [LMDB dataset](../data/system.md#lmdb-datasets), point the training configuration at the LMDB paths.
 
 After switching to that directory, the training can be invoked by
 

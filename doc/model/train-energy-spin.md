@@ -98,7 +98,7 @@ symmetries and configuration.
 
 ## Frame charge and spin multiplicity
 
-DPA3 and DPA4 descriptors can condition their type embeddings on the total charge and spin multiplicity of a frame. Set `model.descriptor.add_chg_spin_ebd` to `true` and supply `charge_spin.npy` in each data set with shape `(nframes, 2)`, one `[charge, multiplicity]` pair per frame. Per-atom spin vectors remain a separate input. Set `model.descriptor.default_chg_spin` to supply a fallback at training or inference, for example `[0, 1]` for neutral singlets. For inference in LAMMPS, see the [`charge_spin` keyword](../third-party/lammps-command.md).
+DPA3 and DPA4 descriptors can condition their type embeddings on the total charge and spin multiplicity of a frame. Set `model.descriptor.add_chg_spin_ebd` to `true` and supply `charge_spin.npy` in each `set.*` directory (for example, `set.000/charge_spin.npy`). Its shape is `(nframes, 2)`, with one `[charge, multiplicity]` pair per frame in that directory. Per-atom spin vectors remain a separate input. Set `model.descriptor.default_chg_spin` to supply a fallback at training or inference, for example `[0, 1]` for neutral singlets. For inference in LAMMPS, see the [`charge_spin` keyword](../third-party/lammps-command.md).
 
 ## Spin Loss
 

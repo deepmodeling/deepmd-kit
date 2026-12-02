@@ -6433,7 +6433,7 @@ def training_data_args() -> Argument:
         "This key can be a list or a str. "
         "When provided as a string, it can be a system directory path (containing 'type.raw') or a parent directory path to recursively search for all system subdirectories. "
         "When provided as a list, each string item is expanded recursively in input order. "
-        "The PyTorch and PyTorch Exportable backends also recognize LMDB datasets, "
+        "The JAX, PyTorch and PyTorch Exportable backends also recognize LMDB datasets, "
         "either directly or beneath a parent directory."
     )
     doc_patterns = (
@@ -6558,7 +6558,7 @@ def validation_data_args() -> list[
         "This key can be a list or a str. "
         "When provided as a string, it can be a system directory path (containing 'type.raw') or a parent directory path to recursively search for all system subdirectories. "
         "When provided as a list, each string item in the list is processed the same way as individual string inputs, i.e., each path can be a system directory or a parent directory to recursively search for all system subdirectories. "
-        "The PyTorch and PyTorch Exportable backends also recognize LMDB datasets, "
+        "The JAX, PyTorch and PyTorch Exportable backends also recognize LMDB datasets, "
         "including multiple LMDB paths and parent directories containing LMDB datasets."
     )
     doc_patterns = (
@@ -6868,7 +6868,8 @@ def training_args(
             "stat_file",
             str,
             optional=True,
-            doc=supported_backends("tf", "pt", "pd", "pt_expt", "tf2") + doc_stat_file,
+            doc=supported_backends("tf", "pt", "pd", "jax", "pt_expt", "tf2")
+            + doc_stat_file,
         ),
         Argument(
             "stat_file_mode",
