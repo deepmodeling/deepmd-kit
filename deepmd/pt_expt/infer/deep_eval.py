@@ -4,6 +4,9 @@ import warnings
 from collections.abc import (
     Callable,
 )
+from copy import (
+    deepcopy,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -627,7 +630,7 @@ class DeepEval(DeepEvalBackend):
             model_file, self.metadata, self._pt2_runner, self._device
         )
 
-    def _load_pt(self, model_file: str, head: str | None = None) -> None:
+    def _load_pt(self, model_file: str, head: str | int | None = None) -> None:
         """Load a `.pt` training checkpoint (eager mode, no torch.export)."""
         from deepmd.pt_expt.entrypoints.main import (
             load_checkpoint_model,
@@ -690,25 +693,45 @@ class DeepEval(DeepEvalBackend):
             cleaned[key] = value
         state_dict = cleaned
 
+        from deepmd.utils.model_branch_dict import (
+            get_model_dict,
+        )
+
         params = extra["model_params"]
         if "model_dict" in params:
             # Multi-task: pick the requested task (defaults to "Default" if present).
             heads = list(params["model_dict"].keys())
+            aliases, _ = get_model_dict(params["model_dict"])
+            # Match the regular PT loader: show passes an integer sentinel
+            # to load the first branch while inspecting all model metadata.
+            if isinstance(head, int):
+                head = heads[0]
             if head is None:
-                if "Default" in heads:
+                if "Default" in aliases:
                     head = "Default"
                 else:
                     raise ValueError(
                         f"Multi-task checkpoint '{model_file}' has tasks "
                         f"{heads}; pass --task to select one."
                     )
-            if head not in heads:
+            if head not in aliases:
+                head = next(
+                    (name for name in aliases if name.lower() == head.lower()), head
+                )
+            if head not in aliases:
                 raise ValueError(
                     f"Task '{head}' not found in checkpoint '{model_file}'. "
-                    f"Available tasks: {heads}."
+                    f"Available tasks: {heads}; aliases: {list(aliases)}."
                 )
+            head = aliases[head]
+
+        else:
+            # Single-task checkpoints have no branch to select or export.
+            head = None
 
         model, model_params = load_checkpoint_model(state_dict, head)
+        # Preserve the canonical branch actually loaded for downstream exporters.
+        self._selected_head = head
         model = model.to(self._device).eval()
 
         from deepmd.pt_expt.model.graph_lower import (
@@ -743,7 +766,9 @@ class DeepEval(DeepEvalBackend):
             )
         else:
             self._model_output_def = ModelOutputDef(model.atomic_output_def())
-        self._model_def_script = model_params
+        # Keep every branch for show/model-branch; inference still uses only
+        # the selected model and its branch-specific metadata below.
+        self._model_def_script = deepcopy(params)
         # Populate metadata so eval helpers (e.g. default_fparam fallback)
         # behave the same as the .pt2/.pte path.  Mirrors the fields that
         # `_collect_metadata` writes into metadata.json.
@@ -2718,7 +2743,42 @@ class DeepEval(DeepEvalBackend):
         """Get model definition script (training config)."""
         return self._model_def_script
 
+    def get_model_size(self) -> dict[str, int]:
+        """Count unique parameters in the selected branch, excluding buffers."""
+        self._require_dpmodel("get_model_size")
+        parameters = dict(self._dpmodel.named_parameters())
+        return {
+            "descriptor": sum(
+                value.numel()
+                for name, value in parameters.items()
+                if "descriptor" in name
+            ),
+            "fitting-net": sum(
+                value.numel() for name, value in parameters.items() if "fitting" in name
+            ),
+            "total": sum(value.numel() for value in parameters.values()),
+        }
+
+    def get_observed_types(self) -> dict:
+        """Read selected-branch metadata, falling back to the model's bias mask."""
+        from deepmd.utils.econf_embd import (
+            sort_element_type,
+        )
+
+        params = self._model_def_script
+        if "model_dict" in params:
+            params = params["model_dict"][self._selected_head]
+        observed = params.get("info", {}).get("observed_type")
+        if observed is None:
+            self._require_dpmodel("get_observed_types")
+            observed = sort_element_type(self._dpmodel.get_observed_type_list())
+        return {"type_num": len(observed), "observed_type": observed}
+
     def serialize(self) -> dict[str, Any]:
+        if hasattr(self, "_dpmodel"):
+            self._require_dpmodel("serialize")
+            if self.model_path.endswith(".pt"):
+                return self._dpmodel.serialize()
         from deepmd.pt_expt.utils.serialization import (
             serialize_from_file,
         )
