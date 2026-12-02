@@ -259,8 +259,8 @@ def masked_global_rmse(diff: Array, mask: Array | None, natoms: Any) -> Array:
 
     ``sqrt(mean_over_frames(mean_over_components(diff**2) / real_natoms**2))``.
 
-    Frames with zero real atoms contribute a neutral ``0`` instead of ``inf``
-    or ``NaN``. When ``mask`` is ``None`` (or every frame has ``natoms`` real
+    Frames with zero real atoms are excluded. A batch with no real atoms
+    returns ``0``. When ``mask`` is ``None`` (or every frame has ``natoms`` real
     atoms), this coincides with ``sqrt(mean(diff**2)) / natoms``.
 
     Parameters
@@ -282,11 +282,17 @@ def masked_global_rmse(diff: Array, mask: Array | None, natoms: Any) -> Array:
         if mask is None
         else array_api_compat.array_namespace(diff, mask)
     )
+    if diff.dtype in (xp.float16, getattr(xp, "bfloat16", xp.float16)):
+        diff = xp.astype(diff, xp.float32)
     if mask is None:
         return xp.sqrt(xp.mean(xp.square(diff))) / natoms
-    real_natoms = xp.reshape(xp.astype(xp.sum(mask, axis=-1), diff.dtype), (-1,))
+    real_natoms = xp.sum(
+        xp.astype(mask, diff.dtype, copy=False), axis=-1, keepdims=True
+    )
     has_atoms = real_natoms > 0
     safe_natoms = xp.where(has_atoms, real_natoms, xp.ones_like(real_natoms))
-    inv_natoms = xp.where(has_atoms, 1.0 / safe_natoms, xp.zeros_like(real_natoms))
-    per_frame_mse = per_frame_component_mean(xp.square(diff))
-    return xp.sqrt(xp.mean(per_frame_mse * xp.square(inv_natoms)))
+    diff = xp.where(has_atoms, diff, xp.zeros_like(diff)) / safe_natoms
+    per_frame_mse = xp.mean(xp.square(diff), axis=-1)
+    valid_frames = xp.sum(xp.astype(has_atoms, diff.dtype))
+    denominator = xp.where(valid_frames > 0, valid_frames, xp.ones_like(valid_frames))
+    return xp.sqrt(xp.sum(per_frame_mse) / denominator)

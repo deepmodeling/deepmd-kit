@@ -156,9 +156,36 @@ class TestMaskedGlobalRmse:
         np.testing.assert_allclose(got_np, 1.0, rtol=1e-14, atol=0)
         np.testing.assert_allclose(got_pt.item(), 1.0, rtol=1e-14, atol=0)
 
-    def test_all_padding_frame_is_finite(self) -> None:
-        diff = np.array([[3.0, 3.0], [5.0, 5.0]])
+    @pytest.mark.parametrize("placeholder", [3.0, np.nan, np.inf])
+    def test_empty_frame_is_excluded(self, placeholder) -> None:
+        diff = np.array([[placeholder, placeholder], [5.0, 5.0]])
         mask = np.array([[0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 1.0]])
         got = masked_global_rmse(diff, mask, 5)
-        assert np.isfinite(got)
-        np.testing.assert_allclose(got, np.sqrt(0.5), rtol=1e-14, atol=0)
+        assert got == 1.0
+
+    def test_all_empty_frames_return_zero(self) -> None:
+        diff = np.array([[np.nan, np.inf], [3.0, 3.0]])
+        assert masked_global_rmse(diff, np.zeros((2, 5)), 5) == 0.0
+
+    @pytest.mark.parametrize("residual", [np.nan, np.inf])
+    def test_preserves_nonfinite_errors_in_real_frames(self, residual) -> None:
+        diff = np.array([[0.0, 0.0], [5.0, residual]])
+        mask = np.array([[0.0, 0.0], [1.0, 1.0]])
+        np.testing.assert_equal(masked_global_rmse(diff, mask, 2), residual)
+
+    def test_float16_all_ones_mask_matches_unmasked(self) -> None:
+        natoms = 8192
+        diff = np.ones((2, 3), dtype=np.float16)
+        mask = np.ones((2, natoms), dtype=np.float16)
+        diff_pt = torch.from_numpy(diff)
+        mask_pt = torch.from_numpy(mask)
+        assert (
+            masked_global_rmse(diff, mask, natoms)
+            == masked_global_rmse(diff, None, natoms)
+            == 1.0 / natoms
+        )
+        assert (
+            masked_global_rmse(diff_pt, mask_pt, natoms).item()
+            == masked_global_rmse(diff_pt, None, natoms).item()
+            == 1.0 / natoms
+        )
