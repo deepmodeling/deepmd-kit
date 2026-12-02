@@ -28,6 +28,10 @@ int domain_rank(const torch::Tensor& communicator);
 // Copies ``count`` bytes of ``data`` from rank 0 to every rank.
 void broadcast_bytes(const torch::Tensor& communicator, void* data, int count);
 
+// Logical AND of a boolean flag across all ranks of ``communicator``.
+// Returns ``local_value`` directly for a zero communicator handle.
+bool domain_allreduce_and(const torch::Tensor& communicator, bool local_value);
+
 // Checks whether ``communicator`` is identical or congruent (same process
 // group and identical rank ordering) to the MPI communicator previously
 // recorded by ``domain_comm_record_cached``.

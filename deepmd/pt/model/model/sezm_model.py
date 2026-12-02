@@ -648,6 +648,7 @@ def _sezm_structure_key(model: SeZMModel) -> tuple[Any, ...]:
             if getattr(_lr, "charge_constraint", None) is not None
             else None,
             bool(getattr(_lr, "decouple_k_grid", False)),
+            _module_shared_key(_lr),
         )
     )
     model_state = (

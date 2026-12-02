@@ -229,10 +229,11 @@ class LatentChargeLongRange(LatentChargeLongRangeDP, torch.nn.Module):
                 f"unknown long-range kernel {kernel_type!r}; expected one of "
                 f"{tuple(_KERNEL_CLASSES)}"
             ) from exc
-        _reject_unsupported_mesh_options(
-            data.get("mesh_backend", "bspline"),
-            data.get("force_mode", "ad"),
-        )
+        if data.get("periodic", False):
+            _reject_unsupported_mesh_options(
+                data.get("mesh_backend", "bspline"),
+                data.get("force_mode", "ad"),
+            )
         obj = cls(
             LatentChargeFitting.deserialize(data["charge_net"]),
             kernel_cls.deserialize(kernel_data),

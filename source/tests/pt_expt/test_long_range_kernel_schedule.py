@@ -156,13 +156,39 @@ def test_kernel_is_frozen_before_its_start_step(tmp_path, monkeypatch) -> None:
     checkpoints = _run(
         tmp_path, monkeypatch, steps=4, train_start_step=3, lr_ramp_steps=2
     )
+    # Zero-based steps 0, 1, 2 are strictly below start=3 (recorded in ckpts 1, 2, 3).
     early = _kernel(checkpoints[1])
-    held = _kernel(checkpoints[2])
-    for before, after in zip(early, held, strict=True):
-        assert torch.equal(before, after)
-    # The step at the start step trains, so the recorded kernel moves after it.
+    for step in (2, 3):
+        held = _kernel(checkpoints[step])
+        for before, after in zip(early, held, strict=True):
+            assert torch.equal(before, after)
+    # Step 3 is the first permitted update (recorded in ckpt 4).
     later = _kernel(checkpoints[4])
-    assert not torch.equal(held[1], later[1])
+    assert not torch.equal(early[1], later[1])
+
+
+def test_kernel_freeze_boundary_at_start_step_one(tmp_path, monkeypatch) -> None:
+    """``train_start_step=1`` holds step 0 frozen (no update or floor clamp) and unfreezes step 1."""
+    amp_floor = 0.25
+    width_floor = 50.0
+    checkpoints = _run(
+        tmp_path,
+        monkeypatch,
+        steps=2,
+        train_start_step=1,
+        lr_scale=0.3,
+        lr_scale_start=0.3,
+        lr_ramp_steps=0,
+        amp_floor=amp_floor,
+        width_floor=width_floor,
+    )
+    # Step 0 (< 1) must leave kernel parameters untouched by both optimizer and floors.
+    amp1, log_w1 = _kernel(checkpoints[1])
+    assert float(torch.exp(log_w1).min()) < width_floor
+    # Step 1 (>= 1) is the first permitted update and applies the floors.
+    amp2, log_w2 = _kernel(checkpoints[2])
+    assert float(amp2.min()) >= amp_floor - 1e-12
+    assert float(torch.exp(log_w2).min()) >= width_floor - 1e-6
 
 
 def test_kernel_learning_rate_follows_the_ramp(tmp_path, monkeypatch) -> None:

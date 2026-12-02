@@ -1172,6 +1172,9 @@ struct MeshTiming {
   static constexpr int kEvents = kPhases + 1;
   static constexpr int kTimingInterval = 100;
   cudaEvent_t ev[kEvents];
+  // Per-frame reciprocal events (4 per frame: before fft_fwd, after fft_fwd,
+  // after kspace, after fft_inv) so multi-frame batches sum each phase cleanly.
+  std::vector<cudaEvent_t> frame_ev;
   double acc[kPhases] = {};
   int count = 0;
   bool on = false;
@@ -1182,6 +1185,17 @@ struct MeshTiming {
       for (int i = 0; i < kEvents; ++i) {
         cudaEventCreate(&ev[i]);
       }
+    }
+  }
+  void ensure_frame_events(int frame_count) {
+    if (!on) {
+      return;
+    }
+    const std::size_t need = static_cast<std::size_t>(frame_count) * 4;
+    while (frame_ev.size() < need) {
+      cudaEvent_t e = nullptr;
+      cudaEventCreate(&e);
+      frame_ev.push_back(e);
     }
   }
 };
@@ -1209,9 +1223,24 @@ inline void timing_mark(MeshTiming& tm,
   }
 }
 
+inline void timing_mark_frame(MeshTiming& tm,
+                              int frame,
+                              int slot,
+                              cudaStream_t stream,
+                              bool capturing) {
+  if (tm.on && !capturing) {
+    cudaEventRecord(tm.frame_ev[static_cast<std::size_t>(frame) * 4 + slot],
+                    stream);
+  }
+}
+
 // 0 charges, 1 stencil, 2 spread, 3 fft_fwd, 4 kspace, 5 fft_inv, 6 gather,
 // 7 finish.
-inline void timing_report(MeshTiming& tm, cudaStream_t stream, bool capturing) {
+inline void timing_report(MeshTiming& tm,
+                          int frame_count,
+                          cudaStream_t stream,
+                          bool capturing) {
+  (void)stream;
   if (!tm.on || capturing) {
     return;
   }
@@ -1219,13 +1248,22 @@ inline void timing_report(MeshTiming& tm, cudaStream_t stream, bool capturing) {
     cudaGetLastError();
     return;
   }
-  for (int i = 0; i < MeshTiming::kPhases; ++i) {
+  auto elapsed = [](cudaEvent_t a, cudaEvent_t b) -> double {
     float ms = 0.0f;
-    if (cudaEventElapsedTime(&ms, tm.ev[i], tm.ev[i + 1]) != cudaSuccess) {
+    if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {
       cudaGetLastError();
-      ms = 0.0f;
+      return 0.0;
     }
-    tm.acc[i] += ms;
+    return static_cast<double>(ms);
+  };
+  for (const int i : {0, 1, 2, 6, 7}) {
+    tm.acc[i] += elapsed(tm.ev[i], tm.ev[i + 1]);
+  }
+  for (int f = 0; f < frame_count; ++f) {
+    const std::size_t base = static_cast<std::size_t>(f) * 4;
+    tm.acc[3] += elapsed(tm.frame_ev[base + 0], tm.frame_ev[base + 1]);
+    tm.acc[4] += elapsed(tm.frame_ev[base + 1], tm.frame_ev[base + 2]);
+    tm.acc[5] += elapsed(tm.frame_ev[base + 2], tm.frame_ev[base + 3]);
   }
   if (++tm.count < MeshTiming::kTimingInterval) {
     return;
@@ -1544,9 +1582,13 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
   timing_mark(tm, 3, stream, capturing);
 
   // === Step 5. Influence function and potential meshes, frame by frame ===
+  if (tm.on && !capturing) {
+    tm.ensure_frame_events(frame_count);
+  }
   for (int f = 0; f < frame_count; ++f) {
     const FrameMesh& grid = frames[f];
     MeshPlans& plan = *plans[f];
+    timing_mark_frame(tm, f, 0, stream, capturing);
     {
       const std::lock_guard<std::mutex> lock(plan.mutex);
       check_cufft(cufftSetStream(plan.forward, stream), "stream setup");
@@ -1555,7 +1597,7 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
                                reinterpret_cast<cufftComplex*>(spectrum)),
                   "transform");
     }
-    timing_mark(tm, 4, stream, capturing);
+    timing_mark_frame(tm, f, 1, stream, capturing);
     const int blocks = influence_blocks(grid);
     apply_influence<<<blocks, kThreads, 0, stream>>>(
         frames_ptr + f, channels, static_cast<int>(kernel),
@@ -1565,7 +1607,7 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
     mode_virial<<<1, kThreads, 0, stream>>>(block_sum, blocks,
                                             frame_virial + 9 * f);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    timing_mark(tm, 5, stream, capturing);
+    timing_mark_frame(tm, f, 2, stream, capturing);
     {
       const std::lock_guard<std::mutex> lock(plan.mutex);
       check_cufft(cufftSetStream(plan.inverse, stream), "stream setup");
@@ -1575,8 +1617,9 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
                        potential_mesh + grid.offset),
           "transform");
     }
-    timing_mark(tm, 6, stream, capturing);
+    timing_mark_frame(tm, f, 3, stream, capturing);
   }
+  timing_mark(tm, 6, stream, capturing);
 
   // === Step 6. Potential, force and virial of the owners ===
   auto force = torch::empty({owner_count, 3}, float_options);
@@ -1636,7 +1679,7 @@ ChargeSumOutputs mesh_sum(const torch::Tensor& coord,
       virial.data_ptr<float>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   timing_mark(tm, 8, stream, capturing);
-  timing_report(tm, stream, capturing);
+  timing_report(tm, frame_count, stream, capturing);
   return {atom_energy, charge_gradient, force, atom_virial, virial};
 }
 

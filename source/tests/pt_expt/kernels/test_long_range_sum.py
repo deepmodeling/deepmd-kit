@@ -858,3 +858,83 @@ def test_midtown_non_periodic_accepts_cpu_coefficient(
     )
     expected = _reference_of(system, kernel, 0, box=None, order=6, spacing=0.6)
     _assert_close(actual, expected)
+
+
+def test_non_periodic_stays_on_direct_path_when_slab_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-periodic calls ignore SOG_MIDTOWN_SLAB=1 and evaluate via direct_sum."""
+    monkeypatch.setenv("SOG_MIDTOWN_SLAB", "1")
+    system = _system([32], 1, 0, 37, 0.0)
+    kernel = KERNELS["sog"]().to("cuda")
+    actual = latent_charge_sum(
+        *system,
+        kernel,
+        0,
+        COULOMB_CONSTANT,
+        box=None,
+        order=6,
+        spacing=0.6,
+        mesh_backend="midtown",
+    )
+    expected = _reference_of(system, kernel, 0, box=None, order=6, spacing=0.6)
+    _assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("mode", "force_mode"),
+    [
+        ("slab", "ad"),
+        ("slab", "ik"),
+        ("local", "ad"),
+    ],
+)
+def test_distributed_paths_ignore_trailing_padding(
+    mode: str, force_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-rank slab (AD/ik) and local-spread paths exclude trailing padding rows."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    monkeypatch.delenv("SOG_MIDTOWN_DIST", raising=False)
+    monkeypatch.delenv("SOG_SLAB_IK", raising=False)
+    if mode == "slab":
+        monkeypatch.setenv("SOG_MIDTOWN_SLAB", "1")
+        if force_mode == "ik":
+            monkeypatch.setenv("SOG_SLAB_IK", "1")
+    else:
+        monkeypatch.setenv("SOG_MIDTOWN_DIST", "1")
+        monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")
+    n_real = 48
+    padding = 8
+    system = _system([n_real], 1, padding, 41, 0.0)
+    coord, charge, node_mask, n_node_t, total_charge = system
+    node_mask = node_mask.clone()
+    node_mask[n_real:] = True
+    box = torch.tensor(
+        [[12.0, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 12.0]], dtype=torch.float64
+    )
+    kernel = KERNELS["sog"]().to("cuda")
+    kwargs = {
+        "kernel": kernel,
+        "channel": 0,
+        "prefactor": COULOMB_CONSTANT,
+        "box": box,
+        "order": 6,
+        "spacing": 0.6,
+        "mesh_backend": "midtown",
+        "force_mode": force_mode,
+    }
+    padded = latent_charge_sum(
+        coord, charge, node_mask, n_node_t, total_charge, **kwargs
+    )
+    plain = latent_charge_sum(
+        coord[:n_real],
+        charge[:n_real],
+        node_mask[:n_real],
+        n_node_t,
+        total_charge,
+        **kwargs,
+    )
+    for got, ref in zip(padded[:4], plain[:4], strict=True):
+        torch.testing.assert_close(got[:n_real], ref, rtol=1e-6, atol=1e-6)
+        assert torch.all(got[n_real:] == 0)
+    torch.testing.assert_close(padded[4], plain[4], rtol=1e-6, atol=1e-6)

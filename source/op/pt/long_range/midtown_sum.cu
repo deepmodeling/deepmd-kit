@@ -946,7 +946,11 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
               "the midtown mesh backend supports a constraint on channel 0");
   TORCH_CHECK(n_node_per_frame.size(0) == 1,
               "the distributed midtown backend takes one frame");
-  const int64_t count = coord.size(0);
+  const int64_t total_rows = coord.size(0);
+  const int64_t count = n_node_per_frame.to(at::kCPU).item<int64_t>();
+  TORCH_CHECK(count >= 0 && count <= total_rows,
+              "midtown local: n_node_per_frame (", count,
+              ") exceeds coord rows (", total_rows, ")");
   if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
     std::fprintf(stderr, "[slab] count=%lld\n", static_cast<long long>(count));
   }
@@ -985,28 +989,35 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
 
   const auto double_options = coord.options().dtype(at::kDouble);
   const auto float_options = charge.options().dtype(at::kFloat);
-  auto atom_energy = torch::zeros({count, 1}, double_options);
-  auto charge_gradient = torch::zeros({count, 1}, float_options);
-  auto force = torch::zeros({count, 3}, float_options);
-  auto atom_virial = torch::zeros({count, 9}, float_options);
+  auto atom_energy = torch::zeros({total_rows, 1}, double_options);
+  auto charge_gradient = torch::zeros({total_rows, 1}, float_options);
+  auto force = torch::zeros({total_rows, 3}, float_options);
+  auto atom_virial = torch::zeros({total_rows, 9}, float_options);
   auto virial = torch::zeros({1, 9}, float_options);
+
+  cudaStream_t local_stream = at::cuda::getCurrentCUDAStream();
+  sog_gpu_set_stream(local_stream);
 
   auto mask_f = node_mask.narrow(0, 0, count);
   auto raw = charge.narrow(0, 0, count).select(1, 0);
   auto q = at::empty({count}, double_options);
   auto csums = at::zeros({2}, double_options);
   const int qblocks = std::max(1, static_cast<int>((count + 255) / 256));
-  k_midtown_charges1<<<qblocks, 256>>>(
-      static_cast<int>(count), raw.data_ptr<float>(), mask_f.data_ptr<bool>(),
-      q.data_ptr<double>(), csums.data_ptr<double>());
+  if (count > 0) {
+    k_midtown_charges1<<<qblocks, 256, 0, local_stream>>>(
+        static_cast<int>(count), raw.data_ptr<float>(), mask_f.data_ptr<bool>(),
+        q.data_ptr<double>(), csums.data_ptr<double>());
+  }
   // The uniform constraint of the operator is a property of the whole frame,
   // not of this rank's slice: shifting each rank to neutrality on its own
   // changes the charges by a different constant per rank.
   csums.copy_(sum_over_domains(*communicator, csums));
-  k_midtown_charges2<<<qblocks, 256>>>(
-      static_cast<int>(count), mask_f.data_ptr<bool>(),
-      csums.data_ptr<double>(), qtot, static_cast<int>(channel),
-      q.data_ptr<double>());
+  if (count > 0) {
+    k_midtown_charges2<<<qblocks, 256, 0, local_stream>>>(
+        static_cast<int>(count), mask_f.data_ptr<bool>(),
+        csums.data_ptr<double>(), qtot, static_cast<int>(channel),
+        q.data_ptr<double>());
+  }
   auto count_d = csums.narrow(0, 0, 1).clamp_min(1.0);
 
   std::lock_guard<std::mutex> lock(midtown_mutex());
@@ -1101,33 +1112,45 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
       at::from_blob(sog_gpu_red_device_ptr(local.state), {20}, double_options);
 
   auto f_s = d_force.reshape({count, 3});
-  force.copy_(f_s);
+  if (count > 0) {
+    force.narrow(0, 0, count).copy_(f_s);
+  }
   auto sums = at::zeros({10}, double_options);
   auto energy_f = at::empty({count}, double_options);
   const int fblocks = std::max(1, static_cast<int>((count + 255) / 256));
-  k_midtown_finish1<<<fblocks, 256>>>(
-      static_cast<int>(count), d_vpot.data_ptr<double>(),
-      f_s.data_ptr<double>(), q.data_ptr<double>(), mask_f.data_ptr<bool>(),
-      c_f.data_ptr<double>(), prefactor, kernel_zero, static_cast<int>(channel),
-      energy_f.data_ptr<double>(), sums.data_ptr<double>());
+  if (count > 0) {
+    k_midtown_finish1<<<fblocks, 256, 0, local_stream>>>(
+        static_cast<int>(count), d_vpot.data_ptr<double>(),
+        f_s.data_ptr<double>(), q.data_ptr<double>(), mask_f.data_ptr<bool>(),
+        c_f.data_ptr<double>(), prefactor, kernel_zero,
+        static_cast<int>(channel), energy_f.data_ptr<double>(),
+        sums.data_ptr<double>());
+  }
   // The frame sums (the constrained-channel potential sum and the nine moment
   // sums) are what finish2 shares over the charged nodes, so they are global.
   sums.copy_(sum_over_domains(*communicator, sums));
   auto red = red_dev.clone();
   auto vscale = red.narrow(0, 1, 6) * (0.5 * volume * prefactor);
-  k_midtown_finish2<<<fblocks, 256>>>(
-      static_cast<int>(count), d_vpot.data_ptr<double>(), q.data_ptr<double>(),
-      mask_f.data_ptr<bool>(), prefactor, kernel_zero,
-      static_cast<int>(channel), sums.data_ptr<double>(),
-      count_d.data_ptr<double>(), f_s.data_ptr<double>(),
-      c_f.data_ptr<double>(), red.data_ptr<double>(), 0.5 * volume * prefactor,
-      charge_gradient.data_ptr<float>(), atom_virial.data_ptr<float>());
-  atom_energy.copy_(energy_f.reshape({count, 1}));
-  // The frame virial is the sum of the per-node shares of this rank; the
-  // ranks add up to W (ops.cc).
-  // The frame virial sums one share per node. At 1.1M atoms a float32
-  // reduction loses a few atm of pressure, so reduce in fp64 and cast back.
-  virial.copy_(atom_virial.to(torch::kFloat64).sum(0).reshape({1, 9}));
+  if (count > 0) {
+    k_midtown_finish2<<<fblocks, 256, 0, local_stream>>>(
+        static_cast<int>(count), d_vpot.data_ptr<double>(),
+        q.data_ptr<double>(), mask_f.data_ptr<bool>(), prefactor, kernel_zero,
+        static_cast<int>(channel), sums.data_ptr<double>(),
+        count_d.data_ptr<double>(), f_s.data_ptr<double>(),
+        c_f.data_ptr<double>(), red.data_ptr<double>(),
+        0.5 * volume * prefactor,
+        charge_gradient.narrow(0, 0, count).data_ptr<float>(),
+        atom_virial.narrow(0, 0, count).data_ptr<float>());
+    atom_energy.narrow(0, 0, count).copy_(energy_f.reshape({count, 1}));
+    // The frame virial is the sum of the per-node shares of this rank; the
+    // ranks add up to W (ops.cc).
+    // The frame virial sums one share per node. At 1.1M atoms a float32
+    // reduction loses a few atm of pressure, so reduce in fp64 and cast back.
+    virial.copy_(atom_virial.narrow(0, 0, count)
+                     .to(torch::kFloat64)
+                     .sum(0)
+                     .reshape({1, 9}));
+  }
   return {atom_energy, charge_gradient, force, atom_virial, virial};
 }
 
@@ -1150,8 +1173,13 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   static int done_dev = -1;
   int cur_dev = -1;
   cudaGetDevice(&cur_dev);
-  if (done_np == np && done_me == me && done_dev == cur_dev &&
-      deepmd::long_range::domain_comm_matches_cached(communicator)) {
+  const bool local_hit =
+      (done_np == np && done_me == me && done_dev == cur_dev &&
+       deepmd::long_range::domain_comm_matches_cached(communicator));
+  // Cache reuse must be a collective decision across the MPI communicator: if
+  // even one rank misses (e.g. switched CUDA devices), every rank must rebuild
+  // the NCCL communicator together rather than letting hit ranks skip MPI_Bcast.
+  if (deepmd::long_range::domain_allreduce_and(communicator, local_hit)) {
     return true;
   }
   const bool tr = std::getenv("SOG_SLAB_TRACE") != nullptr;
@@ -1167,7 +1195,11 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   if (tr) {
     fprintf(stderr, "[slab] nccl: probing\n");
   }
-  if (sog_gpu_nccl_available() == 0) {
+  // Agree on NCCL availability across all ranks before returning or entering
+  // broadcast_bytes so heterogeneous nodes never hang inside MPI_Bcast.
+  const bool all_avail = deepmd::long_range::domain_allreduce_and(
+      communicator, sog_gpu_nccl_available() != 0);
+  if (!all_avail) {
     return false;
   }
   if (tr) {
@@ -1242,7 +1274,11 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
               "the slab midtown backend supports a constraint on channel 0");
   TORCH_CHECK(n_node_per_frame.size(0) == 1,
               "the slab midtown backend takes one frame");
-  const int64_t count = coord.size(0);
+  const int64_t total_rows = coord.size(0);
+  const int64_t count = n_node_per_frame.to(at::kCPU).item<int64_t>();
+  TORCH_CHECK(count >= 0 && count <= total_rows,
+              "midtown slab: n_node_per_frame (", count,
+              ") exceeds coord rows (", total_rows, ")");
 
   torch::Tensor coef_h =
       coefficient.device().is_cpu()
@@ -1432,15 +1468,19 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
   auto q = at::empty({count}, double_options);
   auto csums = at::zeros({2}, double_options);
   const int qblocks = std::max(1, static_cast<int>((count + 255) / 256));
-  k_midtown_charges1<<<qblocks, 256>>>(
-      static_cast<int>(count), raw.data_ptr<float>(), mask_f.data_ptr<bool>(),
-      q.data_ptr<double>(), csums.data_ptr<double>());
+  if (count > 0) {
+    k_midtown_charges1<<<qblocks, 256, 0, slab_stream>>>(
+        static_cast<int>(count), raw.data_ptr<float>(), mask_f.data_ptr<bool>(),
+        q.data_ptr<double>(), csums.data_ptr<double>());
+  }
   csums.copy_(sum_over_domains(*communicator, csums));
   const double* qtot = total_charge.data_ptr<double>();
-  k_midtown_charges2<<<qblocks, 256>>>(
-      static_cast<int>(count), mask_f.data_ptr<bool>(),
-      csums.data_ptr<double>(), qtot, static_cast<int>(channel),
-      q.data_ptr<double>());
+  if (count > 0) {
+    k_midtown_charges2<<<qblocks, 256, 0, slab_stream>>>(
+        static_cast<int>(count), mask_f.data_ptr<bool>(),
+        csums.data_ptr<double>(), qtot, static_cast<int>(channel),
+        q.data_ptr<double>());
+  }
 
   auto c_f = coord.narrow(0, 0, count);
   const double boxlo[3] = {0.0, 0.0, 0.0};
@@ -1463,7 +1503,7 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
   } clock{tim, ev};
   auto mark = [&](int i) {
     if (clock.on) {
-      cudaEventRecord(clock.e[i], 0);
+      cudaEventRecord(clock.e[i], slab_stream);
     }
   };
   // The mesh is split by MPI rank, which is only correct when the framework's
@@ -1509,10 +1549,10 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
             nx, ny, nz, ZL, YL, gh, ZB, zoff);
   }
   mark(0);  // start: everything above is setup, charged to no stage
-  sog_gpu_spread_brick_dev(local.state, static_cast<int>(count),
-                           c_f.data_ptr<double>(), boxlo, lx, ly, lz,
-                           q.data_ptr<double>(), rho_scale, spline, nx, ny, nz,
-                           0, nx - 1, 0, ny - 1, zb_lo, zb_hi);
+  sog_gpu_spread_brick_dev_ptr(local.state, static_cast<int>(count),
+                               c_f.data_ptr<double>(), boxlo, lx, ly, lz,
+                               q.data_ptr<double>(), rho_scale, spline, nx, ny,
+                               nz, 0, nx - 1, 0, ny - 1, zb_lo, zb_hi);
   if (full_brick) {
     // No z neighbour: the ghost planes are periodic images inside this rank's
     // own full-height brick.  Fold them first, then sum the bricks across
@@ -1680,11 +1720,14 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
         0, ny - 1, zb_lo, zb_hi, d_force.data_ptr<double>(),
         d_vpot.data_ptr<double>());
   } else {
-    std::vector<double> force(3 * (size_t)count), vpot((size_t)count);
-    sog_gpu_gather_brick_dev(
+    // Device-resident ik path: gather potential directly into d_vpot, then
+    // overwrite d_force component by component from the three gradient bricks
+    // using device pointers (no host round-trip).
+    sog_gpu_gather_brick_dev_ptr(
         local.state, static_cast<int>(count), c_f.data_ptr<double>(), boxlo, lx,
         ly, lz, q.data_ptr<double>(), prefactor, spline, nx, ny, nz, 0, nx - 1,
-        0, ny - 1, zb_lo, zb_hi, force.data(), vpot.data());
+        0, ny - 1, zb_lo, zb_hi, d_force.data_ptr<double>(),
+        d_vpot.data_ptr<double>());
     float* gbrick = sog_gpu_grad_brick(local.state, (size_t)ZB * plane);
     TORCH_CHECK(gbrick != nullptr,
                 "midtown slab: gradient brick allocation failed");
@@ -1696,11 +1739,11 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
                     local.state, nx, ny, nz, ZL, np, zoff, ZB, gbrick) == 0,
                 "midtown slab: unpack + inverse (x,y) FFT failed");
     fill_ghosts(gbrick);
-    sog_gpu_gather_brick_dev_ik(
+    sog_gpu_gather_brick_dev_ik_ptr(
         local.state, static_cast<int>(count), c_f.data_ptr<double>(), boxlo, lx,
         ly, lz, q.data_ptr<double>(), prefactor, spline, nx, ny, nz, 0, nx - 1,
         0, ny - 1, zb_lo, zb_hi, nullptr, gbrick, /*comp=*/2, /*want_pot=*/0,
-        /*upload=*/1);
+        /*upload=*/1, d_force.data_ptr<double>(), d_vpot.data_ptr<double>());
     for (int axis = 0; axis < 2; ++axis) {
       TORCH_CHECK(sog_gpu_slab_grad_izpack_dev(local.state, nx, ny, nz, ylo, YL,
                                                lx, ly, lz, np, axis) == 0,
@@ -1710,18 +1753,13 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
                       local.state, nx, ny, nz, ZL, np, zoff, ZB, gbrick) == 0,
                   "midtown slab: unpack + inverse (x,y) FFT failed");
       fill_ghosts(gbrick);
-      sog_gpu_gather_brick_dev_ik(
+      sog_gpu_gather_brick_dev_ik_ptr(
           local.state, static_cast<int>(count), c_f.data_ptr<double>(), boxlo,
           lx, ly, lz, q.data_ptr<double>(), prefactor, spline, nx, ny, nz, 0,
           nx - 1, 0, ny - 1, zb_lo, zb_hi, sog_gpu_potential_brick(local.state),
-          gbrick, axis, /*want_pot=*/0, /*upload=*/0);
+          gbrick, axis, /*want_pot=*/0, /*upload=*/0, d_force.data_ptr<double>(),
+          d_vpot.data_ptr<double>());
     }
-    sog_gpu_gather_brick_ik_finish(local.state, static_cast<int>(count),
-                                   force.data(), vpot.data(), /*want_pot=*/0);
-    d_force.copy_(at::from_blob(force.data(), {3 * count}, at::kDouble)
-                      .to(coord.device()));
-    d_vpot.copy_(
-        at::from_blob(vpot.data(), {count}, at::kDouble).to(coord.device()));
   }
   mark(9);  // gather
   if (TR()) {
@@ -1753,35 +1791,48 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
 
   auto red = at::from_blob(acc, {7}, at::kDouble).to(coord.device()).clone();
 
-  auto atom_energy = torch::zeros({count, 1}, double_options);
-  auto charge_gradient = torch::zeros({count, 1}, float_options);
+  auto atom_energy = torch::zeros({total_rows, 1}, double_options);
+  auto charge_gradient = torch::zeros({total_rows, 1}, float_options);
   auto fp = charge.options().dtype(at::kFloat);
-  auto force_out = torch::zeros({count, 3}, fp);
-  auto atom_virial = torch::zeros({count, 9}, fp);
+  auto force_out = torch::zeros({total_rows, 3}, fp);
+  auto atom_virial = torch::zeros({total_rows, 9}, fp);
   auto virial = torch::zeros({1, 9}, fp);
-  force_out.copy_(d_force.reshape({count, 3}));
+  if (count > 0) {
+    force_out.narrow(0, 0, count).copy_(d_force.reshape({count, 3}));
+  }
 
   auto sums = at::zeros({10}, double_options);
   const int fblocks = std::max(1, static_cast<int>((count + 255) / 256));
-  k_midtown_finish1<<<fblocks, 256>>>(
-      static_cast<int>(count), d_vpot.data_ptr<double>(),
-      d_force.data_ptr<double>(), q.data_ptr<double>(), mask_f.data_ptr<bool>(),
-      c_f.data_ptr<double>(), prefactor, kernel_zero, static_cast<int>(channel),
-      atom_energy.data_ptr<double>(), sums.data_ptr<double>());
+  if (count > 0) {
+    k_midtown_finish1<<<fblocks, 256, 0, slab_stream>>>(
+        static_cast<int>(count), d_vpot.data_ptr<double>(),
+        d_force.data_ptr<double>(), q.data_ptr<double>(),
+        mask_f.data_ptr<bool>(), c_f.data_ptr<double>(), prefactor, kernel_zero,
+        static_cast<int>(channel),
+        atom_energy.narrow(0, 0, count).data_ptr<double>(),
+        sums.data_ptr<double>());
+  }
   sums.copy_(sum_over_domains(*communicator, sums));
   auto count_d = csums.narrow(0, 0, 1).clamp_min(1.0);
-  k_midtown_finish2<<<fblocks, 256>>>(
-      static_cast<int>(count), d_vpot.data_ptr<double>(), q.data_ptr<double>(),
-      mask_f.data_ptr<bool>(), prefactor, kernel_zero,
-      static_cast<int>(channel), sums.data_ptr<double>(),
-      count_d.data_ptr<double>(), d_force.data_ptr<double>(),
-      c_f.data_ptr<double>(), red.data_ptr<double>(), 0.5 * volume * prefactor,
-      charge_gradient.data_ptr<float>(), atom_virial.data_ptr<float>());
-  // The frame virial is the sum of the per-node shares of this rank; the
-  // ranks add up to W (ops.cc).
-  // The frame virial sums one share per node. At 1.1M atoms a float32
-  // reduction loses a few atm of pressure, so reduce in fp64 and cast back.
-  virial.copy_(atom_virial.to(torch::kFloat64).sum(0).reshape({1, 9}));
+  if (count > 0) {
+    k_midtown_finish2<<<fblocks, 256, 0, slab_stream>>>(
+        static_cast<int>(count), d_vpot.data_ptr<double>(),
+        q.data_ptr<double>(), mask_f.data_ptr<bool>(), prefactor, kernel_zero,
+        static_cast<int>(channel), sums.data_ptr<double>(),
+        count_d.data_ptr<double>(), d_force.data_ptr<double>(),
+        c_f.data_ptr<double>(), red.data_ptr<double>(),
+        0.5 * volume * prefactor,
+        charge_gradient.narrow(0, 0, count).data_ptr<float>(),
+        atom_virial.narrow(0, 0, count).data_ptr<float>());
+    // The frame virial is the sum of the per-node shares of this rank; the
+    // ranks add up to W (ops.cc).
+    // The frame virial sums one share per node. At 1.1M atoms a float32
+    // reduction loses a few atm of pressure, so reduce in fp64 and cast back.
+    virial.copy_(atom_virial.narrow(0, 0, count)
+                     .to(torch::kFloat64)
+                     .sum(0)
+                     .reshape({1, 9}));
+  }
   return {atom_energy, charge_gradient, force_out, atom_virial, virial};
 }
 

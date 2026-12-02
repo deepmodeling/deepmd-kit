@@ -685,6 +685,37 @@ class TestSeZMLongRange(unittest.TestCase):
             with self.assertRaisesRegex(NotImplementedError, "pt_expt"):
                 get_model(cfg)
 
+    def test_structure_key_distinguishes_separate_long_range_modules(self) -> None:
+        from deepmd.pt.model.model.sezm_model import (
+            _sezm_structure_key,
+        )
+
+        m1 = self._model(k_grid_bounds=[3, 3, 3])
+        m2 = self._model(k_grid_bounds=[3, 3, 3])
+        # Share descriptor and fitting, keeping distinct long_range modules.
+        m2.atomic_model.descriptor = m1.atomic_model.descriptor
+        m2.atomic_model.fitting_net = m1.atomic_model.fitting_net
+        self.assertNotEqual(_sezm_structure_key(m1), _sezm_structure_key(m2))
+
+    def test_hybrid_muon_steps_cleanly_with_empty_kernel_group(self) -> None:
+        from deepmd.pt.optimizer.hybrid_muon import (
+            HybridMuonOptimizer,
+        )
+
+        p = torch.nn.Parameter(
+            torch.tensor([1.0, -2.0], dtype=torch.float32, device="cpu")
+        )
+        opt = HybridMuonOptimizer(
+            [{"params": [p], "lr": 1e-2}, {"params": [], "lr": 1e-3}],
+            named_parameters=[("w", p)],
+            adam_patterns=["w"],
+            flash_muon=False,
+        )
+        p.grad = torch.tensor([0.5, -0.5], dtype=torch.float32, device="cpu")
+        before = p.detach().clone()
+        opt.step()
+        self.assertFalse(torch.equal(before, p.detach()))
+
 
 if __name__ == "__main__":
     unittest.main()

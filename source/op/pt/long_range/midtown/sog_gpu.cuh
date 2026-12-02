@@ -402,6 +402,34 @@ void sog_gpu_gather_brick_dev_ik(SogGpuState* s,
                                  int comp,
                                  int want_pot,
                                  int upload);
+// Device-pointer variant of sog_gpu_gather_brick_dev_ik: x, q, dforce and
+// dvpot are already CUDA device pointers, avoiding any H2D/D2H round-trip.
+void sog_gpu_gather_brick_dev_ik_ptr(SogGpuState* s,
+                                     int nlocal,
+                                     const double* d_x,
+                                     const double* boxlo,
+                                     double lx,
+                                     double ly,
+                                     double lz,
+                                     const double* d_q,
+                                     double qscale,
+                                     int spline,
+                                     int nx,
+                                     int ny,
+                                     int nz,
+                                     int nxlo,
+                                     int nxhi,
+                                     int nylo,
+                                     int nyhi,
+                                     int nzlo,
+                                     int nzhi,
+                                     const float* u,
+                                     const float* g,
+                                     int comp,
+                                     int want_pot,
+                                     int upload,
+                                     double* d_force,
+                                     double* d_vpot);
 void sog_gpu_gather_brick_ik_finish(
     SogGpuState* s, int nlocal, double* force, double* vpot, int want_pot);
 int sog_gpu_nccl_get_id(void* id);

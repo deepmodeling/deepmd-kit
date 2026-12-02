@@ -274,7 +274,7 @@ ChargeSumOutputs latent_charge_sum(torch::Tensor coord,
   // deconvolution (variance subtraction, exact separable window, or the
   // B-spline assignment factor) built by build_green_slab_half.
   const char* slab_env = std::getenv("SOG_MIDTOWN_SLAB");
-  bool slab_ok = slab_env != nullptr && std::atoi(slab_env) != 0 &&
+  bool slab_ok = periodic && slab_env != nullptr && std::atoi(slab_env) != 0 &&
                  (mesh_backend == 0 || mesh_backend == 1 || mesh_backend == 2);
   if (slab_ok && force_mode != 0) {
     // The distributed solve carries the ik force mode behind its own opt-in

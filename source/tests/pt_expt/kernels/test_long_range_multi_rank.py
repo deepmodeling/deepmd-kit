@@ -242,11 +242,16 @@ def test_rank_shares_add_up_to_the_frame_virial(
         ("force", share[2], reference[2][owned]),
         ("atom_virial", share[3], reference[3][owned]),
     ):
+        if got.shape != ref.shape:
+            node_errors.append(
+                f"{name} of rank {rank}: shape {tuple(got.shape)} != {tuple(ref.shape)}"
+            )
+            continue
         got = got.detach().to(torch.float64)
         ref = ref.detach().to(torch.float64)
         scale = max(float(ref.abs().max()), 1e-12)
         error = float((got - ref).abs().max()) / scale
-        if error >= 5e-3:
+        if not (error < 5e-3):
             node_errors.append(f"{name} of rank {rank}: relative error {error:.3e}")
 
     # The frame virial is the sum of the shares: rank 0 receives those of the
@@ -273,7 +278,8 @@ def test_rank_shares_add_up_to_the_frame_virial(
         frame = reference[4][0].detach().to(torch.float64).cpu()
         scale = max(float(frame.abs().max()), 1.0)
         for k in range(ENTRIES):
-            if abs(share_sum[k] - float(frame[k])) / scale >= 5e-3:
+            rel_err = abs(share_sum[k] - float(frame[k])) / scale
+            if not (rel_err < 5e-3):
                 virial_errors.append(
                     f"{mesh_backend}: the shares of {size} ranks sum to "
                     f"{share_sum[k]:.6f} for component {k} of the frame virial "

@@ -65,15 +65,32 @@ int domain_rank(const torch::Tensor& communicator) {
 }
 
 void broadcast_bytes(const torch::Tensor& communicator, void* data, int count) {
-#ifdef USE_MPI
   if (communicator_address(communicator, kOperator) == 0) {
     return;
   }
+#ifdef USE_MPI
   MPI_Bcast(data, count, MPI_BYTE, 0,
             communicator_handle(communicator, kOperator));
 #else
   TORCH_CHECK(false,
               "broadcast_bytes: an evaluation across MPI ranks requires "
+              "DeePMD-kit built with MPI");
+#endif
+}
+
+bool domain_allreduce_and(const torch::Tensor& communicator, bool local_value) {
+  if (communicator_address(communicator, kOperator) == 0) {
+    return local_value;
+  }
+#ifdef USE_MPI
+  int in = local_value ? 1 : 0;
+  int out = 0;
+  MPI_Allreduce(&in, &out, 1, MPI_INT, MPI_LAND,
+                communicator_handle(communicator, kOperator));
+  return out != 0;
+#else
+  TORCH_CHECK(false,
+              "domain_allreduce_and: an evaluation across MPI ranks requires "
               "DeePMD-kit built with MPI");
 #endif
 }
@@ -198,14 +215,13 @@ std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
 
 torch::Tensor sum_over_domains(const torch::Tensor& communicator,
                                const torch::Tensor& values) {
-#ifdef USE_MPI
   // A zero address is the single-domain caller (no MPI communicator): the sum
-  // over domains is the local values alone.  Dereferencing the handle here
-  // would read address zero and crash, which is exactly what the single-rank
-  // distributed solve hits.
+  // over domains is the local values alone.  Handle this before checking MPI
+  // build support so single-rank slab solves work without MPI.
   if (communicator_address(communicator, kOperator) == 0) {
     return values;
   }
+#ifdef USE_MPI
   TORCH_CHECK(values.dim() == 1 && values.scalar_type() == torch::kFloat64,
               "sum_over_domains: values must be a float64 vector");
   const MPI_Comm comm = communicator_handle(communicator, kOperator);
@@ -233,12 +249,13 @@ torch::Tensor sum_over_domains(const torch::Tensor& communicator,
 
 torch::Tensor sum_over_domains_f32(const torch::Tensor& communicator,
                                    const torch::Tensor& values) {
-#ifdef USE_MPI
   // Single-domain caller: the sum over domains is the local values (see
-  // sum_over_domains).  A null handle must not be dereferenced.
+  // sum_over_domains).  A null handle must not be dereferenced and must work
+  // even when built without MPI.
   if (communicator_address(communicator, kOperator) == 0) {
     return values;
   }
+#ifdef USE_MPI
   TORCH_CHECK(values.dim() == 1 && values.scalar_type() == torch::kFloat32,
               "sum_over_domains_f32: values must be a float32 vector");
   const MPI_Comm comm = communicator_handle(communicator, kOperator);

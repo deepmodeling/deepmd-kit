@@ -27,18 +27,26 @@ from pathlib import (
 import pytest
 
 # Kokkos reads the device LAMMPS was launched on, so each rank gets its own
-# GPU from the inherited CUDA_VISIBLE_DEVICES mask when present (preserving
-# offsets and MIG/GPU UUIDs), falling back to 0..n-1 only when unset.
+# GPU from the inherited CUDA_VISIBLE_DEVICES mask when set (preserving offsets,
+# MIG/GPU UUIDs, and an explicitly empty mask), falling back to enumerated
+# physical GPU indices only when unset.
 _GPU_BY_RANK = (
     "r=${OMPI_COMM_WORLD_LOCAL_RANK:-${MPI_LOCALRANKID:-${SLURM_LOCALID:-0}}}; "
-    'if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then '
+    'if [ "${CUDA_VISIBLE_DEVICES+x}" = "x" ]; then '
+    'if [ -n "$CUDA_VISIBLE_DEVICES" ]; then '
     'IFS="," read -r -a devs <<< "$CUDA_VISIBLE_DEVICES"; '
     "idx=$((r % ${#devs[@]})); "
     'dev="${devs[$idx]// /}"; '
     'export CUDA_VISIBLE_DEVICES="$dev"; '
+    "fi; "
     "else "
-    'n=$({ nvidia-smi -L 2>/dev/null || true; } | wc -l); [ "$n" -gt 0 ] || n=1; '
-    "export CUDA_VISIBLE_DEVICES=$((r % n)); "
+    "mapfile -t devs < <(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null || true); "
+    'if [ "${#devs[@]}" -gt 0 ]; then '
+    "idx=$((r % ${#devs[@]})); "
+    'export CUDA_VISIBLE_DEVICES="${devs[$idx]// /}"; '
+    "else "
+    "export CUDA_VISIBLE_DEVICES=0; "
+    "fi; "
     'fi; exec "$@"'
 )
 

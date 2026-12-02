@@ -2047,6 +2047,8 @@ class HybridMuonOptimizer(Optimizer):
         else:
             self._per_parameter_adam_clock = False
             for group in self.param_groups:
+                if not group["params"]:
+                    continue
                 beta1_pow = group.get("beta1_pow_device")
                 beta2_pow = group.get("beta2_pow_device")
                 if (beta1_pow is None) != (beta2_pow is None):
@@ -2099,6 +2101,8 @@ class HybridMuonOptimizer(Optimizer):
         for group in self.param_groups:
             beta1_pow = group.pop("beta1_pow_device", None)
             beta2_pow = group.pop("beta2_pow_device", None)
+            if not group["params"]:
+                continue
             if beta1_pow is None or beta2_pow is None:
                 raise RuntimeError("HybridMuon group Adam clock is not initialized")
             correction1 = 1.0 - beta1_pow
@@ -2180,6 +2184,8 @@ class HybridMuonOptimizer(Optimizer):
         ``p.grad`` directly (warmup and the eager fallback).
         """
         for group_idx, group in enumerate(self.param_groups):
+            if not group["params"]:
+                continue
             route = self._routing[group_idx]
             momentum = group["momentum"]
             weight_decay = group["weight_decay"]

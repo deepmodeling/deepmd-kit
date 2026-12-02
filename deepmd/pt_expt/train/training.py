@@ -3636,7 +3636,9 @@ class Trainer(AbstractTrainer):
         floor = getattr(self, "kernel_amp_floor", 0.0)
         width_floor = getattr(self, "kernel_width_floor", 0.0)
         freeze_start = int(getattr(self, "kernel_train_start_step", 0) or 0)
-        current_step = int(getattr(self.scheduler, "last_epoch", -1)) + 1
+        # ``LambdaLR`` initializes ``last_epoch = 0`` before training step 0,
+        # matching the zero-based step index used by ``_rescale_kernel_lr``.
+        current_step = max(0, int(getattr(self.scheduler, "last_epoch", 0)))
         kernel_frozen = freeze_start > 0 and current_step < freeze_start
         if (floor > 0.0 or width_floor > 0.0) and not kernel_frozen:
             # Projected gradient: keep the kernel a positive sum of Gaussians
@@ -3672,10 +3674,10 @@ class Trainer(AbstractTrainer):
         start = int(getattr(self, "kernel_train_start_step", 0) or 0)
         if start <= 0:
             return
-        # ``last_epoch`` counts completed steps, so the step about to execute is
-        # one more.  It is measured in the same absolute step index the ramp and
-        # the resumed offset use.
-        step = int(getattr(self.scheduler, "last_epoch", -1)) + 1
+        # ``LambdaLR`` initializes ``last_epoch = 0`` before training step 0,
+        # so ``last_epoch`` is already the zero-based index of the step about
+        # to execute (the same index ``_rescale_kernel_lr`` uses).
+        step = max(0, int(getattr(self.scheduler, "last_epoch", 0)))
         if step >= start:
             return
         for param in groups[idx]["params"]:
