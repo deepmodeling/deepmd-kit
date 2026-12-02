@@ -2161,6 +2161,31 @@ class TestDDPExperts(unittest.TestCase):
             self.assertGreater(result["reduced"], 0)
             self.assertLess(result["reduced"], result["whole"])
 
+    def test_hybrid_muon_restart_from_model_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pt_expt_hybrid_muon_empty_") as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                config = _make_config(self.data_dir, numb_steps=2)
+                config["training"].pop("validation_data")
+                config["optimizer"] = {"type": "HybridMuon", "physmuon": True}
+                config = normalize(config, backend="pt_expt")
+                source = get_trainer(copy.deepcopy(config))
+                source._unwrapped.train_infos["step"] = 1
+                checkpoint = Path(tmp) / "weights.pt"
+                torch.save({"model": source._unwrapped.state_dict()}, checkpoint)
+
+                resumed = get_trainer(
+                    copy.deepcopy(config), restart_model=str(checkpoint)
+                )
+                self.assertEqual(resumed.start_step, 1)
+                self.assertEqual(resumed._hybrid_muon_steps.step, 1)
+                self.assertFalse(resumed.optimizer.state)
+                resumed.run()
+                self.assertEqual(resumed._hybrid_muon_steps.step, 2)
+            finally:
+                os.chdir(old_cwd)
+
     def test_single_task(self) -> None:
         self._train(multi_task=False, compiled=False)
 

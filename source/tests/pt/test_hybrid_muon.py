@@ -2,18 +2,44 @@
 import bisect
 import copy
 import math
+import tempfile
 import unittest
+from datetime import (
+    timedelta,
+)
+from pathlib import (
+    Path,
+)
+from types import (
+    SimpleNamespace,
+)
+from unittest.mock import (
+    Mock,
+    patch,
+)
 
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from deepmd.pt.optimizer.hybrid_muon import (
     FLASH_MIN_DIM,
     MAGMA_MIN_SCALE,
     TRITON_AVAILABLE,
+    DDPPhysMuonBudgetHook,
     HybridMuonOptimizer,
     _batched_newton_schulz_orth,
+    _compute_muon_nesterov_updates,
+    _ddp_physmuon_budget_comm_hook,
     _GramNewtonSchulzOrthogonalizer,
     _newton_schulz_orth,
+    get_adam_route,
+)
+from deepmd.pt.optimizer.hybrid_muon_integration import (
+    HybridMuonStepController,
+    hybrid_muon_kwargs,
+    install_ddp_hooks,
+    load_hybrid_muon_state,
 )
 from deepmd.pt.utils import (
     env,
@@ -986,6 +1012,8 @@ class TestHybridMuonCudaGraph(unittest.TestCase):
             group.pop("lr_device", None)
         for state in state_dict["state"].values():
             if "exp_avg" in state:
+                state.pop("bias_correction1", None)
+                state.pop("bias_correction2", None)
                 state["beta1_pow"] = 0.9**3
                 state["beta2_pow"] = 0.95**3
 
@@ -2321,6 +2349,7 @@ class TestHybridMuonPhysMuonCudaGraph(unittest.TestCase):
             physmuon_spike_window=6,
         )
         opt._graph_enabled = graph_on
+        before_switch = None
         for step in range(12):
             for group in opt.param_groups:
                 group["lr"] = 0.02 * (0.9**step)
@@ -2333,7 +2362,9 @@ class TestHybridMuonPhysMuonCudaGraph(unittest.TestCase):
                     torch.tensor(norm_val, dtype=torch.float32, device=self.device)
                 )
             if budget:
-                fluct: dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]] = {}
+                fluct: dict[
+                    torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+                ] = {}
                 for _, param in model.named_parameters():
                     if param.ndim >= 2:
                         bs = 1 if param.ndim == 2 else param.shape[0]
@@ -2348,9 +2379,16 @@ class TestHybridMuonPhysMuonCudaGraph(unittest.TestCase):
                             .unsqueeze(0)
                             .expand(bs, cols)
                         )
-                        fluct[param] = (r_var, c_var)
+                        valid = torch.tensor(step % 3 != 0, device=self.device)
+                        fluct[param] = (r_var, c_var, valid)
                 opt.observe_grad_fluctuations(fluct)
             opt.step()
+            if graph_on and shadow and step >= 3:
+                (capture,) = opt._graphs.values()
+                if step == 3:
+                    before_switch = capture.graph
+                else:
+                    self.assertIs(capture.graph, before_switch)
         torch.cuda.synchronize()
         return [p.detach().clone() for p in model.parameters()], opt
 
@@ -2413,6 +2451,743 @@ class TestHybridMuonPhysMuonCudaGraph(unittest.TestCase):
             torch.testing.assert_close(
                 pe_st["pm_budget_col"], pg_st["pm_budget_col"], rtol=0.0, atol=0.0
             )
+
+
+class _BudgetPair(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.active = torch.nn.Parameter(torch.ones(2, 2, 3))
+        self.other = torch.nn.Parameter(torch.ones_like(self.active))
+
+    def forward(self, gradient, use_active=True):
+        weight = self.active if use_active else self.other
+        return (weight * gradient).sum()
+
+
+def _zero_unused_budget(rank):
+    from torch.distributed.optim import (
+        ZeroRedundancyOptimizer,
+    )
+
+    ddp = DDP(_BudgetPair(), find_unused_parameters=True)
+    a, b = ddp.module.active, ddp.module.other
+    opt = ZeroRedundancyOptimizer(
+        [{"params": [a], "muon_mode": "flat"}, {"params": [b]}],
+        optimizer_class=HybridMuonOptimizer,
+        muon_mode="slice",
+        physmuon=True,
+        physmuon_budget=True,
+        physmuon_shadow=False,
+        physmuon_start_step=1,
+    )
+    opt.optim.set_param_names(ddp.named_parameters())
+    owned = [p for group in opt.optim.param_groups for p in group["params"]]
+    assert len(owned) == 1
+    owners = [None, None]
+    dist.all_gather_object(owners, owned[0] is a)
+    assert sorted(owners) == [False, True]
+
+    with unittest.TestCase().assertRaisesRegex(
+        ValueError, r"ZeroRedundancyOptimizer.*full_param_groups"
+    ):
+        HybridMuonOptimizer.register_ddp_budget_hook(ddp, opt.optim)
+    hook = install_ddp_hooks(ddp, opt)
+    controller = HybridMuonStepController(opt, hook)
+    channel = torch.arange(1, 13, dtype=a.dtype).reshape_as(a)
+    for step in range(3):
+        controller.begin_update(step)
+        opt.zero_grad(set_to_none=True)
+        # First two backwards leave the entire owner of b empty. On the third
+        # each parameter has a gradient locally on only one rank.
+        use_active = step < 2 or rank == 0
+        ddp(channel * (1 + 2 * rank), use_active).backward()
+        if step < 2 and owned[0] is b:
+            assert all(p.grad is None for p in owned)
+        controller.prepare_step(ddp.parameters())
+        if step == 2:
+            # DDP has already filled both .grads from the other rank.
+            assert owned[0].grad is not None
+            _, _, valid = opt.optim._pending_fluctuations[owned[0]]
+            assert valid.ndim == 0 and valid.device == owned[0].device
+            assert not valid.item()
+        opt.step()
+        controller.finish_update()
+        for group in opt.param_groups + opt.optim.param_groups:
+            assert group["pm_step"] == step + 1
+        if owned[0] is a and step >= 1:
+            # Local gradients are x and 3x; the population variance is x^2.
+            squared = channel.square().reshape(1, 4, 3)
+            state = opt.optim.state[a]
+            _assert_exact(state["pm_budget_row"], squared.mean(-1))
+            _assert_exact(state["pm_budget_col"], squared.mean(-2))
+            assert state["pm_budget_init"].item() == 1
+        if owned[0] is b:
+            if step < 2:
+                assert "pm_budget_row" not in opt.optim.state.get(b, {})
+            else:
+                state = opt.optim.state[b]
+                assert state["pm_budget_init"].item() == 0
+                _assert_exact(state["pm_budget_row"], torch.ones(2, 2))
+                _assert_exact(state["pm_budget_col"], torch.ones(2, 3))
+
+
+class _ElementMoE(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        from deepmd.pt_expt.utils.network import (
+            ExpertLayer,
+        )
+
+        self.layer = ExpertLayer(2, 2, bias=False, n_elements=3)
+
+    def forward(self, inputs, element_types, gradient):
+        from deepmd.dpmodel.utils.expert_linear import (
+            ChunkWeights,
+        )
+
+        weights = ChunkWeights(
+            self.layer.element_weight.index_select(0, element_types), None, 2
+        )
+        return (self.layer(inputs, weights) * gradient.reshape(-1, 2)).sum()
+
+
+def _element_budget(rank):
+    from deepmd.pt_expt.train.element_rows import (
+        ElementRowReduction,
+    )
+
+    ddp = DDP(_ElementMoE(), find_unused_parameters=True)
+    p = ddp.module.layer.element_weight
+    opt = HybridMuonOptimizer(
+        ddp.parameters(),
+        named_parameters=ddp.named_parameters(),
+        physmuon=True,
+        physmuon_budget=True,
+        physmuon_shadow=False,
+        physmuon_start_step=1,
+        physmuon_budget_beta=0.0,
+    )
+    assert get_adam_route("element_weight") == "muon"
+    rows = ElementRowReduction([([p], [1, 2, 3])], p.device)
+    hook = install_ddp_hooks(ddp, opt, base_hook=rows.hook)
+    assert hook is not None
+    ctrl = HybridMuonStepController(opt, hook)
+    # First inactive, then active with an in-place full reduction, then active
+    # with disjoint row selection and a third row unseen by either rank.
+    for step in range(3):
+        ctrl.begin_update(step)
+        opt.zero_grad(set_to_none=True)
+        inputs = torch.eye(2, dtype=p.dtype).repeat(3, 1)
+        if step < 2:
+            types = torch.arange(3)
+            gradient = torch.full((3, 2, 2), float(rank + 1), dtype=p.dtype)
+        else:
+            types = torch.tensor([rank])
+            gradient = (
+                torch.tensor([[[2.0, 0.0], [0.0, 0.0]]], dtype=p.dtype)
+                if rank == 0
+                else torch.tensor([[[0.0, 0.0], [4.0, 0.0]]], dtype=p.dtype)
+            )
+        inputs = inputs[: types.numel() * 2]
+        rows.observe(types)
+        ddp(inputs, types, gradient).backward()
+        dense = torch.zeros((2, *p.shape), dtype=p.dtype)
+        if step < 2:
+            dense[0].fill_(1.0)
+            dense[1].fill_(2.0)
+        else:
+            dense[0, 0] = torch.tensor([[2.0, 0.0], [0.0, 0.0]])
+            dense[1, 1] = torch.tensor([[0.0, 0.0], [4.0, 0.0]])
+        _assert_exact(p.grad, dense.mean(0))
+        ctrl.prepare_step(ddp.parameters())
+        if step:
+            row, col, valid = opt._pending_fluctuations[p]
+            variance = dense.float().var(0, unbiased=False)
+            assert valid.item()
+            _assert_exact(row, variance.mean(-1))
+            _assert_exact(col, variance.mean(-2))
+        opt.step()
+        ctrl.finish_update()
+        state = opt.state[p]
+        assert "pm_budget_row" in state  # Routed through Muon.
+        assert state["pm_budget_init"].item() == float(step > 0)
+        if step:
+            # The stored budget floors zero heat at 1e-30.
+            _assert_exact(state["pm_budget_row"], row.clamp_min(1e-30))
+            _assert_exact(state["pm_budget_col"], col.clamp_min(1e-30))
+
+
+def _assert_exact(actual, expected):
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _fp16_source(params, *, zero=False):
+    from torch.distributed.optim import (
+        ZeroRedundancyOptimizer,
+    )
+
+    options = {
+        "physmuon": True,
+        "physmuon_budget": True,
+        "physmuon_beta_slow": 0.8125,
+        "physmuon_start_step": 0,
+        "use_foreach": False,
+    }
+    if zero:
+        opt = ZeroRedundancyOptimizer(
+            params, optimizer_class=HybridMuonOptimizer, **options
+        )
+    else:
+        opt = HybridMuonOptimizer(params, **options)
+    for p in params:
+        p.grad = torch.eye(2, dtype=p.dtype) if p.ndim == 2 else torch.ones_like(p)
+    target = getattr(opt, "optim", opt)
+    heat = torch.tensor([[1e-12, 9e-12]], dtype=torch.float32)
+    target.observe_grad_fluctuations(
+        {p: (heat, heat.flip(-1)) for p in params if p.ndim == 2}
+    )
+    opt.step()
+    for state in target.state.values():
+        if "pm_drift" in state:
+            state["pm_drift"].fill_(1e5)
+            state["pm_osc"].fill_(0.12345678)
+    return opt
+
+
+def _check_fp16_resume(*, zero):
+    from torch.distributed.optim import (
+        ZeroRedundancyOptimizer,
+    )
+
+    params = [
+        torch.nn.Parameter(torch.eye(2, dtype=torch.float16)),
+        torch.nn.Parameter(torch.zeros(2, dtype=torch.float16)),
+    ]
+    source = _fp16_source(params, zero=zero)
+    restored_params = [torch.nn.Parameter(p.detach().clone()) for p in params]
+    if zero:
+        (owner,) = source.optim.param_groups[0]["params"]
+        assert owner is params[dist.get_rank()]
+        source.consolidate_state_dict(to=0)
+        saved = [copy.deepcopy(source.state_dict()) if dist.get_rank() == 0 else None]
+        dist.broadcast_object_list(saved, src=0)
+        resumed = ZeroRedundancyOptimizer(
+            restored_params, optimizer_class=HybridMuonOptimizer, use_foreach=False
+        )
+        load_hybrid_muon_state(
+            resumed,
+            saved[0],
+            load_fn=resumed.load_state_dict,
+            current_config={"physmuon": True, "physmuon_budget": True},
+            restart_training=True,
+            resume_step=9,
+        )
+    else:
+        resumed = HybridMuonOptimizer(restored_params, use_foreach=False)
+        resumed.load_state_dict(copy.deepcopy(source.state_dict()))
+
+    uninterrupted = getattr(source, "optim", source)
+    restored = getattr(resumed, "optim", resumed)
+    assert len(restored.state) == (1 if zero else 2)
+    for p, q in zip(params, restored_params, strict=True):
+        if p in uninterrupted.state and p.ndim == 2:
+            for key in (
+                "pm_drift",
+                "pm_osc",
+                "pm_budget_row",
+                "pm_budget_col",
+                "pm_budget_init",
+                "magma_score",
+            ):
+                assert restored.state[q][key].dtype == torch.float32
+                _assert_exact(restored.state[q][key], uninterrupted.state[p][key])
+            assert restored.state[q]["pm_drift"].item() == 1e5
+            _assert_exact(
+                restored.state[q]["pm_budget_row"], torch.tensor([[1e-12, 9e-12]])
+            )
+        if p in uninterrupted.state and p.ndim == 1:
+            for key in ("exp_avg", "exp_avg_sq"):
+                assert restored.state[q][key].dtype == torch.float32
+                _assert_exact(restored.state[q][key], uninterrupted.state[p][key])
+            if zero:
+                for index, beta in enumerate(
+                    uninterrupted.param_groups[0]["adam_betas"], 1
+                ):
+                    name = f"bias_correction{index}"
+                    assert restored.state[q][name].dtype == torch.float32
+                    _assert_exact(
+                        restored.state[q][name],
+                        1.0 - uninterrupted.param_groups[0][f"beta{index}_pow_device"],
+                    )
+            else:
+                assert "bias_correction1" not in restored.state[q]
+        grad = [[1.0, -2.0], [3.0, 4.0]] if p.ndim == 2 else [1.0, -2.0]
+        p.grad = torch.tensor(grad, dtype=p.dtype)
+        q.grad = p.grad.clone()
+    # First resumed update has gradients and no new fluctuation observations.
+    source.step()
+    resumed.step()
+    for p, q in zip(params, restored_params, strict=True):
+        _assert_exact(q, p)
+        if p in uninterrupted.state:
+            if p.ndim == 2:
+                assert restored.state[q].keys() == uninterrupted.state[p].keys()
+            else:
+                for key in ("exp_avg", "exp_avg_sq"):
+                    _assert_exact(restored.state[q][key], uninterrupted.state[p][key])
+            for key, value in uninterrupted.state[p].items():
+                _assert_exact(restored.state[q][key], value)
+    assert (
+        restored.param_groups[0]["pm_step"]
+        == uninterrupted.param_groups[0]["pm_step"]
+        == 2
+    )
+
+
+def _zero_fp16_resume(rank):
+    _check_fp16_resume(zero=True)
+
+
+def _load_budget_off(wrapper, opt, checkpoint, load_fn, *, physmuon=True):
+    load_hybrid_muon_state(
+        opt,
+        checkpoint,
+        load_fn=load_fn,
+        current_config={"physmuon": physmuon, "physmuon_budget": False},
+        resume_step=9,
+        restart_training=True,
+    )
+    group = opt.param_groups[0]
+    assert group["physmuon"] == physmuon and not group["physmuon_budget"]
+    assert group["physmuon_beta_slow"] == 0.8125
+    assert group["pm_step"] == 1
+    assert install_ddp_hooks(wrapper, opt) is None
+
+
+def _fsdp_budget_off(rank):
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        set_optimizer_state_dict,
+    )
+    from torch.distributed.device_mesh import (
+        init_device_mesh,
+    )
+    from torch.distributed.fsdp import (
+        fully_shard,
+    )
+
+    model = torch.nn.Linear(2, 2, dtype=torch.float16)
+    checkpoint = (
+        _fp16_source(list(model.parameters())).state_dict() if rank == 0 else {}
+    )
+    model = fully_shard(model, mesh=init_device_mesh("cpu", (2,)))
+    original = [p.full_tensor().detach().clone() for p in model.parameters()]
+
+    def load_fn(state):
+        set_optimizer_state_dict(
+            model,
+            opt,
+            optim_state_dict=state,
+            options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True),
+        )
+
+    for enabled in (True, False):
+        opt = HybridMuonOptimizer(
+            model.parameters(), use_foreach=False, physmuon=enabled
+        )
+        opt.set_param_names(model.named_parameters())
+        _load_budget_off(model, opt, checkpoint, load_fn, physmuon=enabled)
+        for p, before in zip(model.parameters(), original, strict=True):
+            _assert_exact(p.full_tensor(), before)
+        # Missing fast/slow slots have independent storage on each shard.
+        moments = opt.state[model.weight]
+        assert (
+            moments["pm_m_fast"].to_local().data_ptr()
+            != moments["pm_m_slow"].to_local().data_ptr()
+        )
+        _assert_exact(moments["pm_budget_row"], torch.tensor([[1e-12, 9e-12]]))
+        assert moments["pm_drift"].full_tensor().item() == 1e5
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert opt.state[model.bias][key].dtype == torch.float32
+
+
+def _fsdp_empty_checkpoint(rank):
+    from torch.distributed.device_mesh import (
+        init_device_mesh,
+    )
+    from torch.distributed.fsdp import (
+        fully_shard,
+    )
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    checkpoint = (
+        HybridMuonOptimizer(model.parameters(), lr=0.123, physmuon=True).state_dict()
+        if rank == 0
+        else {}
+    )
+    model = fully_shard(model, mesh=init_device_mesh("cpu", (2,)))
+    opt = HybridMuonOptimizer(model.parameters(), physmuon=True, use_foreach=False)
+    before = model.weight.full_tensor().detach().clone()
+    loader = Mock(side_effect=AssertionError("DCP should not distribute empty moments"))
+    load_hybrid_muon_state(
+        opt,
+        checkpoint,
+        load_fn=loader,
+        current_config={"physmuon": True},
+        resume_step=12,
+        restart_training=True,
+    )
+    loader.assert_not_called()
+    _assert_exact(model.weight.full_tensor(), before)
+    assert not opt.state
+    assert opt.param_groups[0]["lr"] == 0.123
+    assert opt.param_groups[0]["pm_step"] == 12
+    model(torch.ones(2)).sum().backward()
+    opt.step()
+    assert opt.param_groups[0]["pm_step"] == 13
+
+
+def _fsdp_fallback_norm(rank):
+    from torch.distributed.device_mesh import (
+        init_device_mesh,
+    )
+    from torch.distributed.fsdp import (
+        fully_shard,
+    )
+
+    model = fully_shard(
+        torch.nn.Linear(2, 4, bias=False), mesh=init_device_mesh("cpu", (2,))
+    )
+    opt = HybridMuonOptimizer(
+        model.parameters(),
+        physmuon=True,
+        physmuon_spike_guard=2.0,
+        use_foreach=False,
+    )
+    ctrl = HybridMuonStepController(opt)
+    inputs = torch.tensor([1.0, 2.0])
+    outputs = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    for step in range(2):
+        opt.zero_grad(set_to_none=True)
+        ctrl.begin_update()
+        (model(inputs) * outputs * (1 + 2 * rank) * (1 + step)).sum().backward()
+        expected = torch.linalg.vector_norm(
+            torch.outer(outputs, inputs).double() * (2 * (1 + step))
+        )
+        if step:
+            ctrl.prepare_step(model.parameters(), pre_clip_norm=None)
+            torch.testing.assert_close(opt._pending_grad_norm, expected)
+        else:
+            assert opt._pending_grad_norm is None
+        opt.step()
+        ctrl.finish_update()
+        group = opt.param_groups[0]
+        torch.testing.assert_close(group["pm_spike_norm_in"], expected)
+        torch.testing.assert_close(group["pm_spike_ring"][step], expected)
+
+
+def _distributed_worker(rank, rendezvous, scenario):
+    torch.set_num_threads(1)
+    torch.set_default_device("cpu")
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        scenario(rank)
+    finally:
+        dist.destroy_process_group()
+
+
+@unittest.skipUnless(dist.is_available() and dist.is_gloo_available(), "requires Gloo")
+class TestPhysMuonDistributed(unittest.TestCase):
+    def _spawn(self, scenario):
+        with tempfile.TemporaryDirectory() as tmp:
+            rendezvous = (Path(tmp) / "store").as_uri()
+            torch.multiprocessing.spawn(
+                _distributed_worker, (rendezvous, scenario), nprocs=2
+            )
+
+    def test_zero_empty_owner_and_partial_observation(self):
+        self._spawn(_zero_unused_budget)
+
+    def test_element_rows_and_budget_share_ddp_hook(self):
+        self._spawn(_element_budget)
+
+    def test_zero_fp16_checkpoint_precision(self):
+        self._spawn(_zero_fp16_resume)
+
+    def test_fsdp2_restart_with_budget_disabled(self):
+        self._spawn(_fsdp_budget_off)
+
+    def test_fsdp2_empty_checkpoint(self):
+        self._spawn(_fsdp_empty_checkpoint)
+
+    def test_fsdp2_direct_and_controller_fallback_norm(self):
+        self._spawn(_fsdp_fallback_norm)
+
+
+class TestPhysMuonIntegration(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(torch.set_default_device, torch.get_default_device())
+        torch.set_default_device("cpu")
+
+    def test_trainer_switch_step(self):
+        def start(**config):
+            return hybrid_muon_kwargs(config, 80, ["embedding"])["physmuon_start_step"]
+
+        self.assertEqual(start(physmuon_start_ratio=0.3125), 25)
+        self.assertEqual(start(physmuon_start_step=0, physmuon_start_ratio=2), 0)
+        for ratio in (-0.1, 1.1, float("nan")):
+            with self.subTest(ratio=ratio), self.assertRaisesRegex(ValueError, "ratio"):
+                start(physmuon_start_ratio=ratio)
+        with self.assertRaisesRegex(ValueError, "start_step"):
+            start(physmuon_start_step=-1)
+
+    def test_hook_selection(self):
+        wrapper = Mock(spec=DDP)
+        wrapper.process_group = object()
+        wrapper.module = torch.nn.Linear(2, 2, bias=False)
+        p = wrapper.module.weight
+        self.assertIsNone(install_ddp_hooks(wrapper, HybridMuonOptimizer([p])))
+        wrapper.register_comm_hook.assert_not_called()
+        element_hook = Mock()
+        adam = torch.optim.Adam([p])
+        self.assertIsNone(install_ddp_hooks(wrapper, adam, base_hook=element_hook))
+        wrapper.register_comm_hook.assert_called_once_with(None, element_hook)
+
+        opt = HybridMuonOptimizer([p], physmuon=True, physmuon_budget=True)
+        with (
+            patch.object(dist, "is_initialized", return_value=False),
+            patch.object(dist, "get_world_size") as size,
+        ):
+            with self.assertRaisesRegex(ValueError, "DistributedDataParallel"):
+                install_ddp_hooks(wrapper, opt)
+            size.assert_not_called()
+        with (
+            patch.object(dist, "is_initialized", return_value=True),
+            patch.object(dist, "get_world_size", return_value=2),
+        ):
+            for base in (None, element_hook):
+                wrapper.register_comm_hook.reset_mock()
+                hook = install_ddp_hooks(wrapper, opt, base_hook=base)
+                wrapper.register_comm_hook.assert_called_once_with(
+                    state=hook, hook=_ddp_physmuon_budget_comm_hook
+                )
+                if base is not None:
+                    self.assertIs(hook.base_hook, base)
+
+    def test_committed_step_across_skipped_attempt(self):
+        p = torch.nn.Parameter(torch.ones(2, 2))
+        opt = HybridMuonOptimizer([p], physmuon=True)
+        opt.param_groups[0]["pm_step"] = 12
+        hook = Mock()
+        ctrl = HybridMuonStepController(opt, hook, start_step=10)
+        hook.set_step.assert_called_once_with(12)
+        ctrl.begin_update(12)
+        opt.set_pre_clip_grad_norm(99.0)
+        ctrl.finish_update(applied=False)
+        self.assertIsNone(opt._pending_grad_norm)
+        self.assertEqual(opt._pending_fluctuations, {})
+        for training_step, intended in ((13, 12), (None, 13)):
+            ctrl.begin_update(training_step)
+            hook.set_step.assert_called_with(intended)
+            self.assertEqual(opt.param_groups[0]["pm_step"], intended)
+            p.grad = torch.ones_like(p)
+            opt.step()
+            ctrl.finish_update()
+            self.assertEqual(ctrl.step, intended + 1)
+            self.assertEqual(opt.param_groups[0]["pm_step"], intended + 1)
+
+    def test_load_without_restart(self):
+        p = torch.nn.Parameter(torch.ones(2))
+        opt = HybridMuonOptimizer([p], physmuon=True)
+        loader = Mock(wraps=opt.load_state_dict)
+        options = {
+            "load_fn": loader,
+            "current_config": {"physmuon": True},
+            "resume_step": 9,
+            "restart_training": False,
+        }
+        load_hybrid_muon_state(opt, None, **options)
+        loader.assert_not_called()
+        legacy = HybridMuonOptimizer([p])
+        p.grad = torch.ones_like(p)
+        legacy.step()
+        load_hybrid_muon_state(opt, legacy.state_dict(), **options)
+        loader.assert_called_once()
+        _assert_exact(opt.state[p]["exp_avg"], legacy.state[p]["exp_avg"])
+        self.assertNotIn("pm_step", opt.param_groups[0])
+
+    def test_direct_fp16_checkpoint_precision(self):
+        _check_fp16_resume(zero=False)
+
+    def test_fp16_legacy_adam_clocks(self):
+        p = torch.nn.Parameter(torch.ones(2, dtype=torch.float16))
+        source = HybridMuonOptimizer([p])
+        p.grad = torch.ones_like(p)
+        source.step()
+        saved = source.state_dict()
+        # The exported corrections are independent of the live group clock.
+        state = saved["state"][0]
+        for idx in (1, 2):
+            key = f"bias_correction{idx}"
+            self.assertNotIn(key, source.state[p])
+            _assert_exact(
+                state.pop(key), 1.0 - source.param_groups[0][f"beta{idx}_pow_device"]
+            )
+        power = torch.tensor(0.9999, dtype=torch.float32)
+        for fields, expected in (
+            (
+                {"bias_correction1": 0.00012345, "bias_correction2": 0.98765},
+                (0.00012345, 0.98765),
+            ),
+            ({"beta1_pow": power, "beta2_pow": power}, (1.0 - power, 1.0 - power)),
+            ({"bias_correction1": 1, "bias_correction2": 1}, (1, 1)),
+        ):
+            with self.subTest(keys=fields):
+                saved["state"][0] = {**state, **fields}
+                opt = HybridMuonOptimizer([p])
+                opt.load_state_dict(saved)
+                opt._migrate_bias_corrections()
+                for idx, value in enumerate(expected, 1):
+                    _assert_exact(
+                        opt.state[p][f"bias_correction{idx}"],
+                        torch.as_tensor(value, dtype=torch.float32),
+                    )
+
+    def test_restart_respects_group_disables(self):
+        p, q = [torch.nn.Parameter(torch.ones(2, 2)) for _ in range(2)]
+        groups = [{"params": [p]}, {"params": [q]}]
+        checkpoint = HybridMuonOptimizer(
+            groups, physmuon=True, physmuon_budget=True
+        ).state_dict()
+        for saved in (None, checkpoint):
+            for key in ("physmuon", "physmuon_budget"):
+                with self.subTest(has_state=saved is not None, key=key):
+                    opt = HybridMuonOptimizer(
+                        [{"params": [p]}, {"params": [q], key: False}],
+                        physmuon=True,
+                        physmuon_budget=True,
+                    )
+                    load_hybrid_muon_state(
+                        opt,
+                        saved,
+                        load_fn=opt.load_state_dict,
+                        current_config={"physmuon": True, "physmuon_budget": True},
+                        resume_step=12,
+                        restart_training=True,
+                    )
+                    self.assertEqual([g[key] for g in opt.param_groups], [True, False])
+
+    def test_disable_budget_on_restart(self):
+        model = torch.nn.Linear(2, 2, bias=False, dtype=torch.float16)
+        checkpoint = _fp16_source([model.weight]).state_dict()
+        opt = HybridMuonOptimizer(model.parameters())
+        _load_budget_off(model, opt, checkpoint, opt.load_state_dict)
+        for kwargs, enabled in (({}, True), ({"physmuon_budget": False}, False)):
+            with self.subTest(options=kwargs):
+                opt = HybridMuonOptimizer(model.parameters(), **kwargs)
+                opt.load_state_dict(checkpoint)
+                group = opt.param_groups[0]
+                self.assertEqual(group["physmuon_budget"], enabled)
+                self.assertTrue(group["physmuon"])
+                self.assertEqual(group["physmuon_beta_slow"], 0.8125)
+                self.assertEqual(group["pm_step"], 1)
+
+    def test_two_step_single_ema_nesterov(self):
+        for foreach in (False, True):
+            with self.subTest(foreach=foreach):
+                buffers = [torch.zeros(2), torch.zeros(2)]
+                for grad, expected_m, expected_u in (
+                    ([1.0, 0.0], [0.5, 0.0], [0.75, 0.0]),
+                    ([0.0, 1.0], [0.25, 0.5], [0.125, 0.75]),
+                ):
+                    updates = _compute_muon_nesterov_updates(
+                        [torch.tensor(grad) for _ in buffers], buffers, 0.5, foreach
+                    )
+                    for m, u in zip(buffers, updates, strict=True):
+                        _assert_exact(m, torch.tensor(expected_m))
+                        _assert_exact(u, torch.tensor(expected_u))
+
+    def test_fallback_and_external_norm_range(self):
+        p = torch.nn.Parameter(torch.zeros(1))
+        opt = HybridMuonOptimizer([p], physmuon=True, physmuon_spike_guard=2.0)
+        p.grad = torch.full_like(p, 2e19)
+        opt.step()
+        group = opt.param_groups[0]
+        _assert_exact(group["pm_spike_norm_in"], p.grad[0].double())
+        _assert_exact(group["pm_spike_ring"][0], p.grad[0].double())
+        p.grad.fill_(1.0)
+        large = torch.tensor(4e38, dtype=torch.float64)
+        opt.step(grad_norm=large)
+        _assert_exact(group["pm_spike_norm_in"], large)
+        _assert_exact(group["pm_spike_ring"][1], large)
+        for index, nonfinite in enumerate((math.inf, math.nan), 1):
+            opt.step(grad_norm=nonfinite)
+            self.assertEqual(group["pm_spike_frozen_steps"].item(), index)
+            self.assertEqual(group["pm_spike_count"].item(), 2)
+            _assert_exact(group["pm_spike_ring"][1], large)
+
+    def test_fake_bucket_offsets_strides_and_fp16_subtraction(self):
+        for transpose in (False, True):
+            with self.subTest(transpose=transpose):
+                buf = torch.full((40,), -1234.0, dtype=torch.float16)[3:35]
+                view = buf[4:28].view(2, 3, 4)
+                if transpose:
+                    view = view.transpose(0, 1)
+                view.fill_(60000.0)
+                delta = torch.arange(view.numel()).reshape(view.shape) * 32
+                view.sub_(delta)
+                local = view.float().clone()
+                p = torch.nn.Parameter(torch.zeros_like(view))
+                module = torch.nn.Module()
+                module.register_parameter("weight", p)
+                opt = HybridMuonOptimizer(
+                    [p], muon_mode="flat", physmuon=True, physmuon_budget=True
+                )
+
+                def reduce_to_mean(state, bucket):
+                    # An out-of-place reducer can return a different storage offset.
+                    mean = torch.full((48,), -3210.0, dtype=buf.dtype)[9:41]
+                    mean[4:28].fill_(-20000.0)
+                    future = torch.futures.Future()
+                    future.set_result(mean)
+                    return future
+
+                hook = DDPPhysMuonBudgetHook(
+                    SimpleNamespace(module=module, process_group=None),
+                    opt,
+                    full_param_groups=[{"params": [p]}],
+                    base_hook=reduce_to_mean,
+                    register=False,
+                )
+                bucket = SimpleNamespace(
+                    buffer=lambda: buf, parameters=lambda: [p], gradients=lambda: [view]
+                )
+                # A fake bucket does not run AccumulateGrad. Deliver the use marker
+                # through autograd, with a zero placeholder as the negative control.
+                for used in (False, True):
+                    hook.set_step(0)
+                    if used:
+                        p.sum().backward()
+                    else:
+                        p.grad = torch.zeros_like(p)
+                    _ddp_physmuon_budget_comm_hook(hook, bucket).wait()
+                    with (
+                        patch.object(dist, "get_world_size", return_value=1),
+                        patch.object(dist, "all_reduce"),
+                    ):
+                        hook.sync_to_optimizer()
+                    row, col, valid = opt._pending_fluctuations[p]
+                    self.assertEqual(valid.item(), used)
+                    if used:
+                        sq = (local + 20000.0).reshape(1, -1, 4).square()
+                        _assert_exact(row, sq.mean(-1))
+                        _assert_exact(col, sq.mean(-2))
 
 
 if __name__ == "__main__":

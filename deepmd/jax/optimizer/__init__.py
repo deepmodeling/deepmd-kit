@@ -26,6 +26,9 @@ from deepmd.jax.env import (
     jax,
     nnx,
 )
+from deepmd.utils.argcheck import (
+    physmuon_args,
+)
 
 from .adam import (
     build_adam,
@@ -70,6 +73,10 @@ def build_optimizer(
     beta1 = params.pop("adam_beta1", 0.9)
     beta2 = params.pop("adam_beta2", 0.95 if optimizer_type == "HybridMuon" else 0.999)
     if optimizer_type == "HybridMuon":
+        if params.get("physmuon"):
+            raise ValueError("PhysMuon is supported only by the PyTorch backends.")
+        for argument in physmuon_args():
+            params.pop(argument.name, None)
         # The pure JAX implementation uses XLA for every matrix operation.
         params.pop("flash_muon", None)
         adam_patterns = sorted(

@@ -5531,12 +5531,19 @@ def optimizer_hybrid_muon() -> list[Argument]:
             "per Muon block, applies EMA smoothing, and rescales Muon updates "
             "to improve stability. Adam/AdamW routes are unchanged.",
         ),
+        *physmuon_args(),
+    ]
+
+
+def physmuon_args() -> list[Argument]:
+    """Return the PyTorch-only options in the shared HybridMuon input schema."""
+    return [
         Argument(
             "physmuon",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Enable the optimizer-side PhysMuon extensions (arXiv:2608.22994) "
             "on the Muon route: two-mode relaxation memory, oscillation-gated "
             "readout, step-0 background tracking, and optional spike guard. "
@@ -5551,7 +5558,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.3077,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Fraction of total training steps at which the PhysMuon two-mode "
             "readout switches on (default 0.3077). Ignored when "
             "physmuon_start_step is explicitly set.",
@@ -5561,7 +5568,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             [int, type(None)],
             optional=True,
             default=None,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Explicit zero-based optimizer step at which the PhysMuon "
             "two-mode readout switches on. Overrides physmuon_start_ratio "
             "when set.",
@@ -5571,7 +5578,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.90,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "EMA decay of the fast relaxation mode in PhysMuon "
             "(default 0.90; mean memory length beta/(1-beta) = 9 steps).",
         ),
@@ -5580,7 +5587,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.995,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "EMA decay of the slow relaxation mode in PhysMuon "
             "(default 0.995; mean memory length 199 steps). Tune per task "
             "and batch size.",
@@ -5590,7 +5597,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.3,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Fixed fast-mode readout weight used when physmuon_gate is false "
             "(default 0.3). Set physmuon_w_fast=0.0 with physmuon_gate=false "
             "for a staged fast-to-slow schedule (useful to compare on "
@@ -5601,7 +5608,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             bool,
             optional=True,
             default=True,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Enable oscillation-gated fast-mode readout per Muon parameter "
             "tensor (default true).",
         ),
@@ -5610,7 +5617,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.3,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Upper bound on the gated fast-mode readout weight when "
             "physmuon_gate is true (default 0.3 for interatomic potentials).",
         ),
@@ -5619,7 +5626,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.9,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "EMA decay for PhysMuon gate oscillation and drift statistics "
             "(default 0.9; performance is nearly flat over 0.80-0.95).",
         ),
@@ -5628,7 +5635,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             bool,
             optional=True,
             default=True,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Track the fast/slow modes and gate statistics from step 0 "
             "(default true). Before the switch step, "
             "updates match baseline HybridMuon while the modes warm up. "
@@ -5640,7 +5647,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Enable PhysMuon fluctuation-calibrated output budget (change 2). "
             "Weights Newton-Schulz inputs and outputs by diagonal channel metrics "
             "estimated from cross-rank gradient variance via a DDP communication "
@@ -5652,7 +5659,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.5,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Exponent lambda >= 0 for the PhysMuon output-budget channel metric "
             "(default 0.5).",
         ),
@@ -5661,7 +5668,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=2.0,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Symmetric clamp bound c >= 1 for the PhysMuon output-budget "
             "channel metric entries in [1/c, c] (default 2.0).",
         ),
@@ -5670,7 +5677,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.95,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "EMA decay in [0, 1) for the PhysMuon output-budget row/column "
             "gradient-fluctuation statistics (default 0.95).",
         ),
@@ -5679,7 +5686,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             float,
             optional=True,
             default=0.0,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Optional heavy-tailed gradient safeguard threshold K (0.0 "
             "disables; negative values raise ValueError). Set to e.g. 10.0 on "
             "large crystal datasets with heavy-tailed force gradients (such as "
@@ -5693,7 +5700,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             int,
             optional=True,
             default=1000,
-            doc=supported_backends("pt")
+            doc=supported_backends("pt", "pt_expt")
             + "Sliding window length (steps) for the PhysMuon spike-guard "
             "running median (default 1000).",
         ),

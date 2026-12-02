@@ -260,6 +260,111 @@ _PHYSMUON_CONFIG_KEYS: tuple[str, ...] = (
 )
 
 
+_GROUP_TENSOR_DTYPES = {
+    "lr_device": torch.float32,
+    "beta1_pow_device": torch.float32,
+    "beta2_pow_device": torch.float32,
+    "pm_active_device": torch.float32,
+    "pm_spike_norm_in": torch.float64,
+    "pm_spike_ring": torch.float64,
+    "pm_spike_pos": torch.int64,
+    "pm_spike_count": torch.int64,
+    "pm_spike_frozen_steps": torch.int64,
+}
+_FP32_PARAMETER_STATE = frozenset(
+    (
+        "exp_avg",
+        "exp_avg_sq",
+        "beta1_pow",
+        "beta2_pow",
+        "bias_correction1",
+        "bias_correction2",
+        "magma_score",
+        "pm_budget_row",
+        "pm_budget_col",
+        "pm_budget_init",
+        "pm_drift",
+        "pm_osc",
+    )
+)
+
+
+_ProtectedState = dict[torch.Tensor, dict[str, torch.Tensor | float | int]]
+
+
+def split_physmuon_state(
+    state_dict: dict[str, Any], param_groups: Sequence[dict[str, Any]]
+) -> tuple[dict[str, Any], _ProtectedState]:
+    """Remove protected values before PyTorch casts state to the parameter dtype."""
+    states = state_dict["state"].copy()
+    protected = {}
+    for saved, live in zip(state_dict["param_groups"], param_groups, strict=True):
+        powers = (saved.get("beta1_pow_device"), saved.get("beta2_pow_device"))
+        group_clock = [
+            1.0 - power for power in powers if isinstance(power, torch.Tensor)
+        ]
+        for index, param in zip(saved["params"], live["params"], strict=True):
+            state = states.get(index)
+            if state and (keys := _FP32_PARAMETER_STATE.intersection(state)):
+                remaining = state.copy()
+                values = {key: remaining.pop(key) for key in keys}
+                # Direct checkpoints also carry the owner's corrections. Keep the
+                # original multiply-by-beta arithmetic when the saved clocks agree.
+                if (
+                    len(group_clock) == 2
+                    and "beta1_pow" not in values
+                    and "beta2_pow" not in values
+                ):
+                    corrections = (
+                        values.get("bias_correction1"),
+                        values.get("bias_correction2"),
+                    )
+                    if all(
+                        isinstance(value, torch.Tensor)
+                        and torch.equal(value, expected.to(value.device))
+                        for value, expected in zip(
+                            corrections, group_clock, strict=True
+                        )
+                    ):
+                        del values["bias_correction1"], values["bias_correction2"]
+                protected[param] = values
+                states[index] = remaining
+    return {**state_dict, "state": states}, protected
+
+
+def _replicate_for(tensor: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+    """Put a rank-identical value on the same mesh as a sharded parameter."""
+    if hasattr(reference, "device_mesh") and not hasattr(tensor, "device_mesh"):
+        from torch.distributed.tensor import (
+            DTensor,
+            Replicate,
+        )
+
+        mesh = reference.device_mesh
+        return DTensor.from_local(tensor, mesh, [Replicate()] * mesh.ndim)
+    return tensor
+
+
+def restore_physmuon_state(optimizer: Optimizer, protected: _ProtectedState) -> None:
+    """Restore values on their owner's device, keeping distributed tensor layouts."""
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            if param not in protected:
+                continue
+            for key, value in protected[param].items():
+                if isinstance(value, torch.Tensor):
+                    tensor = value.detach().to(
+                        device=param.device, dtype=torch.float32, copy=True
+                    )
+                else:
+                    tensor = torch.tensor(
+                        value, device=param.device, dtype=torch.float32
+                    )
+                if key in ("pm_drift", "pm_osc", "magma_score"):
+                    tensor = _replicate_for(tensor, param)
+                optimizer.state[param][key] = tensor
+
+
 def _compute_budget_inv_sqrt(
     heat: torch.Tensor,
     lam: float,
@@ -294,6 +399,11 @@ def _apply_budget_post_scale(
     return torch.where(active_mask, scaled, orth_slice)
 
 
+_BudgetObservation = (
+    tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+)
+
+
 class DDPPhysMuonBudgetHook:
     """DDP communication hook measuring per-channel gradient fluctuations for Change 2.
 
@@ -308,90 +418,139 @@ class DDPPhysMuonBudgetHook:
     def __init__(
         self,
         ddp_module: torch.nn.parallel.DistributedDataParallel,
-        optimizer: HybridMuonOptimizer,
+        optimizer: Optimizer,
+        *,
+        full_param_groups: Sequence[dict[str, Any]] | None = None,
+        base_hook: Callable | None = None,
+        base_state: Any = None,
+        register: bool = True,
     ) -> None:
-        self.optimizer = optimizer
-        self.process_group = getattr(ddp_module, "process_group", None)
+        from torch.distributed.algorithms.ddp_comm_hooks.default_hooks import (
+            allreduce_hook,
+        )
+
+        self.optimizer = getattr(optimizer, "optim", optimizer)
+        self.process_group = ddp_module.process_group
+        self.base_hook = allreduce_hook if base_hook is None else base_hook
+        self.base_state = self.process_group if base_hook is None else base_state
+        self._step: int | None = None
         self._tracked_params: list[torch.nn.Parameter] = []
         self._tracked_specs: dict[int, tuple[int, int, int]] = {}
         self._raw: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._locally_used: set[int] = set()
+        self._slots: list[tuple[int, int, int]] = []
 
-        param_modes: dict[int, str] = {}
-        for group in optimizer.param_groups:
-            mode = str(group.get("muon_mode", optimizer.defaults["muon_mode"]))
+        names = {id(p): name for name, p in ddp_module.module.named_parameters()}
+        groups = (
+            optimizer.param_groups if full_param_groups is None else full_param_groups
+        )
+        if full_param_groups is None:
+            supplied = {id(p) for group in groups for p in group["params"]}
+            if any(
+                p.requires_grad and id(p) not in supplied
+                for p in ddp_module.module.parameters()
+            ):
+                raise ValueError(
+                    "The budget hook needs all trainable DDP parameters. Pass the "
+                    "outer ZeroRedundancyOptimizer or supply full_param_groups."
+                )
+        offset = 0
+        for group in groups:
+            mode = str(group.get("muon_mode", self.optimizer.defaults["muon_mode"]))
             for param in group["params"]:
-                param_modes[id(param)] = mode
-        default_mode = str(optimizer.defaults["muon_mode"])
+                pid = id(param)
+                if not param.requires_grad or pid not in names:
+                    continue
+                name = self.optimizer._param_name_map.get(pid, names[pid])
+                if get_adam_route(
+                    name
+                ) != "muon" or self.optimizer._matches_adam_pattern(name):
+                    continue
+                shape = get_effective_shape(param.shape)
+                spec = get_matrix_view_shape(shape, mode)
+                if spec is None:
+                    continue
+                batch, rows, cols = spec
+                col = offset + batch * rows
+                count = col + batch * cols
+                self._slots.append((offset, col, count))
+                offset = count + 1
+                self._tracked_specs[pid] = spec
+                self._tracked_params.append(param)
+        self._packed_size = offset
+        if register:
+            ddp_module.register_comm_hook(
+                state=self, hook=_ddp_physmuon_budget_comm_hook
+            )
+        # DDP buckets contain zero placeholders for locally unused parameters.
+        for param in self._tracked_params:
+            param.register_post_accumulate_grad_hook(self._mark_used)
 
-        for name, param in ddp_module.module.named_parameters():
-            if not param.requires_grad:
-                continue
-            param_name = optimizer._param_name_map.get(id(param), name)
-            if get_adam_route(param_name) != "muon":
-                continue
-            eff_shape = get_effective_shape(param.shape)
-            if len(eff_shape) < 2:
-                continue
-            muon_mode = param_modes.get(id(param), default_mode)
-            mat_shape = get_matrix_view_shape(eff_shape, muon_mode)
-            if mat_shape is None or optimizer._matches_adam_pattern(param_name):
-                continue
-            self._tracked_params.append(param)
-            self._tracked_specs[id(param)] = mat_shape
+    def _mark_used(self, param: torch.Tensor) -> None:
+        if param.grad is not None:
+            self._locally_used.add(id(param))
 
-        ddp_module.register_comm_hook(state=self, hook=_ddp_physmuon_budget_comm_hook)
+    def set_step(self, step: int | None) -> None:
+        """Start a backward with a shared, zero-based committed-update count."""
+        self._step = step
+        self._raw.clear()
+        self._locally_used.clear()
+
+    def _tracking(self) -> bool:
+        if self._step is None:
+            return self.optimizer.should_track_grad_fluctuations()
+        return self.optimizer.should_track_grad_fluctuations(self._step)
 
     def sync_to_optimizer(self, optimizer: HybridMuonOptimizer | None = None) -> None:
-        """Average captured per-rank fluctuation estimates and stage them for ``step()``."""
+        """Reduce one fixed layout, then submit fully observed local parameters."""
         target = self.optimizer if optimizer is None else optimizer
-        raw = self._raw
-        if not raw:
-            return
-        self._raw = {}
-        order = [p for p in self._tracked_params if id(p) in raw]
-        if not order:
+        used, self._locally_used = self._locally_used, set()
+        raw, self._raw = self._raw, {}
+        if not self._tracking() or not self._tracked_params:
             return
 
-        pieces: list[torch.Tensor] = []
-        for param in order:
-            r_raw, c_raw = raw[id(param)]
-            pieces.append(r_raw.reshape(-1))
-            pieces.append(c_raw.reshape(-1))
-        flat = torch.cat(pieces)
-        if dist.is_available() and dist.is_initialized():
-            dist.all_reduce(flat, group=self.process_group)
-            flat.div_(dist.get_world_size(self.process_group))
-
+        packed = torch.zeros(
+            self._packed_size,
+            device=self._tracked_params[0].device,
+            dtype=torch.float32,
+        )
+        for param, (row, col, count) in zip(
+            self._tracked_params, self._slots, strict=True
+        ):
+            pid = id(param)
+            if pid in used and pid in raw:
+                r, c = raw[pid]
+                packed[row:col].copy_(r.flatten())
+                packed[col:count].copy_(c.flatten())
+                packed[count] = 1
+        world = dist.get_world_size(self.process_group)
+        dist.all_reduce(packed, group=self.process_group)
         owned = {id(p) for group in target.param_groups for p in group["params"]}
-        fluctuations: dict[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]] = {}
-        off = 0
-        for param in order:
-            r_raw, c_raw = raw[id(param)]
-            rn, cn = r_raw.numel(), c_raw.numel()
-            if id(param) in owned:
-                fluctuations[param] = (
-                    flat[off : off + rn].view_as(r_raw),
-                    flat[off + rn : off + rn + cn].view_as(c_raw),
+        observations = {}
+        for param, (row, col, count) in zip(
+            self._tracked_params, self._slots, strict=True
+        ):
+            if id(param) in owned and param.grad is not None:
+                batch, rows, cols = self._tracked_specs[id(param)]
+                observations[param] = (
+                    packed[row:col].view(batch, rows),
+                    packed[col:count].view(batch, cols),
+                    packed[count] == world,
                 )
-            off += rn + cn
-        if fluctuations:
-            target.observe_grad_fluctuations(fluctuations)
+        # The channel observations are views. Average them after reading the counts.
+        packed.div_(world)
+        target.observe_grad_fluctuations(observations)
 
 
 def _ddp_physmuon_budget_comm_hook(
     state: DDPPhysMuonBudgetHook,
     bucket: dist.GradBucket,
 ) -> torch.futures.Future[torch.Tensor]:
-    """DDP allreduce hook that also captures per-rank gradient variance means."""
-    buf = bucket.buffer()
-    world = dist.get_world_size(state.process_group)
-    if not state.optimizer.should_track_grad_fluctuations():
-        return (
-            dist.all_reduce(buf.div_(world), group=state.process_group, async_op=True)
-            .get_future()
-            .then(lambda f: f.value()[0])
-        )
+    """Measure local deviations around the result of the underlying DDP hook."""
+    if not state._tracking():
+        return state.base_hook(state.base_state, bucket)
 
+    buf = bucket.buffer()
     params = bucket.parameters()
     grads = bucket.gradients()
     tracked_items: list[
@@ -413,44 +572,51 @@ def _ddp_physmuon_budget_comm_hook(
         if spec is None:
             continue
         numel = param.numel()
-        rel_offset = grad_view.storage_offset() - buf_offset
-        if (
-            grad_view.is_contiguous()
-            and grad_view.dtype == buf.dtype
-            and 0 <= rel_offset
-            and rel_offset + numel <= buf_numel
-        ):
+        aliases_buffer = (
+            grad_view.dtype == buf.dtype
+            and grad_view.untyped_storage().data_ptr()
+            == buf.untyped_storage().data_ptr()
+        )
+        rel_offset = grad_view.storage_offset() - buf_offset if aliases_buffer else -1
+        if grad_view.is_contiguous() and 0 <= rel_offset <= buf_numel - numel:
             needs_buf_clone = True
             tracked_items.append((id(param), spec, rel_offset, numel, None, None))
         else:
             tracked_items.append(
-                (id(param), spec, -1, numel, grad_view.detach().clone(), grad_view)
+                (
+                    id(param),
+                    spec,
+                    rel_offset,
+                    numel,
+                    grad_view.detach().clone(),
+                    grad_view,
+                )
             )
 
     local_buf = buf.detach().clone() if needs_buf_clone else None
-    fut = dist.all_reduce(
-        buf.div_(world), group=state.process_group, async_op=True
-    ).get_future()
+    fut = state.base_hook(state.base_state, bucket)
     if not tracked_items:
-        return fut.then(lambda f: f.value()[0])
+        return fut
 
     def _after(f: torch.futures.Future[torch.Tensor]) -> torch.Tensor:
-        mean = f.value()[0]
+        mean = f.value()
         with torch.no_grad():
             for pid, spec, offset, numel, local_g, mean_view in tracked_items:
-                if offset >= 0:
+                if local_g is None:
                     assert local_buf is not None
                     diff = (
-                        (
-                            local_buf[offset : offset + numel]
-                            - mean[offset : offset + numel]
-                        )
-                        .float()
-                        .view(spec)
-                    )
+                        local_buf[offset : offset + numel].float()
+                        - mean[offset : offset + numel].float()
+                    ).view(spec)
                 else:
-                    assert local_g is not None and mean_view is not None
-                    diff = (local_g - mean_view).float().view(spec)
+                    assert mean_view is not None
+                    if offset >= 0:
+                        mean_view = mean.as_strided(
+                            mean_view.shape,
+                            mean_view.stride(),
+                            mean.storage_offset() + offset,
+                        )
+                    diff = (local_g.float() - mean_view.float()).reshape(spec)
                 sq = diff * diff
                 state._raw[pid] = (sq.mean(dim=-1), sq.mean(dim=-2))
         return mean
@@ -823,6 +989,8 @@ class _GramNewtonSchulzOrthogonalizer:
             .contiguous()
         )
         transform = None
+
+        identity = _replicate_for(identity, X)
 
         for idx, (coef_a, coef_b, coef_c) in enumerate(self.ns_coefficients):
             # === Step 2. Apply the configured restart boundary ===
@@ -1295,7 +1463,7 @@ class HybridMuonOptimizer(Optimizer):
         magma_muon: bool = True,
         use_foreach: bool | None = None,
         adam_patterns: Sequence[str] = (),
-        physmuon: bool = False,
+        physmuon: bool | None = None,
         physmuon_start_step: int = 0,
         physmuon_beta_fast: float = 0.90,
         physmuon_beta_slow: float = 0.995,
@@ -1304,7 +1472,7 @@ class HybridMuonOptimizer(Optimizer):
         physmuon_w_max: float = 0.3,
         physmuon_gate_beta: float = 0.9,
         physmuon_shadow: bool = True,
-        physmuon_budget: bool = False,
+        physmuon_budget: bool | None = None,
         physmuon_budget_lam: float = 0.5,
         physmuon_budget_clamp: float = 2.0,
         physmuon_budget_beta: float = 0.95,
@@ -1345,6 +1513,12 @@ class HybridMuonOptimizer(Optimizer):
             "physmuon_spike_guard": float(physmuon_spike_guard),
             "physmuon_spike_window": int(physmuon_spike_window),
         }
+        self._requested_flags = {
+            "physmuon": physmuon,
+            "physmuon_budget": physmuon_budget,
+        }
+        self._explicit_disables: list[set[str]] = []
+        self._defer_physmuon_finalize = False
         super().__init__(params, defaults)
         for group in self.param_groups:
             self._validate_physmuon_group(group)
@@ -1356,7 +1530,7 @@ class HybridMuonOptimizer(Optimizer):
         # supplied before step() when physmuon_budget=True, plus persistent
         # device staging buffers for CUDA-graph replay.
         self._pending_fluctuations: (
-            Mapping[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]] | None
+            Mapping[torch.nn.Parameter, _BudgetObservation] | None
         ) = None
         self._budget_inputs: dict[
             int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -1413,6 +1587,16 @@ class HybridMuonOptimizer(Optimizer):
         self._adam_signature: _GradientSignature | None = None
         self._per_parameter_adam_clock = False
         self._bias_corrections_migrated = False
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        """Remember explicit opt-outs before the base class fills group defaults."""
+        disabled = {
+            key
+            for key, default in self._requested_flags.items()
+            if param_group.get(key, default) is False
+        }
+        super().add_param_group(param_group)
+        self._explicit_disables.append(disabled)
 
     def _matches_adam_pattern(self, param_name: str | None) -> bool:
         """Return whether the full parameter name contains one of ``adam_patterns``."""
@@ -1495,7 +1679,7 @@ class HybridMuonOptimizer(Optimizer):
             for group in self.param_groups
         )
 
-    def should_track_grad_fluctuations(self) -> bool:
+    def should_track_grad_fluctuations(self, step: int | None = None) -> bool:
         """Return whether the next step should capture gradient fluctuations."""
         for group in self.param_groups:
             if not (
@@ -1504,17 +1688,18 @@ class HybridMuonOptimizer(Optimizer):
                 continue
             if group.get("physmuon_shadow", True):
                 return True
-            if int(group.get("pm_step", 0)) >= int(group["physmuon_start_step"]):
+            t = int(group.get("pm_step", 0)) if step is None else step
+            if t >= int(group["physmuon_start_step"]):
                 return True
         return False
 
     def observe_grad_fluctuations(
         self,
-        fluctuations: Mapping[torch.nn.Parameter, tuple[torch.Tensor, torch.Tensor]],
+        fluctuations: Mapping[torch.nn.Parameter, _BudgetObservation],
     ) -> None:
         """Stage per-parameter ``(row_var, col_var)`` fluctuations for the next ``step()``.
 
-        Used only when ``physmuon=True`` and ``physmuon_budget=True``.
+        An optional third scalar tensor marks whether all ranks observed the gradient.
         """
         self._pending_fluctuations = fluctuations
 
@@ -1522,10 +1707,22 @@ class HybridMuonOptimizer(Optimizer):
     def register_ddp_budget_hook(
         cls,
         ddp_module: torch.nn.parallel.DistributedDataParallel,
-        optimizer: HybridMuonOptimizer,
+        optimizer: Optimizer,
+        *,
+        full_param_groups: Sequence[dict[str, Any]] | None = None,
+        base_hook: Callable | None = None,
+        base_state: Any = None,
+        register: bool = True,
     ) -> DDPPhysMuonBudgetHook:
         """Attach a DDP communication hook that feeds Change 2 gradient fluctuations."""
-        return DDPPhysMuonBudgetHook(ddp_module, optimizer)
+        return DDPPhysMuonBudgetHook(
+            ddp_module,
+            optimizer,
+            full_param_groups=full_param_groups,
+            base_hook=base_hook,
+            base_state=base_state,
+            register=register,
+        )
 
     @staticmethod
     def compute_global_grad_norm(
@@ -1545,34 +1742,35 @@ class HybridMuonOptimizer(Optimizer):
             return torch.zeros((), dtype=torch.float64, device="cpu")
         if not stable:
             return torch.nn.utils.get_total_norm(grads, error_if_nonfinite=False)
+        return HybridMuonOptimizer._compute_global_grad_norm(grads)
+
+    @staticmethod
+    def _compute_global_grad_norm(grads: Sequence[torch.Tensor]) -> torch.Tensor:
+        """Scale before squaring; materialize only scalar norms for sharded grads."""
         first = grads[0]
-        if all(g.device == first.device and g.dtype == first.dtype for g in grads):
+        if all(
+            g.device == first.device
+            and g.dtype == first.dtype
+            and not hasattr(g, "full_tensor")
+            for g in grads
+        ):
             scale = torch.stack(torch._foreach_norm(grads, float("inf"))).max()
             scale = torch.where(scale > 0, scale, scale.new_ones(()))
             scaled = torch._foreach_norm(torch._foreach_div(grads, scale), 2.0)
             return scale.double() * torch.linalg.vector_norm(
                 torch.stack(scaled).double()
             )
-        target_dev = first.device
-        inf_norms = torch.stack(
-            [
-                torch.linalg.vector_norm(g, ord=float("inf")).to(
-                    device=target_dev, dtype=torch.float64
-                )
-                for g in grads
-            ]
-        )
-        scale = inf_norms.max()
+
+        def scalar_norm(g: torch.Tensor, order: float) -> torch.Tensor:
+            norm = torch.linalg.vector_norm(g, ord=order)
+            if hasattr(norm, "full_tensor"):
+                norm = norm.full_tensor()
+            return norm.to(device=first.device, dtype=torch.float64)
+
+        scale = torch.stack([scalar_norm(g, float("inf")) for g in grads]).max()
         scale = torch.where(scale > 0, scale, scale.new_ones(()))
-        scaled = torch.stack(
-            [
-                torch.linalg.vector_norm(
-                    g.to(device=target_dev, dtype=torch.float64) / scale
-                )
-                for g in grads
-            ]
-        )
-        return scale * torch.linalg.vector_norm(scaled)
+        scaled = [scalar_norm(g.double() / scale.to(g.device), 2.0) for g in grads]
+        return scale * torch.linalg.vector_norm(torch.stack(scaled))
 
     def set_pre_clip_grad_norm(self, grad_norm: torch.Tensor | float | None) -> None:
         """Supply the pre-clip global gradient norm for the next ``step()``.
@@ -1596,6 +1794,7 @@ class HybridMuonOptimizer(Optimizer):
         *,
         wrapper_param_groups: list[dict[str, Any]] | None = None,
         resume_step: int | None = None,
+        respect_disable_flags: bool = False,
     ) -> None:
         """Re-apply newly enabled PhysMuon opt-in and invalidate runtime caches.
 
@@ -1619,6 +1818,11 @@ class HybridMuonOptimizer(Optimizer):
                 for key in _PHYSMUON_CONFIG_KEYS:
                     if key not in group:
                         group[key] = prior_cfg[key]
+            for key in ("physmuon", "physmuon_budget"):
+                if not prior_cfg[key] and (
+                    respect_disable_flags or key in self._explicit_disables[idx]
+                ):
+                    group[key] = False
             self._validate_physmuon_group(group)
             if (
                 resume_step is not None
@@ -1626,19 +1830,53 @@ class HybridMuonOptimizer(Optimizer):
                 and "pm_step" not in group
             ):
                 group["pm_step"] = int(resume_step)
+            # ZeRO broadcasts group tensors on CPU and copies outer settings back
+            # into the inner optimizer before every update. Keep both in sync.
+            full_group = (
+                group if wrapper_param_groups is None else wrapper_param_groups[idx]
+            )
+            if full_group["params"]:
+                device = full_group["params"][0].device
+                for key, dtype in _GROUP_TENSOR_DTYPES.items():
+                    if key in group:
+                        group[key] = torch.as_tensor(
+                            group[key], device=device, dtype=dtype
+                        ).clone()
             if wrapper_param_groups is not None:
-                wgroup = wrapper_param_groups[idx]
-                for key in _PHYSMUON_CONFIG_KEYS:
-                    wgroup[key] = group[key]
-                if "pm_step" in group:
-                    wgroup["pm_step"] = group["pm_step"]
+                full_group.update(
+                    {key: value for key, value in group.items() if key != "params"}
+                )
         self._pending_grad_norm = None
         self._pending_fluctuations = None
         self._budget_inputs.clear()
+        self._routing_built = False
         self._adam_signature = None
         self._per_parameter_adam_clock = False
         self._bias_corrections_migrated = False
         self._clear_cuda_graphs()
+
+    def state_dict(self) -> dict[str, Any]:
+        """Save each Adam owner's clock before ZeRO consolidates the shards."""
+        saved = super().state_dict()
+        if self._defer_physmuon_finalize:
+            # DCP is requesting its load template, whose keys must match the source.
+            return saved
+        for group in saved["param_groups"]:
+            if "beta1_pow_device" not in group or "beta2_pow_device" not in group:
+                continue
+            for pid in group["params"]:
+                state = saved["state"].get(pid, {})
+                if "exp_avg" in state and "bias_correction1" not in state:
+                    saved["state"][pid] = {
+                        **state,
+                        "bias_correction1": (1.0 - group["beta1_pow_device"])
+                        .detach()
+                        .clone(),
+                        "bias_correction2": (1.0 - group["beta2_pow_device"])
+                        .detach()
+                        .clone(),
+                    }
+        return saved
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """
@@ -1650,8 +1888,11 @@ class HybridMuonOptimizer(Optimizer):
             Optimizer state returned by :meth:`state_dict`.
         """
         prior_pm_configs = self.snapshot_physmuon_configs()
-        super().load_state_dict(state_dict)
-        self.finalize_physmuon_state_load(prior_pm_configs)
+        ordinary, protected = split_physmuon_state(state_dict, self.param_groups)
+        super().load_state_dict(ordinary)
+        restore_physmuon_state(self, protected)
+        if not self._defer_physmuon_finalize:
+            self.finalize_physmuon_state_load(prior_pm_configs)
 
     def _clear_cuda_graphs(self) -> None:
         """Discard captures whose tensor addresses or routing may be stale."""
@@ -1741,9 +1982,7 @@ class HybridMuonOptimizer(Optimizer):
                 or magma_score.numel() != bs
                 or magma_score.device != param.device
             ):
-                magma_score = torch.full(
-                    (bs,), 0.5, dtype=torch.float32, device=param.device
-                )
+                magma_score = param.new_full((bs,), 0.5, dtype=torch.float32)
                 state["magma_score"] = magma_score
             elif magma_score.dtype != torch.float32:
                 magma_score = magma_score.to(dtype=torch.float32, device=param.device)
@@ -1846,12 +2085,7 @@ class HybridMuonOptimizer(Optimizer):
             or magma_score.numel() != batch_size
             or magma_score.device != param.device
         ):
-            magma_score = torch.full(
-                (batch_size,),
-                0.5,
-                dtype=torch.float32,
-                device=param.device,
-            )
+            magma_score = param.new_full((batch_size,), 0.5, dtype=torch.float32)
             state["magma_score"] = magma_score
         elif magma_score.dtype != torch.float32:
             magma_score = magma_score.to(dtype=torch.float32, device=param.device)
@@ -1961,12 +2195,7 @@ class HybridMuonOptimizer(Optimizer):
                 or magma_score.numel() != batch_size
                 or magma_score.device != param.device
             ):
-                magma_score = torch.full(
-                    (batch_size,),
-                    0.5,
-                    dtype=torch.float32,
-                    device=param.device,
-                )
+                magma_score = param.new_full((batch_size,), 0.5, dtype=torch.float32)
                 state["magma_score"] = magma_score
             elif magma_score.dtype != torch.float32:
                 magma_score = magma_score.to(dtype=torch.float32, device=param.device)
@@ -2357,15 +2586,15 @@ class HybridMuonOptimizer(Optimizer):
         ring = group.get("pm_spike_ring")
         if ring is None or ring.ndim != 1 or ring.numel() != window:
             group["pm_spike_ring"] = torch.full(
-                (window,), float("inf"), dtype=torch.float32, device=device
+                (window,), float("inf"), dtype=torch.float64, device=device
             )
             group["pm_spike_pos"] = torch.zeros((), dtype=torch.int64, device=device)
             group["pm_spike_count"] = torch.zeros((), dtype=torch.int64, device=device)
             group["pm_spike_frozen_steps"] = torch.zeros(
                 (), dtype=torch.int64, device=device
             )
-        elif ring.device != device or ring.dtype != torch.float32:
-            group["pm_spike_ring"] = ring.to(device=device, dtype=torch.float32)
+        elif ring.device != device or ring.dtype != torch.float64:
+            group["pm_spike_ring"] = ring.to(device=device, dtype=torch.float64)
 
         for key in ("pm_spike_pos", "pm_spike_count", "pm_spike_frozen_steps"):
             if key not in group:
@@ -2375,34 +2604,15 @@ class HybridMuonOptimizer(Optimizer):
 
         if "pm_spike_norm_in" not in group:
             group["pm_spike_norm_in"] = torch.zeros(
-                (), dtype=torch.float32, device=device
+                (), dtype=torch.float64, device=device
             )
         elif (
             group["pm_spike_norm_in"].device != device
-            or group["pm_spike_norm_in"].dtype != torch.float32
+            or group["pm_spike_norm_in"].dtype != torch.float64
         ):
             group["pm_spike_norm_in"] = group["pm_spike_norm_in"].to(
-                device=device, dtype=torch.float32
+                device=device, dtype=torch.float64
             )
-
-    def _compute_global_grad_norm(
-        self, grads: tuple[torch.Tensor, ...], device: torch.device
-    ) -> torch.Tensor:
-        """Compute global L2 gradient norm as a 0-dim float32 device tensor."""
-        if (
-            self._use_foreach
-            and len(grads) > 1
-            and all(g.dtype == torch.float32 for g in grads)
-        ):
-            per_param = torch._foreach_norm(list(grads))
-            return torch.linalg.vector_norm(
-                torch.stack(
-                    [n.to(device=device, dtype=torch.float32) for n in per_param]
-                )
-            )
-        return torch.linalg.vector_norm(
-            torch.stack([g.detach().float().norm().to(device=device) for g in grads])
-        )
 
     @staticmethod
     def _update_spike_guard(group: dict[str, Any]) -> torch.Tensor:
@@ -2444,7 +2654,7 @@ class HybridMuonOptimizer(Optimizer):
         self,
         group: dict[str, Any],
         route: dict[str, Any],
-        pending_by_id: dict[int, tuple[torch.Tensor, torch.Tensor]] | None,
+        pending_by_id: dict[int, _BudgetObservation] | None,
     ) -> None:
         """Ensure persistent budget state & staging buffers and copy pending observations."""
         for entry in route["muon_params"]:
@@ -2501,14 +2711,18 @@ class HybridMuonOptimizer(Optimizer):
 
             raw_r_buf, raw_c_buf, has_obs_buf = staged
             if pending_by_id is not None and id(p) in pending_by_id:
-                raw_r, raw_c = pending_by_id[id(p)]
+                observation = pending_by_id[id(p)]
+                raw_r, raw_c = observation[:2]
                 raw_r_buf.copy_(
                     raw_r.detach().to(device=dev, dtype=torch.float32).reshape(bs, rows)
                 )
                 raw_c_buf.copy_(
                     raw_c.detach().to(device=dev, dtype=torch.float32).reshape(bs, cols)
                 )
-                has_obs_buf.fill_(1.0)
+                if len(observation) == 3:
+                    has_obs_buf.copy_(observation[2])
+                else:
+                    has_obs_buf.fill_(1.0)
             else:
                 has_obs_buf.fill_(0.0)
 
@@ -3044,21 +3258,27 @@ class HybridMuonOptimizer(Optimizer):
         self._migrate_bias_corrections()
 
         signature, grads = self._collect_gradients()
-        if not signature:
+        if not signature and not any(g.get("physmuon") for g in self.param_groups):
             return loss
-        self._prepare_adam_clock(signature)
+        if signature:
+            self._prepare_adam_clock(signature)
 
-        # Host-driven scalars refresh outside every capture or replay.
-        device = self.param_groups[0]["params"][0].device
+        # An entire ZeRO shard (or just one group) may have no live parameters.
+        if self._graph_params:
+            device = self._graph_params[0].device
+        elif isinstance(ext_grad_norm, torch.Tensor):
+            device = ext_grad_norm.device
+        else:
+            device = torch.device("cpu")
         force_eager = False
-        fallback_grad_norm: torch.Tensor | None = None
+        norm = ext_grad_norm
         for group, route in zip(self.param_groups, self._routing, strict=True):
-            group_device = group["params"][0].device
+            group_device = group["params"][0].device if group["params"] else device
             self._ensure_group_tensors(group, group_device)
             group["lr_device"].fill_(float(group["lr"]))
             if not group.get("physmuon", False):
                 continue
-            if group.get("physmuon_budget", False):
+            if signature and group.get("physmuon_budget", False):
                 self._stage_budget_fluctuations(group, route, pending_fluct_by_id)
             t = int(group["pm_step"])
             start_step = int(group["physmuon_start_step"])
@@ -3069,65 +3289,52 @@ class HybridMuonOptimizer(Optimizer):
             ):
                 force_eager = True
             if float(group.get("physmuon_spike_guard", 0.0)) > 0.0:
-                if ext_grad_norm is not None:
-                    if torch.is_tensor(ext_grad_norm):
-                        norm_src = (
-                            ext_grad_norm.full_tensor()
-                            if hasattr(ext_grad_norm, "full_tensor")
-                            else ext_grad_norm
-                        )
-                        group["pm_spike_norm_in"].copy_(
-                            norm_src.detach()
-                            .to(device=group_device, dtype=torch.float32)
-                            .reshape(())
-                        )
+                if norm is None and grads:
+                    norm = self._compute_global_grad_norm(grads)
+                if norm is not None:
+                    if isinstance(norm, torch.Tensor):
+                        if hasattr(norm, "full_tensor"):
+                            norm = norm.full_tensor()
+                        group["pm_spike_norm_in"].copy_(norm.detach().reshape(()))
                     else:
-                        group["pm_spike_norm_in"].fill_(float(ext_grad_norm))
-                else:
-                    if fallback_grad_norm is None:
-                        fallback_grad_norm = self._compute_global_grad_norm(
-                            grads, device
-                        )
-                    group["pm_spike_norm_in"].copy_(
-                        fallback_grad_norm.to(device=group_device, dtype=torch.float32)
-                    )
-
-        def _advance_physmuon_steps() -> None:
-            for grp in self.param_groups:
-                if grp.get("physmuon", False):
-                    grp["pm_step"] = int(grp["pm_step"]) + 1
+                        group["pm_spike_norm_in"].fill_(norm)
+                    if not signature:
+                        self._update_spike_guard(group)
 
         if force_eager:
             self._clear_cuda_graphs()
-            self._step_impl(None)
-            _advance_physmuon_steps()
-            return loss
+        if signature:
+            if force_eager or not self._graph_supported(device):
+                self._step_impl(None)
+            else:
+                self._run_graph_step(signature, grads, device)
+        for group in self.param_groups:
+            if group.get("physmuon", False):
+                group["pm_step"] += 1
+        return loss
 
-        if not self._graph_supported(device):
-            self._step_impl(None)
-            _advance_physmuon_steps()
-            return loss
-
+    def _run_graph_step(
+        self,
+        signature: _GradientSignature,
+        grads: tuple[torch.Tensor, ...],
+        device: torch.device,
+    ) -> None:
         graph_step = self._graphs.get(signature)
         if graph_step is not None:
             torch._foreach_copy_(graph_step.static_grads, grads)
             graph_step.graph.replay()
-            _advance_physmuon_steps()
-            return loss
+            return
 
         warmups = self._graph_warmups.get(signature, 0)
         if warmups < CUDA_GRAPH_WARMUP_STEPS:
             self._graph_warmups[signature] = warmups + 1
             self._step_impl(None)
-            _advance_physmuon_steps()
-            return loss
+            return
 
         graph_step = self._capture_cuda_graph(signature, grads, device)
         self._graphs[signature] = graph_step
         self._graph_warmups.pop(signature)
         graph_step.graph.replay()
-        _advance_physmuon_steps()
-        return loss
 
     def _graph_supported(self, device: torch.device) -> bool:
         """Whether the whole-step CUDA graph serves this configuration."""
@@ -3230,7 +3437,7 @@ class HybridMuonOptimizer(Optimizer):
                 )
                 if has_adam_state and beta1_pow is None:
                     raise RuntimeError("HybridMuon Adam state is missing its clock")
-                if beta1_pow is not None:
+                if beta1_pow is not None and group["params"]:
                     device = group["params"][0].device
                     group["beta1_pow_device"] = torch.as_tensor(
                         beta1_pow, dtype=torch.float32, device=device
