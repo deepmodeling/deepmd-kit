@@ -41,6 +41,15 @@ def load_graph_def(model_file: str) -> tuple[tf.Graph, tf.GraphDef]:
     return graph, graph_def
 
 
+def is_compressed_model(graph: tf.Graph) -> bool:
+    """Return whether a frozen graph is marked as compressed."""
+    try:
+        return get_tensor_by_name_from_graph(graph, "model_type") == b"compressed_model"
+    except GraphWithoutTensorError:
+        # Older frozen graphs may have no model_type tensor.
+        return False
+
+
 def get_tensor_by_name_from_graph(graph: tf.Graph, tensor_name: str) -> tf.Tensor:
     """Load tensor value from the given tf.Graph object.
 

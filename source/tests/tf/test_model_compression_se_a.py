@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
 import os
+import tempfile
 import unittest
 
 import numpy as np
 
+from deepmd.main import (
+    main,
+)
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
@@ -114,6 +118,16 @@ class TestDeepPotAPBC(unittest.TestCase):
         )
         cls.atype = [0, 1, 1, 0, 1, 1]
         cls.box = np.array([13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0])
+
+    def test_convert_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            original = os.path.join(tmpdir, "original.dp")
+            compressed = os.path.join(tmpdir, "compressed.dp")
+            main(["convert-backend", FROZEN_MODEL, original])
+            self.assertTrue(os.path.isfile(original))
+            with self.assertRaisesRegex(ValueError, "Convert the uncompressed model"):
+                main(["convert-backend", COMPRESSED_MODEL, compressed])
+            self.assertFalse(os.path.exists(compressed))
 
     def test_attrs(self) -> None:
         self.assertEqual(self.dp_original.get_ntypes(), 2)
