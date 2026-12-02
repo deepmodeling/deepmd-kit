@@ -68,10 +68,10 @@ One can also [build the TensorFlow Python interface from source](https://www.ten
 
 :::{tab-item} PyTorch {{ pytorch_icon }}
 
-To install PyTorch, run
+For `torch.compile`, install a supported PyTorch release before building DeePMD-kit. This version supports PyTorch 2.11.x, 2.12.x and 2.13.x:
 
 ```sh
-pip install torch
+pip install 'torch>=2.11,<2.14'
 ```
 
 Follow [PyTorch documentation](https://pytorch.org/get-started/locally/) to install PyTorch built against different CUDA versions or without CUDA.
