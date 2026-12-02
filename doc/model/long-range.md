@@ -239,8 +239,7 @@ ranks over MPI and evaluates its own atoms against all of them, so that the
 ranks share the cost of the direct sum, while each evaluates the mesh of a
 periodic system whole (or by z-slab when `SOG_MIDTOWN_SLAB=1`). This requires
 DeePMD-kit built with MPI. Any other model that is not operator-eligible (such
-as an uncompressed DPA4C model) runs on a single rank, and `pair_style
-deepmd/kk` evaluates such non-operator models on non-periodic systems only.
+as an uncompressed DPA4C model) runs on a single rank, and `pair_style deepmd/kk` evaluates such non-operator models on non-periodic systems only.
 
 Compressing a descriptor conditioned on `charge_spin` specializes the model
 to one charge state at a time, and a constraint that reads its total charge

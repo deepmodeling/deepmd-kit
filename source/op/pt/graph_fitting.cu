@@ -1378,8 +1378,7 @@ __global__ void __launch_bounds__(S::threads, S::min_blocks)
               store4(out, v);
             } else {
               const float c[4] = {v.x, v.y, v.z, v.w};
-              const float vv =
-                  p.add_jacobian != nullptr ? p.add_v[mc] : 0.f;
+              const float vv = p.add_jacobian != nullptr ? p.add_v[mc] : 0.f;
               const float* jrow = p.add_jacobian != nullptr
                                       ? (p.add_jacobian + mc * p.din + n)
                                       : nullptr;

@@ -35,15 +35,15 @@
               cudaGetErrorString(e));                                \
     }                                                                \
   } while (0)
-#define CK_FFT_RET(state, x, retval)                                       \
-  do {                                                                     \
-    cufftResult r_ = (x);                                                  \
-    if (r_ != CUFFT_SUCCESS) {                                             \
-      (state)->last_fft_error = static_cast<int>(r_);                      \
-      fprintf(stderr, "sog_gpu cuFFT %s:%d status=%d\n", __FILE__,         \
-              __LINE__, static_cast<int>(r_));                             \
-      return retval;                                                       \
-    }                                                                      \
+#define CK_FFT_RET(state, x, retval)                                         \
+  do {                                                                       \
+    cufftResult r_ = (x);                                                    \
+    if (r_ != CUFFT_SUCCESS) {                                               \
+      (state)->last_fft_error = static_cast<int>(r_);                        \
+      fprintf(stderr, "sog_gpu cuFFT %s:%d status=%d\n", __FILE__, __LINE__, \
+              static_cast<int>(r_));                                         \
+      return retval;                                                         \
+    }                                                                        \
   } while (0)
 #define CK_FFT(state, x) CK_FFT_RET(state, x, )
 namespace {
@@ -1490,10 +1490,11 @@ __global__ void k_mul_ik(int nx,
   } else {
     ka = kfz * mz;
   }
-  // Drop the Nyquist plane of the differentiated axis (and ka == 0): multiplying
-  // a Nyquist mode by +i*ka breaks Hermitian symmetry with its conjugate partner
-  // on the same Nyquist plane.  Keep modes on another axis's Nyquist plane when
-  // the differentiated coordinate has an ordinary conjugate partner.
+  // Drop the Nyquist plane of the differentiated axis (and ka == 0):
+  // multiplying a Nyquist mode by +i*ka breaks Hermitian symmetry with its
+  // conjugate partner on the same Nyquist plane.  Keep modes on another axis's
+  // Nyquist plane when the differentiated coordinate has an ordinary conjugate
+  // partner.
   if (axis_nyq || ka == 0.0) {
     out[idx].x = 0.f;
     out[idx].y = 0.f;
@@ -4573,7 +4574,8 @@ extern "C" int sog_gpu_slab_setup(
     SogGpuState* s, int nx, int ny, int nz, int ZL, int YL) {
   const int Nh = nx / 2 + 1;
   // The plans depend on the full grid shape (nx,ny,nz) as well as ZL/YL:
-  // e.g. 4x16x16 and 5x16x16 share Nh=3, ZL=16, YL=16 with different row stride.
+  // e.g. 4x16x16 and 5x16x16 share Nh=3, ZL=16, YL=16 with different row
+  // stride.
   if (s->slab_plan_nx == nx && s->slab_plan_ny == ny && s->slab_plan_nz == nz &&
       s->slab_ZL == ZL && s->slab_YL == YL && s->slab_Nh == Nh &&
       s->plan_xy_rc && s->plan_xy_cr && s->plan_z) {
@@ -4667,8 +4669,8 @@ extern "C" int sog_gpu_slab_unpack_green_izpack_dev(SogGpuState* s,
   const size_t nc = (size_t)nz * Nh * YL;  // complex elements each way
   int tb = 256;
   size_t gg = (nc + tb - 1) / tb;
-  k_unpack_blocks_to_pen<<<(int)gg, tb, 0, g_sog_stream>>>(
-      Nh, ny, nz, np, YL, s->s_rho, s->s_pot);
+  k_unpack_blocks_to_pen<<<(int)gg, tb, 0, g_sog_stream>>>(Nh, ny, nz, np, YL,
+                                                           s->s_rho, s->s_pot);
   CK(cudaGetLastError());
   cufftSetStream(s->plan_z, g_sog_stream);
   if (cufftExecC2C(s->plan_z, s->s_pot, s->s_pot, CUFFT_FORWARD) !=
@@ -4696,8 +4698,8 @@ extern "C" int sog_gpu_slab_unpack_green_izpack_dev(SogGpuState* s,
       CUFFT_SUCCESS) {
     return -3;
   }
-  k_pack_pen_to_blocks<<<(int)gg, tb, 0, g_sog_stream>>>(
-      Nh, ny, nz, np, YL, s->s_pot, s->s_rho);
+  k_pack_pen_to_blocks<<<(int)gg, tb, 0, g_sog_stream>>>(Nh, ny, nz, np, YL,
+                                                         s->s_pot, s->s_rho);
   CK(cudaGetLastError());
   return 0;
 }
@@ -4726,16 +4728,16 @@ extern "C" int sog_gpu_slab_grad_izpack_dev(SogGpuState* s,
   const size_t nc = (size_t)nz * Nh * YL;
   int tb = 256;
   size_t gg = (nc + tb - 1) / tb;
-  k_ik_pencil<<<(int)gg, tb, 0, g_sog_stream>>>(
-      Nh, nx, ny, nz, ylo, YL, lx, ly, lz, s->s_pot2, s->s_pot, axis);
+  k_ik_pencil<<<(int)gg, tb, 0, g_sog_stream>>>(Nh, nx, ny, nz, ylo, YL, lx, ly,
+                                                lz, s->s_pot2, s->s_pot, axis);
   CK(cudaGetLastError());
   cufftSetStream(s->plan_z, g_sog_stream);
   if (cufftExecC2C(s->plan_z, s->s_pot, s->s_pot, CUFFT_INVERSE) !=
       CUFFT_SUCCESS) {
     return -3;
   }
-  k_pack_pen_to_blocks<<<(int)gg, tb, 0, g_sog_stream>>>(
-      Nh, ny, nz, np, YL, s->s_pot, s->s_rho);
+  k_pack_pen_to_blocks<<<(int)gg, tb, 0, g_sog_stream>>>(Nh, ny, nz, np, YL,
+                                                         s->s_pot, s->s_rho);
   CK(cudaGetLastError());
   return 0;
 }
@@ -5174,8 +5176,8 @@ extern "C" void sog_gpu_red_download(SogGpuState* s, double* host) {
   if (s->d_red == nullptr) {
     return;
   }
-  CK(cudaMemcpyAsync(host, s->d_red, 7 * sizeof(double),
-                     cudaMemcpyDeviceToHost, g_sog_stream));
+  CK(cudaMemcpyAsync(host, s->d_red, 7 * sizeof(double), cudaMemcpyDeviceToHost,
+                     g_sog_stream));
   CK(cudaStreamSynchronize(g_sog_stream));
 }
 
@@ -5282,8 +5284,8 @@ extern "C" void sog_gpu_brick_add_planes(SogGpuState* s,
                                          size_t n) {
   int tb = 256;
   size_t gg = (n + tb - 1) / tb;
-  k_add_into_u64<<<(int)gg, tb, 0, g_sog_stream>>>(
-      s->s_brick_fx + dst_off, s->s_brick_fx + src_off, n);
+  k_add_into_u64<<<(int)gg, tb, 0, g_sog_stream>>>(s->s_brick_fx + dst_off,
+                                                   s->s_brick_fx + src_off, n);
   CK(cudaGetLastError());
 }
 extern "C" void sog_gpu_brick_copy_planes_at(
@@ -5654,12 +5656,12 @@ static void setup_replicated(SogGpuState* s,
   if (s->slab_mode || s->double_mesh != want || nx != s->nx || ny != s->ny ||
       nz != s->nz) {
     free_grid_buffers(s);
-    auto fail = [&]() {
-      free_grid_buffers(s);
-    };
+    auto fail = [&]() { free_grid_buffers(s); };
     if (want) {
-      if (cudaMalloc(&s->d_rho, ng * sizeof(cufftDoubleComplex)) != cudaSuccess ||
-          cudaMalloc(&s->d_pot, ng * sizeof(cufftDoubleComplex)) != cudaSuccess ||
+      if (cudaMalloc(&s->d_rho, ng * sizeof(cufftDoubleComplex)) !=
+              cudaSuccess ||
+          cudaMalloc(&s->d_pot, ng * sizeof(cufftDoubleComplex)) !=
+              cudaSuccess ||
           cudaMalloc(&s->d_ge, ng * sizeof(double)) != cudaSuccess ||
           cudaMalloc(&s->d_gf, ng * sizeof(double)) != cudaSuccess ||
           cudaMalloc(&s->d_gv, ng * sizeof(double)) != cudaSuccess ||
@@ -6722,10 +6724,10 @@ extern "C" void sog_gpu_spread_brick_dev_ptr(SogGpuState* s,
       } else {
         const int gwb = (nlocal + kSpreadPack * kSpreadWarps - 1) /
                         (kSpreadPack * kSpreadWarps);
-        k_spread_cubes2_brick_packed6
-            <<<gwb, kSpreadWarps * 32, 0, g_sog_stream>>>(
-                nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
-                nzlo, nzhi, s->s_brick_fx);
+        k_spread_cubes2_brick_packed6<<<gwb, kSpreadWarps * 32, 0,
+                                        g_sog_stream>>>(
+            nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+            nzlo, nzhi, s->s_brick_fx);
       }
     }
     CK(cudaGetLastError());
@@ -7003,9 +7005,9 @@ extern "C" void sog_gpu_gather_brick_dev_ik(SogGpuState* s,
     }
     CK(cudaMemcpyAsync(s->d_boxlo, boxlo, 3 * sizeof(double),
                        cudaMemcpyHostToDevice, g_sog_stream));
-    k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(
-        nlocal, s->d_x, s->d_boxlo, 1.0 / lx, 1.0 / ly, 1.0 / lz, nx, ny, nz,
-        frac);
+    k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(nlocal, s->d_x, s->d_boxlo,
+                                                1.0 / lx, 1.0 / ly, 1.0 / lz,
+                                                nx, ny, nz, frac);
   }
   const float* ub = (u != nullptr) ? u : s->d_brick;
   const bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);

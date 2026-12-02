@@ -26,7 +26,6 @@ from deepmd.jax.env import (
     jax,
     nnx,
 )
-
 from deepmd.utils.argcheck import (
     LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS,
 )

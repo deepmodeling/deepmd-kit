@@ -546,7 +546,8 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
   torch::Tensor cells = box.detach().to(at::kCPU).to(at::kDouble).contiguous();
   const double* cell = cells.data_ptr<double>();
   std::vector<int64_t> nf_host(frame_count);
-  if (frame_count == 1 && call_capturing && !n_node_per_frame.device().is_cpu()) {
+  if (frame_count == 1 && call_capturing &&
+      !n_node_per_frame.device().is_cpu()) {
     // Inside CUDA graph capture the device count cannot be synced to host;
     // captured graphs pass exact single-frame batches without trailing padding.
     nf_host[0] = n;
@@ -890,8 +891,8 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         cudaEventDestroy(local.done_event);
         local.done_event = nullptr;
       }
-      if (cudaEventCreateWithFlags(&local.done_event,
-                                   cudaEventDisableTiming) == cudaSuccess) {
+      if (cudaEventCreateWithFlags(&local.done_event, cudaEventDisableTiming) ==
+          cudaSuccess) {
         local.done_device = cur_dev;
       }
     }
