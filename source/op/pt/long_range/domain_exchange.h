@@ -28,6 +28,15 @@ int domain_rank(const torch::Tensor& communicator);
 // Copies ``count`` bytes of ``data`` from rank 0 to every rank.
 void broadcast_bytes(const torch::Tensor& communicator, void* data, int count);
 
+// Checks whether ``communicator`` is identical or congruent (same process
+// group and identical rank ordering) to the MPI communicator previously
+// recorded by ``domain_comm_record_cached``.
+bool domain_comm_matches_cached(const torch::Tensor& communicator);
+
+// Records a duplicate of ``communicator`` for subsequent identity checks
+// (collective over ``communicator``).
+void domain_comm_record_cached(const torch::Tensor& communicator);
+
 // Concatenates, in rank order, the rows of every rank. ``rows`` is a
 // contiguous float64 matrix of shape (M_r, W) on the CUDA device, with the
 // same W on every rank. Returns the rows of all ranks, of shape (sum_r M_r,

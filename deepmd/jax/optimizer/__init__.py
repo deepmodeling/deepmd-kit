@@ -27,6 +27,10 @@ from deepmd.jax.env import (
     nnx,
 )
 
+from deepmd.utils.argcheck import (
+    LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS,
+)
+
 from .adam import (
     build_adam,
 )
@@ -67,6 +71,20 @@ def build_optimizer(
     """
     params = deepcopy(dict(config))
     optimizer_type = params.pop("type", "Adam")
+    # The shared argcheck schema inserts PT-expt-only long-range kernel defaults
+    # into Adam/AdamW/HybridMuon. Consume unchanged defaults and reject any
+    # explicitly requested non-default values on JAX.
+    unsupported_lr = []
+    for key, default in LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS.items():
+        if key in params:
+            val = params.pop(key)
+            if val != default:
+                unsupported_lr.append(key)
+    if unsupported_lr:
+        raise ValueError(
+            f"Unsupported JAX {optimizer_type} options (pt_expt only): "
+            f"{sorted(unsupported_lr)}"
+        )
     beta1 = params.pop("adam_beta1", 0.9)
     beta2 = params.pop("adam_beta2", 0.95 if optimizer_type == "HybridMuon" else 0.999)
     if optimizer_type == "HybridMuon":

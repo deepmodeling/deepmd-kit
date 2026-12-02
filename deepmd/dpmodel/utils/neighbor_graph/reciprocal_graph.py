@@ -494,10 +494,14 @@ def build_ellipsoid_k_grid(
     nk = np.asarray(to_numpy_array(nk), dtype=np.int64).reshape(-1)
     if nk.shape != (3,) or np.any(nk < 1):
         raise ValueError(f"`nk` must be three positive integers, got {nk.tolist()}")
-    diag = np.zeros_like(cells, dtype=np.float64)
+    # Accept any orthogonal cell (including rotated orthogonal cubes) by
+    # checking the off-diagonal entries of the lattice-vector Gram matrix.
+    gram = np.einsum("fia,fja->fij", cells, cells)
     index = np.arange(3, dtype=np.int64)
-    diag[:, index, index] = cells[:, index, index]
-    if np.any(np.abs(cells - diag) > 1e-8):
+    diag = np.zeros_like(gram, dtype=np.float64)
+    diag[:, index, index] = gram[:, index, index]
+    scale = np.maximum(np.max(np.abs(gram[:, index, index]), axis=-1), 1.0)
+    if np.any(np.abs(gram - diag) > 1e-8 * scale[:, None, None]):
         raise ValueError(
             "the `ellipsoid` k-grid requires orthogonal cells; use "
             "`pme` or `ragged` for a tilted cell"
@@ -510,10 +514,13 @@ def build_ellipsoid_k_grid(
     n_grid = np.stack([g0[keep], g1[keep], g2[keep]], axis=-1)
     rec = 2.0 * math.pi * np.linalg.inv(cells)
     k = np.einsum("jm,fdm->fjd", n_grid, rec)
-    rows = [
-        k[f][np.sum(k[f] * k[f], axis=-1) <= k_max * k_max] for f in range(k.shape[0])
-    ]
-    vec, mask = _k_blocks(rows)
+    # Keep the packed ellipsoid k-axis static (sized by nk alone, independent
+    # of each frame's cell) and apply the physical k_max cutoff through the mask.
+    in_sphere = np.sum(k * k, axis=-1) <= k_max * k_max
+    vec, mask = _k_blocks(list(k))
+    mask_flat = mask.reshape(mask.shape[0], -1)
+    mask_flat[:, : in_sphere.shape[1]] &= in_sphere
+    mask = mask_flat.reshape(mask.shape)
     return _k_grid(box, vec, mask, _frame_slots(n_node), coord)
 
 

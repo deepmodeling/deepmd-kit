@@ -34,8 +34,8 @@ if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
 		fi
 	done
 elif [[ -z "${CUDA_VISIBLE_DEVICES+x}" ]]; then
-	gpu_count=$(nvidia-smi -L 2>/dev/null | wc -l)
-	[ "$gpu_count" -gt 0 ] || gpu_count=1
+	gpu_count=$(nvidia-smi -L 2>/dev/null | wc -l || true)
+	[ "${gpu_count:-0}" -gt 0 ] || gpu_count=1
 	for ((_i = 0; _i < gpu_count; _i++)); do
 		gpu_devices+=("${_i}")
 	done
@@ -55,7 +55,8 @@ run() {
 	local log=$1
 	shift
 	if ! "$@" >"$log" 2>&1; then
-		echo "validation run failed; see $log" >&2
+		echo "validation run failed ($log):" >&2
+		cat "$log" >&2
 		failed=1
 	fi
 }
@@ -63,7 +64,8 @@ run_env() {
 	local log=$1
 	shift
 	if ! env "$@" >"$log" 2>&1; then
-		echo "validation run failed; see $log" >&2
+		echo "validation run failed ($log):" >&2
+		cat "$log" >&2
 		failed=1
 	fi
 }
@@ -98,7 +100,8 @@ python3 - "$tmp" <<'PY'
 import pathlib, re, sys
 root=pathlib.Path(sys.argv[1]); rows={}
 for p in sorted(root.glob('*.log')):
-    m=re.search(r'^\s*0\s+(-?\d+\.\d+)\s+(-?\d+\.\d+)', p.read_text(), re.M)
+    num=r'[-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?'
+    m=re.search(rf'^\s*0\s+({num})\s+({num})[ \t]*$', p.read_text(), re.M)
     if m: rows[p.stem]=(float(m.group(1)),float(m.group(2)))
 print(rows)
 e=[v[0] for v in rows.values()]; p=[v[1] for v in rows.values()]

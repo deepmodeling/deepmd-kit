@@ -568,23 +568,21 @@ def latent_charge_sum(
         # force the operator to synchronize to read them back.
         coefficient_arg = coefficient
     else:
-        # The B-spline backend evaluates them inside its device kernels.  The
-        # copy is cached on the kernel: rebuilding it every call allocates and
-        # uploads on each step.
+        # The B-spline backend evaluates them inside its device kernels.  Cache
+        # the device copy keyed by content so kernel updates never serve stale
+        # coefficients.
         device = coord.device
-        cached_device = (
-            coefficient
-            if coefficient.device == device
-            else getattr(kernel, "_operator_coefficient_device", None)
-        )
-        if (
-            cached_device is None
-            or cached_device.device != device
-            or cached_device.shape != coefficient.shape
-        ):
-            cached_device = coefficient.to(device)
-            kernel._operator_coefficient_device = cached_device
-        coefficient_arg = cached_device
+        if coefficient.device == device:
+            coefficient_arg = coefficient
+        else:
+            content_key = (device, tuple(coefficient.detach().flatten().tolist()))
+            cached = getattr(kernel, "_operator_coefficient_cache", None)
+            if cached is None or cached[0] != content_key:
+                cached_device = coefficient.to(device)
+                kernel._operator_coefficient_cache = (content_key, cached_device)
+            else:
+                cached_device = cached[1]
+            coefficient_arg = cached_device
     args = [
         coord,
         charge,
@@ -609,5 +607,8 @@ def latent_charge_sum(
         # The default force mode stays implicit too; it is only ever non-zero
         # together with backend_code, so the argument lands in the force_mode
         # slot.
+        assert backend_code != 0, (
+            "force_mode != 0 requires non-default mesh_backend slot"
+        )
         args.append(force_code)
     return torch.ops.deepmd.latent_charge_sum(*args)

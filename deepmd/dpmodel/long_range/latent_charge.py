@@ -220,11 +220,13 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         live parameters. The frozen cutoff is serialized with the model.
         Requires ``periodic=True``.
     pme_spacing
-        The largest spacing of the mesh of a periodic frame, in Å; overrides
-        ``pme_accuracy``. The default is the spacing the measured error law of
-        :mod:`deepmd.dpmodel.long_range.grid_rule` gives at that target (and
-        three quarters of the Nyquist spacing of the wave-number cutoff when
-        the kernel's width is unknown to the rule). Requires ``periodic=True``.
+        The largest spacing of the mesh of a periodic frame, in Å; used when
+        ``pme_accuracy`` is left at its default (an explicit ``pme_accuracy``
+        overrides ``pme_spacing``). The default is the spacing the measured
+        error law of :mod:`deepmd.dpmodel.long_range.grid_rule` gives at that
+        target (and three quarters of the Nyquist spacing of the wave-number
+        cutoff when the kernel's width is unknown to the rule). Requires
+        ``periodic=True``.
     pme_order
         The order of the B-splines that spread the charges to the mesh.
         Requires ``periodic=True``.
@@ -574,13 +576,12 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             force_mode=self.force_mode,
             metric=self.pme_accuracy_metric,
         )
-        if self.mesh_backend == "bspline" and self.effective_order() >= 8:
-            # The measured law stops at order 4/6; its order-8 extrapolation
-            # leaves the B-spline assignment aliasing above the target (the
-            # PME model tests see ~2e-3 relative energy error at the default
-            # 1e-4).  A Nyquist-fraction cap keeps the high-order PME mesh
-            # inside the band where the assignment factor is accurate.  This
-            # is a PME-model policy; the general grid rule keeps its law.
+        if self.mesh_backend == "bspline" and self.effective_order() >= 7:
+            # The measured law stops at order 4/6; order 7 and order >= 8 are
+            # extrapolated, where B-spline assignment aliasing can exceed the
+            # target (the PME model tests see ~2e-3 relative energy error at
+            # the default 1e-4).  A Nyquist-fraction cap keeps extrapolated
+            # high-order PME meshes inside the accurate band.
             spacing = min(spacing, PME_SPACING_FRACTION * math.pi / k_max)
         return spacing
 
@@ -767,6 +768,21 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             # formed in float64 whatever the precision of the geometry.
             charge_64 = xp.astype(charge, xp.float64)
             if self.k_grid_mode == "pme":
+                if self.mesh_backend != "bspline":
+                    raise NotImplementedError(
+                        "the reference `call_graph()` PME path evaluates "
+                        "`mesh_backend='bspline'` only; "
+                        f"`mesh_backend={self.mesh_backend!r}` requires the "
+                        "CUDA `deepmd::latent_charge_sum` operator (pt_expt "
+                        "frozen `.pt2` / canonical path)"
+                    )
+                if self.force_mode != "ad":
+                    raise NotImplementedError(
+                        "the reference `call_graph()` PME path differentiates "
+                        "assignment weights (`force_mode='ad'`) only; "
+                        "`force_mode='ik'` requires the CUDA "
+                        "`deepmd::latent_charge_sum` operator"
+                    )
                 reciprocal = mesh_energy(
                     charge_64,
                     topologies[PME_MESH],

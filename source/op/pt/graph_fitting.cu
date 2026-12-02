@@ -1368,20 +1368,25 @@ __global__ void __launch_bounds__(S::threads, S::min_blocks)
             }
           } else if (p.d_x != nullptr && r < rows && n < p.din) {
             float* out = p.d_x + mc * p.din + n;
-            if (p.add_jacobian != nullptr) {
-              const float vv = p.add_v[mc];
-              const float* jrow = p.add_jacobian + mc * p.din + n;
-              v = make_float4(v.x + jrow[0] * vv, v.y + jrow[1] * vv,
-                              v.z + jrow[2] * vv, v.w + jrow[3] * vv);
-            }
             if (vector_output) {
+              if (p.add_jacobian != nullptr) {
+                const float vv = p.add_v[mc];
+                const float* jrow = p.add_jacobian + mc * p.din + n;
+                v = make_float4(v.x + jrow[0] * vv, v.y + jrow[1] * vv,
+                                v.z + jrow[2] * vv, v.w + jrow[3] * vv);
+              }
               store4(out, v);
             } else {
               const float c[4] = {v.x, v.y, v.z, v.w};
+              const float vv =
+                  p.add_jacobian != nullptr ? p.add_v[mc] : 0.f;
+              const float* jrow = p.add_jacobian != nullptr
+                                      ? (p.add_jacobian + mc * p.din + n)
+                                      : nullptr;
 #pragma unroll
               for (int q = 0; q < 4; ++q) {
                 if (n + q < p.din) {
-                  out[q] = c[q];
+                  out[q] = jrow != nullptr ? (c[q] + jrow[q] * vv) : c[q];
                 }
               }
             }
@@ -2475,6 +2480,9 @@ void fitting_energy_gradient_range(cudaStream_t stream,
                                    const float* add_v) {
   check_energy_parameters(ws, bs, resnets, w_head, b_head, bias_atom_e);
   check_fused_plan(plan, ws);
+  TORCH_CHECK((add_jacobian == nullptr) == (add_v == nullptr),
+              "fitting_energy_gradient_range: add_jacobian and add_v must "
+              "either both be set or both be null");
   FusedNetwork p{};
   p.x = x;
   p.atype = atype;

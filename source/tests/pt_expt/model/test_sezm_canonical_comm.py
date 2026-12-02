@@ -189,3 +189,36 @@ def test_dpa4_long_range_canonical_matches_model_forward() -> None:
         rtol=5e-4,
         atol=5e-4,
     )
+    torch.testing.assert_close(
+        got["atom_virial"].reshape_as(ref["atom_virial"]).to(torch.float64),
+        ref["atom_virial"],
+        rtol=5e-4,
+        atol=5e-4,
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"channels": 9},
+        {"pme_order": 13, "mesh_backend": "bspline"},
+        {"kernel": {"type": "sog", "n_gaussian": 33, "trainable": True}},
+        {
+            "charge_constraint": {
+                "source": "charge_spin",
+                "channel": 0,
+            }
+        },
+    ],
+)
+def test_dpa4_long_range_canonical_rejects_ineligible_configs(
+    overrides: dict,
+) -> None:
+    """Ineligible long-range configs do not enter the compact canonical graph path."""
+    cfg = _dpa4_config(n_blocks=2, with_long_range=True, precision="float64")
+    if "charge_constraint" in overrides:
+        cfg["descriptor"]["add_chg_spin_ebd"] = True
+        cfg["descriptor"]["default_chg_spin"] = [0.0, 1.0]
+    cfg["long_range"].update(overrides)
+    model = get_model(cfg)
+    assert canonical_lower_evaluator(model) != "graph"

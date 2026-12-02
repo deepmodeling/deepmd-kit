@@ -78,6 +78,49 @@ void broadcast_bytes(const torch::Tensor& communicator, void* data, int count) {
 #endif
 }
 
+namespace {
+#ifdef USE_MPI
+MPI_Comm& cached_nccl_mpi_comm() {
+  static MPI_Comm comm = MPI_COMM_NULL;
+  return comm;
+}
+#endif
+}  // namespace
+
+bool domain_comm_matches_cached(const torch::Tensor& communicator) {
+#ifdef USE_MPI
+  if (communicator_address(communicator, kOperator) == 0) {
+    return false;
+  }
+  MPI_Comm& saved = cached_nccl_mpi_comm();
+  if (saved == MPI_COMM_NULL) {
+    return false;
+  }
+  int cmp = MPI_UNEQUAL;
+  MPI_Comm_compare(saved, communicator_handle(communicator, kOperator), &cmp);
+  return cmp == MPI_IDENT || cmp == MPI_CONGRUENT;
+#else
+  (void)communicator;
+  return false;
+#endif
+}
+
+void domain_comm_record_cached(const torch::Tensor& communicator) {
+#ifdef USE_MPI
+  if (communicator_address(communicator, kOperator) == 0) {
+    return;
+  }
+  MPI_Comm& saved = cached_nccl_mpi_comm();
+  if (saved != MPI_COMM_NULL) {
+    MPI_Comm_free(&saved);
+    saved = MPI_COMM_NULL;
+  }
+  MPI_Comm_dup(communicator_handle(communicator, kOperator), &saved);
+#else
+  (void)communicator;
+#endif
+}
+
 std::pair<torch::Tensor, std::int64_t> gather_domain_rows(
     const torch::Tensor& communicator, const torch::Tensor& rows) {
 #ifdef USE_MPI

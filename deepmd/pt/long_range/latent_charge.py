@@ -94,6 +94,8 @@ class LatentChargeLongRange(LatentChargeLongRangeDP, torch.nn.Module):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         torch.nn.Module.__init__(self)
         LatentChargeLongRangeDP.__init__(self, *args, **kwargs)
+        if self.periodic:
+            _reject_unsupported_mesh_options(self.mesh_backend, self.force_mode)
 
     def __call__(self, *args: Any, **kwargs: Any) -> torch.Tensor:
         # ``NativeOP`` owns ``__call__``; drive ``forward`` through torch so

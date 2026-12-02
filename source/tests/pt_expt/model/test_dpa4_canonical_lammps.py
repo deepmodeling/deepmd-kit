@@ -27,12 +27,19 @@ from pathlib import (
 import pytest
 
 # Kokkos reads the device LAMMPS was launched on, so each rank gets its own
-# GPU.  OpenMPI exports OMPI_COMM_WORLD_LOCAL_RANK, MPICH MPI_LOCALRANKID and
-# Slurm SLURM_LOCALID; the modulo keeps a single-GPU runner on device 0.
+# GPU from the inherited CUDA_VISIBLE_DEVICES mask when present (preserving
+# offsets and MIG/GPU UUIDs), falling back to 0..n-1 only when unset.
 _GPU_BY_RANK = (
     "r=${OMPI_COMM_WORLD_LOCAL_RANK:-${MPI_LOCALRANKID:-${SLURM_LOCALID:-0}}}; "
-    'n=$(nvidia-smi -L 2>/dev/null | wc -l); [ "$n" -gt 0 ] || n=1; '
-    'export CUDA_VISIBLE_DEVICES=$((r % n)); exec "$@"'
+    'if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then '
+    'IFS="," read -r -a devs <<< "$CUDA_VISIBLE_DEVICES"; '
+    "idx=$((r % ${#devs[@]})); "
+    'dev="${devs[$idx]// /}"; '
+    'export CUDA_VISIBLE_DEVICES="$dev"; '
+    "else "
+    'n=$({ nvidia-smi -L 2>/dev/null || true; } | wc -l); [ "$n" -gt 0 ] || n=1; '
+    "export CUDA_VISIBLE_DEVICES=$((r % n)); "
+    'fi; exec "$@"'
 )
 
 pytestmark = pytest.mark.skipif(

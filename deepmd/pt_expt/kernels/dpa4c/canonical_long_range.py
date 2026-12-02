@@ -205,11 +205,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
         kernel,
         channel,
         COULOMB_CONSTANT,
-        # The midtown meshes carry a fixed 4- or 6-node stencil (CubeS2 or
-        # QuadS), never the B-spline default of 8.
-        (4 if long_range.pme_order == 4 else 6)
-        if long_range.mesh_backend in ("midtown", "quads")
-        else long_range.pme_order,
+        long_range.effective_order(),
         long_range.mesh_spacing() if long_range.periodic else 1.0,
         # No table is passed as None rather than as an empty list: the
         # AOTInductor proxy executor of torch 2.13 and earlier hands a

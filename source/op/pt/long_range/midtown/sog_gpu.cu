@@ -35,14 +35,27 @@
               cudaGetErrorString(e));                                \
     }                                                                \
   } while (0)
+#define CK_FFT_RET(state, x, retval)                                       \
+  do {                                                                     \
+    cufftResult r_ = (x);                                                  \
+    if (r_ != CUFFT_SUCCESS) {                                             \
+      (state)->last_fft_error = static_cast<int>(r_);                      \
+      fprintf(stderr, "sog_gpu cuFFT %s:%d status=%d\n", __FILE__,         \
+              __LINE__, static_cast<int>(r_));                             \
+      return retval;                                                       \
+    }                                                                      \
+  } while (0)
+#define CK_FFT(state, x) CK_FFT_RET(state, x, )
 namespace {
 __device__ __forceinline__ void atomic_add_double(double* address, double val);
 }
+static thread_local cudaStream_t g_sog_stream = nullptr;
 
 // ── device state ──
 struct SogGpuState {
   int nx = 0, ny = 0, nz = 0;
   size_t ngrid = 0;
+  int last_fft_error = CUFFT_SUCCESS;
   cufftHandle plan = 0;  // Z2Z, 3D (replicated, full grid)
   // Distributed (slab) k-space plans.  The (x,y) pair is real-to-complex: the
   // density in the brick is real, so only the compact half-spectrum (Nh =
@@ -50,6 +63,7 @@ struct SogGpuState {
   // complex (the +/-kz partners are needed after the x compression).
   cufftHandle plan_xy_rc = 0, plan_xy_cr = 0, plan_z = 0;
   int slab_ZL = -1, slab_YL = -1, slab_Nh = -1;
+  int slab_plan_nx = -1, slab_plan_ny = -1, slab_plan_nz = -1;
   // Whether the fp64 mesh set (d_rho/d_pot/d_ge/gf/gv) is allocated.  The
   // replicated solve never reads it, so a single-precision caller skips it and
   // this keeps the realloc predicate honest across a switch.
@@ -1228,6 +1242,14 @@ __global__ void __launch_bounds__(kSpreadWarps * 32)
     // The reference combines the already-rounded float L111/L311, in double.
     T.L211[ax][e] =
         (float)(-0.25 * (double)T.L111[ax][e] - 2.5 * (double)T.L311[ax][e]);
+  }
+  // Ensure both reflections (e=0 and e=1) of T.elt and T.S6 are visible across
+  // lanes before any lane reads its neighbor's reflection.
+  __syncwarp();
+  if (lane < 6 * PACK && (lane & 1) == 0) {
+    const int a = lane / 6;
+    const int ax = (lane - a * 6) >> 1;
+    Cs2Tab& T = sh_tab[warp][a];
 // eta/S6eta are permutations of the values above, not new polynomials.
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1456,14 +1478,10 @@ __global__ void k_mul_ik(int nx,
   const int my = iy - (2 * iy >= ny ? ny : 0);
   const int mz = iz - (2 * iz >= nz ? nz : 0);
   const int even_nx = (2 * nh - 1 != nx) ? 1 : 0;
-  // Self-conjugate points (k == -k): there the coefficient of a real field is
-  // real, so i*k_a*phi_hat is pure imaginary and cannot stay Hermitian -- the
-  // mode must be dropped.  Only these points; every other point of a Nyquist
-  // plane is a genuine conjugate pair inside the half spectrum and must stay.
-  const bool kx_self = (kh == 0) || (even_nx && kh == nh - 1);
-  const bool ky_self = (iy == 0) || ((ny % 2) == 0 && iy == ny / 2);
-  const bool kz_self = (iz == 0) || ((nz % 2) == 0 && iz == nz / 2);
-  const bool self = kx_self && ky_self && kz_self;
+  const bool kx_nyq = even_nx && (kh == nh - 1);
+  const bool ky_nyq = ((ny % 2) == 0 && iy == ny / 2);
+  const bool kz_nyq = ((nz % 2) == 0 && iz == nz / 2);
+  const bool axis_nyq = (axis == 0) ? kx_nyq : ((axis == 1) ? ky_nyq : kz_nyq);
   double ka;
   if (axis == 0) {
     ka = kfx * kh;
@@ -1472,7 +1490,11 @@ __global__ void k_mul_ik(int nx,
   } else {
     ka = kfz * mz;
   }
-  if (self || ka == 0.0) {
+  // Drop the Nyquist plane of the differentiated axis (and ka == 0): multiplying
+  // a Nyquist mode by +i*ka breaks Hermitian symmetry with its conjugate partner
+  // on the same Nyquist plane.  Keep modes on another axis's Nyquist plane when
+  // the differentiated coordinate has an ordinary conjugate partner.
+  if (axis_nyq || ka == 0.0) {
     out[idx].x = 0.f;
     out[idx].y = 0.f;
     return;
@@ -1616,9 +1638,10 @@ __global__ void k_mul_ik_full(int nx,
   const int mx = ix - (2 * ix >= nx ? nx : 0);
   const int my = iy - (2 * iy >= ny ? ny : 0);
   const int mz = iz - (2 * iz >= nz ? nz : 0);
-  const bool sx = (ix == 0) || ((nx % 2) == 0 && ix == nx / 2);
-  const bool sy = (iy == 0) || ((ny % 2) == 0 && iy == ny / 2);
-  const bool sz = (iz == 0) || ((nz % 2) == 0 && iz == nz / 2);
+  const bool kx_nyq = ((nx % 2) == 0 && ix == nx / 2);
+  const bool ky_nyq = ((ny % 2) == 0 && iy == ny / 2);
+  const bool kz_nyq = ((nz % 2) == 0 && iz == nz / 2);
+  const bool axis_nyq = (axis == 0) ? kx_nyq : ((axis == 1) ? ky_nyq : kz_nyq);
   double ka;
   if (axis == 0) {
     ka = kfx * mx;
@@ -1627,7 +1650,7 @@ __global__ void k_mul_ik_full(int nx,
   } else {
     ka = kfz * mz;
   }
-  if ((sx && sy && sz) || ka == 0.0) {
+  if (axis_nyq || ka == 0.0) {
     out[idx].x = 0.f;
     out[idx].y = 0.f;
     return;
@@ -1984,7 +2007,7 @@ __global__ void k_gather_cubes2_warp(int nlocal,
     GpuWeightGrad wg =
         (ORD == 4) ? cs2_wg4(tx, ty, tz, nd, xi) : cs2_wg6(tx, ty, tz, nd, xi);
     const double w = wg.v;
-    if (w == 0.0) {
+    if (w == 0.0 && wg.dx == 0.0 && wg.dy == 0.0 && wg.dz == 0.0) {
       continue;
     }
     const int gxi = wrap_near(ix0 + nd.dx, nx),
@@ -2657,9 +2680,10 @@ __global__ void k_ik_pencil(int Nh,
   const int iy = ylo + iyl;
   const int kym = iy - ny * ((2 * iy) / ny), kzm = iz - nz * ((2 * iz) / nz);
   const int even_nx = (2 * Nh - 1 != nx) ? 1 : 0;
-  const bool kx_self = (kh == 0) || (even_nx && kh == Nh - 1);
-  const bool ky_self = (iy == 0) || ((ny % 2) == 0 && iy == ny / 2);
-  const bool kz_self = (iz == 0) || ((nz % 2) == 0 && iz == nz / 2);
+  const bool kx_nyq = even_nx && (kh == Nh - 1);
+  const bool ky_nyq = ((ny % 2) == 0 && iy == ny / 2);
+  const bool kz_nyq = ((nz % 2) == 0 && iz == nz / 2);
+  const bool axis_nyq = (axis == 0) ? kx_nyq : ((axis == 1) ? ky_nyq : kz_nyq);
   double ka;
   if (axis == 0) {
     ka = 2 * M_PI / lx * kh;
@@ -2668,7 +2692,7 @@ __global__ void k_ik_pencil(int Nh,
   } else {
     ka = 2 * M_PI / lz * kzm;
   }
-  if ((kx_self && ky_self && kz_self) || ka == 0.0) {
+  if (axis_nyq || ka == 0.0) {
     out[i].x = 0.f;
     out[i].y = 0.f;
     return;
@@ -3001,6 +3025,13 @@ __global__ void __launch_bounds__(kSpreadWarps * 32)
     T.R[ax][e] = cs2_R(arg, xi);
     T.L211[ax][e] =
         (float)(-0.25 * (double)T.L111[ax][e] - 2.5 * (double)T.L311[ax][e]);
+  }
+  // Ensure both reflections (e=0 and e=1) of T.elt and T.S6 are visible across
+  // lanes before any lane reads its neighbor's reflection.
+  __syncwarp();
+  if (lane < 6 * PACK && (lane & 1) == 0) {
+    const int a = lane / 6, ax = (lane - a * 6) >> 1;
+    Cs2Tab& T = sh_tab[warp][a];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int src = (i == 2) ? 0 : 1;
@@ -3224,7 +3255,7 @@ __global__ void k_gather_cubes2_brick(int nlocal,
     const GpuWeightGrad wg =
         (ORD == 4) ? cs2_wg4(tf[0], tf[1], tf[2], nd, (float)kXi4)
                    : cs2_wg6(tf[0], tf[1], tf[2], nd, (float)kXi6);
-    if (wg.v == 0.f) {
+    if (wg.v == 0.f && wg.dx == 0.f && wg.dy == 0.f && wg.dz == 0.f) {
       continue;
     }
     const int gx = brick_coord(ix0 + nd.dx, nx, bxlo, bxhi);
@@ -4511,6 +4542,18 @@ extern "C" void sog_gpu_destroy(SogGpuState* s) {
   cudaFree(s->s_brick_fx);
   cudaFree(s->d_halo);
   cudaFree(s->d_frac);
+  cudaFree(s->d_hinv);
+  cudaEvent_t* evs[] = {&s->evt_spread_start, &s->evt_spread_stop,
+                        &s->evt_fftfwd_start, &s->evt_fftfwd_stop,
+                        &s->evt_kspace_start, &s->evt_kspace_stop,
+                        &s->evt_fftinv_start, &s->evt_fftinv_stop,
+                        &s->evt_gather_start, &s->evt_gather_stop};
+  for (cudaEvent_t* e : evs) {
+    if (*e != nullptr) {
+      cudaEventDestroy(*e);
+      *e = nullptr;
+    }
+  }
   delete s;
 }
 
@@ -4529,10 +4572,14 @@ extern "C" void sog_gpu_destroy(SogGpuState* s) {
 extern "C" int sog_gpu_slab_setup(
     SogGpuState* s, int nx, int ny, int nz, int ZL, int YL) {
   const int Nh = nx / 2 + 1;
-  // The plans depend on the GRID (nx,ny,nz), not just the slab shapes: a stale
-  // reuse after a grid change was a latent bug even before R2C.
-  if (s->slab_ZL == ZL && s->slab_YL == YL && s->slab_Nh == Nh &&
+  // The plans depend on the full grid shape (nx,ny,nz) as well as ZL/YL:
+  // e.g. 4x16x16 and 5x16x16 share Nh=3, ZL=16, YL=16 with different row stride.
+  if (s->slab_plan_nx == nx && s->slab_plan_ny == ny && s->slab_plan_nz == nz &&
+      s->slab_ZL == ZL && s->slab_YL == YL && s->slab_Nh == Nh &&
       s->plan_xy_rc && s->plan_xy_cr && s->plan_z) {
+    cufftSetStream(s->plan_xy_rc, g_sog_stream);
+    cufftSetStream(s->plan_xy_cr, g_sog_stream);
+    cufftSetStream(s->plan_z, g_sog_stream);
     return 0;
   }
   if (s->plan_xy_rc) {
@@ -4547,6 +4594,9 @@ extern "C" int sog_gpu_slab_setup(
   s->plan_xy_rc = 0;
   s->plan_xy_cr = 0;
   s->plan_z = 0;
+  s->slab_plan_nx = -1;
+  s->slab_plan_ny = -1;
+  s->slab_plan_nz = -1;
   // cuFFT takes sizes SLOWEST -> FASTEST.  Getting this backwards still looks
   // right on cubic grids and aliases once nx != ny; see
   // doc/model/long-range.md.
@@ -4575,6 +4625,12 @@ extern "C" int sog_gpu_slab_setup(
     s->plan_xy_cr = 0;
     return -1;
   }
+  cufftSetStream(s->plan_xy_rc, g_sog_stream);
+  cufftSetStream(s->plan_xy_cr, g_sog_stream);
+  cufftSetStream(s->plan_z, g_sog_stream);
+  s->slab_plan_nx = nx;
+  s->slab_plan_ny = ny;
+  s->slab_plan_nz = nz;
   s->slab_ZL = ZL;
   s->slab_YL = YL;
   s->slab_Nh = Nh;
@@ -4611,9 +4667,10 @@ extern "C" int sog_gpu_slab_unpack_green_izpack_dev(SogGpuState* s,
   const size_t nc = (size_t)nz * Nh * YL;  // complex elements each way
   int tb = 256;
   size_t gg = (nc + tb - 1) / tb;
-  k_unpack_blocks_to_pen<<<(int)gg, tb>>>(Nh, ny, nz, np, YL, s->s_rho,
-                                          s->s_pot);
+  k_unpack_blocks_to_pen<<<(int)gg, tb, 0, g_sog_stream>>>(
+      Nh, ny, nz, np, YL, s->s_rho, s->s_pot);
   CK(cudaGetLastError());
+  cufftSetStream(s->plan_z, g_sog_stream);
   if (cufftExecC2C(s->plan_z, s->s_pot, s->s_pot, CUFFT_FORWARD) !=
       CUFFT_SUCCESS) {
     return -2;
@@ -4621,9 +4678,10 @@ extern "C" int sog_gpu_slab_unpack_green_izpack_dev(SogGpuState* s,
   if (s->d_red == nullptr) {
     CK(cudaMalloc(&s->d_red, 20 * sizeof(double)));
   }
-  CK(cudaMemset(s->d_red, 0, 20 * sizeof(double)));
-  k_green_pencil<<<(int)gg, tb>>>(Nh, nx, ny, nz, ylo, YL, lx, ly, lz, s->s_pot,
-                                  s->s_gp, s->s_pot, scaleinv, s->d_red);
+  CK(cudaMemsetAsync(s->d_red, 0, 20 * sizeof(double), g_sog_stream));
+  k_green_pencil<<<(int)gg, tb, 0, g_sog_stream>>>(
+      Nh, nx, ny, nz, ylo, YL, lx, ly, lz, s->s_pot, s->s_gp, s->s_pot,
+      scaleinv, s->d_red);
   CK(cudaGetLastError());
   // The ik force mode needs phi_hat itself (not its inverse transform), so the
   // caller may ask for a copy before the spectrum is consumed below.
@@ -4631,14 +4689,15 @@ extern "C" int sog_gpu_slab_unpack_green_izpack_dev(SogGpuState* s,
     if (s->s_pot2 == nullptr) {
       return -5;
     }
-    CK(cudaMemcpy(s->s_pot2, s->s_pot, nc * sizeof(cufftComplex),
-                  cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpyAsync(s->s_pot2, s->s_pot, nc * sizeof(cufftComplex),
+                       cudaMemcpyDeviceToDevice, g_sog_stream));
   }
   if (cufftExecC2C(s->plan_z, s->s_pot, s->s_pot, CUFFT_INVERSE) !=
       CUFFT_SUCCESS) {
     return -3;
   }
-  k_pack_pen_to_blocks<<<(int)gg, tb>>>(Nh, ny, nz, np, YL, s->s_pot, s->s_rho);
+  k_pack_pen_to_blocks<<<(int)gg, tb, 0, g_sog_stream>>>(
+      Nh, ny, nz, np, YL, s->s_pot, s->s_rho);
   CK(cudaGetLastError());
   return 0;
 }
@@ -4667,14 +4726,16 @@ extern "C" int sog_gpu_slab_grad_izpack_dev(SogGpuState* s,
   const size_t nc = (size_t)nz * Nh * YL;
   int tb = 256;
   size_t gg = (nc + tb - 1) / tb;
-  k_ik_pencil<<<(int)gg, tb>>>(Nh, nx, ny, nz, ylo, YL, lx, ly, lz, s->s_pot2,
-                               s->s_pot, axis);
+  k_ik_pencil<<<(int)gg, tb, 0, g_sog_stream>>>(
+      Nh, nx, ny, nz, ylo, YL, lx, ly, lz, s->s_pot2, s->s_pot, axis);
   CK(cudaGetLastError());
+  cufftSetStream(s->plan_z, g_sog_stream);
   if (cufftExecC2C(s->plan_z, s->s_pot, s->s_pot, CUFFT_INVERSE) !=
       CUFFT_SUCCESS) {
     return -3;
   }
-  k_pack_pen_to_blocks<<<(int)gg, tb>>>(Nh, ny, nz, np, YL, s->s_pot, s->s_rho);
+  k_pack_pen_to_blocks<<<(int)gg, tb, 0, g_sog_stream>>>(
+      Nh, ny, nz, np, YL, s->s_pot, s->s_rho);
   CK(cudaGetLastError());
   return 0;
 }
@@ -4810,13 +4871,13 @@ constexpr int kNcclSum = 0;  // ncclRedOp_t
 // One communicator per process: neutralize/qmean (which have no handle) and
 // solve_auto share it, so the first collective can be the neutralization.
 void* g_comm = nullptr;
-// Stream of the current solve, used by the NCCL exchange.  The SOG entry
-// point runs on the caller's stream (AOTI side streams included); NCCL must
-// join that stream, not the legacy default stream.  The op serializes solves.
-static thread_local cudaStream_t g_sog_stream = nullptr;
-int g_rank = -1, g_np = -1,
+int g_rank = -1, g_np = -1, g_dev = -1,
     g_state = 0;  // 0 = not tried, 1 = usable, -1 = unavailable
 }  // namespace
+
+extern "C" void sog_gpu_set_stream(void* stream) {
+  g_sog_stream = static_cast<cudaStream_t>(stream);
+}
 
 extern "C" int sog_gpu_nccl_get_id(void* id) {
   NcclApi& a = nccl_api();
@@ -4824,9 +4885,6 @@ extern "C" int sog_gpu_nccl_get_id(void* id) {
 }
 
 extern "C" int sog_gpu_nccl_init(int np, int me, const void* id) {
-  if (g_state == 1 && g_np == np && g_rank == me) {
-    return 0;
-  }
   if (g_state == -1) {
     return -1;
   }
@@ -4838,6 +4896,13 @@ extern "C" int sog_gpu_nccl_init(int np, int me, const void* id) {
   if (!a.ok) {
     g_state = -1;
     return -1;
+  }
+  int cur_dev = -1;
+  cudaGetDevice(&cur_dev);
+  if (g_comm != nullptr) {
+    a.destroy(g_comm);
+    g_comm = nullptr;
+    g_state = 0;
   }
   void* comm = nullptr;
   const NcclUniqueId uid = *static_cast<const NcclUniqueId*>(id);
@@ -4853,6 +4918,7 @@ extern "C" int sog_gpu_nccl_init(int np, int me, const void* id) {
   g_comm = comm;
   g_np = np;
   g_rank = me;
+  g_dev = cur_dev;
   g_state = 1;
   return 0;
 }
@@ -4997,9 +5063,9 @@ extern "C" int sog_gpu_nccl_halo_rev(SogGpuState* s,
   }
   int tb = 256;
   size_t gg = (n + tb - 1) / tb;
-  k_add_into_u64<<<(int)gg, tb>>>(s->s_brick_fx + (size_t)zoff * plane,
-                                  recv_prev, n);
-  k_add_into_u64<<<(int)gg, tb>>>(
+  k_add_into_u64<<<(int)gg, tb, 0, g_sog_stream>>>(
+      s->s_brick_fx + (size_t)zoff * plane, recv_prev, n);
+  k_add_into_u64<<<(int)gg, tb, 0, g_sog_stream>>>(
       s->s_brick_fx + (size_t)(zoff + ZL - gh_lo) * plane, recv_next, n);
   CK(cudaGetLastError());
   return 0;
@@ -5035,9 +5101,11 @@ extern "C" int sog_gpu_nccl_halo_fwd_at(SogGpuState* s,
                          recv_prev, recv_next, kNcclFloat32) != 0) {
     return -1;
   }
-  CK(cudaMemcpy(base, recv_prev, n * sizeof(float), cudaMemcpyDeviceToDevice));
-  CK(cudaMemcpy(base + (size_t)(zoff + ZL) * plane, recv_next,
-                n * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cudaMemcpyAsync(base, recv_prev, n * sizeof(float),
+                     cudaMemcpyDeviceToDevice, g_sog_stream));
+  CK(cudaMemcpyAsync(base + (size_t)(zoff + ZL) * plane, recv_next,
+                     n * sizeof(float), cudaMemcpyDeviceToDevice,
+                     g_sog_stream));
   return 0;
 }
 // Forward halo (potential ghosts) on the FLOAT device brick.
@@ -5106,7 +5174,9 @@ extern "C" void sog_gpu_red_download(SogGpuState* s, double* host) {
   if (s->d_red == nullptr) {
     return;
   }
-  CK(cudaMemcpy(host, s->d_red, 7 * sizeof(double), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpyAsync(host, s->d_red, 7 * sizeof(double),
+                     cudaMemcpyDeviceToHost, g_sog_stream));
+  CK(cudaStreamSynchronize(g_sog_stream));
 }
 
 // cuFFT wants a suitably aligned pointer for R2C/C2R.  The brick's slab offset
@@ -5199,7 +5269,7 @@ extern "C" void sog_gpu_brick_add(SogGpuState* s,
   CK(cudaGetLastError());
 }
 extern "C" void sog_gpu_brick_zero(SogGpuState* s, size_t off, size_t n) {
-  CK(cudaMemset(s->d_brick + off, 0, n * sizeof(float)));
+  CK(cudaMemsetAsync(s->d_brick + off, 0, n * sizeof(float), g_sog_stream));
 }
 // Device-only plane moves inside the brick.  The np == 1 halo folds used the
 // host get/add pairs, i.e. 4*gh synchronising bus round trips per call: at a
@@ -5212,14 +5282,14 @@ extern "C" void sog_gpu_brick_add_planes(SogGpuState* s,
                                          size_t n) {
   int tb = 256;
   size_t gg = (n + tb - 1) / tb;
-  k_add_into_u64<<<(int)gg, tb>>>(s->s_brick_fx + dst_off,
-                                  s->s_brick_fx + src_off, n);
+  k_add_into_u64<<<(int)gg, tb, 0, g_sog_stream>>>(
+      s->s_brick_fx + dst_off, s->s_brick_fx + src_off, n);
   CK(cudaGetLastError());
 }
 extern "C" void sog_gpu_brick_copy_planes_at(
     SogGpuState* s, float* base, size_t src_off, size_t dst_off, size_t n) {
-  CK(cudaMemcpy(base + dst_off, base + src_off, n * sizeof(float),
-                cudaMemcpyDeviceToDevice));
+  CK(cudaMemcpyAsync(base + dst_off, base + src_off, n * sizeof(float),
+                     cudaMemcpyDeviceToDevice, g_sog_stream));
 }
 extern "C" void sog_gpu_brick_copy_planes(SogGpuState* s,
                                           size_t src_off,
@@ -5254,12 +5324,14 @@ extern "C" int sog_gpu_slab_xyfft_pack_brick_dev(
   }
   int tb = 256;
   size_t gg = (nc + tb - 1) / tb, gc = (nown + tb - 1) / tb;
-  k_fx_to_float<<<(int)gc, tb>>>(nown, s->s_brick_fx + doff, rin,
-                                 1.0 / kFxScale);
+  k_fx_to_float<<<(int)gc, tb, 0, g_sog_stream>>>(nown, s->s_brick_fx + doff,
+                                                  rin, 1.0 / kFxScale);
+  cufftSetStream(s->plan_xy_rc, g_sog_stream);
   if (cufftExecR2C(s->plan_xy_rc, rin, s->s_rho) != CUFFT_SUCCESS) {
     return -2;
   }
-  k_pack_xy_to_blocks<<<(int)gg, tb>>>(Nh, ny, nz, ZL, np, s->s_rho, s->s_pot);
+  k_pack_xy_to_blocks<<<(int)gg, tb, 0, g_sog_stream>>>(Nh, ny, nz, ZL, np,
+                                                        s->s_rho, s->s_pot);
   CK(cudaGetLastError());
   return 0;
 }
@@ -5276,8 +5348,9 @@ extern "C" int sog_gpu_slab_xyfft_pack_brick(SogGpuState* s,
     return rc;
   }
   const size_t nc = (size_t)(nx / 2 + 1) * ny * ZL;
-  CK(cudaMemcpy(host_snd, s->s_pot, 2 * nc * sizeof(float),
-                cudaMemcpyDeviceToHost));
+  CK(cudaMemcpyAsync(host_snd, s->s_pot, 2 * nc * sizeof(float),
+                     cudaMemcpyDeviceToHost, g_sog_stream));
+  CK(cudaStreamSynchronize(g_sog_stream));
   return 0;
 }
 
@@ -5302,7 +5375,8 @@ extern "C" int sog_gpu_slab_unpack_ixyfft_to_brick_dev(SogGpuState* s,
   const size_t nc = (size_t)Nh * ny * ZL;
   int tb = 256;
   size_t gg = (nc + tb - 1) / tb;
-  k_unpack_blocks_to_xy<<<(int)gg, tb>>>(Nh, ny, ZL, np, s->s_pot, s->s_rho);
+  k_unpack_blocks_to_xy<<<(int)gg, tb, 0, g_sog_stream>>>(Nh, ny, ZL, np,
+                                                          s->s_pot, s->s_rho);
   CK(cudaGetLastError());
   const size_t plane = (size_t)nx * ny;
   const size_t doff = (size_t)zoff * plane;
@@ -5313,20 +5387,22 @@ extern "C" int sog_gpu_slab_unpack_ixyfft_to_brick_dev(SogGpuState* s,
   } else {
     rout = ensure_real_f(s, nown);
   }
+  cufftSetStream(s->plan_xy_cr, g_sog_stream);
   if (cufftExecC2R(s->plan_xy_cr, s->s_rho, rout) != CUFFT_SUCCESS) {
     return -2;
   }
   if ((doff % 4) != 0) {
-    CK(cudaMemcpy(brick + doff, s->s_real, nown * sizeof(float),
-                  cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpyAsync(brick + doff, s->s_real, nown * sizeof(float),
+                       cudaMemcpyDeviceToDevice, g_sog_stream));
   }
   if (zoff > 0) {
-    CK(cudaMemset(brick, 0, (size_t)zoff * plane * sizeof(float)));
+    CK(cudaMemsetAsync(brick, 0, (size_t)zoff * plane * sizeof(float),
+                       g_sog_stream));
   }
   const size_t upper = (size_t)(ZB - zoff - ZL);
   if (upper > 0) {
-    CK(cudaMemset(brick + (size_t)(zoff + ZL) * plane, 0,
-                  upper * plane * sizeof(float)));
+    CK(cudaMemsetAsync(brick + (size_t)(zoff + ZL) * plane, 0,
+                       upper * plane * sizeof(float), g_sog_stream));
   }
   return 0;
 }
@@ -5578,45 +5654,51 @@ static void setup_replicated(SogGpuState* s,
   if (s->slab_mode || s->double_mesh != want || nx != s->nx || ny != s->ny ||
       nz != s->nz) {
     free_grid_buffers(s);
+    auto fail = [&]() {
+      free_grid_buffers(s);
+    };
     if (want) {
-      CK(cudaMalloc(&s->d_rho, ng * sizeof(cufftDoubleComplex)));
-      // The gradient meshes d_gx/d_gy/d_gz are not allocated: the gathers read
-      // only the potential mesh and differentiate the interpolation weights, so
-      // three complex grids (48 B per grid point) would be pure overhead.
-      CK(cudaMalloc(&s->d_pot, ng * sizeof(cufftDoubleComplex)));
-      CK(cudaMalloc(&s->d_ge, ng * sizeof(double)));
-      CK(cudaMalloc(&s->d_gf, ng * sizeof(double)));
-      CK(cudaMalloc(&s->d_gv, ng * sizeof(double)));
-      // cuFFT 3D expects (nz,ny,nx) with x fastest -> pass dims as (nz,ny,nx)
-      cufftPlan3d(&s->plan, nz, ny, nx, CUFFT_Z2Z);
+      if (cudaMalloc(&s->d_rho, ng * sizeof(cufftDoubleComplex)) != cudaSuccess ||
+          cudaMalloc(&s->d_pot, ng * sizeof(cufftDoubleComplex)) != cudaSuccess ||
+          cudaMalloc(&s->d_ge, ng * sizeof(double)) != cudaSuccess ||
+          cudaMalloc(&s->d_gf, ng * sizeof(double)) != cudaSuccess ||
+          cudaMalloc(&s->d_gv, ng * sizeof(double)) != cudaSuccess ||
+          cufftPlan3d(&s->plan, nz, ny, nx, CUFFT_Z2Z) != CUFFT_SUCCESS) {
+        fail();
+        return;
+      }
     }
     s->double_mesh = want;
-    // f_rho / f_pot (16 B per grid point, a third of this set) and the C2C plan
-    // belong to the QuadS branch alone; the CubeS₂ kernel this operator always
-    // selects runs on f_rho_fx / f_rho_r / f_spec / f_pot_r / f_gp.  They are
-    // now allocated on first use by ensure_quads_mesh().
-    CK(cudaMalloc(&s->f_gp, ng * sizeof(float2)));
-    CK(cudaMalloc(&s->f_rho_r, ng * sizeof(float)));
-    CK(cudaMalloc(&s->f_rho_fx, ng * sizeof(unsigned long long)));
-    // f_pot_r (4 B per grid point) is not allocated here: the replicated
-    // solve reuses f_rho_r for the potential, which is dead once the
-    // forward R2C has consumed the density.  The one caller that can skip
-    // the density rebuild (sog_gpu_solve_f with density_ready) allocates it
-    // on demand through ensure_pot_r().
-    cufftPlan3d(&s->f_plan_r2c, nz, ny, nx, CUFFT_R2C);
-    cufftPlan3d(&s->f_plan_c2r, nz, ny, nx, CUFFT_C2R);
+    if (cudaMalloc(&s->f_gp, ng * sizeof(float2)) != cudaSuccess ||
+        cudaMalloc(&s->f_rho_r, ng * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&s->f_rho_fx, ng * sizeof(unsigned long long)) !=
+            cudaSuccess) {
+      fail();
+      return;
+    }
+    if (cufftPlan3d(&s->f_plan_r2c, nz, ny, nx, CUFFT_R2C) != CUFFT_SUCCESS ||
+        cufftPlan3d(&s->f_plan_c2r, nz, ny, nx, CUFFT_C2R) != CUFFT_SUCCESS) {
+      fail();
+      return;
+    }
     {
       size_t w1 = 0, w2 = 0;
-      cufftGetSize(s->f_plan_r2c, &w1);
-      cufftGetSize(s->f_plan_c2r, &w2);
+      if (cufftGetSize(s->f_plan_r2c, &w1) != CUFFT_SUCCESS ||
+          cufftGetSize(s->f_plan_c2r, &w2) != CUFFT_SUCCESS) {
+        fail();
+        return;
+      }
       const size_t wmax = w1 > w2 ? w1 : w2;
       const char* sw = std::getenv("SOG_FFT_SHARED_WORK");
       if (wmax > 0 && !(sw && sw[0] == '0')) {
-        CK(cudaMalloc(&s->f_fft_work, wmax));
-        cufftSetAutoAllocation(s->f_plan_r2c, 0);
-        cufftSetAutoAllocation(s->f_plan_c2r, 0);
-        cufftSetWorkArea(s->f_plan_r2c, s->f_fft_work);
-        cufftSetWorkArea(s->f_plan_c2r, s->f_fft_work);
+        if (cudaMalloc(&s->f_fft_work, wmax) != cudaSuccess ||
+            cufftSetAutoAllocation(s->f_plan_r2c, 0) != CUFFT_SUCCESS ||
+            cufftSetAutoAllocation(s->f_plan_c2r, 0) != CUFFT_SUCCESS ||
+            cufftSetWorkArea(s->f_plan_r2c, s->f_fft_work) != CUFFT_SUCCESS ||
+            cufftSetWorkArea(s->f_plan_c2r, s->f_fft_work) != CUFFT_SUCCESS) {
+          fail();
+          return;
+        }
       }
     }
     s->nx = nx;
@@ -5673,6 +5755,14 @@ static void setup_replicated(SogGpuState* s,
     CK(cudaMemcpy(s->f_gp, fgp.data(), ng * sizeof(float2),
                   cudaMemcpyHostToDevice));
   }
+}
+
+extern "C" int sog_gpu_replicated_ready(const SogGpuState* s) {
+  return (s != nullptr && !s->slab_mode && s->nx > 0 && s->ny > 0 &&
+          s->nz > 0 && s->f_gp != nullptr && s->f_rho_r != nullptr &&
+          s->f_rho_fx != nullptr && s->f_plan_r2c != 0 && s->f_plan_c2r != 0)
+             ? 1
+             : 0;
 }
 
 extern "C" void sog_gpu_setup(SogGpuState* s,
@@ -6100,6 +6190,7 @@ static double sog_gpu_compute_core(SogGpuState* s,
   if (s->f_plan) {
     cufftSetStream(s->f_plan, stream);
   }
+  s->last_fft_error = CUFFT_SUCCESS;
   const char* term_env = std::getenv("SOG_TERM_GATHER");
   const bool term_gather =
       s->term_ok && (term_env == nullptr || std::atoi(term_env) != 0);
@@ -6208,7 +6299,7 @@ static double sog_gpu_compute_core(SogGpuState* s,
     mark(s->evt_spread_stop);
     ensure_spec(s);
     mark(s->evt_fftfwd_start);
-    cufftExecR2C(s->f_plan_r2c, s->f_rho_r, s->f_spec);
+    CK_FFT_RET(s, cufftExecR2C(s->f_plan_r2c, s->f_rho_r, s->f_spec), 0.0);
     mark(s->evt_fftfwd_stop);
     mark(s->evt_kspace_start);
     {
@@ -6234,14 +6325,17 @@ static double sog_gpu_compute_core(SogGpuState* s,
       ensure_ik_grads(s);
       k_mul_ik<<<gg, tb, 0, stream>>>(s->nx, s->ny, s->nz, kfx, kfy, kfz,
                                       s->f_spec, s->f_grad_spec, 0);
-      cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradx_r);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradx_r),
+                 0.0);
       k_mul_ik<<<gg, tb, 0, stream>>>(s->nx, s->ny, s->nz, kfx, kfy, kfz,
                                       s->f_spec, s->f_grad_spec, 1);
-      cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_grady_r);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_grady_r),
+                 0.0);
       k_mul_ik<<<gg, tb, 0, stream>>>(s->nx, s->ny, s->nz, kfx, kfy, kfz,
                                       s->f_spec, s->f_grad_spec, 2);
-      cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradz_r);
-      cufftExecC2R(s->f_plan_c2r, s->f_spec, s->f_rho_r);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradz_r),
+                 0.0);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, s->f_spec, s->f_rho_r), 0.0);
       mark(s->evt_fftinv_stop);
       mark(s->evt_gather_start);
       if (nord == 4) {
@@ -6258,7 +6352,7 @@ static double sog_gpu_compute_core(SogGpuState* s,
                 d_vpot);
       }
     } else {
-      cufftExecC2R(s->f_plan_c2r, s->f_spec, s->f_rho_r);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, s->f_spec, s->f_rho_r), 0.0);
       mark(s->evt_fftinv_stop);
       mark(s->evt_gather_start);
       if (nord == 4) {
@@ -6291,7 +6385,7 @@ static double sog_gpu_compute_core(SogGpuState* s,
     mark(s->evt_spread_stop);
     cufftComplex* spec = reinterpret_cast<cufftComplex*>(s->f_rho_fx);
     mark(s->evt_fftfwd_start);
-    cufftExecR2C(s->f_plan_r2c, s->f_rho_r, spec);
+    CK_FFT_RET(s, cufftExecR2C(s->f_plan_r2c, s->f_rho_r, spec), 0.0);
     mark(s->evt_fftfwd_stop);
     mark(s->evt_kspace_start);
     {
@@ -6330,14 +6424,17 @@ static double sog_gpu_compute_core(SogGpuState* s,
       ensure_ik_grads(s);
       k_mul_ik<<<gg, tb, 0, stream>>>(s->nx, s->ny, s->nz, kfx, kfy, kfz, spec,
                                       s->f_grad_spec, 0);
-      cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradx_r);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradx_r),
+                 0.0);
       k_mul_ik<<<gg, tb, 0, stream>>>(s->nx, s->ny, s->nz, kfx, kfy, kfz, spec,
                                       s->f_grad_spec, 1);
-      cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_grady_r);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_grady_r),
+                 0.0);
       k_mul_ik<<<gg, tb, 0, stream>>>(s->nx, s->ny, s->nz, kfx, kfy, kfz, spec,
                                       s->f_grad_spec, 2);
-      cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradz_r);
-      cufftExecC2R(s->f_plan_c2r, spec, s->f_rho_r);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradz_r),
+                 0.0);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, spec, s->f_rho_r), 0.0);
       mark(s->evt_fftinv_stop);
       mark(s->evt_gather_start);
       if (nord == 4) {
@@ -6354,7 +6451,7 @@ static double sog_gpu_compute_core(SogGpuState* s,
                 d_vpot);
       }
     } else {
-      cufftExecC2R(s->f_plan_c2r, spec, s->f_rho_r);
+      CK_FFT_RET(s, cufftExecC2R(s->f_plan_c2r, spec, s->f_rho_r), 0.0);
       mark(s->evt_fftinv_stop);
       mark(s->evt_gather_start);
       if ((nord == 6 && term_gather) || (nord == 4 && term4)) {
@@ -6555,7 +6652,8 @@ extern "C" void sog_gpu_spread_brick_dev_ptr(SogGpuState* s,
                                              int nzhi) {
   size_t nb = (size_t)(nxhi - nxlo + 1) * (nyhi - nylo + 1) * (nzhi - nzlo + 1);
   ensure_local_brick(s, nb);
-  CK(cudaMemset(s->s_brick_fx, 0, nb * sizeof(unsigned long long)));
+  CK(cudaMemsetAsync(s->s_brick_fx, 0, nb * sizeof(unsigned long long),
+                     g_sog_stream));
   if (nlocal > 0) {
     int tb = 256, gw = (nlocal + (tb / 32) - 1) / (tb / 32),
         ga = (nlocal + tb - 1) / tb;
@@ -6563,11 +6661,11 @@ extern "C" void sog_gpu_spread_brick_dev_ptr(SogGpuState* s,
     if (s->d_boxlo == nullptr) {
       CK(cudaMalloc(&s->d_boxlo, 3 * sizeof(double)));
     }
-    CK(cudaMemcpy(s->d_boxlo, boxlo, 3 * sizeof(double),
-                  cudaMemcpyHostToDevice));
+    CK(cudaMemcpyAsync(s->d_boxlo, boxlo, 3 * sizeof(double),
+                       cudaMemcpyHostToDevice, g_sog_stream));
     FracNode* frac = ensure_frac(s, nlocal);
-    k_midtown_frac<<<ga, tb>>>(nlocal, x, s->d_boxlo, 1.0 / lx, 1.0 / ly,
-                               1.0 / lz, nx, ny, nz, frac);
+    k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(
+        nlocal, x, s->d_boxlo, 1.0 / lx, 1.0 / ly, 1.0 / lz, nx, ny, nz, frac);
     bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);
     bool bspline = (spline >= 200);
     int nord = (spline == SOG_CUBES2_6 || spline == SOG_QUADS_6 ||
@@ -6577,53 +6675,57 @@ extern "C" void sog_gpu_spread_brick_dev_ptr(SogGpuState* s,
     if (bspline) {
       const int bo = spline - 200;
       if (bo == 4) {
-        k_spread_bspline_brick<4><<<ga, tb>>>(nlocal, frac, q, rho_scale, nx,
-                                              ny, nz, nxlo, nxhi, nylo, nyhi,
-                                              nzlo, nzhi, s->s_brick_fx);
+        k_spread_bspline_brick<4><<<ga, tb, 0, g_sog_stream>>>(
+            nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+            nzlo, nzhi, s->s_brick_fx);
       } else if (bo == 5) {
-        k_spread_bspline_brick<5><<<ga, tb>>>(nlocal, frac, q, rho_scale, nx,
-                                              ny, nz, nxlo, nxhi, nylo, nyhi,
-                                              nzlo, nzhi, s->s_brick_fx);
+        k_spread_bspline_brick<5><<<ga, tb, 0, g_sog_stream>>>(
+            nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+            nzlo, nzhi, s->s_brick_fx);
       } else {
-        k_spread_bspline_brick<6><<<ga, tb>>>(nlocal, frac, q, rho_scale, nx,
-                                              ny, nz, nxlo, nxhi, nylo, nyhi,
-                                              nzlo, nzhi, s->s_brick_fx);
+        k_spread_bspline_brick<6><<<ga, tb, 0, g_sog_stream>>>(
+            nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+            nzlo, nzhi, s->s_brick_fx);
       }
     } else if (quads) {
       if (std::getenv("SOG_QUADS_STENCIL") != nullptr) {
         if (nord == 4) {
           k_spread_quads_brick_stencil<4>
-              <<<gw, tb, 36 * sizeof(float) * (tb / 32)>>>(
+              <<<gw, tb, 36 * sizeof(float) * (tb / 32), g_sog_stream>>>(
                   nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo,
                   nyhi, nzlo, nzhi, s->s_brick_fx);
         } else {
           k_spread_quads_brick_stencil<6>
-              <<<gw, tb, 54 * sizeof(float) * (tb / 32)>>>(
+              <<<gw, tb, 54 * sizeof(float) * (tb / 32), g_sog_stream>>>(
                   nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo,
                   nyhi, nzlo, nzhi, s->s_brick_fx);
         }
       } else {
         if (nord == 4) {
-          k_spread_quads_brick<4><<<gw, tb, 36 * sizeof(float) * (tb / 32)>>>(
-              nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
-              nzlo, nzhi, s->s_brick_fx);
+          k_spread_quads_brick<4>
+              <<<gw, tb, 36 * sizeof(float) * (tb / 32), g_sog_stream>>>(
+                  nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo,
+                  nyhi, nzlo, nzhi, s->s_brick_fx);
         } else {
-          k_spread_quads_brick<6><<<gw, tb, 54 * sizeof(float) * (tb / 32)>>>(
-              nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
-              nzlo, nzhi, s->s_brick_fx);
+          k_spread_quads_brick<6>
+              <<<gw, tb, 54 * sizeof(float) * (tb / 32), g_sog_stream>>>(
+                  nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo,
+                  nyhi, nzlo, nzhi, s->s_brick_fx);
         }
       }
     } else {
       if (nord == 4) {
-        k_spread_cubes2_brick<4><<<gw, tb, 30 * sizeof(float) * (tb / 32)>>>(
-            nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
-            nzlo, nzhi, s->s_brick_fx);
+        k_spread_cubes2_brick<4>
+            <<<gw, tb, 30 * sizeof(float) * (tb / 32), g_sog_stream>>>(
+                nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+                nzlo, nzhi, s->s_brick_fx);
       } else {
         const int gwb = (nlocal + kSpreadPack * kSpreadWarps - 1) /
                         (kSpreadPack * kSpreadWarps);
-        k_spread_cubes2_brick_packed6<<<gwb, kSpreadWarps * 32>>>(
-            nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
-            nzlo, nzhi, s->s_brick_fx);
+        k_spread_cubes2_brick_packed6
+            <<<gwb, kSpreadWarps * 32, 0, g_sog_stream>>>(
+                nlocal, frac, q, rho_scale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+                nzlo, nzhi, s->s_brick_fx);
       }
     }
     CK(cudaGetLastError());
@@ -6730,10 +6832,11 @@ extern "C" void sog_gpu_gather_brick_dev_ptr(SogGpuState* s,
   if (s->d_boxlo == nullptr) {
     CK(cudaMalloc(&s->d_boxlo, 3 * sizeof(double)));
   }
-  CK(cudaMemcpy(s->d_boxlo, boxlo, 3 * sizeof(double), cudaMemcpyHostToDevice));
+  CK(cudaMemcpyAsync(s->d_boxlo, boxlo, 3 * sizeof(double),
+                     cudaMemcpyHostToDevice, g_sog_stream));
   FracNode* frac = ensure_frac(s, nlocal);
-  k_midtown_frac<<<ga, tb>>>(nlocal, x, s->d_boxlo, 1.0 / lx, 1.0 / ly,
-                             1.0 / lz, nx, ny, nz, frac);
+  k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(
+      nlocal, x, s->d_boxlo, 1.0 / lx, 1.0 / ly, 1.0 / lz, nx, ny, nz, frac);
   bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);
   bool bspline = (spline >= 200);
   int nord = (spline == SOG_CUBES2_6 || spline == SOG_QUADS_6 ||
@@ -6743,55 +6846,57 @@ extern "C" void sog_gpu_gather_brick_dev_ptr(SogGpuState* s,
   if (bspline) {
     const int bo = spline - 200;
     if (bo == 4) {
-      k_gather_bspline_brick<4>
-          <<<ga, tb>>>(nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo,
-                       nxhi, nylo, nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
+      k_gather_bspline_brick<4><<<ga, tb, 0, g_sog_stream>>>(
+          nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi, nylo,
+          nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
     } else if (bo == 5) {
-      k_gather_bspline_brick<5>
-          <<<ga, tb>>>(nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo,
-                       nxhi, nylo, nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
+      k_gather_bspline_brick<5><<<ga, tb, 0, g_sog_stream>>>(
+          nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi, nylo,
+          nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
     } else {
-      k_gather_bspline_brick<6>
-          <<<ga, tb>>>(nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo,
-                       nxhi, nylo, nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
+      k_gather_bspline_brick<6><<<ga, tb, 0, g_sog_stream>>>(
+          nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi, nylo,
+          nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
     }
   } else if (quads) {
     if (std::getenv("SOG_QUADS_STENCIL") != nullptr) {
       if (nord == 4) {
         k_gather_quads_brick_stencil<4>
-            <<<gw, tb, 36 * sizeof(float) * (tb / 32)>>>(
+            <<<gw, tb, 36 * sizeof(float) * (tb / 32), g_sog_stream>>>(
                 nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi,
                 nylo, nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
       } else {
         k_gather_quads_brick_stencil<6>
-            <<<gw, tb, 54 * sizeof(float) * (tb / 32)>>>(
+            <<<gw, tb, 54 * sizeof(float) * (tb / 32), g_sog_stream>>>(
                 nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi,
                 nylo, nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
       }
     } else {
       if (nord == 4) {
-        k_gather_quads_brick<4><<<gw, tb, 36 * sizeof(float) * (tb / 32)>>>(
-            nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi, nylo,
-            nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
+        k_gather_quads_brick<4>
+            <<<gw, tb, 36 * sizeof(float) * (tb / 32), g_sog_stream>>>(
+                nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi,
+                nylo, nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
       } else {
-        k_gather_quads_brick<6><<<gw, tb, 54 * sizeof(float) * (tb / 32)>>>(
-            nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi, nylo,
-            nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
+        k_gather_quads_brick<6>
+            <<<gw, tb, 54 * sizeof(float) * (tb / 32), g_sog_stream>>>(
+                nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi,
+                nylo, nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
       }
     }
   } else {
     if (nord == 4) {
-      k_gather_cubes2_brick<4>
-          <<<gw, tb>>>(nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo,
-                       nxhi, nylo, nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
+      k_gather_cubes2_brick<4><<<gw, tb, 0, g_sog_stream>>>(
+          nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi, nylo,
+          nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
     } else if (s->term_ok) {
-      k_gather_cubes2_term_brick6<<<gw, tb>>>(
+      k_gather_cubes2_term_brick6<<<gw, tb, 0, g_sog_stream>>>(
           nlocal, frac, q, qscale, lx, ly, lz, nx, ny, nz, nxlo, nxhi, nylo,
           nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
     } else {
-      k_gather_cubes2_brick<6>
-          <<<gw, tb>>>(nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo,
-                       nxhi, nylo, nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
+      k_gather_cubes2_brick<6><<<gw, tb, 0, g_sog_stream>>>(
+          nlocal, frac, lx, ly, lz, q, qscale, nx, ny, nz, nxlo, nxhi, nylo,
+          nyhi, nzlo, nzhi, s->d_brick, dforce, dvpot);
     }
   }
   CK(cudaGetLastError());
@@ -6882,10 +6987,10 @@ extern "C" void sog_gpu_gather_brick_dev_ik(SogGpuState* s,
   ensure_local_brick(s, nb);
   ensure_local_atoms(s, nlocal);
   if (upload) {
-    CK(cudaMemcpy(s->d_x, x, 3 * (size_t)nlocal * sizeof(double),
-                  cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(s->d_q, q, (size_t)nlocal * sizeof(double),
-                  cudaMemcpyHostToDevice));
+    CK(cudaMemcpyAsync(s->d_x, x, 3 * (size_t)nlocal * sizeof(double),
+                       cudaMemcpyHostToDevice, g_sog_stream));
+    CK(cudaMemcpyAsync(s->d_q, q, (size_t)nlocal * sizeof(double),
+                       cudaMemcpyHostToDevice, g_sog_stream));
   }
   int tb = 256, gw = (nlocal + (tb / 32) - 1) / (tb / 32),
       ga = (nlocal + tb - 1) / tb;
@@ -6896,33 +7001,38 @@ extern "C" void sog_gpu_gather_brick_dev_ik(SogGpuState* s,
     if (s->d_boxlo == nullptr) {
       CK(cudaMalloc(&s->d_boxlo, 3 * sizeof(double)));
     }
-    CK(cudaMemcpy(s->d_boxlo, boxlo, 3 * sizeof(double),
-                  cudaMemcpyHostToDevice));
-    k_midtown_frac<<<ga, tb>>>(nlocal, s->d_x, s->d_boxlo, 1.0 / lx, 1.0 / ly,
-                               1.0 / lz, nx, ny, nz, frac);
+    CK(cudaMemcpyAsync(s->d_boxlo, boxlo, 3 * sizeof(double),
+                       cudaMemcpyHostToDevice, g_sog_stream));
+    k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(
+        nlocal, s->d_x, s->d_boxlo, 1.0 / lx, 1.0 / ly, 1.0 / lz, nx, ny, nz,
+        frac);
   }
   const float* ub = (u != nullptr) ? u : s->d_brick;
   const bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);
   const int nord = (spline == SOG_CUBES2_6 || spline == SOG_QUADS_6) ? 6 : 4;
   if (quads) {
     if (nord == 4) {
-      k_gather_quads_brick_ik<4><<<gw, tb, 36 * sizeof(float) * (tb / 32)>>>(
-          nlocal, frac, s->d_q, qscale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
-          nzlo, nzhi, ub, g, comp, want_pot, s->d_force, s->d_vpot);
+      k_gather_quads_brick_ik<4>
+          <<<gw, tb, 36 * sizeof(float) * (tb / 32), g_sog_stream>>>(
+              nlocal, frac, s->d_q, qscale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+              nzlo, nzhi, ub, g, comp, want_pot, s->d_force, s->d_vpot);
     } else {
-      k_gather_quads_brick_ik<6><<<gw, tb, 54 * sizeof(float) * (tb / 32)>>>(
-          nlocal, frac, s->d_q, qscale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
-          nzlo, nzhi, ub, g, comp, want_pot, s->d_force, s->d_vpot);
+      k_gather_quads_brick_ik<6>
+          <<<gw, tb, 54 * sizeof(float) * (tb / 32), g_sog_stream>>>(
+              nlocal, frac, s->d_q, qscale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+              nzlo, nzhi, ub, g, comp, want_pot, s->d_force, s->d_vpot);
     }
   } else {
     if (nord == 4) {
-      k_gather_cubes2_brick_ik<4><<<gw, tb, 30 * sizeof(float) * (tb / 32)>>>(
-          nlocal, frac, s->d_q, qscale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
-          nzlo, nzhi, ub, g, comp, want_pot, s->d_force, s->d_vpot);
+      k_gather_cubes2_brick_ik<4>
+          <<<gw, tb, 30 * sizeof(float) * (tb / 32), g_sog_stream>>>(
+              nlocal, frac, s->d_q, qscale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+              nzlo, nzhi, ub, g, comp, want_pot, s->d_force, s->d_vpot);
     } else {
-      k_gather_cubes2_brick_ik<6><<<gw, tb, 60 * sizeof(float) * (tb / 32)>>>(
-          nlocal, frac, s->d_q, qscale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
-          nzlo, nzhi, ub, g, comp, want_pot, s->d_force, s->d_vpot);
+      k_gather_cubes2_brick_ik<6>
+          <<<gw, tb, 60 * sizeof(float) * (tb / 32), g_sog_stream>>>(
+              nlocal, frac, s->d_q, qscale, nx, ny, nz, nxlo, nxhi, nylo, nyhi,
+              nzlo, nzhi, ub, g, comp, want_pot, s->d_force, s->d_vpot);
     }
   }
   CK(cudaGetLastError());
@@ -6933,12 +7043,13 @@ extern "C" void sog_gpu_gather_brick_ik_finish(
   if (nlocal <= 0) {
     return;
   }
-  CK(cudaMemcpy(force, s->d_force, 3 * (size_t)nlocal * sizeof(double),
-                cudaMemcpyDeviceToHost));
+  CK(cudaMemcpyAsync(force, s->d_force, 3 * (size_t)nlocal * sizeof(double),
+                     cudaMemcpyDeviceToHost, g_sog_stream));
   if (want_pot) {
-    CK(cudaMemcpy(vpot, s->d_vpot, (size_t)nlocal * sizeof(double),
-                  cudaMemcpyDeviceToHost));
+    CK(cudaMemcpyAsync(vpot, s->d_vpot, (size_t)nlocal * sizeof(double),
+                       cudaMemcpyDeviceToHost, g_sog_stream));
   }
+  CK(cudaStreamSynchronize(g_sog_stream));
 }
 
 extern "C" void sog_gpu_gather_brick(SogGpuState* s,
@@ -7076,6 +7187,9 @@ extern "C" void sog_gpu_compute_dev_defer(SogGpuState* s,
 }
 
 extern "C" double* sog_gpu_red_device_ptr(SogGpuState* s) { return s->d_red; }
+extern "C" int sog_gpu_last_fft_error(const SogGpuState* s) {
+  return s ? s->last_fft_error : static_cast<int>(CUFFT_INVALID_PLAN);
+}
 
 // Split entry points for a distributed solve: the spread of this rank's atoms
 // into the full mesh, an accessor for that mesh, and the solve that consumes a
@@ -7141,6 +7255,7 @@ extern "C" void sog_gpu_solve_f(SogGpuState* s,
                                 double* d_force,
                                 double* d_vpot,
                                 int spline) {
+  s->last_fft_error = CUFFT_SUCCESS;
   size_t ng = s->ngrid;
   int tb = 256, gg = (int)((ng + tb - 1) / tb),
       gw = (nlocal + (tb / 32) - 1) / (tb / 32);
@@ -7159,7 +7274,7 @@ extern "C" void sog_gpu_solve_f(SogGpuState* s,
   if (!density_ready) {
     k_fx_to_float<<<gg, tb>>>(ng, s->f_rho_fx, s->f_rho_r, 1.0 / kFxScale);
   }
-  cufftExecR2C(s->f_plan_r2c, s->f_rho_r, s->f_spec);
+  CK_FFT(s, cufftExecR2C(s->f_plan_r2c, s->f_rho_r, s->f_spec));
   {
     const int nh = s->nx / 2 + 1;
     const int npw = (nh + 2) / 3;
@@ -7175,7 +7290,7 @@ extern "C" void sog_gpu_solve_f(SogGpuState* s,
                                      s->d_hinv, s->metric, s->f_gp, s->f_spec,
                                      want_pot, scaleinv, s->d_red);
   }
-  cufftExecC2R(s->f_plan_c2r, s->f_spec, s->f_pot_r);
+  CK_FFT(s, cufftExecC2R(s->f_plan_c2r, s->f_spec, s->f_pot_r));
   FracNode* frac = ensure_frac(s, nlocal);
   if (nlocal > 0) {
     k_midtown_frac<<<(nlocal + tb - 1) / tb, tb>>>(nlocal, x, s->d_boxlo,
@@ -7323,11 +7438,12 @@ extern "C" double sog_gpu_solve_dev(SogGpuState* s,
   int tb = 256, gg = (int)((ng + tb - 1) / tb), ga = (nlocal + tb - 1) / tb;
   bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);
   int nord = (spline == SOG_CUBES2_6 || spline == SOG_QUADS_6) ? 6 : 4;
-  cufftExecZ2Z(s->plan, s->d_rho, s->d_rho, CUFFT_FORWARD);
+  s->last_fft_error = CUFFT_SUCCESS;
+  CK_FFT_RET(s, cufftExecZ2Z(s->plan, s->d_rho, s->d_rho, CUFFT_FORWARD), 0.0);
   k_kspace<<<gg, tb>>>(s->nx, s->ny, s->nz, lx, ly, lz, s->d_hinv, s->metric,
                        s->d_rho, s->d_ge, s->d_gf, s->d_gv, s->d_gx, s->d_gy,
                        s->d_gz, s->d_pot, want_pot, scaleinv, s->d_red);
-  cufftExecZ2Z(s->plan, s->d_pot, s->d_pot, CUFFT_INVERSE);
+  CK_FFT_RET(s, cufftExecZ2Z(s->plan, s->d_pot, s->d_pot, CUFFT_INVERSE), 0.0);
   if (nlocal > 0) {
     if (quads) {
       if (nord == 4) {

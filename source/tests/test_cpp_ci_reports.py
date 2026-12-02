@@ -419,3 +419,34 @@ def test_long_range_mpi_preserves_inherited_cuda_visible_devices(
     records = [json.loads(line) for line in log_path.read_text().splitlines()]
     assert [r["cuda"] for r in records] == expected
     assert all(r["visible"] == str(gpu_count) for r in records)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires GNU/Linux shell tools")
+def test_long_range_mpi_fails_when_kokkos_required_and_unset(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python_stub = bin_dir / "python"
+    python_stub.write_text(f"#!{sys.executable}\nimport sys\nprint(2)\n")
+    python_stub.chmod(0o755)
+    mpiexec_stub = bin_dir / "mpiexec"
+    mpiexec_stub.write_text("#!/bin/bash\nexit 0\n")
+    mpiexec_stub.chmod(0o755)
+    env = {
+        **os.environ,
+        "PYTHON": str(python_stub),
+        "MPIEXEC": str(mpiexec_stub),
+        "DP_LONG_RANGE_RANKS": "2",
+        "DP_REQUIRE_LONG_RANGE_SLAB": "0",
+        "DP_REQUIRE_LAMMPS_KK": "1",
+    }
+    env.pop("LMP_KK", None)
+    env.pop("WATER_SCAN0_PLUGIN_KK", None)
+    result = subprocess.run(
+        ["bash", str(ROOT / "source/install/test_long_range_mpi.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "DP_REQUIRE_LAMMPS_KK=1" in result.stderr

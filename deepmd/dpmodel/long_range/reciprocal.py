@@ -185,8 +185,9 @@ def kspace_energy(
     potential_nodes = None
     if want_potential:
         potential_nodes = xp.zeros((n_node, n_channel), dtype=dtype, device=device)
+        potential_real = xp.where(real[:, :, None], potential, xp.zeros_like(potential))
         potential_nodes = xp_add_at(
-            potential_nodes, index, xp.reshape(potential, (-1, n_channel))
+            potential_nodes, index, xp.reshape(potential_real, (-1, n_channel))
         )
     force = None
     box = None

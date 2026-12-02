@@ -422,10 +422,20 @@ inline void build_green_metric(int nx,
   const size_t M = amp.size();
 #pragma omp parallel for schedule(static)
   for (int iz = 0; iz < nz; ++iz) {
+    const bool z_nyq = ((nz % 2) == 0 && iz == nz / 2);
     const double mz = iz - nz * (2 * iz / nz);
     for (int iy = 0; iy < ny; ++iy) {
+      const bool y_nyq = ((ny % 2) == 0 && iy == ny / 2);
       const double my = iy - ny * (2 * iy / ny);
       for (int ix = 0; ix < nx; ++ix) {
+        const bool x_nyq = ((nx % 2) == 0 && ix == nx / 2);
+        // On a triclinic cell with off-diagonal metric W, modes on any even
+        // Nyquist plane pair with opposite signs on the non-Nyquist axes and
+        // receive asymmetric k^2 values, breaking Hermitian symmetry before
+        // C2R. Exclude Nyquist planes consistently from both ge and gv.
+        if (x_nyq || y_nyq || z_nyq) {
+          continue;
+        }
         const double mx = ix - nx * (2 * ix / nx);
         const double mm[3] = {mx, my, mz};
         double k2 = 0.0;

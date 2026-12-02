@@ -393,7 +393,12 @@ def dpmodel_setattr(obj: torch.nn.Module, name: str, value: Any) -> tuple[bool, 
         ):
             tensor = torch.as_tensor(value, dtype=current.dtype, device=current.device)
             torch.nn.Module.__setattr__(
-                obj, name, torch.nn.Parameter(tensor.detach().clone())
+                obj,
+                name,
+                torch.nn.Parameter(
+                    tensor.detach().clone(),
+                    requires_grad=current.requires_grad,
+                ),
             )
             return True, obj._parameters[name]
 

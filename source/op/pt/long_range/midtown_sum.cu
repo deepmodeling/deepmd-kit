@@ -100,8 +100,16 @@ struct MidtownState {
   // Only the replicated path converts, so this must be part of every
   // cache key or a rebuild in another path silently changes the physics.
   int form = 0;
+  // Cross-stream completion event guarding the shared `d_red` buffer so
+  // concurrent solves on different CUDA streams never overlap resets/reads.
+  cudaEvent_t done_event = nullptr;
+  int done_device = -1;
 
   ~MidtownState() {
+    if (done_event != nullptr) {
+      cudaEventDestroy(done_event);
+      done_event = nullptr;
+    }
     if (state != nullptr) {
       sog_gpu_destroy(state);
     }
@@ -489,10 +497,14 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
   // A CUDA coefficient (the frozen canonical graph carries it as a device
   // constant) cannot be copied to an ordinary CPU tensor while a stream is
   // being captured: ATen rejects the copy and the whole graph capture falls
-  // back to eager.  Keep a pinned host mirror, keyed by the tensor identity,
-  // so the first call stages it and every later call (including the capture)
-  // reuses it.  A pinned destination is the one copy ATen allows inside a
-  // capture, so even the first call is legal.
+  // back to eager.  During eager calls, always refresh the tiny pinned host
+  // mirror from the device so in-place updates and recycled allocator pointers
+  // never serve stale coefficients.  During CUDA graph capture, reuse the
+  // pinned mirror populated on the mandatory eager warmup call.
+  cudaStream_t call_stream = at::cuda::getCurrentCUDAStream();
+  cudaStreamCaptureStatus call_cap = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(call_stream, &call_cap);
+  const bool call_capturing = call_cap != cudaStreamCaptureStatusNone;
   torch::Tensor coef_h;
   if (coef_host) {
     coef_h = coefficient.detach().flatten().contiguous();
@@ -503,15 +515,19 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     static torch::Tensor coef_pinned;
     const std::lock_guard<std::mutex> lock(coef_mutex);
     const void* ptr = coefficient.data_ptr();
-    if (coef_ptr != ptr || coef_numel != coefficient.numel()) {
+    const bool same_pinned =
+        coef_pinned.defined() && coef_numel == coefficient.numel();
+    if (!same_pinned) {
       coef_pinned = torch::empty(
           {coefficient.numel()},
           coefficient.options().device(at::kCPU).pinned_memory(true));
+    }
+    if (!call_capturing || !same_pinned || coef_ptr != ptr) {
       coef_pinned.copy_(coefficient.detach().flatten());
       coef_ptr = ptr;
       coef_numel = coefficient.numel();
     }
-    coef_h = coef_pinned;
+    coef_h = coef_pinned.clone();
   }
   const double* cf = coef_h.data_ptr<double>();
   std::vector<double> amp(bands), bw(bands);
@@ -530,20 +546,25 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
   torch::Tensor cells = box.detach().to(at::kCPU).to(at::kDouble).contiguous();
   const double* cell = cells.data_ptr<double>();
   std::vector<int64_t> nf_host(frame_count);
-  if (frame_count == 1) {
-    // One frame holds every node, so the count is the batch size and the
-    // operator never has to wait for the device to read it.  A multi-frame
-    // batch still reads the boundaries on the host (one call per batch, not
-    // per step, and the model passes a single frame in MD).
+  if (frame_count == 1 && call_capturing && !n_node_per_frame.device().is_cpu()) {
+    // Inside CUDA graph capture the device count cannot be synced to host;
+    // captured graphs pass exact single-frame batches without trailing padding.
     nf_host[0] = n;
   } else {
     torch::Tensor nf =
         n_node_per_frame.device().is_cpu()
             ? n_node_per_frame.detach().flatten().to(at::kLong)
             : n_node_per_frame.detach().flatten().to(at::kCPU).to(at::kLong);
+    int64_t total_declared = 0;
     for (int64_t f = 0; f < frame_count; ++f) {
       nf_host[f] = static_cast<int64_t>(nf.data_ptr<int64_t>()[f]);
+      TORCH_CHECK(nf_host[f] >= 0,
+                  "midtown: n_node_per_frame must be non-negative");
+      total_declared += nf_host[f];
     }
+    TORCH_CHECK(total_declared <= n,
+                "midtown: sum(n_node_per_frame)=", total_declared,
+                " exceeds coord rows=", n);
   }
   const int64_t* nf_all = nf_host.data();
   // total_charge is a CUDA tensor by contract; the constraint kernel reads it
@@ -555,15 +576,12 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
   const auto double_options = coord.options().dtype(at::kDouble);
   const auto float_options = charge.options().dtype(at::kFloat);
 
-  // The finish kernels write every node of the owner range and every frame of
-  // the virial, so the outputs need no zero fill: five at::zeros calls were
-  // five launches and five memsets per step.
-  auto atom_energy = torch::empty({n, 1}, double_options);
-  auto charge_gradient = torch::empty({n, 1}, float_options);
-  auto force = torch::empty({n, 3}, float_options);
-  auto atom_virial = torch::empty({n, 9}, float_options);
-  // A frame with no charged nodes is skipped, so its virial row is never
-  // written: keep the zero fill here (one tiny memset, not per-node).
+  // Zero-initialize outputs so any trailing padding rows outside declared
+  // frame counts always carry deterministic zero outputs.
+  auto atom_energy = torch::zeros({n, 1}, double_options);
+  auto charge_gradient = torch::zeros({n, 1}, float_options);
+  auto force = torch::zeros({n, 3}, float_options);
+  auto atom_virial = torch::zeros({n, 9}, float_options);
   auto virial = torch::zeros({frame_count, 9}, float_options);
 
   tm.mark("hostparse");
@@ -572,6 +590,11 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
   if (local.state == nullptr) {
     local.state = sog_gpu_create();
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
+  }
+  const int cur_dev = coord.device().index();
+  if (!call_capturing && local.done_event != nullptr &&
+      local.done_device == cur_dev) {
+    cudaStreamWaitEvent(call_stream, local.done_event, 0);
   }
 
   int64_t begin = 0;
@@ -690,6 +713,9 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
                       local.spline == spline && local.amp == amp &&
                       local.bw == bw && local.tilted == tilted && same_cell;
     if (!same) {
+      // Invalidate cache readiness before mutating any resident GPU table so a
+      // failed setup or Form-A conversion never leaves stale cache keys active.
+      local.ready = false;
       if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
         fprintf(stderr, "[midtown] rebuild grid %dx%dx%d tilted=%d bands=%zu\n",
                 nx, ny, nz, int(tilted), amp.size());
@@ -742,6 +768,9 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
       // fp64 set (56 B per grid point) would never be touched.
       sog_gpu_setup_f32(local.state, nx, ny, nz, ge.data(), gf.data(),
                         gv.data());
+      TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
+                  "midtown: GPU mesh/cuFFT plan setup failed for ", nx, "x", ny,
+                  "x", nz);
       // Form A: replace the Form-B variance subtraction by the exact measured
       // assignment-window symbol (see the Midtown paper).
       //
@@ -805,6 +834,9 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         /*want_potential=*/1, d_force.data_ptr<double>(),
         d_vpot.data_ptr<double>(), /*self_coeff=*/0.0, /*qsqsum=*/0.0,
         /*remove_self=*/0, static_cast<int>(force_mode));
+    TORCH_CHECK(sog_gpu_last_fft_error(local.state) == 0,
+                "midtown replicated cuFFT execution failed with status ",
+                sog_gpu_last_fft_error(local.state));
     // The 20 reduction sums stay on the device: the finish kernels read them
     // in place, so no scalar and no copy crosses to the host.
     const double* red = sog_gpu_red_device_ptr(local.state);
@@ -835,17 +867,37 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         charge_gradient.narrow(0, begin, count).data_ptr<float>(),
         atom_virial.narrow(0, begin, count).data_ptr<float>());
 
-    // The frame virial is the sum of the per-node shares of this call's
-    // owners: each node already carries mom + (W - sum_all)/N, so a rank
-    // returns its share and the ranks add up to W (ops.cc).
-    virial.narrow(0, f, 1).copy_(atom_virial.narrow(0, owner_begin, owner_count)
-                                     .to(torch::kFloat64)
-                                     .sum(0)
-                                     .reshape({1, 9})
-                                     .to(at::kFloat));
+    // The frame virial is the sum of the per-node shares belonging to BOTH
+    // this frame [begin, begin+count) and this rank's owner slice.
+    const int64_t own_lo = std::max<int64_t>(begin, owner_begin);
+    const int64_t own_hi =
+        std::min<int64_t>(begin + count, owner_begin + owner_count);
+    if (own_hi > own_lo) {
+      virial.narrow(0, f, 1).copy_(
+          atom_virial.narrow(0, own_lo, own_hi - own_lo)
+              .to(torch::kFloat64)
+              .sum(0)
+              .reshape({1, 9})
+              .to(at::kFloat));
+    }
 
     tm.mark("finish");
     begin += count;
+  }
+  if (!call_capturing) {
+    if (local.done_event == nullptr || local.done_device != cur_dev) {
+      if (local.done_event != nullptr) {
+        cudaEventDestroy(local.done_event);
+        local.done_event = nullptr;
+      }
+      if (cudaEventCreateWithFlags(&local.done_event,
+                                   cudaEventDisableTiming) == cudaSuccess) {
+        local.done_device = cur_dev;
+      }
+    }
+    if (local.done_event != nullptr && local.done_device == cur_dev) {
+      cudaEventRecord(local.done_event, call_stream);
+    }
   }
   tm.mark("postloop");
   // The caller keeps only the nodes this rank owns.
@@ -983,12 +1035,17 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
                     local.spline == spline && local.amp == amp &&
                     local.bw == bw && !local.tilted && same_cell;
   if (!same) {
+    local.ready = false;
     static const double kZero[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     std::vector<double> ge, gf, gv;
     sog_green::build_green(nx, ny, nz, lx, ly, lz, amp, bw, spline, ge, gf, gv);
     // Local spread runs sog_gpu_solve_f, i.e. the single-precision meshes.
     sog_gpu_setup_f32(local.state, nx, ny, nz, ge.data(), gf.data(), gv.data());
+    TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
+                "midtown local: GPU mesh/cuFFT plan setup failed for ", nx, "x",
+                ny, "x", nz);
     sog_gpu_set_metric(local.state, kZero, volume, 0);
+    local.form = 0;
     local.nx = nx;
     local.ny = ny;
     local.nz = nz;
@@ -1033,6 +1090,9 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
                   /*want_pot=*/1, /*density_ready=*/1,
                   d_force.data_ptr<double>(), d_vpot.data_ptr<double>(),
                   spline);
+  TORCH_CHECK(sog_gpu_last_fft_error(local.state) == 0,
+              "midtown local-spread cuFFT execution failed with status ",
+              sog_gpu_last_fft_error(local.state));
   // red[0..6] comes from the k-space pass over the SUMMED density, so it is
   // already the whole frame's energy and virial; summing it again would double
   // it (it is a mode sum, not an atom sum).
@@ -1081,9 +1141,16 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
 namespace {
 
 // NCCL bring-up: rank 0 makes the unique id and every rank receives it.
+// Reuse requires matching MPI communicator identity (same group and rank
+// ordering via MPI_Comm_compare), rank, size, and CUDA device.
 bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
-  static int done_for = -1;
-  if (done_for == np) {
+  static int done_np = -1;
+  static int done_me = -1;
+  static int done_dev = -1;
+  int cur_dev = -1;
+  cudaGetDevice(&cur_dev);
+  if (done_np == np && done_me == me && done_dev == cur_dev &&
+      deepmd::long_range::domain_comm_matches_cached(communicator)) {
     return true;
   }
   const bool tr = std::getenv("SOG_SLAB_TRACE") != nullptr;
@@ -1105,11 +1172,15 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   if (tr) {
     fprintf(stderr, "[slab] nccl: available\n");
   }
-  char id[128];
+  char id[128] = {0};
+  int id_ok = 1;
   if (me == 0) {
-    TORCH_CHECK(sog_gpu_nccl_get_id(id) == 0,
-                "midtown slab: ncclGetUniqueId failed");
+    id_ok = (sog_gpu_nccl_get_id(id) == 0) ? 1 : 0;
   }
+  // Broadcast rank-0 status to all ranks before raising an error so non-root
+  // ranks never deadlock waiting on the ID broadcast.
+  broadcast_bytes(communicator, &id_ok, sizeof(id_ok));
+  TORCH_CHECK(id_ok == 1, "midtown slab: ncclGetUniqueId failed");
   if (tr) {
     fprintf(stderr, "[slab] nccl: id made\n");
   }
@@ -1137,7 +1208,10 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   if (tr) {
     fprintf(stderr, "[slab] nccl: comm ready\n");
   }
-  done_for = np;
+  deepmd::long_range::domain_comm_record_cached(communicator);
+  done_np = np;
+  done_me = me;
+  done_dev = cur_dev;
   return true;
 }
 
@@ -1208,16 +1282,26 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
   if (TR()) {
     fprintf(stderr, "[slab] enter np=%d me=%d\n", np, me);
   }
-  // The slab path launches on the legacy default stream while AOTI evaluates
-  // on a side stream.  Wait for the previous call's default-stream work here
-  // (entry only): it orders consecutive steps without waiting on the side
-  // stream, which deadlocks (cudaDeviceSynchronize / exit waits).
-  cudaStreamSynchronize(nullptr);
+  // Check minimum slab thickness across all ranks identically BEFORE any
+  // NCCL/MPI collective so every rank rejects a thin slab together without
+  // hanging other ranks.
+  const int nx = midtown_axis(lx, spacing);
+  const int ny = midtown_axis(ly, spacing);
+  const int nz = midtown_axis(lz, spacing);
+  const int gh = bspline ? static_cast<int>(order) : ((order == 6) ? 6 : 4);
+  const int min_zl = nz / np;
+  TORCH_CHECK(min_zl >= gh, "midtown slab: min slab thickness nz/np = ", min_zl,
+              " is thinner than the stencil (", gh,
+              "); use fewer ranks or a finer grid");
+  // Bind all slab CUDA kernels, cuFFT plans, and NCCL collectives to the
+  // caller's current ATen CUDA stream so ATen ops, raw CUDA kernels, and NCCL
+  // execute in strict order on one stream.
+  cudaStream_t slab_stream = at::cuda::getCurrentCUDAStream();
+  sog_gpu_set_stream(slab_stream);
   // NCCL only moves the transposed blocks BETWEEN ranks.  At np=1 both
   // all-to-alls are an identity permutation and the accumulator sum is already
   // complete, so no communicator is created and the backend runs without
-  // libnccl.  That also avoids a rank-sends-to-itself NCCL path that has no
-  // validated counterpart (the reference never uses NCCL at np=1).
+  // libnccl.
   const bool use_nccl = (np > 1);
   if (use_nccl) {
     TORCH_CHECK(ensure_nccl(*communicator, np, me),
@@ -1225,19 +1309,9 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
                 "(libnccl.so.2, or the CUDA wheel's nvidia/nccl)");
   }
 
-  const int nx = midtown_axis(lx, spacing);
-  const int ny = midtown_axis(ly, spacing);
-  const int nz = midtown_axis(lz, spacing);
   const int zlo = me * nz / np, zhi = (me + 1) * nz / np - 1;
   const int ZL = zhi - zlo + 1;
   const int ylo = me * ny / np, YL = (me + 1) * ny / np - ylo;
-  // Ghost margin = the stencil width.  CubeS2/QuadS reach `order` points per
-  // axis (offsets -1..2 for 4, -2..3 for 6); B-spline of order p reaches
-  // p points from floor(p-1)/2 to the left, so p covers it too.
-  const int gh = bspline ? static_cast<int>(order) : ((order == 6) ? 6 : 4);
-  TORCH_CHECK(ZL >= gh, "midtown slab: nz/np = ", ZL,
-              " is thinner than the stencil (", gh,
-              "); use fewer ranks or a finer grid");
   // full_brick: the atom decomposition is NOT rank == z-slab, so a rank owns
   // atoms at any z.  Every rank then spreads into a full-height brick and the
   // density/potential are made global with one device all-reduce each; the
@@ -1301,6 +1375,7 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
                     local.bw == bw && local.slab_ylo == ylo &&
                     local.slab_YL == YL && same_cell;
   if (!same) {
+    local.ready = false;
     // The slab tables are the COMPACT x half-spectrum (Nh = nx/2+1) of this
     // rank's y-slice, laid out as kh + Nh*(iyl + YL*iz) -- exactly the index
     // k_green_pencil reads.  Building the full x table and slicing it with an

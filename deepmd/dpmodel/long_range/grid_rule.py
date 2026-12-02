@@ -44,18 +44,19 @@ differentiates the potential in Fourier space instead of differentiating the
 assignment weights.  It removes the extra order that the C0 window costs AD, so
 the force exponent rises to ``2 nu`` and the force constant falls by an order of
 magnitude; :data:`IK_FORCE_RULE` holds that law.  The :data:`FORCE_RULE` and
-:data:`IK_FORCE_RULE` tables are the measured force laws; they are kept for
-reference and for callers that need an explicit force-relative guarantee, but
-:func:`spacing` no longer reads them.
+:data:`IK_FORCE_RULE` tables are the measured force laws used when
+``metric="force"`` (``pme_accuracy_metric="force"``) is requested.
 
-**The deployed grid is sized by the energy law** (:data:`ENERGY_RULE`) for every
-backend and force mode.  The energy law uses the k-space normalisation
-``|dE|/|E_k|`` (kernel independent) and is the single convention of the paper's
-equal-accuracy table, so ``spacing`` returns one grid for AD and ik alike.  This
-means ``pme_accuracy`` is an *energy-relative* target: the AD force exponent is
-one lower than the energy exponent, so an AD grid sized this way meets the
-energy target but leaves the force error above it (7-60x the target, measured);
-callers that need a force guarantee must invert :data:`FORCE_RULE` themselves.
+**By default, the deployed grid is sized by the energy law**
+(:data:`ENERGY_RULE`, ``metric="energy"``) for every backend and force mode.
+The energy law uses the k-space normalisation ``|dE|/|E_k|`` (kernel
+independent) and is the single convention of the paper's equal-accuracy table,
+so ``spacing`` returns one grid for AD and ik alike.  This means
+``pme_accuracy`` is an *energy-relative* target by default: the AD force
+exponent is one lower than the energy exponent, so an AD grid sized this way
+meets the energy target but leaves the force error above it (7-60x the target,
+measured); callers that need a force-relative guarantee pass ``metric="force"``
+(or ``pme_accuracy_metric: "force"`` in model configuration).
 
 The measured law alone sizes the grid.  There is deliberately **no** Nyquist
 ceiling ``PME_SPACING_FRACTION * pi / k_max`` on top of it: the law is measured
@@ -162,7 +163,7 @@ _BSPLINE_E_C4 = 3.33e-2
 _BSPLINE_E_C_RATIO = 2.18
 
 
-def rule(backend: str, order: int, force_mode: str = "ad") -> tuple[float, int, str]:
+def rule(backend: str, order: int, force_mode: str = "ad") -> tuple[float, float, str]:
     """``(C, p, provenance)`` for a backend, spline order and force mode.
 
     ``force_mode="ad"`` (the default) is the weight-differentiated force; for
@@ -195,7 +196,7 @@ def rule(backend: str, order: int, force_mode: str = "ad") -> tuple[float, int, 
     )
 
 
-def energy_rule(backend: str, order: int) -> tuple[float, int, str]:
+def energy_rule(backend: str, order: int) -> tuple[float, float, str]:
     """``(C, p, provenance)`` for the energy-relative error law."""
     key = (str(backend), int(order))
     if key in ENERGY_RULE:

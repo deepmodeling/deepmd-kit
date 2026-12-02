@@ -219,9 +219,12 @@ class TestSeZMLongRange(unittest.TestCase):
         torch.testing.assert_close(compiled["force"], eager["force"])
 
     def test_legacy_sog_model_type_is_rejected_with_a_migration_hint(self) -> None:
-        for legacy in ("sezm_sog", "dpa4_sog", "dpa4c_sog"):
-            with self.assertRaisesRegex(ValueError, "convert_sog_to_long_range"):
+        for legacy in ("sezm_sog", "dpa4_sog", "dpa4c_sog", "sog_sezm"):
+            with self.assertRaisesRegex(ValueError, "long_range") as ctx:
                 get_model({"type": legacy})
+            self.assertNotIn("convert_sog_to_long_range", str(ctx.exception))
+            if legacy == "dpa4c_sog":
+                self.assertIn("pt_expt", str(ctx.exception))
 
     def test_model_builds_and_serializes(self) -> None:
         model = self._model(k_grid_bounds=[3, 3, 3])
@@ -359,25 +362,41 @@ class TestSeZMLongRange(unittest.TestCase):
 
     def test_periodic_virial_matches_finite_difference(self) -> None:
         coord, atype, box = _system()
-        model = self._model(k_grid_bounds=[3, 3, 3])
-        virial = model(coord, atype, box)["virial"].detach().reshape(3, 3)
-        eps = 1e-6
-        for a, b in ((0, 0), (1, 1), (2, 2)):
-            s_plus = torch.eye(3, dtype=torch.float64, device="cpu")
-            s_minus = torch.eye(3, dtype=torch.float64, device="cpu")
-            s_plus[a, b] += eps
-            s_minus[a, b] -= eps
-            # Virial is the strain derivative at fixed fractional coordinates.
-            c_plus = (coord.reshape(4, 3) @ s_plus.T).reshape(1, 4, 3)
-            c_minus = (coord.reshape(4, 3) @ s_minus.T).reshape(1, 4, 3)
-            b_plus = (box.reshape(3, 3) @ s_plus.T).reshape(1, 9)
-            b_minus = (box.reshape(3, 3) @ s_minus.T).reshape(1, 9)
-            e_plus = model(c_plus, atype, b_plus)["energy"].detach().sum()
-            e_minus = model(c_minus, atype, b_minus)["energy"].detach().sum()
-            fd = -(e_plus - e_minus) / (2.0 * eps)
-            torch.testing.assert_close(
-                fd, virial[a, b], atol=1e-8, rtol=1e-8, msg=f"virial at {(a, b)}"
-            )
+        for kernel_cfg in (
+            {
+                "type": "sog",
+                "n_gaussian": 3,
+                "base_width": 2.18,
+                "width_ratio": 1.6,
+                "precision": "float64",
+            },
+            {"type": "les", "alpha": 0.45, "precision": "float64"},
+        ):
+            cfg = _config(k_grid_bounds=[3, 3, 3])
+            cfg["long_range"]["kernel"] = kernel_cfg
+            model = get_model(cfg).to("cpu")
+            virial = model(coord, atype, box)["virial"].detach().reshape(3, 3)
+            eps = 1e-6
+            for a, b in ((0, 0), (1, 1), (2, 2)):
+                s_plus = torch.eye(3, dtype=torch.float64, device="cpu")
+                s_minus = torch.eye(3, dtype=torch.float64, device="cpu")
+                s_plus[a, b] += eps
+                s_minus[a, b] -= eps
+                # Virial is the strain derivative at fixed fractional coordinates.
+                c_plus = (coord.reshape(4, 3) @ s_plus.T).reshape(1, 4, 3)
+                c_minus = (coord.reshape(4, 3) @ s_minus.T).reshape(1, 4, 3)
+                b_plus = (box.reshape(3, 3) @ s_plus.T).reshape(1, 9)
+                b_minus = (box.reshape(3, 3) @ s_minus.T).reshape(1, 9)
+                e_plus = model(c_plus, atype, b_plus)["energy"].detach().sum()
+                e_minus = model(c_minus, atype, b_minus)["energy"].detach().sum()
+                fd = -(e_plus - e_minus) / (2.0 * eps)
+                torch.testing.assert_close(
+                    fd,
+                    virial[a, b],
+                    atol=1e-8,
+                    rtol=1e-8,
+                    msg=f"{kernel_cfg['type']} virial at {(a, b)}",
+                )
 
     def test_non_periodic_force_matches_finite_difference(self) -> None:
         coord, atype, _ = _system()
@@ -530,6 +549,141 @@ class TestSeZMLongRange(unittest.TestCase):
         for name, param in lr.kernel.named_parameters():
             self.assertIsNotNone(param.grad, f"{name} received no gradient")
             self.assertGreater(float(param.grad.abs().sum()), 0.0)
+
+    def test_multiframe_static_grid_matches_ragged(self) -> None:
+        coord0, atype0, box0 = _system()
+        coord1 = coord0 + torch.tensor(
+            [[[0.2, -0.1, 0.3]]], dtype=torch.float64, device="cpu"
+        )
+        coord = torch.cat([coord0, coord1], dim=0)
+        atype = torch.cat([atype0, atype0], dim=0)
+        box = torch.cat([box0, box0 * 1.05], dim=0)
+        model = self._model(mode="ragged", kspace_tolerance=1e-12)
+        ref = model(coord, atype, box)
+        lr = model.atomic_model.long_range
+        lr.k_grid_bounds = np.array([5, 5, 5], dtype=np.int64)
+        for mode in ("fixed", "ellipsoid", "metric-ellipsoid"):
+            lr.k_grid_mode = mode
+            got = model(coord, atype, box)
+            torch.testing.assert_close(
+                got["energy"], ref["energy"], atol=1e-9, rtol=1e-9, msg=mode
+            )
+            torch.testing.assert_close(
+                got["force"], ref["force"], atol=1e-8, rtol=1e-8, msg=mode
+            )
+            torch.testing.assert_close(
+                got["virial"], ref["virial"], atol=1e-8, rtol=1e-8, msg=mode
+            )
+
+    def test_dens_mode_rejects_long_range(self) -> None:
+        model = self._model(k_grid_bounds=[3, 3, 3])
+        with self.assertRaisesRegex(ValueError, "dens"):
+            model.atomic_model.set_active_mode("dens")
+
+    def test_periodic_model_accepts_cell_free_batch(self) -> None:
+        coord, atype, _ = _system()
+        model = self._model(periodic=True, mode="ellipsoid", k_grid_bounds=[4, 4, 4])
+        model.use_compile = True
+        out = model(coord, atype, None)
+        self.assertTrue(torch.isfinite(out["energy"]).all())
+        self.assertTrue(torch.isfinite(out["force"]).all())
+        self.assertTrue(torch.isfinite(out["virial"]).all())
+
+    def test_phantom_atoms_do_not_corrupt_periodic_virial(self) -> None:
+        coord, atype, box = _system()
+        model = self._model(mode="fixed", k_grid_bounds=[4, 4, 4])
+        ref = model(coord, atype, box)
+        pad_coord = torch.cat(
+            [
+                coord,
+                torch.tensor(
+                    [[[100.0, -50.0, 25.0]]], dtype=torch.float64, device="cpu"
+                ),
+            ],
+            dim=1,
+        )
+        pad_atype = torch.cat(
+            [atype, torch.tensor([[-1]], dtype=atype.dtype, device="cpu")], dim=1
+        )
+        got = model(pad_coord, pad_atype, box)
+        torch.testing.assert_close(got["energy"], ref["energy"], atol=1e-10, rtol=1e-10)
+        torch.testing.assert_close(
+            got["force"][:, :4], ref["force"], atol=1e-9, rtol=1e-9
+        )
+        torch.testing.assert_close(got["virial"], ref["virial"], atol=1e-9, rtol=1e-9)
+
+    def test_ellipsoid_accepts_rotated_orthogonal_cell(self) -> None:
+        coord, atype, box = _system()
+        theta = np.pi / 5.0
+        rot = torch.tensor(
+            [
+                [np.cos(theta), -np.sin(theta), 0.0],
+                [np.sin(theta), np.cos(theta), 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=torch.float64,
+            device="cpu",
+        )
+        rot_coord = (coord.reshape(4, 3) @ rot.T).reshape(1, 4, 3)
+        rot_box = (box.reshape(3, 3) @ rot.T).reshape(1, 9)
+        model = self._model(mode="ellipsoid", k_grid_bounds=[4, 4, 4])
+        ref = model(coord, atype, box)
+        got = model(rot_coord, atype, rot_box)
+        torch.testing.assert_close(got["energy"], ref["energy"], atol=1e-10, rtol=1e-10)
+
+    def test_decouple_k_grid_uses_frozen_k_max(self) -> None:
+        coord, atype, box = _system()
+        cfg = _config(mode="fixed", k_grid_bounds=[4, 4, 4])
+        cfg["long_range"]["decouple_k_grid"] = True
+        model = get_model(cfg).to("cpu")
+        lr = model.atomic_model.long_range
+        frozen = float(lr.frozen_k_max)
+        # Shrink kernel widths dramatically so live kspace_cutoff would grow much larger.
+        with torch.no_grad():
+            lr.kernel.log_width.sub_(2.0)
+        self.assertGreater(
+            float(lr.kernel.kspace_cutoff(lr.kspace_tolerance)), frozen * 3.0
+        )
+        # Build topologies via the pt builder and verify frozen_k_max was honored.
+        topos = model._build_long_range_topologies_pt(
+            lr,
+            coord.reshape(-1, 3),
+            torch.tensor([4], dtype=torch.long, device="cpu"),
+            box,
+            1,
+            4,
+        )
+        k_sq = (topos[K_GRID].vec ** 2).sum(dim=-1)
+        active = topos[K_GRID].mask
+        self.assertLessEqual(float(k_sq[active].max()), frozen**2 + 1e-9)
+
+    def test_bridging_method_rejects_long_range(self) -> None:
+        from deepmd.pt.model.model import (
+            get_sezm_model,
+        )
+
+        # Normalized default "none" must still succeed.
+        cfg_none = _config(k_grid_bounds=[3, 3, 3])
+        cfg_none["bridging_method"] = "none"
+        self.assertIsNotNone(get_model(cfg_none))
+
+        # Active bridging is rejected via both get_model and get_sezm_model.
+        cfg = _config(k_grid_bounds=[3, 3, 3])
+        cfg["bridging_method"] = "zbl"
+        with self.assertRaises(NotImplementedError):
+            get_model(cfg)
+        with self.assertRaisesRegex(NotImplementedError, "bridging_method"):
+            get_sezm_model(cfg)
+
+    def test_pt_long_range_rejects_unsupported_mesh_options(self) -> None:
+        for extra in (
+            {"k_grid_mode": "pme", "mesh_backend": "midtown"},
+            {"k_grid_mode": "pme", "mesh_backend": "quads", "force_mode": "ik"},
+        ):
+            cfg = _config(mode="pme")
+            cfg["long_range"].update(extra)
+            with self.assertRaisesRegex(NotImplementedError, "pt_expt"):
+                get_model(cfg)
 
 
 if __name__ == "__main__":

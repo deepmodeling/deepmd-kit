@@ -1923,11 +1923,17 @@ class HybridMuonOptimizer(Optimizer):
         self._prepare_adam_clock(signature)
 
         # Host-driven scalars refresh outside every capture or replay.
-        device = self.param_groups[0]["params"][0].device
+        device = None
         for group in self.param_groups:
+            if not group["params"]:
+                continue
             group_device = group["params"][0].device
+            if device is None:
+                device = group_device
             self._ensure_group_tensors(group, group_device)
             group["lr_device"].fill_(float(group["lr"]))
+        if device is None:
+            return loss
 
         if not self._graph_supported(device):
             self._step_impl(None)

@@ -2728,6 +2728,10 @@ class Trainer(AbstractTrainer):
             lambda step: self.lr_schedule.value(step) / initial_lr,
             last_epoch=self.start_step - 1,
         )
+        # Apply the initial (or resumed) kernel LR ramp immediately so step 0
+        # (and the first step after resume) uses the ramped rate rather than
+        # the target `kernel_lr_scale`.
+        self._rescale_kernel_lr()
 
         # Exponential moving average -------------------------------------------
         # The shadow tracks the raw models, whose parameter tensors the compiled
@@ -3263,9 +3267,12 @@ class Trainer(AbstractTrainer):
         """
         params: Any = self.wrapper.parameters()
         scale = getattr(self, "kernel_lr_scale", 1.0)
+        scale_start = getattr(self, "kernel_lr_scale_start", scale)
+        ramp_steps = int(getattr(self, "kernel_lr_ramp_steps", 0) or 0)
+        has_ramp = scale_start != scale and ramp_steps > 0
         freeze_start = int(getattr(self, "kernel_train_start_step", 0) or 0)
         base_lr = kwargs.get("lr")
-        if (scale != 1.0 or freeze_start > 0) and base_lr is not None:
+        if (scale != 1.0 or has_ramp or freeze_start > 0) and base_lr is not None:
             # Split by name so the interaction kernel trains at base_lr * scale.
             # The groups carry their own `lr`, which LambdaLR then scales, so the
             # ratio survives the schedule; a frozen kernel needs the group too so
@@ -3628,10 +3635,14 @@ class Trainer(AbstractTrainer):
         self.optimizer.step()
         floor = getattr(self, "kernel_amp_floor", 0.0)
         width_floor = getattr(self, "kernel_width_floor", 0.0)
-        if floor > 0.0 or width_floor > 0.0:
+        freeze_start = int(getattr(self, "kernel_train_start_step", 0) or 0)
+        current_step = int(getattr(self.scheduler, "last_epoch", -1)) + 1
+        kernel_frozen = freeze_start > 0 and current_step < freeze_start
+        if (floor > 0.0 or width_floor > 0.0) and not kernel_frozen:
             # Projected gradient: keep the kernel a positive sum of Gaussians
             # and bound its narrowest width, so the wave-number cutoff stays
-            # inside the configured k grid.
+            # inside the configured k grid. Deferred while the kernel is frozen
+            # so the initial parameters stay untouched during the freeze window.
             with torch.no_grad():
                 for name, param in self.wrapper.named_parameters():
                     if floor > 0.0 and LONG_RANGE_KERNEL_AMPLITUDE_TAG in name:

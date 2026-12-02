@@ -55,6 +55,8 @@ def _config(
     lr_scale: float = 0.3,
     lr_scale_start: float = 0.01,
     lr_ramp_steps: int = 2,
+    amp_floor: float = 0.0,
+    width_floor: float = 0.0,
 ) -> dict:
     model = {
         "type_map": ["O", "H"],
@@ -106,6 +108,8 @@ def _config(
             "long_range_kernel_lr_scale_start": lr_scale_start,
             "long_range_kernel_lr_ramp_steps": lr_ramp_steps,
             "long_range_kernel_train_start_step": train_start_step,
+            "long_range_kernel_amp_floor": amp_floor,
+            "long_range_kernel_width_floor": width_floor,
         },
         "training": {
             "training_data": dict(dataset),
@@ -186,3 +190,85 @@ def test_kernel_trains_from_the_first_step_by_default(tmp_path, monkeypatch) -> 
     checkpoints = _run(tmp_path, monkeypatch, steps=3, train_start_step=0)
     first, last = _kernel(checkpoints[1]), _kernel(checkpoints[3])
     assert not torch.equal(first[1], last[1])
+
+
+def test_kernel_ramp_activates_with_default_lr_scale_one(tmp_path, monkeypatch) -> None:
+    """Ramping from lr_scale_start to the default lr_scale=1.0 creates a kernel group."""
+    checkpoints = _run(
+        tmp_path,
+        monkeypatch,
+        steps=3,
+        train_start_step=0,
+        lr_scale=1.0,
+        lr_scale_start=0.01,
+        lr_ramp_steps=2,
+    )
+    base1, kernel1 = _group_lrs(checkpoints[1])
+    assert kernel1 == pytest.approx(base1 * (0.01 * (1.0 / 0.01) ** 0.5), rel=1e-6)
+    base2, kernel2 = _group_lrs(checkpoints[2])
+    assert kernel2 == pytest.approx(base2 * 1.0, rel=1e-6)
+
+
+def test_kernel_step_zero_and_resumed_step_use_ramped_lr(tmp_path, monkeypatch) -> None:
+    """Step 0 and the first step after resume see the ramped kernel LR immediately."""
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_system(data)
+    config = _config(
+        data,
+        steps=1,
+        train_start_step=0,
+        lr_scale=0.3,
+        lr_scale_start=0.01,
+        lr_ramp_steps=4,
+    )
+    dp_random.seed(19)
+    trainer = get_trainer(config)
+    # Before step 0 executes, the kernel group must already be scaled to lr_scale_start.
+    base0, kernel0 = [g["lr"] for g in trainer.optimizer.param_groups]
+    assert kernel0 == pytest.approx(base0 * 0.01, rel=1e-6)
+    trainer.run()
+    trainer._close_data_systems()
+
+    # Resume at step 1 and verify the LR before executing step 1 is already scaled.
+    config_resume = _config(
+        data,
+        steps=2,
+        train_start_step=0,
+        lr_scale=0.3,
+        lr_scale_start=0.01,
+        lr_ramp_steps=4,
+    )
+    resumed = get_trainer(
+        config_resume, restart_model=str(tmp_path / "model.ckpt-1.pt")
+    )
+    base_res, kernel_res = [g["lr"] for g in resumed.optimizer.param_groups]
+    expected_scale = 0.01 * (0.3 / 0.01) ** (1 / 4)
+    assert kernel_res == pytest.approx(base_res * expected_scale, rel=1e-6)
+    resumed._close_data_systems()
+
+
+def test_kernel_floors_respect_freeze_window_and_clamp_when_active(
+    tmp_path, monkeypatch
+) -> None:
+    """Floors do not mutate frozen kernels, and clamp widths/amplitudes once active."""
+    amp_floor = 0.25
+    width_floor = 50.0
+    checkpoints = _run(
+        tmp_path,
+        monkeypatch,
+        steps=3,
+        train_start_step=2,
+        lr_scale=0.3,
+        lr_scale_start=0.3,
+        lr_ramp_steps=0,
+        amp_floor=amp_floor,
+        width_floor=width_floor,
+    )
+    # Step 1 is inside the freeze window (< 2): widths must stay untouched (< 50.0).
+    amp1, log_w1 = _kernel(checkpoints[1])
+    assert float(torch.exp(log_w1).min()) < width_floor
+    # Step 3 is after unfreezing: both amplitude and width floors are enforced.
+    amp3, log_w3 = _kernel(checkpoints[3])
+    assert float(amp3.min()) >= amp_floor - 1e-12
+    assert float(torch.exp(log_w3).min()) >= width_floor - 1e-6

@@ -644,6 +644,10 @@ def _sezm_structure_key(model: SeZMModel) -> tuple[Any, ...]:
             tuple(int(v) for v in _lr.k_grid_bounds)
             if getattr(_lr, "k_grid_bounds", None) is not None
             else (),
+            tuple(sorted((k, str(v)) for k, v in _lr.charge_constraint.items()))
+            if getattr(_lr, "charge_constraint", None) is not None
+            else None,
+            bool(getattr(_lr, "decouple_k_grid", False)),
         )
     )
     model_state = (
@@ -1124,11 +1128,16 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         )
         if atomic_output_only:
             should_compile = False
-        if self._has_long_range_correction() and not self._lr_compile_eligible():
-            # The pme mesh and non-periodic pair topologies are data-dependent;
-            # the static k-grid modes compile through the torch topology.
-            if should_compile and not getattr(
-                self, "_lr_compile_fallback_warned", False
+        if self._has_long_range_correction() and (
+            box is None or not self._lr_compile_eligible()
+        ):
+            # The pme mesh and non-periodic/cell-free pair topologies are
+            # data-dependent; passing a zero box into the periodic static-grid
+            # graph would hit a singular cell in torch.linalg.inv.
+            if (
+                box is not None
+                and should_compile
+                and not getattr(self, "_lr_compile_fallback_warned", False)
             ):
                 log.warning(
                     "`use_compile` is ignored for the long-range module in "
@@ -1339,6 +1348,11 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         dict[str, torch.Tensor]
             Model predictions with the standard SeZM internal keys.
         """
+        if self._has_long_range_correction():
+            raise ValueError(
+                "SeZM `dens` mode does not support `long_range` corrections; "
+                "use `ener` mode instead."
+            )
         nf, nloc = atype.shape[:2]
         charge_spin = self.convert_charge_spin(
             charge_spin,
@@ -1441,12 +1455,19 @@ class SeZMModel(DPModelCommon, SeZMModel_):
     def _lr_compile_eligible(self) -> bool:
         """Whether the long-range host can run inside ``torch.compile``."""
         lr = getattr(self.atomic_model, "long_range", None)
-        return (
-            lr is not None
-            and bool(lr.periodic)
-            and str(lr.k_grid_mode) in ("fixed", "ellipsoid", "metric-ellipsoid")
-            and lr.k_grid_bounds is not None
-        )
+        if (
+            lr is None
+            or not bool(lr.periodic)
+            or str(lr.k_grid_mode) not in ("fixed", "ellipsoid", "metric-ellipsoid")
+            or lr.k_grid_bounds is None
+        ):
+            return False
+        nk = [int(v) for v in lr.k_grid_bounds]
+        if len(nk) != 3 or any(v < 0 for v in nk) or not any(nk):
+            return False
+        if str(lr.k_grid_mode) == "ellipsoid" and any(v <= 0 for v in nk):
+            return False
+        return True
 
     @staticmethod
     def _long_range_integer_grid(lr: Any) -> torch.Tensor:
@@ -1455,6 +1476,12 @@ class SeZMModel(DPModelCommon, SeZMModel_):
 
         nk = [int(v) for v in lr.k_grid_bounds]
         mode = str(lr.k_grid_mode)
+        if len(nk) != 3 or any(v < 0 for v in nk) or not any(nk):
+            raise ValueError(
+                f"k_grid_bounds must be three non-negative integers, not all zero, got {nk}"
+            )
+        if mode == "ellipsoid" and any(v <= 0 for v in nk):
+            raise ValueError(f"ellipsoid k_grid_bounds must all be positive, got {nk}")
         points = []
         for n0, n1, n2 in itertools.product(
             range(-nk[0], nk[0] + 1),
@@ -1504,8 +1531,15 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         mode = str(lr.k_grid_mode)
         cell = box.reshape(-1, 3, 3)
         if mode == "ellipsoid":
-            diag = torch.diag_embed(torch.diagonal(cell, dim1=1, dim2=2))
-            if bool(torch.any((cell - diag).abs() > 1e-8).item()):
+            gram = torch.matmul(cell, cell.transpose(1, 2))
+            off_diag = gram - torch.diag_embed(torch.diagonal(gram, dim1=1, dim2=2))
+            scale = (
+                torch.diagonal(gram, dim1=1, dim2=2)
+                .abs()
+                .amax(dim=-1, keepdim=True)
+                .clamp_min(1.0)
+            )
+            if bool(torch.any(off_diag.abs() > 1e-8 * scale.unsqueeze(-1)).item()):
                 raise ValueError(
                     "the `ellipsoid` k-grid requires orthogonal cells; use "
                     "`pme`, `ragged` or `metric-ellipsoid` for a tilted cell"
@@ -1544,19 +1578,25 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         k_vec = torch.matmul(n_grid.unsqueeze(0), rec.transpose(1, 2))
         k_sq = torch.sum(k_vec * k_vec, dim=-1)
         # ``lr._k_max()`` reads the parameters through numpy, which a traced
-        # graph cannot do.  The SOG/LES cutoff is a tensor expression here and
-        # broadcasts into the mask.
-        kernel = lr.kernel
-        if hasattr(kernel, "log_width"):
-            sigma_min = torch.exp(kernel.log_width).min()
-            k_max = math.sqrt(2.0 * math.log(1.0 / lr.kspace_tolerance)) / sigma_min
+        # graph cannot do.  When decoupled, use the frozen cutoff; otherwise
+        # express the SOG/LES cutoff with live torch tensors.
+        if getattr(lr, "decouple_k_grid", False) and lr.frozen_k_max is not None:
+            k_max = float(lr.frozen_k_max)
         else:
-            alpha = torch.exp(kernel.log_alpha)
-            k_max = 2.0 * alpha * math.sqrt(math.log(1.0 / lr.kspace_tolerance))
+            kernel = lr.kernel
+            if hasattr(kernel, "log_width"):
+                sigma_min = torch.exp(kernel.log_width).min()
+                k_max = math.sqrt(2.0 * math.log(1.0 / lr.kspace_tolerance)) / sigma_min
+            else:
+                alpha = torch.exp(kernel.log_alpha)
+                k_max = 2.0 * alpha * math.sqrt(math.log(1.0 / lr.kspace_tolerance))
         mask = (k_sq > 0.0) & (k_sq <= k_max * k_max)
         volume = torch.linalg.det(cell).abs()
-        slot = torch.arange(nloc, dtype=torch.long, device=coord_flat.device).expand(
-            nf, nloc
+        slot = torch.arange(nloc, dtype=torch.long, device=coord_flat.device).unsqueeze(
+            0
+        ) + (
+            torch.arange(nf, dtype=torch.long, device=coord_flat.device).unsqueeze(1)
+            * nloc
         )
         kgrid = KGrid(
             vec=k_vec.unsqueeze(1),
@@ -1669,6 +1709,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             ),
             "box_A": None if box_a is None else box_a.reshape(nf, 3, 3),
             "topologies": topologies,
+            "has_box": box is not None,
             "coord": coord_lr,
             "n_node": n_node,
             "nloc": nloc,
@@ -1686,11 +1727,16 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         if lr_ctx is None or not lr_ctx["need_grad"]:
             return model_ret
         topologies = lr_ctx["topologies"]
+        has_box = bool(lr_ctx.get("has_box", True))
         nf = lr_ctx["coord"].shape[0]
         nloc = lr_ctx["nloc"]
         dtype = model_ret["energy_derv_r"].dtype
         device = model_ret["energy_derv_r"].device
-        if lr_ctx["force_direct"] is not None and lr_ctx["box_A"] is not None:
+        if (
+            has_box
+            and lr_ctx["force_direct"] is not None
+            and lr_ctx["box_A"] is not None
+        ):
             # Closed-form k-space direct force and box term: no second
             # autograd traversal.
             f_flat = lr_ctx["force_direct"].reshape(nf * nloc, 3)
@@ -1742,12 +1788,11 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         nreal = atom_mask.sum(dim=1, keepdim=True).clamp_min(1.0)
         corr_c = torch.zeros_like(model_ret["energy_derv_c"])
         corr_c[:, :nloc] = pos_vir
-        if any(name in ("k_grid", "pme_mesh") for name in topologies):
+        if has_box and any(name in ("k_grid", "pme_mesh") for name in topologies):
             pos_sum = pos_vir.reshape(nf, nloc, 9).sum(dim=1).reshape(nf, 1, 9)
             cell_vir = virial_global.reshape(nf, 1, 9)
-            corr_c[:, :nloc] = corr_c[:, :nloc] + (
-                (cell_vir - pos_sum) / nreal[:, :, None]
-            ).unsqueeze(1)
+            residual = ((cell_vir - pos_sum) / nreal[:, :, None]).unsqueeze(1)
+            corr_c[:, :nloc] = corr_c[:, :nloc] + residual * atom_mask[:, :, None, None]
         derv_c = model_ret["energy_derv_c"] + corr_c
         model_ret["energy_derv_c"] = derv_c
         model_ret["energy_derv_c_redu"] = torch.sum(

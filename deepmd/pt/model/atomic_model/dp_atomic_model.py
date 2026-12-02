@@ -63,6 +63,11 @@ class DPAtomicModel(BaseAtomicModel):
                 "vacuum_ref is only supported by DPA4/SeZM models "
                 "(model.type='dpa4' or 'sezm') in the PyTorch backend"
             )
+        if long_range is not None and not self._supports_vacuum_ref:
+            raise NotImplementedError(
+                "long_range is only supported by DPA4/SeZM models "
+                "(model.type='dpa4' or 'sezm') in the PyTorch backend"
+            )
         super().__init__(type_map, **kwargs)
         ntypes = len(type_map)
         self.type_map = type_map

@@ -127,6 +127,10 @@ has_lammps_fixture() {
 
 run_lammps_legs() {
 	if ! has_lammps_fixture; then
+		if [[ "${DP_REQUIRE_LAMMPS_KK:-0}" == "1" ]]; then
+			echo "ERROR: DP_REQUIRE_LAMMPS_KK=1 requires WATER_SCAN0_* and LMP_KK/WATER_SCAN0_PLUGIN_KK." >&2
+			return 1
+		fi
 		echo "No water-scan0 fixture (WATER_SCAN0_*); skipping the LAMMPS legs."
 		return 0
 	fi
@@ -136,6 +140,9 @@ run_lammps_legs() {
 	local run_kk=0
 	if [[ -n "${LMP_KK:-}" && -n "${WATER_SCAN0_PLUGIN_KK:-}" ]]; then
 		run_kk=1
+	elif [[ "${DP_REQUIRE_LAMMPS_KK:-0}" == "1" ]]; then
+		echo "ERROR: DP_REQUIRE_LAMMPS_KK=1 requires LMP_KK and WATER_SCAN0_PLUGIN_KK." >&2
+		return 1
 	fi
 	echo "Running the LAMMPS host and Kokkos legs (Kokkos=${run_kk}) via ${host_script}"
 	PATH="$(dirname "${MPIEXEC}"):${PATH}" \

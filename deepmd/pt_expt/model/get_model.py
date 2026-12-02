@@ -407,11 +407,11 @@ def get_model(data: dict) -> BaseModel:
     if model_type in _LEGACY_SOG_TYPES:
         raise ValueError(
             f"the legacy SOG model type {model_type!r} is not part of the "
-            "upstream `long_range` schema. Convert its configuration and "
-            "checkpoint with "
-            "`convert_sog_to_long_range`, then use "
-            "`model.type: dpa4` (or `standard` for DPA4C) with a "
-            "`long_range: latent_charge` section."
+            "upstream `long_range` schema. Replace `model.type` with `dpa4` "
+            "(for the PyTorch SeZM backend) or `standard` with `dpa4c` on the "
+            "`pt_expt` backend, and move the SOG settings into a "
+            "`long_range: {type: latent_charge, kernel: {type: sog, ...}}` "
+            "section."
         )
     data = expand_bridging_method(data)
     if data.get("lora") is not None:

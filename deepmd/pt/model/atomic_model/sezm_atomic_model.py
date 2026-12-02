@@ -614,6 +614,11 @@ class SeZMAtomicModel(DPAtomicModel):
         if normalized not in {"ener", "dens"}:
             raise ValueError(f"Unsupported SeZM mode: {mode!r}")
         if normalized == "dens":
+            if getattr(self, "long_range", None) is not None:
+                raise ValueError(
+                    "SeZM `dens` mode does not support `long_range` corrections; "
+                    "use `ener` mode instead."
+                )
             self._ensure_dens_fitting_net()
         self._mode_locked = True
         self._active_mode = normalized

@@ -40,11 +40,6 @@ from deepmd.pt_expt.long_range.kernel import (
     SOGKernel,
 )
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not op_available(),
-    reason="the long-range operator is CUDA only",
-)
-
 COULOMB = 14.3996454784255
 #: The tag of the exchange of the virial shares, and the number of its entries.
 TAG = 7
@@ -99,6 +94,14 @@ def _skip_or_fail_slab(reason: str, *, require: bool) -> None:
     if require:
         pytest.fail(reason)
     pytest.skip(reason)
+
+
+def _require_cuda_and_op(*, require: bool) -> None:
+    if not torch.cuda.is_available() or not op_available():
+        _skip_or_fail_slab(
+            "the long-range operator is CUDA only",
+            require=require,
+        )
 
 
 def _handles(mpi):
@@ -162,6 +165,7 @@ def test_rank_shares_add_up_to_the_frame_virial(
     monkeypatch.delenv("SOG_MIDTOWN_FULLBRICK", raising=False)
     if mesh_backend == "midtown":
         monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")
+    _require_cuda_and_op(require=slab and _require_slab())
     mpi, world, mpi_double = _mpi()
     if mpi is None:
         _skip_or_fail_slab(
@@ -228,8 +232,10 @@ def test_rank_shares_add_up_to_the_frame_virial(
         communicator=communicator,
         **common,
     )
-    # The per-node outputs are the parts of the caller's nodes: they must equal
-    # the single-domain ones there, whatever the number of ranks.
+    # Collect per-node parity failures locally, complete the MPI virial share
+    # exchange first so a failing non-root rank cannot deadlock rank 0 inside
+    # MPI_Recv, and then assert every error.
+    node_errors: list[str] = []
     for name, got, ref in (
         ("energy", share[0], reference[0][owned]),
         ("charge_gradient", share[1], reference[1][owned]),
@@ -240,12 +246,14 @@ def test_rank_shares_add_up_to_the_frame_virial(
         ref = ref.detach().to(torch.float64)
         scale = max(float(ref.abs().max()), 1e-12)
         error = float((got - ref).abs().max()) / scale
-        assert error < 5e-3, f"{name} of rank {rank}: relative error {error:.3e}"
+        if error >= 5e-3:
+            node_errors.append(f"{name} of rank {rank}: relative error {error:.3e}")
 
     # The frame virial is the sum of the shares: rank 0 receives those of the
     # other ranks and adds its own.  A rank that returned the frame virial
     # itself would make this sum ``size`` times the frame virial.
     mine = array.array("d", share[4][0].detach().cpu().tolist())
+    virial_errors: list[str] = []
     if rank == 0:
         share_sum = array.array("d", mine)
         status = ctypes.create_string_buffer(256)
@@ -265,11 +273,12 @@ def test_rank_shares_add_up_to_the_frame_virial(
         frame = reference[4][0].detach().to(torch.float64).cpu()
         scale = max(float(frame.abs().max()), 1.0)
         for k in range(ENTRIES):
-            assert abs(share_sum[k] - float(frame[k])) / scale < 5e-3, (
-                f"{mesh_backend}: the shares of {size} ranks sum to "
-                f"{share_sum[k]:.6f} for component {k} of the frame virial "
-                f"{float(frame[k]):.6f}"
-            )
+            if abs(share_sum[k] - float(frame[k])) / scale >= 5e-3:
+                virial_errors.append(
+                    f"{mesh_backend}: the shares of {size} ranks sum to "
+                    f"{share_sum[k]:.6f} for component {k} of the frame virial "
+                    f"{float(frame[k]):.6f}"
+                )
     else:
         mpi.MPI_Send(
             ctypes.cast(mine.buffer_info()[0], ctypes.c_void_p),
@@ -279,6 +288,8 @@ def test_rank_shares_add_up_to_the_frame_virial(
             TAG,
             world,
         )
+    all_errors = node_errors + virial_errors
+    assert not all_errors, "; ".join(all_errors)
 
 
 @pytest.mark.parametrize("mesh_backend", ["bspline", "midtown"])
@@ -292,6 +303,9 @@ def test_an_empty_rank_joins_the_slab_collective(
     rank and finite shares on the owner, not abort inside a kernel launch or
     hang in an all-to-all.
     """
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    monkeypatch.delenv("SOG_MIDTOWN_FULLBRICK", raising=False)
+    _require_cuda_and_op(require=_require_slab())
     mpi, world, mpi_double = _mpi()
     if mpi is None:
         _skip_or_fail_slab(
@@ -316,6 +330,10 @@ def test_an_empty_rank_joins_the_slab_collective(
     torch.cuda.set_device(rank % torch.cuda.device_count())
 
     coord, charge, mask, n_node, total, box = _system()
+    # Keep all owned atoms inside rank 0's z-band [0, length / size) so the
+    # slab brick on rank 0 covers every atom without out-of-band coordinates.
+    coord = coord.clone()
+    coord[:, 2] = coord[:, 2] / size
     owned = (
         torch.arange(coord.shape[0], dtype=torch.long, device="cuda")
         if rank == 0
@@ -328,7 +346,6 @@ def test_an_empty_rank_joins_the_slab_collective(
     communicator = torch.tensor(
         [ctypes.addressof(handle)], dtype=torch.int64, device="cpu"
     )
-    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
     monkeypatch.setenv("SOG_MIDTOWN_SLAB", "1")
     if mesh_backend == "midtown":
         monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")

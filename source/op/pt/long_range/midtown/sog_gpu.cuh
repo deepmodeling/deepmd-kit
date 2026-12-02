@@ -165,6 +165,7 @@ void sog_gpu_compute_dev_defer(SogGpuState* s,
                                int remove_self,
                                int force_mode);
 double* sog_gpu_red_device_ptr(SogGpuState* s);
+int sog_gpu_last_fft_error(const SogGpuState* s);
 // Distributed split: spread this rank's atoms into the full mesh, expose the
 // fixed-point mesh for a rank sum, then solve with the summed mesh.
 void sog_gpu_spread_f(SogGpuState* s,
@@ -405,6 +406,8 @@ void sog_gpu_gather_brick_ik_finish(
     SogGpuState* s, int nlocal, double* force, double* vpot, int want_pot);
 int sog_gpu_nccl_get_id(void* id);
 int sog_gpu_nccl_init(int np, int me, const void* id);
+void sog_gpu_set_stream(void* stream);
+int sog_gpu_replicated_ready(const SogGpuState* s);
 int sog_gpu_nccl_ok();
 int sog_gpu_nccl_available();
 int sog_gpu_nccl_allreduce_dev(void* buf, size_t n);

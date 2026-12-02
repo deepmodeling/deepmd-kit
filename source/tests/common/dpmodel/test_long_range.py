@@ -1283,3 +1283,58 @@ def test_sog_args_leave_the_ladder_to_the_config_layer() -> None:
     kernel = config["kernel"]
     assert kernel["base_width"] is None
     assert kernel["width_ratio"] is None
+
+
+def test_dpmodel_pme_call_graph_rejects_midtown_and_ik() -> None:
+    """The numpy/dpmodel reference PME evaluator rejects CUDA-only backends/modes."""
+    from deepmd.dpmodel.utils.neighbor_graph import (
+        build_topologies,
+    )
+
+    for kwargs in (
+        {"mesh_backend": "midtown", "force_mode": "ad"},
+        {"mesh_backend": "quads", "force_mode": "ik"},
+    ):
+        lr = _pme_long_range(**kwargs)
+        coord = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], dtype=np.float64)
+        atype = np.array([0, 1], dtype=np.int64)
+        box = np.eye(3, dtype=np.float64).reshape(1, 9) * 8.0
+        desc = np.zeros((2, 4), dtype=np.float64)
+        mask = np.ones(2, dtype=bool)
+        n_node = np.array([2], dtype=np.int64)
+        topos = build_topologies(
+            lr.required_topologies(),
+            coord,
+            n_node,
+            box,
+            node_mask=mask,
+            atype=atype,
+            topology_params=lr.topology_params(),
+        )
+        with pytest.raises(NotImplementedError, match="pt_expt"):
+            lr.call_graph(desc, atype, mask, n_node, topos)
+
+
+def test_ellipsoid_accepts_rotated_orthogonal_cell_and_packs_static_nk() -> None:
+    """Rotated orthogonal cells pass ellipsoid check and static nk does not depend on cell."""
+    from deepmd.dpmodel.utils.neighbor_graph.reciprocal_graph import (
+        build_ellipsoid_k_grid,
+    )
+
+    theta = np.pi / 4.0
+    rot = np.array(
+        [
+            [np.cos(theta), -np.sin(theta), 0.0],
+            [np.sin(theta), np.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    box1 = (np.diag([8.0, 8.0, 8.0]) @ rot.T)[None]
+    box2 = (np.diag([16.0, 16.0, 16.0]) @ rot.T)[None]
+    nk = np.array([4, 4, 4], dtype=np.int64)
+    g1 = build_ellipsoid_k_grid(box1, 1.5, np.zeros((2, 3)), np.array([2]), nk=nk)
+    g2 = build_ellipsoid_k_grid(box2, 1.5, np.zeros((2, 3)), np.array([2]), nk=nk)
+    assert g1.vec.shape == g2.vec.shape
+    # Active modes differ because box2 is larger (smaller reciprocal spacing).
+    assert int(g2.mask.sum()) > int(g1.mask.sum())

@@ -4049,7 +4049,7 @@ def long_range_latent_charge() -> list[Argument]:
         "force-relative error law for the selected `(mesh_backend, pme_order, "
         "force_mode)` instead. The law alone sizes the grid: it is measured at "
         "the target spacings themselves, so there is no additional Nyquist "
-        "ceiling (other than the order>=8 B-spline extrapolation guard) and a "
+        "ceiling (other than the order>=7 B-spline extrapolation guard) and a "
         "high spline order improves accuracy at the same grid rather than "
         "shrinking it. An explicit `pme_accuracy` wins over an explicit "
         "`pme_spacing`. Requires `periodic: true`."
@@ -5380,11 +5380,29 @@ def optimizer_adam() -> list[Argument]:
             default=0.0,
             doc=supported_backends("jax", "pt", "pd") + doc_weight_decay,
         ),
+        *long_range_kernel_optimizer_args(),
+    ]
+
+
+LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS: dict[str, Any] = {
+    "long_range_kernel_lr_scale": 1.0,
+    "long_range_kernel_amp_floor": 0.0,
+    "long_range_kernel_width_floor": 0.0,
+    "long_range_kernel_lr_scale_start": None,
+    "long_range_kernel_lr_ramp_frac": 0.0,
+    "long_range_kernel_lr_ramp_steps": None,
+    "long_range_kernel_train_start_step": 0,
+}
+
+
+def long_range_kernel_optimizer_args() -> list[Argument]:
+    """Shared PT-expt optimizer arguments for training the long-range kernel."""
+    return [
         Argument(
             "long_range_kernel_lr_scale",
             float,
             optional=True,
-            default=1.0,
+            default=LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS["long_range_kernel_lr_scale"],
             doc=supported_backends("pt_expt")
             + "Multiplier on the learning rate of the long-range interaction kernel "
             "parameters (the SOG amplitudes and widths). 1.0 keeps the global rate; "
@@ -5394,7 +5412,7 @@ def optimizer_adam() -> list[Argument]:
             "long_range_kernel_amp_floor",
             float,
             optional=True,
-            default=0.0,
+            default=LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS["long_range_kernel_amp_floor"],
             doc=supported_backends("pt_expt")
             + "Lower bound applied to the SOG amplitudes after every optimizer step. "
             "The default leaves them unconstrained; a small positive value keeps the "
@@ -5404,7 +5422,9 @@ def optimizer_adam() -> list[Argument]:
             "long_range_kernel_width_floor",
             float,
             optional=True,
-            default=0.0,
+            default=LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS[
+                "long_range_kernel_width_floor"
+            ],
             doc=supported_backends("pt_expt")
             + "Lower bound (in Angstrom) applied to the SOG widths after every "
             "optimizer step. The narrowest width sets the wave-number cutoff, so a "
@@ -5415,7 +5435,9 @@ def optimizer_adam() -> list[Argument]:
             "long_range_kernel_lr_scale_start",
             [float, type(None)],
             optional=True,
-            default=None,
+            default=LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS[
+                "long_range_kernel_lr_scale_start"
+            ],
             doc=supported_backends("pt_expt")
             + "Initial multiplier on the long-range kernel learning rate, ramped "
             "geometrically to `long_range_kernel_lr_scale`. Unset keeps the scale "
@@ -5427,7 +5449,9 @@ def optimizer_adam() -> list[Argument]:
             "long_range_kernel_lr_ramp_frac",
             float,
             optional=True,
-            default=0.0,
+            default=LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS[
+                "long_range_kernel_lr_ramp_frac"
+            ],
             doc=supported_backends("pt_expt")
             + "Fraction of the training over which the long-range kernel learning "
             "rate ramps from `long_range_kernel_lr_scale_start` to "
@@ -5437,7 +5461,9 @@ def optimizer_adam() -> list[Argument]:
             "long_range_kernel_lr_ramp_steps",
             [int, type(None)],
             optional=True,
-            default=None,
+            default=LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS[
+                "long_range_kernel_lr_ramp_steps"
+            ],
             doc=supported_backends("pt_expt")
             + "Absolute number of steps over which the long-range kernel learning "
             "rate ramps from `long_range_kernel_lr_scale_start` to "
@@ -5449,7 +5475,9 @@ def optimizer_adam() -> list[Argument]:
             "long_range_kernel_train_start_step",
             int,
             optional=True,
-            default=0,
+            default=LONG_RANGE_KERNEL_OPTIMIZER_DEFAULTS[
+                "long_range_kernel_train_start_step"
+            ],
             doc=supported_backends("pt_expt")
             + "Absolute step index at which the long-range interaction kernel "
             "parameters (the SOG amplitudes and widths) become trainable; before "
@@ -5503,73 +5531,7 @@ def optimizer_adamw() -> list[Argument]:
             doc=supported_backends("jax", "pt", "pd", "pt_expt", "tf2")
             + doc_weight_decay,
         ),
-        Argument(
-            "long_range_kernel_lr_scale",
-            float,
-            optional=True,
-            default=1.0,
-            doc="Multiplier on the learning rate of the long-range interaction kernel "
-            "parameters (the SOG amplitudes and widths).",
-        ),
-        Argument(
-            "long_range_kernel_amp_floor",
-            float,
-            optional=True,
-            default=0.0,
-            doc="Lower bound applied to the SOG amplitudes after every optimizer step.",
-        ),
-        Argument(
-            "long_range_kernel_width_floor",
-            float,
-            optional=True,
-            default=0.0,
-            doc="Lower bound (in Angstrom) applied to the SOG widths after every "
-            "optimizer step, keeping the wave-number cutoff inside the k grid.",
-        ),
-        Argument(
-            "long_range_kernel_lr_scale_start",
-            [float, type(None)],
-            optional=True,
-            default=None,
-            doc="Initial multiplier on the long-range kernel learning rate, ramped "
-            "geometrically to `long_range_kernel_lr_scale`. Unset keeps the scale "
-            "constant. Changing a learning rate leaves the compiled graph untouched, "
-            "so this is how the kernel is switched from effectively frozen to "
-            "trainable without changing `torch.compile`.",
-        ),
-        Argument(
-            "long_range_kernel_lr_ramp_frac",
-            float,
-            optional=True,
-            default=0.0,
-            doc="Fraction of the training over which the long-range kernel learning "
-            "rate ramps from `long_range_kernel_lr_scale_start` to "
-            "`long_range_kernel_lr_scale` (geometric, in decades). 0 disables it.",
-        ),
-        Argument(
-            "long_range_kernel_lr_ramp_steps",
-            [int, type(None)],
-            optional=True,
-            default=None,
-            doc="Absolute number of steps over which the long-range kernel learning "
-            "rate ramps from `long_range_kernel_lr_scale_start` to "
-            "`long_range_kernel_lr_scale` (geometric, in decades). Takes precedence "
-            "over `long_range_kernel_lr_ramp_frac` when set; unset falls back to the "
-            "fraction of the total step budget.",
-        ),
-        Argument(
-            "long_range_kernel_train_start_step",
-            int,
-            optional=True,
-            default=0,
-            doc="Absolute step index at which the long-range interaction kernel "
-            "parameters (the SOG amplitudes and widths) become trainable; before "
-            "this step they are held fixed. Combined with "
-            "`long_range_kernel_lr_ramp_steps` the kernel first freezes, then warms "
-            "its learning rate up from `long_range_kernel_lr_scale_start` to "
-            "`long_range_kernel_lr_scale`. 0 (the default) trains the kernel from "
-            "the first step.",
-        ),
+        *long_range_kernel_optimizer_args(),
     ]
 
 
@@ -5797,85 +5759,7 @@ def optimizer_hybrid_muon() -> list[Argument]:
             "per Muon block, applies EMA smoothing, and rescales Muon updates "
             "to improve stability. Adam/AdamW routes are unchanged.",
         ),
-        Argument(
-            "long_range_kernel_lr_scale",
-            float,
-            optional=True,
-            default=1.0,
-            doc=supported_backends("pt_expt")
-            + "Multiplier on the learning rate of the long-range interaction kernel "
-            "parameters (the SOG amplitudes and widths). 1.0 keeps the global rate; "
-            "0.3 trains the kernel three times slower than the rest of the model.",
-        ),
-        Argument(
-            "long_range_kernel_amp_floor",
-            float,
-            optional=True,
-            default=0.0,
-            doc=supported_backends("pt_expt")
-            + "Lower bound applied to the SOG amplitudes after every optimizer step. "
-            "The default leaves them unconstrained; a small positive value keeps the "
-            "kernel a positive sum of Gaussians.",
-        ),
-        Argument(
-            "long_range_kernel_width_floor",
-            float,
-            optional=True,
-            default=0.0,
-            doc=supported_backends("pt_expt")
-            + "Lower bound (in Angstrom) applied to the SOG widths after every "
-            "optimizer step. The narrowest width sets the wave-number cutoff, so a "
-            "floor here keeps the k grid from being outgrown while the kernel "
-            "trains. 0 leaves the widths unconstrained.",
-        ),
-        Argument(
-            "long_range_kernel_lr_scale_start",
-            [float, type(None)],
-            optional=True,
-            default=None,
-            doc=supported_backends("pt_expt")
-            + "Initial multiplier on the long-range kernel learning rate, ramped "
-            "geometrically to `long_range_kernel_lr_scale`. Unset keeps the scale "
-            "constant. Changing a learning rate leaves the compiled graph untouched, "
-            "so this is how the kernel is switched from effectively frozen to "
-            "trainable without changing `torch.compile`.",
-        ),
-        Argument(
-            "long_range_kernel_lr_ramp_frac",
-            float,
-            optional=True,
-            default=0.0,
-            doc=supported_backends("pt_expt")
-            + "Fraction of the training over which the long-range kernel learning "
-            "rate ramps from `long_range_kernel_lr_scale_start` to "
-            "`long_range_kernel_lr_scale` (geometric, in decades). 0 disables it.",
-        ),
-        Argument(
-            "long_range_kernel_lr_ramp_steps",
-            [int, type(None)],
-            optional=True,
-            default=None,
-            doc=supported_backends("pt_expt")
-            + "Absolute number of steps over which the long-range kernel learning "
-            "rate ramps from `long_range_kernel_lr_scale_start` to "
-            "`long_range_kernel_lr_scale` (geometric, in decades). Takes precedence "
-            "over `long_range_kernel_lr_ramp_frac` when set; unset falls back to the "
-            "fraction of the total step budget.",
-        ),
-        Argument(
-            "long_range_kernel_train_start_step",
-            int,
-            optional=True,
-            default=0,
-            doc=supported_backends("pt_expt")
-            + "Absolute step index at which the long-range interaction kernel "
-            "parameters (the SOG amplitudes and widths) become trainable; before "
-            "this step they are held fixed. Combined with "
-            "`long_range_kernel_lr_ramp_steps` the kernel first freezes, then warms "
-            "its learning rate up from `long_range_kernel_lr_scale_start` to "
-            "`long_range_kernel_lr_scale`. 0 (the default) trains the kernel from "
-            "the first step.",
-        ),
+        *long_range_kernel_optimizer_args(),
     ]
 
 

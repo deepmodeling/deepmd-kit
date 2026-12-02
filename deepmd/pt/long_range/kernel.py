@@ -44,10 +44,23 @@ def _torch_kernel(kernel_dp: type) -> type:
 
         def __setattr__(self, name: str, value: Any) -> None:
             if name in self.PARAMETER_NAMES and "_parameters" in self.__dict__:
+                existing = self._parameters.get(name)
                 if not isinstance(value, torch.nn.Parameter):
+                    target_device = (
+                        existing.device
+                        if existing is not None
+                        else (
+                            value.device if isinstance(value, torch.Tensor) else "cpu"
+                        )
+                    )
+                    target_req_grad = (
+                        existing.requires_grad
+                        if existing is not None
+                        else bool(self.trainable)
+                    )
                     value = torch.nn.Parameter(
-                        torch.as_tensor(value, device="cpu").detach().clone(),
-                        requires_grad=bool(self.trainable),
+                        torch.as_tensor(value, device=target_device).detach().clone(),
+                        requires_grad=target_req_grad,
                     )
                 if name in self._parameters:
                     self._parameters[name] = value

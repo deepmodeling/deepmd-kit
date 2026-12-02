@@ -572,6 +572,11 @@ def get_sezm_model(model_params: dict) -> BaseModel:
     long_range = None
     long_range_cfg = model_params.get("long_range")
     if long_range_cfg is not None:
+        if bridging_method != "NONE":
+            raise NotImplementedError(
+                "combining `bridging_method` with a `long_range` module is not "
+                "supported in the PyTorch backend"
+            )
         if modelcls is not SeZMModel:
             raise ValueError(
                 "a long-range module requires an energy fitting; the "
@@ -706,11 +711,11 @@ def _reject_legacy_sog(model_type: str) -> None:
     if str(model_type).lower() in _LEGACY_SOG_TYPES:
         raise ValueError(
             f"the legacy SOG model type {model_type!r} is not part of the "
-            "upstream `long_range` schema. Convert its configuration and "
-            "checkpoint with "
-            "`convert_sog_to_long_range`, then use "
-            "`model.type: dpa4` (or `standard` for DPA4C) with a "
-            "`long_range: latent_charge` section."
+            "upstream `long_range` schema. Replace `model.type` with `dpa4` "
+            "(for the PyTorch SeZM backend) or `standard` with `dpa4c` on the "
+            "`pt_expt` backend, and move the SOG settings into a "
+            "`long_range: {type: latent_charge, kernel: {type: sog, ...}}` "
+            "section."
         )
 
 

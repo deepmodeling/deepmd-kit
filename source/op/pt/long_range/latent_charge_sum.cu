@@ -260,6 +260,10 @@ ChargeSumOutputs latent_charge_sum(torch::Tensor coord,
   const bool periodic = periodic_frames(box);
   const torch::Tensor cells = periodic ? box->contiguous() : torch::Tensor();
   coefficient = coefficient.contiguous();
+  if (!periodic && !coefficient.is_cuda()) {
+    // direct_sum reads the coefficients inside CUDA device kernels.
+    coefficient = coefficient.to(coord.device());
+  }
   const Evaluation evaluation{cells,        coefficient, kernel,  channel,
                               prefactor,    order,       spacing, periodic,
                               mesh_backend, force_mode};

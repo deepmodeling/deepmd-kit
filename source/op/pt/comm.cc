@@ -291,8 +291,6 @@ class Border : public torch::autograd::Function<Border> {
               grad_g1,
               grad_g1.options().pinned_memory(true).device(torch::kCPU));
           d_local_g1_tensor.copy_(grad_g1);
-        } else {
-          d_local_g1_tensor = grad_g1;
         }
       } else if (grad_g1.device().is_cuda()) {
         // Same explicit CUDA-stream-to-MPI ordering as the forward: the
