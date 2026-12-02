@@ -32,9 +32,9 @@ supported by energy-model testing.
 
 ## Evaluate stress
 
-For periodic energy-model test systems with reference virials, `dp test` reports stress MAE and RMSE in eV/Å³. It computes both tensors as $\sigma=-\mathrm{virial}/V$ using each frame's cell volume, with positive stress in tension.
+For periodic energy-model test systems with reference virials, `dp test` reports stress MAE and RMSE in eV/Å³. It computes both tensors as $\sigma=-\mathrm{virial}/V$ using each frame's cell volume, with positive stress in tension. The final summary pools the component errors across systems. Each nonsingular frame contributes nine components: MAE averages their absolute errors, and RMSE takes the square root of their mean squared error.
 
-With `-d detail`, `detail.s.out` contains one row per frame. The first nine columns are the reference stress and the next nine are the prediction. Both use the order `xx xy xz yx yy yz zx zy zz`.
+With `-d detail`, `dp test` writes `detail.s.out` only when it has both reference and predicted stresses. Each row describes one frame. The first nine columns are the reference stress and the next nine are the prediction. Both use the order `xx xy xz yx yy yz zx zy zz`.
 
 ## Evaluate descriptors
 

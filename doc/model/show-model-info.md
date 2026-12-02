@@ -69,7 +69,7 @@ Depending on the provided attributes and the model type, the output includes:
 
 - **serialization-tree**
 
-  - Displays the hierarchy returned by model serialization. For a multitask model, each branch has its own tree. Use this attribute with models whose inference backend supports serialization.
+  - Displays the hierarchy returned by model serialization. For a multitask checkpoint, the output is labeled by branch. With a default scripted PyTorch `.pt` checkpoint, each label shows the full checkpoint tree. When the selected branch exposes its own serializer, the output shows that branch’s tree. Use this attribute with models whose inference backend supports serialization.
 
 ## Example Output
 
