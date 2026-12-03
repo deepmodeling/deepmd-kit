@@ -5016,10 +5016,10 @@ extern "C" int sog_gpu_slab_copy_packed(SogGpuState* s, int forward, size_t n) {
     return -1;
   }
   const size_t bytes = n * sizeof(float);
-  const cudaError_t err = cudaMemcpyAsync(
-      forward ? (void*)s->s_rho : (void*)s->s_pot,
-      forward ? (const void*)s->s_pot : (const void*)s->s_rho, bytes,
-      cudaMemcpyDeviceToDevice, g_sog_stream);
+  const cudaError_t err =
+      cudaMemcpyAsync(forward ? (void*)s->s_rho : (void*)s->s_pot,
+                      forward ? (const void*)s->s_pot : (const void*)s->s_rho,
+                      bytes, cudaMemcpyDeviceToDevice, g_sog_stream);
   if (err != cudaSuccess) {
     CK(err);
     return -1;
