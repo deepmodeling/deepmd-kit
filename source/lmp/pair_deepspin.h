@@ -32,14 +32,10 @@ namespace deepmd_compat = deepmd::hpp;
 #include <iostream>
 #include <map>
 
-#include "comm_brick.h"
 #include "pair_base.h"
 #define FLOAT_PREC double
 
 namespace LAMMPS_NS {
-class CommBrickDeepSpin : public CommBrick {
-  friend class PairDeepSpin;
-};
 class PairDeepSpin : public PairDeepBaseModel {
  public:
   PairDeepSpin(class LAMMPS*);
@@ -55,9 +51,6 @@ class PairDeepSpin : public PairDeepBaseModel {
   // others, evaluated at the steps that write the model deviation.
   deepmd_compat::DeepSpin deep_spin;
   std::deque<deepmd_compat::DeepSpin> ensemble;
-
- private:
-  CommBrickDeepSpin* commdata_;
 };
 
 }  // namespace LAMMPS_NS

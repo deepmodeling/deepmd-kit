@@ -124,7 +124,8 @@ export DEEPMD_KOKKOS_LMP="${LAMMPS_BUILD_DIR}/lmp"
 # Keep each invocation and each pytest process separate, including failures.
 mkdir -p "${BUILD_ROOT}/test-reports"
 TEST_REPORT_DIR=$(mktemp -d "${BUILD_ROOT}/test-reports/run.XXXXXX")
-DPA4SPIN_KOKKOS_REQUIRED=1 python -m pytest -v -s \
+DPA4SPIN_KOKKOS_REQUIRED=1 DEEPMD_KOKKOS_LMP="${LAMMPS_BUILD_DIR}/lmp" python -m pytest -v -s \
+	"${REPO_ROOT}/source/lmp/tests/test_comm_style.py::test_single_block_kokkos_tiled" \
 	"${REPO_ROOT}/source/lmp/tests/test_lammps_kokkos_atom_energy.py" \
 	"${REPO_ROOT}/source/lmp/tests/test_dpa4spin_kokkos_magnetic_force.py" \
 	"${REPO_ROOT}/source/lmp/tests/test_dpa4spin_magnetic_force.py::test_change_units_after_pair_style[kokkos]" \

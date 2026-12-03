@@ -12,6 +12,24 @@ concurrency:
   cancel-in-progress: true
 name: Build C++
 jobs:
+  legacy_lammps_headers:
+    name: Compile host pair styles with LAMMPS 23Jun2022
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: lammps/lammps
+          ref: stable_23Jun2022
+          path: lammps-2022
+          sparse-checkout: src
+      - run: |
+          echo 'configure_file(source/lmp/deepmd_version.h.in "$ENV{RUNNER_TEMP}/deepmd_version.h" @ONLY)' > "$RUNNER_TEMP/version.cmake"
+          cmake -P "$RUNNER_TEMP/version.cmake"
+          c++ -std=c++17 -fsyntax-only -DLMPPLUGIN -DLAMMPS_VERSION_NUMBER=20220623 \
+            -I"$RUNNER_TEMP" -Isource/api_c/include -Isource/api_cc/include \
+            -Ilammps-2022/src -Ilammps-2022/src/STUBS -Ilammps-2022/src/EXTRA-FIX \
+            source/lmp/{pair_base,pair_deepmd,pair_deepspin}.cpp
   buildcc:
     name: Build C++
     runs-on: ubuntu-22.04
