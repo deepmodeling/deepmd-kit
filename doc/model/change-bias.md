@@ -86,11 +86,11 @@ dp --pt change-bias multi_model.pt -s data_dir -o model_updated.pt --task model_
 
 :::{tab-item} PyTorch-Exportable Backend {{ pytorch_icon }}
 
-**Changing bias using provided systems for trained `.pt` checkpoints or frozen `.pte`/`.pt2` models:**
+The PyTorch-Exportable backend accepts a training checkpoint (`.pt`) as input. To update a frozen `.pte` or `.pt2` model, change the bias on its original checkpoint and freeze the updated checkpoint.
 
 ```sh
 dp --pt-expt change-bias model.pt -s data_dir -o model_updated.pt
-dp --pt-expt change-bias model.pte -s data_dir -o model_updated.pte
+dp --pt-expt freeze -c model_updated.pt -o model_updated.pte
 ```
 
 **Changing bias using user input for energy model:**
