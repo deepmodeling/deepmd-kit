@@ -189,3 +189,30 @@ class TestMaskedGlobalRmse:
             == masked_global_rmse(diff_pt, None, natoms).item()
             == 1.0 / natoms
         )
+
+    def test_bfloat16_all_ones_mask_matches_unmasked(self) -> None:
+        natoms = 8192
+        diff_pt = torch.ones((2, 3), dtype=torch.bfloat16, device="cpu")
+        mask_pt = torch.ones((2, natoms), dtype=torch.bfloat16, device="cpu")
+        assert (
+            masked_global_rmse(diff_pt, mask_pt, natoms).item()
+            == masked_global_rmse(diff_pt, None, natoms).item()
+            == 1.0 / natoms
+        )
+
+    def test_array_api_strict_unmasked_and_masked(self) -> None:
+        xp = pytest.importorskip("array_api_strict")
+        diff_unmasked = xp.asarray([[3.0, 6.0], [9.0, 12.0]], dtype=xp.float64)
+        got_unmasked = masked_global_rmse(diff_unmasked, None, 3)
+        np.testing.assert_allclose(
+            float(got_unmasked),
+            np.sqrt(np.mean(np.array([[3.0, 6.0], [9.0, 12.0]]) ** 2)) / 3.0,
+            rtol=1e-14,
+            atol=0,
+        )
+        diff_masked = xp.asarray([[3.0, 3.0, 3.0], [5.0, 5.0, 5.0]], dtype=xp.float32)
+        mask = xp.asarray(
+            [[1.0, 1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 1.0]], dtype=xp.float32
+        )
+        got_masked = masked_global_rmse(diff_masked, mask, 5)
+        np.testing.assert_allclose(float(got_masked), 1.0, rtol=1e-6, atol=0)

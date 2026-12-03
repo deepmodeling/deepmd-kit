@@ -282,7 +282,7 @@ def masked_global_rmse(diff: Array, mask: Array | None, natoms: Any) -> Array:
         if mask is None
         else array_api_compat.array_namespace(diff, mask)
     )
-    if diff.dtype in (xp.float16, getattr(xp, "bfloat16", xp.float16)):
+    if xp.finfo(diff.dtype).bits < 32:
         diff = xp.astype(diff, xp.float32)
     if mask is None:
         return xp.sqrt(xp.mean(xp.square(diff))) / natoms
