@@ -603,12 +603,8 @@ def latent_charge_sum(
         # a custom op does not survive the AOTInductor freeze.  The default
         # backend stays implicit so a frozen graph keeps its argument count.
         args.append(backend_code)
-    if force_code != 0:
-        # The default force mode stays implicit too; it is only ever non-zero
-        # together with backend_code, so the argument lands in the force_mode
-        # slot.
-        assert backend_code != 0, (
-            "force_mode != 0 requires non-default mesh_backend slot"
-        )
-        args.append(force_code)
+        if force_code != 0:
+            # The default force mode stays implicit too; nesting inside
+            # backend_code != 0 guarantees it lands in the force_mode slot.
+            args.append(force_code)
     return torch.ops.deepmd.latent_charge_sum(*args)

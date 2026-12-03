@@ -466,3 +466,73 @@ def test_local_spread_ignores_trailing_padding_and_keeps_nonperiodic_direct(
     )
     for tensor in nonperiodic:
         assert torch.isfinite(tensor).all()
+
+
+@pytest.mark.parametrize("mode", ["slab", "local"])
+def test_asymmetric_invalid_row_count_fails_on_all_ranks(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An invalid rank-local row count raises promptly on every rank without hanging."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    monkeypatch.delenv("SOG_MIDTOWN_DIST", raising=False)
+    monkeypatch.delenv("SOG_MIDTOWN_FULLBRICK", raising=False)
+    monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")
+    if mode == "slab":
+        monkeypatch.setenv("SOG_MIDTOWN_SLAB", "1")
+    else:
+        monkeypatch.setenv("SOG_MIDTOWN_DIST", "1")
+    _require_cuda_and_op(require=mode == "slab" and _require_slab())
+    mpi, world, _ = _mpi()
+    if mpi is None:
+        _skip_or_fail_slab(
+            "the test needs an MPI world communicator (mpi4py or OpenMPI)",
+            require=mode == "slab" and _require_slab(),
+        )
+    rank = ctypes.c_int()
+    size = ctypes.c_int()
+    mpi.MPI_Comm_rank(world, ctypes.byref(rank))
+    mpi.MPI_Comm_size(world, ctypes.byref(size))
+    rank, size = rank.value, size.value
+    if size < 2:
+        _skip_or_fail_slab(
+            "the test needs at least two MPI ranks (mpirun -np 2)",
+            require=mode == "slab" and _require_slab(),
+        )
+    if mode == "slab" and _visible_devices() < size:
+        _skip_or_fail_slab(
+            f"the slab solve needs one GPU per rank (got {_visible_devices()} for {size} ranks)",
+            require=_require_slab(),
+        )
+    torch.cuda.set_device(rank % torch.cuda.device_count())
+
+    coord, charge, mask, _n_node, total, box = _system()
+    length = float(box[0, 0])
+    slab_of = (coord[:, 2] / length * size).floor().clamp(0, size - 1)
+    owned = torch.nonzero(slab_of == rank, as_tuple=False).flatten()
+    n_real = owned.numel()
+    # Rank 0 intentionally declares one more node than coord rows; other ranks
+    # pass a valid count. Collective validation must fail promptly on ALL ranks.
+    declared = n_real + 1 if rank == 0 else n_real
+    handle = ctypes.c_void_p(world.value)
+    communicator = torch.tensor(
+        [ctypes.addressof(handle)], dtype=torch.int64, device="cpu"
+    )
+    kernel = SOGKernel(
+        amplitude=[0.7, -0.2, 0.1], width=[0.8, 1.7, 3.2], precision="float32"
+    ).to("cuda")
+    with pytest.raises(RuntimeError, match="invalid n_node_per_frame"):
+        latent_charge_sum(
+            coord[owned].contiguous(),
+            charge[owned].contiguous(),
+            mask[owned].contiguous(),
+            torch.tensor([declared], dtype=torch.long, device="cuda"),
+            total,
+            communicator=communicator,
+            kernel=kernel,
+            channel=0,
+            prefactor=COULOMB,
+            box=box,
+            order=6,
+            spacing=0.4,
+            mesh_backend="midtown",
+        )
