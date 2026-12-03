@@ -32,14 +32,10 @@ namespace deepmd_compat = deepmd::hpp;
 #include <iostream>
 #include <map>
 
-#include "comm_brick.h"
 #include "pair_base.h"
 #define FLOAT_PREC double
 
 namespace LAMMPS_NS {
-class CommBrickDeepMD : public CommBrick {
-  friend class PairDeepMD;
-};
 class PairDeepMD : public PairDeepBaseModel {
  public:
   PairDeepMD(class LAMMPS*);
@@ -72,7 +68,6 @@ class PairDeepMD : public PairDeepBaseModel {
   bool long_range = false;
 
  private:
-  CommBrickDeepMD* commdata_;
   bool out_internal_energy = false;
   bool electronic_thermo_available = false;
   double free_energy_val = 0.0;
