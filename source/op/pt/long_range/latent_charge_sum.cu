@@ -331,17 +331,17 @@ ChargeSumOutputs latent_charge_sum(torch::Tensor coord,
   // stencils are hardwired to CubeS2 order 6; it is not spline-parametric, so
   // it stays on the `midtown` backend and QuadS falls through to the replicated
   // (gathered) path rather than being served with the wrong stencil.
-  if (mesh_backend == 1 && ranks > 1 && want_dist && force_mode == 0) {
+  if (periodic && mesh_backend == 1 && ranks > 1 && want_dist &&
+      force_mode == 0) {
     // The midtown mesh spreads this rank's atoms itself and sums the meshes
     // over the ranks, so it takes the caller's local arrays rather than the
     // gathered frame.
-    TORCH_CHECK(periodic,
-                "the distributed midtown backend needs periodic frames");
     return deepmd::long_range::midtown_sum_local(
         coord, charge, node_mask, n_node_per_frame, total_charge, cells,
         coefficient, kernel, channel, prefactor, order, spacing, &communicator);
   }
-  if (mesh_backend == 1 && ranks > 1 && want_dist && force_mode != 0) {
+  if (periodic && mesh_backend == 1 && ranks > 1 && want_dist &&
+      force_mode != 0) {
     // Same fallback as the slab branch above, but this one has no ik path at
     // all: the local-spread stencils are hardwired to CubeS2 order 6 and have
     // no Fourier-differentiated gather.

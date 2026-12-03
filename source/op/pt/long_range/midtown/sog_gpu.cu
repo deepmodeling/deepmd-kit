@@ -5016,9 +5016,14 @@ extern "C" int sog_gpu_slab_copy_packed(SogGpuState* s, int forward, size_t n) {
     return -1;
   }
   const size_t bytes = n * sizeof(float);
-  CK(cudaMemcpy(forward ? (void*)s->s_rho : (void*)s->s_pot,
-                forward ? (const void*)s->s_pot : (const void*)s->s_rho, bytes,
-                cudaMemcpyDeviceToDevice));
+  const cudaError_t err = cudaMemcpyAsync(
+      forward ? (void*)s->s_rho : (void*)s->s_pot,
+      forward ? (const void*)s->s_pot : (const void*)s->s_rho, bytes,
+      cudaMemcpyDeviceToDevice, g_sog_stream);
+  if (err != cudaSuccess) {
+    CK(err);
+    return -1;
+  }
   return 0;
 }
 // Inverse: packed inverse blocks in s_rho -> received blocks in s_pot.
@@ -7357,8 +7362,8 @@ extern "C" void sog_gpu_solve_f(SogGpuState* s,
                      cudaMemcpyHostToDevice, stream));
   ensure_pot_r(s);
   ensure_spec(s);
-  cufftSetStream(s->f_plan_r2c, stream);
-  cufftSetStream(s->f_plan_c2r, stream);
+  CK_FFT(s, cufftSetStream(s->f_plan_r2c, stream));
+  CK_FFT(s, cufftSetStream(s->f_plan_c2r, stream));
   if (!density_ready) {
     k_fx_to_float<<<gg, tb, 0, stream>>>(ng, s->f_rho_fx, s->f_rho_r,
                                          1.0 / kFxScale);

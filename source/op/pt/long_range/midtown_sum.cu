@@ -948,9 +948,13 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
               "the distributed midtown backend takes one frame");
   const int64_t total_rows = coord.size(0);
   const int64_t count = n_node_per_frame.to(at::kCPU).item<int64_t>();
-  TORCH_CHECK(count >= 0 && count <= total_rows,
-              "midtown local: n_node_per_frame (", count,
-              ") exceeds coord rows (", total_rows, ")");
+  const bool local_count_ok = (count >= 0 && count <= total_rows);
+  const bool all_counts_ok =
+      deepmd::long_range::domain_allreduce_and(*communicator, local_count_ok);
+  TORCH_CHECK(all_counts_ok,
+              "midtown local: invalid n_node_per_frame on at least one rank "
+              "(this rank has count=",
+              count, ", coord rows=", total_rows, ")");
   if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
     std::fprintf(stderr, "[slab] count=%lld\n", static_cast<long long>(count));
   }
@@ -1025,6 +1029,10 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
   if (local.state == nullptr) {
     local.state = sog_gpu_create();
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
+  }
+  const int cur_dev = coord.device().index();
+  if (local.done_event != nullptr && local.done_device == cur_dev) {
+    cudaStreamWaitEvent(local_stream, local.done_event, 0);
   }
   const int nx = midtown_axis(lx, spacing);
   const int ny = midtown_axis(ly, spacing);
@@ -1151,6 +1159,19 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
                      .sum(0)
                      .reshape({1, 9}));
   }
+  if (local.done_event == nullptr || local.done_device != cur_dev) {
+    if (local.done_event != nullptr) {
+      cudaEventDestroy(local.done_event);
+      local.done_event = nullptr;
+    }
+    if (cudaEventCreateWithFlags(&local.done_event, cudaEventDisableTiming) ==
+        cudaSuccess) {
+      local.done_device = cur_dev;
+    }
+  }
+  if (local.done_event != nullptr && local.done_device == cur_dev) {
+    cudaEventRecord(local.done_event, local_stream);
+  }
   return {atom_energy, charge_gradient, force, atom_virial, virial};
 }
 
@@ -1175,6 +1196,7 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   cudaGetDevice(&cur_dev);
   const bool local_hit =
       (done_np == np && done_me == me && done_dev == cur_dev &&
+       sog_gpu_nccl_ok() != 0 &&
        deepmd::long_range::domain_comm_matches_cached(communicator));
   // Cache reuse must be a collective decision across the MPI communicator: if
   // even one rank misses (e.g. switched CUDA devices), every rank must rebuild
@@ -1183,6 +1205,12 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   if (deepmd::long_range::domain_allreduce_and(communicator, local_hit)) {
     return true;
   }
+  // Invalidate cached metadata before attempting replacement so a failed init
+  // after retiring an old handle can never look reusable on a later switch
+  // back to the previous communicator.
+  done_np = -1;
+  done_me = -1;
+  done_dev = -1;
   const bool tr = std::getenv("SOG_SLAB_TRACE") != nullptr;
   // NCCL boots over the first non-loopback interface by default and segfaults
   // inside ncclCommInitRank on this machine; the loopback + no-IB settings are
@@ -1196,10 +1224,13 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   if (tr) {
     fprintf(stderr, "[slab] nccl: probing\n");
   }
-  // Agree on NCCL availability across all ranks before returning or entering
-  // broadcast_bytes so heterogeneous nodes never hang inside MPI_Bcast.
+  // Agree on NCCL availability (including SOG_NCCL=0 opt-out) across all ranks
+  // before returning or entering broadcast_bytes so heterogeneous nodes never
+  // hang inside MPI_Bcast or ncclCommInitRank.
+  const char* nccl_env = std::getenv("SOG_NCCL");
+  const bool nccl_enabled = (nccl_env == nullptr || std::atoi(nccl_env) != 0);
   const bool all_avail = deepmd::long_range::domain_allreduce_and(
-      communicator, sog_gpu_nccl_available() != 0);
+      communicator, nccl_enabled && sog_gpu_nccl_available() != 0);
   if (!all_avail) {
     return false;
   }
@@ -1277,9 +1308,13 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
               "the slab midtown backend takes one frame");
   const int64_t total_rows = coord.size(0);
   const int64_t count = n_node_per_frame.to(at::kCPU).item<int64_t>();
-  TORCH_CHECK(count >= 0 && count <= total_rows,
-              "midtown slab: n_node_per_frame (", count,
-              ") exceeds coord rows (", total_rows, ")");
+  const bool local_count_ok = (count >= 0 && count <= total_rows);
+  const bool all_counts_ok =
+      deepmd::long_range::domain_allreduce_and(*communicator, local_count_ok);
+  TORCH_CHECK(all_counts_ok,
+              "midtown slab: invalid n_node_per_frame on at least one rank "
+              "(this rank has count=",
+              count, ", coord rows=", total_rows, ")");
 
   torch::Tensor coef_h =
       coefficient.device().is_cpu()
@@ -1382,6 +1417,10 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
   if (local.state == nullptr) {
     local.state = sog_gpu_create();
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
+  }
+  const int cur_dev = coord.device().index();
+  if (local.done_event != nullptr && local.done_device == cur_dev) {
+    cudaStreamWaitEvent(slab_stream, local.done_event, 0);
   }
 
   // Green tables: rebuilt whenever the cell changes, as in the replicated
@@ -1833,6 +1872,19 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
                      .to(torch::kFloat64)
                      .sum(0)
                      .reshape({1, 9}));
+  }
+  if (local.done_event == nullptr || local.done_device != cur_dev) {
+    if (local.done_event != nullptr) {
+      cudaEventDestroy(local.done_event);
+      local.done_event = nullptr;
+    }
+    if (cudaEventCreateWithFlags(&local.done_event, cudaEventDisableTiming) ==
+        cudaSuccess) {
+      local.done_device = cur_dev;
+    }
+  }
+  if (local.done_event != nullptr && local.done_device == cur_dev) {
+    cudaEventRecord(local.done_event, slab_stream);
   }
   return {atom_energy, charge_gradient, force_out, atom_virial, virial};
 }

@@ -881,28 +881,17 @@ def test_non_periodic_stays_on_direct_path_when_slab_enabled(
     _assert_close(actual, expected)
 
 
-@pytest.mark.parametrize(
-    ("mode", "force_mode"),
-    [
-        ("slab", "ad"),
-        ("slab", "ik"),
-        ("local", "ad"),
-    ],
-)
-def test_distributed_paths_ignore_trailing_padding(
-    mode: str, force_mode: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("force_mode", ["ad", "ik"])
+def test_slab_path_ignores_trailing_padding(
+    force_mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Single-rank slab (AD/ik) and local-spread paths exclude trailing padding rows."""
+    """Single-rank slab (AD/ik) path excludes trailing padding rows."""
     monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
     monkeypatch.delenv("SOG_MIDTOWN_DIST", raising=False)
     monkeypatch.delenv("SOG_SLAB_IK", raising=False)
-    if mode == "slab":
-        monkeypatch.setenv("SOG_MIDTOWN_SLAB", "1")
-        if force_mode == "ik":
-            monkeypatch.setenv("SOG_SLAB_IK", "1")
-    else:
-        monkeypatch.setenv("SOG_MIDTOWN_DIST", "1")
-        monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")
+    monkeypatch.setenv("SOG_MIDTOWN_SLAB", "1")
+    if force_mode == "ik":
+        monkeypatch.setenv("SOG_SLAB_IK", "1")
     n_real = 48
     padding = 8
     system = _system([n_real], 1, padding, 41, 0.0)

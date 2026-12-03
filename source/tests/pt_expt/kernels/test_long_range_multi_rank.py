@@ -378,3 +378,91 @@ def test_an_empty_rank_joins_the_slab_collective(
     assert out[3].shape == (n, 9)
     assert out[4].shape == (1, 9)
     assert torch.isfinite(out[4]).all()
+
+
+def test_local_spread_ignores_trailing_padding_and_keeps_nonperiodic_direct(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-rank SOG_MIDTOWN_DIST=1 excludes trailing padding and routes box=None to direct_sum."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    monkeypatch.delenv("SOG_MIDTOWN_FULLBRICK", raising=False)
+    monkeypatch.setenv("SOG_MIDTOWN_DIST", "1")
+    monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")
+    _require_cuda_and_op(require=False)
+    mpi, world, _ = _mpi()
+    if mpi is None:
+        pytest.skip("the test needs an MPI world communicator (mpi4py or OpenMPI)")
+    rank = ctypes.c_int()
+    size = ctypes.c_int()
+    mpi.MPI_Comm_rank(world, ctypes.byref(rank))
+    mpi.MPI_Comm_size(world, ctypes.byref(size))
+    rank, size = rank.value, size.value
+    if size < 2:
+        pytest.skip("the test needs at least two MPI ranks (mpirun -np 2)")
+    torch.cuda.set_device(rank % torch.cuda.device_count())
+
+    coord, charge, mask, _n_node, total, box = _system()
+    owned = torch.arange(rank, coord.shape[0], size, dtype=torch.long, device="cuda")
+    n_real = owned.numel()
+    pad = 5
+    gen = torch.Generator(device="cpu").manual_seed(101 + rank)
+    pad_coord = (
+        torch.rand(pad, 3, generator=gen, dtype=torch.float64) * 12.4447
+    ).cuda()
+    pad_charge = torch.randn(pad, 1, generator=gen, dtype=torch.float32).cuda()
+    # Mark trailing padding rows True so only n_node_per_frame excludes them.
+    pad_mask = torch.ones(pad, dtype=torch.bool, device="cuda")
+
+    handle = ctypes.c_void_p(world.value)
+    communicator = torch.tensor(
+        [ctypes.addressof(handle)], dtype=torch.int64, device="cpu"
+    )
+    kernel = SOGKernel(
+        amplitude=[0.7, -0.2, 0.1], width=[0.8, 1.7, 3.2], precision="float32"
+    ).to("cuda")
+    n_node_t = torch.tensor([n_real], dtype=torch.long, device="cuda")
+    common = {
+        "kernel": kernel,
+        "channel": 0,
+        "prefactor": COULOMB,
+        "order": 6,
+        "spacing": 0.4,
+        "mesh_backend": "midtown",
+        "communicator": communicator,
+    }
+    plain = latent_charge_sum(
+        coord[owned].contiguous(),
+        charge[owned].contiguous(),
+        mask[owned].contiguous(),
+        n_node_t,
+        total,
+        box=box,
+        **common,
+    )
+    padded = latent_charge_sum(
+        torch.cat([coord[owned], pad_coord], dim=0).contiguous(),
+        torch.cat([charge[owned], pad_charge], dim=0).contiguous(),
+        torch.cat([mask[owned], pad_mask], dim=0).contiguous(),
+        n_node_t,
+        total,
+        box=box,
+        **common,
+    )
+    for got, ref in zip(padded[:4], plain[:4], strict=True):
+        torch.testing.assert_close(got[:n_real], ref, rtol=1e-5, atol=1e-5)
+        assert torch.all(got[n_real:] == 0)
+    torch.testing.assert_close(padded[4], plain[4], rtol=1e-5, atol=1e-5)
+
+    # Non-periodic multi-rank call under SOG_MIDTOWN_DIST=1 must reach direct_sum
+    # rather than failing on periodicity inside local-spread dispatch.
+    nonperiodic = latent_charge_sum(
+        coord[owned].contiguous(),
+        charge[owned].contiguous(),
+        mask[owned].contiguous(),
+        n_node_t,
+        total,
+        box=None,
+        **common,
+    )
+    for tensor in nonperiodic:
+        assert torch.isfinite(tensor).all()
