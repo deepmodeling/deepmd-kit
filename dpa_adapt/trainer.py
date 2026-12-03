@@ -699,9 +699,19 @@ class DPATrainer:
         r"Energy\s+MAE\s+:\s*([0-9eE.+-]+)\s*\S+", re.IGNORECASE
     )
     _N_FRAMES_PATTERNS: ClassVar[list] = [
-        re.compile(r"number of test data\s*[:=]?\s*(\d+)", re.IGNORECASE),
-        re.compile(r"#\s*of test data\s*[:=]?\s*(\d+)", re.IGNORECASE),
-        re.compile(r"\bn_frames\b\s*[:=]?\s*(\d+)", re.IGNORECASE),
+        re.compile(
+            r"^[ \t]*(?:\[[^\]\n]+\][ \t]*)?"
+            r"(?:DEEPMD[ \t]+(?:rank:\d+[ \t]+)?INFO[ \t]+"
+            r"(?:(?:deepmd\.[\w.]+|\[rank=\d+\])[ \t]+)?)?"
+            + label
+            + r"[ \t]*[:=]?[ \t]*(\d+)[ \t]*$",
+            re.IGNORECASE | re.MULTILINE,
+        )
+        for label in (
+            r"(?:#[ \t]*)?number of test data",
+            r"#[ \t]*of test data",
+            "n_frames",
+        )
     ]
 
     @classmethod

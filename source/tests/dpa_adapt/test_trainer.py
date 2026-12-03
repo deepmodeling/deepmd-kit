@@ -258,6 +258,7 @@ def test_evaluate_parse(systems, tmp_path):
     test_glob = _make_systems(tmp_path, "test", 2)
 
     canned_stdout = (
+        "DEEPMD INFO    # testing system : /tmp/number of test data 500/sample\n"
         "DEEPMD INFO    # number of test data : 12\n"
         "DEEPMD INFO    # number of test data : 30\n"
         "DEEPMD INFO    PROPERTY MAE            : 0.006789 units\n"
