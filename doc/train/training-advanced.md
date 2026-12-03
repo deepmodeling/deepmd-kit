@@ -106,11 +106,11 @@ The sections {ref}`training_data <training/training_data>` and {ref}`validation_
 
 ### Reusing data statistics
 
-On TensorFlow, TensorFlow 2, Paddle, JAX and both PyTorch backends, set `training.stat_file` to cache the statistics used to initialize a model. A `.h5` or `.hdf5` path selects an HDF5 file. Other paths select a directory of NumPy files. For example, `"stat_file": "water.h5"` reuses the statistics in later runs with the same data and model settings. JAX, TensorFlow 2, PyTorch and PyTorch Exportable also accept `stat_file_mode`. Its default, `update`, writes missing entries. Once the cache is complete, set `"stat_file_mode": "read"` to let several training processes read the same file concurrently. Missing entries then raise an error.
+On TensorFlow, TensorFlow 2, Paddle, JAX and both PyTorch backends, set `training.stat_file` to cache the statistics used to initialize a model. A `.h5` or `.hdf5` path selects an HDF5 file. Other paths select a directory of NumPy files. For example, `"stat_file": "water.h5"` reuses the statistics in later runs with the same data and model settings. JAX, TensorFlow 2, PyTorch and PyTorch Exportable also accept `stat_file_mode`. Its default, `update`, writes missing entries. Once the cache is complete, set `"stat_file_mode": "read"` to let several training processes read the same file concurrently. Missing entries then raise an error. For multitask training, put the cache settings under `training.data_dict.<task>` for each task and use a separate cache path per task.
 
 ### Averaging model parameters
 
-Set `training.enable_ema` to `true` to maintain an exponential moving average of the parameters. Each update retains a fraction `ema_decay` of the previous average (default `0.999`). Periodic EMA checkpoints have `_ema` in their prefix. On the PyTorch backends, select the EMA checkpoint as the input to `dp freeze` to export the averaged weights. See the checkpoint settings below for `ema_ckpt_keep` and `ckpt_keep_ratio`.
+On JAX, PyTorch and PyTorch Exportable, set `training.enable_ema` to `true` to maintain an exponential moving average of the parameters. On the two PyTorch backends, EMA requires `zero_stage < 2`. Each update retains a fraction `ema_decay` of the previous average (default `0.999`). Periodic EMA checkpoints have `_ema` in their prefix. On the PyTorch backends, select the EMA checkpoint as the input to `dp freeze` to export the averaged weights. See the checkpoint settings below for `ema_ckpt_keep` and `ckpt_keep_ratio`.
 
 ### Data groups
 

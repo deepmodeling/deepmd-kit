@@ -355,7 +355,7 @@ If one does not want to train with virial, then he/she may set the virial prefac
 
 ### Vector force errors and Huber loss
 
-Setting `f_use_norm` to `true` requires `loss_func="mae"` or `use_huber=true`. It applies the force loss to the Euclidean length of each atom's force error. The default evaluates the three Cartesian errors separately. For example, the following `loss` settings average the vector error lengths:
+On PyTorch, PyTorch Exportable, JAX and TensorFlow 2, setting `f_use_norm` to `true` requires `loss_func="mae"` or `use_huber=true`. It applies the force loss to the Euclidean length of each atom's force error. The default evaluates the three Cartesian errors separately. For example, the following `loss` settings average the vector error lengths:
 
 ```json
 {
@@ -365,7 +365,7 @@ Setting `f_use_norm` to `true` requires `loss_func="mae"` or `use_huber=true`. I
 }
 ```
 
-For a quadratic penalty near zero and a linear penalty for larger errors, enable `use_huber` with the default `mse` setting. Huber loss is incompatible with `relative_f`, atom-prefactor force loss, generalized force loss and Hessian loss. `huber_delta` sets the transition threshold. A scalar (default `0.01`) applies to all three terms. A list gives separate thresholds in energy, force, virial order:
+For a quadratic penalty near zero and a linear penalty for larger errors, enable `use_huber` with the default `mse` setting. Huber loss is incompatible with `relative_f`, atom-prefactor force loss, generalized force loss and Hessian loss. `huber_delta` sets the transition threshold. A scalar (default `0.01`) applies to all three terms. A list must contain exactly three thresholds in energy, force, virial order, even if a term has zero weight:
 
 ```json
 {
