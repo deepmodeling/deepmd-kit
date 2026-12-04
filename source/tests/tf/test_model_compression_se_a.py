@@ -3,6 +3,9 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 
@@ -11,6 +14,7 @@ from deepmd.main import (
 )
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
+    tf,
 )
 from deepmd.tf.infer import (
     DeepPot,
@@ -121,13 +125,37 @@ class TestDeepPotAPBC(unittest.TestCase):
 
     def test_convert_backend(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            original = os.path.join(tmpdir, "original.dp")
-            compressed = os.path.join(tmpdir, "compressed.dp")
-            main(["convert-backend", FROZEN_MODEL, original])
-            self.assertTrue(os.path.isfile(original))
-            with self.assertRaisesRegex(ValueError, "Convert the uncompressed model"):
-                main(["convert-backend", COMPRESSED_MODEL, compressed])
-            self.assertFalse(os.path.exists(compressed))
+            args = self.coords, self.box, self.atype
+            reference = self.dp_original.eval(*args)
+            for source in (FROZEN_MODEL, COMPRESSED_MODEL):
+                graph = tf.GraphDef()
+                graph.ParseFromString(Path(source).read_bytes())
+                marker = next(node for node in graph.node if node.name == "model_type")
+                graph.node.remove(marker)
+                markerless = Path(tmpdir) / ("markerless-" + Path(source).name)
+                markerless.write_bytes(graph.SerializeToString())
+                for model in (Path(source), markerless):
+                    with self.subTest(model=model):
+                        output = Path(tmpdir) / (model.name + ".dp")
+                        command = ["convert-backend", str(model), str(output)]
+                        if source == COMPRESSED_MODEL:
+                            with self.assertRaisesRegex(
+                                ValueError, "Convert the uncompressed model"
+                            ):
+                                main(command)
+                            self.assertFalse(output.exists())
+                        else:
+                            main(command)
+                            restored = output.with_suffix(".restored.pb")
+                            main(["convert-backend", str(output), str(restored)])
+                            for expected, actual in zip(
+                                reference,
+                                DeepPot(str(restored)).eval(*args),
+                                strict=True,
+                            ):
+                                np.testing.assert_allclose(
+                                    actual, expected, atol=1e-8, rtol=1e-6
+                                )
 
     def test_attrs(self) -> None:
         self.assertEqual(self.dp_original.get_ntypes(), 2)
