@@ -7,6 +7,12 @@
 > Each MPI rank can only use at most one GPU card.
 > See [How to control the parallelism of a job](../troubleshooting/howtoset_num_nodes.md) for details.
 
+## CPU placement for a single GPU
+
+On a multi-socket Linux host, use `nvidia-smi topo -m` to find the CPUs nearest the GPU and `taskset -pc $$` to check which CPUs your allocation permits.
+For a single MPI rank, if CPUs 0–25 belong to both sets, try `taskset -c 0-25 lmp -in in.lammps`.
+Compare the LAMMPS loop time with the default placement using the same input and thread count. Keep any binding required by your scheduler.
+
 ## units
 
 The `deepmd` pair style supports physical LAMMPS unit styles, including `metal`, `real`, and `si`. The reduced `lj` units are unsupported. The native-spin pair styles `dpa4spin` and `dpa4spin/kk` require `units metal`.
