@@ -9,8 +9,8 @@
 
 ## CPU placement for a single GPU
 
-On a multi-socket Linux host, use `nvidia-smi topo -m` to find the CPUs nearest the GPU and `taskset -pc $$` to check which CPUs your allocation permits.
-For a single MPI rank, if CPUs 0–25 belong to both sets, try `taskset -c 0-25 lmp -in in.lammps`.
+On a multi-socket Linux host, use `nvidia-smi topo -m` to find the CPUs nearest the GPU and `taskset -pc $$` to see the shell’s current CPU affinity. Check the scheduler allocation as well, since it may permit fewer CPUs than the affinity mask.
+For a single MPI rank, if CPUs 0–25 are near the GPU and allowed by both the scheduler and the current affinity, try `taskset -c 0-25 lmp -in in.lammps`.
 Compare the LAMMPS loop time with the default placement using the same input and thread count. Keep any binding required by your scheduler.
 
 ## units
