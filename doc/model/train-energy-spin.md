@@ -96,6 +96,12 @@ symmetries and configuration.
 > smooth spin contractions at zero moment and do not use this virtual-atom
 > protection parameter.
 
+## Frame charge and spin multiplicity
+
+Set `model.descriptor.add_chg_spin_ebd` to condition DPA3 and DPA4 on frame charge and spin multiplicity. For NPY, store `[charge, multiplicity]` per frame in each `set.*/charge_spin.npy` array of shape `(nframes, 2)`. For LMDB, encode each frame’s `charge_spin` as a NumPy vector of shape `(2,)` with `type` (dtype), `shape`, and `data` (raw bytes). The values `[-1, 3]` represent charge −1 and multiplicity 3.
+
+Per-atom spin vectors are a separate input. Set `model.descriptor.default_chg_spin` for missing values, for example `[0, 1]` for a neutral singlet. LMDB sets `find_charge_spin` to 1 for a default-filled value. An explicit zero flag can mark a stored value unavailable. See the [LAMMPS keyword](../third-party/lammps-command.md).
+
 ## Spin Loss
 
 The spin loss function $L$ for training energy is given by

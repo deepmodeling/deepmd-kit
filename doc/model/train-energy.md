@@ -353,6 +353,32 @@ The {ref}`intensive_ener_virial <loss[ener]/intensive_ener_virial>` option (defa
 
 If one does not want to train with virial, then he/she may set the virial prefactors {ref}`start_pref_v <loss[ener]/start_pref_v>` and {ref}`limit_pref_v <loss[ener]/limit_pref_v>` to 0.
 
+### Vector force errors and Huber loss
+
+On PyTorch, PyTorch Exportable, JAX and TensorFlow 2, setting `f_use_norm` to `true` requires `loss_func="mae"` or `use_huber=true`. It applies the force loss to the Euclidean length of each atom's force error. The default evaluates the three Cartesian errors separately. For example, the following `loss` settings average the vector error lengths:
+
+```json
+{
+  "type": "ener",
+  "loss_func": "mae",
+  "f_use_norm": true
+}
+```
+
+Enable `use_huber` with the default `loss_func="mse"` setting. On backends that support `loss_func="mae"`, MAE takes precedence even when `use_huber` is enabled. Huber loss is incompatible with `relative_f`, atom-prefactor force loss, generalized force loss and Hessian loss. `huber_delta` sets the transition threshold. Huber uses per-atom energy and virial residuals. Atomic-energy loss shares the energy threshold. A scalar (default `0.01`) applies to all three terms. A list must contain exactly three thresholds in energy, force, virial order, even if a term has zero weight:
+
+```json
+{
+  "type": "ener",
+  "use_huber": true,
+  "huber_delta": [
+    0.01,
+    0.1,
+    0.05
+  ]
+}
+```
+
 ### Symmetric virial labels
 
 For symmetric stress or virial labels, set `loss.symm_virial` to `true`.
