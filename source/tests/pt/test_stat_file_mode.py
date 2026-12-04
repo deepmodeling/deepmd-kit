@@ -596,7 +596,9 @@ def test_intensive_delta_bias_excludes_masked_atoms() -> None:
     frame["atype"] = frame["atype"].new_tensor([[0, 1]])
     frame["natoms"] = frame["natoms"].new_tensor([[2, 2, 1, 1]])
     frame["atom_exclude_types"] = [1]
-    loader = torch.utils.data.DataLoader([frame], batch_size=None, collate_fn=lambda item: item)
+    loader = torch.utils.data.DataLoader(
+        [frame], batch_size=None, collate_fn=lambda item: item
+    )
     sampled = Mock(return_value=[frame])
     sampled.redu_stat_scanner = ReduStatScanner(
         lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(

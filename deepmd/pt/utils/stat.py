@@ -685,7 +685,9 @@ def compute_output_stats(
             else None
         )
         residual_scan = (
-            redu_scanner.scan_residual(ntypes, keys, intensive, model_forward, type_mask)
+            redu_scanner.scan_residual(
+                ntypes, keys, intensive, model_forward, type_mask
+            )
             if redu_scanner is not None and model_forward is not None
             else None
         )
