@@ -33,6 +33,7 @@ from typing import (
 
 from filelock import (
     FileLock,
+    Timeout,
 )
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,10 @@ _DPDATA_CACHE_STEM_MAX_BYTES = 48
 _DPDATA_CACHE_FMT_MAX_BYTES = 32
 _DPDATA_SOURCE_HASH_LIMIT = 1024 * 1024
 _CONVERSION_LOCK_HEARTBEAT_SECONDS = 5.0
+# Bound guard waits in heartbeat/release so a stalled peer holding the guard
+# never hangs the converting process indefinitely during shutdown.
+_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS = 5.0
+_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS = 10.0
 # Allow for shared-filesystem attribute caching before diagnosing a stalled
 # heartbeat. Remote owner liveness still cannot be inferred from elapsed time.
 _CONVERSION_LOCK_STALE_SECONDS = 300.0
@@ -366,14 +371,14 @@ def _same_lock_file(lock_path: Path, expected: os.stat_result) -> bool:
     return (current.st_dev, current.st_ino) == (expected.st_dev, expected.st_ino)
 
 
-def _conversion_lock_guard(lock_path: Path) -> FileLock:
+def _conversion_lock_guard(lock_path: Path, *, timeout: float = -1) -> FileLock:
     """Serialize all changes to the owner file with an OS-managed lock.
 
     Filelock owns the guard's inode lifecycle; callers must never unlink it.
     The OS releases the guard if a process crashes, so owner-file recovery
     runs exclusively without implementing another stale-lock protocol.
     """
-    return FileLock(str(lock_path) + ".guard")
+    return FileLock(str(lock_path) + ".guard", timeout=timeout)
 
 
 class _ConversionLock:
@@ -410,24 +415,52 @@ class _ConversionLock:
 
     def _heartbeat(self) -> None:
         while not self._stop.wait(_CONVERSION_LOCK_HEARTBEAT_SECONDS):
-            with _conversion_lock_guard(self.path):
-                if not _same_lock_file(self.path, self._stat):
-                    return
-                # Windows does not support follow_symlinks=False on os.utime;
-                # _same_lock_file already verified under the guard that this
-                # path still names our regular lock inode.
-                if os.utime in os.supports_follow_symlinks:
-                    os.utime(self.path, None, follow_symlinks=False)
-                else:
-                    os.utime(self.path, None)
+            try:
+                with _conversion_lock_guard(
+                    self.path, timeout=_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS
+                ):
+                    if self._stop.is_set() or not _same_lock_file(
+                        self.path, self._stat
+                    ):
+                        return
+                    # Windows does not support follow_symlinks=False on os.utime;
+                    # _same_lock_file already verified under the guard that this
+                    # path still names our regular lock inode.
+                    if os.utime in os.supports_follow_symlinks:
+                        os.utime(self.path, None, follow_symlinks=False)
+                    else:
+                        os.utime(self.path, None)
+            except Timeout:
+                # Treat inability to acquire the guard within the timeout as
+                # losing the heartbeat lease rather than blocking release().
+                log.warning(
+                    "Timed out acquiring conversion lock guard during heartbeat "
+                    "for %s; stopping heartbeat",
+                    self.path,
+                )
+                return
 
     def release(self) -> None:
         """Stop heartbeating and remove only the lock inode we own."""
         self._stop.set()
-        self._thread.join()
-        with _conversion_lock_guard(self.path):
-            if _same_lock_file(self.path, self._stat):
-                self.path.unlink(missing_ok=True)
+        self._thread.join(timeout=_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS)
+        if self._thread.is_alive():
+            log.warning(
+                "Timed out waiting for dpdata conversion lock heartbeat thread "
+                "to stop for %s",
+                self.path,
+            )
+        try:
+            with _conversion_lock_guard(
+                self.path, timeout=_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS
+            ):
+                if _same_lock_file(self.path, self._stat):
+                    self.path.unlink(missing_ok=True)
+        except Timeout:
+            log.warning(
+                "Timed out acquiring conversion lock guard while releasing %s",
+                self.path,
+            )
 
 
 def _lock_owner_is_alive(payload: dict[str, Any]) -> bool | None:

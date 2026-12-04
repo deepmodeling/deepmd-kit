@@ -2107,6 +2107,121 @@ class TestDpdataFormatConversion(unittest.TestCase):
             )
         self.assertNotIn(resolved, lmdb_data._ENV_CACHE)
 
+    def test_source_signature_content_hash_and_limit_boundary(self) -> None:
+        """Content hashing detects edits when stat metadata is unchanged."""
+        limit = data_conversion._DPDATA_SOURCE_HASH_LIMIT
+        output = self.root / data_conversion._DPDATA_CACHE_DIR / "output.lmdb"
+        target = self.root / "payload.bin"
+        original_stat = Path.stat
+
+        def run_with_frozen_stat(
+            size: int, first: bytes, second: bytes
+        ) -> tuple[str, str]:
+            target.write_bytes(first)
+            real = original_stat(target)
+            frozen = types.SimpleNamespace(
+                st_mode=real.st_mode,
+                st_size=size,
+                st_mtime_ns=real.st_mtime_ns,
+                st_ctime_ns=real.st_ctime_ns,
+            )
+
+            def patched_stat(path: Path, **kwargs: object) -> object:
+                if path == target:
+                    return frozen
+                return original_stat(path, **kwargs)
+
+            with patch.object(Path, "stat", patched_stat):
+                sig_before = data_conversion._source_signature(target, output)
+                target.write_bytes(second)
+                sig_after = data_conversion._source_signature(target, output)
+            return sig_before, sig_after
+
+        # Small file below the limit: identical stat, different bytes -> changes.
+        sig_a, sig_b = run_with_frozen_stat(16, b"a" * 16, b"a" * 15 + b"b")
+        self.assertNotEqual(sig_a, sig_b)
+
+        # Exactly at the 1 MiB limit: changing the final byte must change the hash.
+        sig_a, sig_b = run_with_frozen_stat(
+            limit, b"a" * limit, b"a" * (limit - 1) + b"b"
+        )
+        self.assertNotEqual(sig_a, sig_b)
+
+        # Just above the 1 MiB limit: content hashing is skipped for large files.
+        sig_a, sig_b = run_with_frozen_stat(
+            limit + 1, b"a" * (limit + 1), b"b" * (limit + 1)
+        )
+        self.assertEqual(sig_a, sig_b)
+
+        # Bounded read when a concurrent writer grows a file past the limit:
+        # byte at index `limit` is within the `limit + 1` read, while byte at
+        # index `limit + 1` is beyond the bound.
+        sig_a, sig_b = run_with_frozen_stat(
+            limit, b"a" * (limit + 8), b"a" * limit + b"X" + b"a" * 7
+        )
+        self.assertNotEqual(sig_a, sig_b)
+        sig_a, sig_b = run_with_frozen_stat(
+            limit, b"a" * (limit + 8), b"a" * (limit + 1) + b"X" + b"a" * 6
+        )
+        self.assertEqual(sig_a, sig_b)
+
+    def test_conversion_lock_heartbeat_and_release_do_not_hang_on_held_guard(
+        self,
+    ) -> None:
+        """Stalled guard locks must not hang the heartbeat or release()."""
+        lock_path = self.root / "stalled.lock"
+        with (
+            patch.object(data_conversion, "_CONVERSION_LOCK_HEARTBEAT_SECONDS", 0.02),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS", 0.05
+            ),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS", 0.1
+            ),
+        ):
+            lock = data_conversion._ConversionLock(lock_path)
+            # Hold the guard lock externally as a contending peer would.
+            external_guard = data_conversion._conversion_lock_guard(lock_path)
+            with external_guard:
+                # Heartbeat wakes, times out on the guard, and exits cleanly.
+                deadline = data_conversion.time.monotonic() + 2.0
+                while lock._thread.is_alive() and (
+                    data_conversion.time.monotonic() < deadline
+                ):
+                    data_conversion.time.sleep(0.01)
+                self.assertFalse(lock._thread.is_alive())
+
+                # release() also uses a bounded guard timeout and returns promptly.
+                start = data_conversion.time.monotonic()
+                lock.release()
+                self.assertLess(data_conversion.time.monotonic() - start, 2.0)
+
+            # Once the external guard is released, the lock file can be cleaned up.
+            lock_path.unlink(missing_ok=True)
+
+            # Even if the heartbeat thread is stalled in a blocking call,
+            # release()'s join() returns within the configured timeout.
+            entered = data_conversion.threading.Event()
+            unblock = data_conversion.threading.Event()
+            original_utime = os.utime
+
+            def stalled_utime(*args: object, **kwargs: object) -> None:
+                entered.set()
+                unblock.wait(5.0)
+                original_utime(args[0], args[1])
+
+            with patch.object(data_conversion.os, "utime", side_effect=stalled_utime):
+                lock2 = data_conversion._ConversionLock(lock_path)
+                try:
+                    self.assertTrue(entered.wait(2.0))
+                    start = data_conversion.time.monotonic()
+                    lock2.release()
+                    self.assertLess(data_conversion.time.monotonic() - start, 2.0)
+                finally:
+                    unblock.set()
+                    lock2._thread.join(timeout=2.0)
+                    lock_path.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

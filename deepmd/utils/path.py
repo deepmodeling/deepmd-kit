@@ -317,28 +317,26 @@ class DPH5Path(DPPath):
     def __getnewargs__(self) -> tuple[str, str]:
         return (self.root_path, self.mode)
 
-    _open_files: ClassVar[
-        WeakValueDictionary[tuple[str, str, int, int, tuple[int, ...]], h5py.File]
-    ] = WeakValueDictionary()
+    _open_files: ClassVar[WeakValueDictionary[tuple[str, str, int, int], h5py.File]] = (
+        WeakValueDictionary()
+    )
     _open_lock = Lock()
 
     @classmethod
     def _load_h5py(cls, path: str, mode: str = "r") -> h5py.File:
-        """Share a handle only for the current file and while paths own it."""
+        """Open a fresh HDF5 read handle, or share live writable handles."""
         path = os.path.realpath(path)
+        if mode == "r":
+            # Never share read-only handles by stat metadata: coarse-timestamp
+            # (vfat/ext3) or constant-inode filesystems can report identical
+            # stat tuples after a same-size rewrite or replacement, which would
+            # serve stale data. Descendant paths created via `/` or `glob` stay
+            # pinned to this handle via `_with_name`, while libhdf5 refcounts
+            # the underlying OS descriptor internally.
+            return h5py.File(path, mode)
         with cls._open_lock:
             info = os.stat(path)
-            # A zero inode does not identify a snapshot. Other filesystems
-            # may reuse a nonzero inode, so readers also check file metadata.
-            if mode == "r" and info.st_ino == 0:
-                return h5py.File(path, mode)
-            # Writable handles stay shared across their own in-place writes.
-            revision = (
-                (info.st_mtime_ns, info.st_ctime_ns, info.st_size)
-                if mode == "r"
-                else ()
-            )
-            key = (path, mode, info.st_dev, info.st_ino, revision)
+            key = (path, mode, info.st_dev, info.st_ino)
             file = cls._open_files.get(key)
             if file is None or not file:
                 file = h5py.File(path, mode)

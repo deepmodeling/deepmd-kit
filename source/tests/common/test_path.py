@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import os
 import tempfile
 import unittest
 import weakref
 from pathlib import (
     Path,
+)
+from unittest.mock import (
+    patch,
 )
 
 import h5py
@@ -97,6 +101,44 @@ class TestH5PathReadOnly(unittest.TestCase):
             (self.path / "value").save_numpy(np.ones(1))
         with self.assertRaisesRegex(ValueError, "read-only"):
             (self.path / "group").mkdir()
+
+    def test_readonly_reopen_sees_same_size_rewrite_with_frozen_stat(self) -> None:
+        """Coarse timestamps or reused inodes cannot serve stale HDF5 reads."""
+        sample = Path(self.tempdir.name) / "sample.h5"
+        replacement = Path(self.tempdir.name) / "replacement.h5"
+        inplace_src = Path(self.tempdir.name) / "inplace.h5"
+        with h5py.File(sample, "w") as fp:
+            fp.create_dataset("energy", data=np.array([[1.0]]))
+        with h5py.File(replacement, "w") as fp:
+            fp.create_dataset("energy", data=np.array([[42.0]]))
+        with h5py.File(inplace_src, "w") as fp:
+            fp.create_dataset("energy", data=np.array([[99.0]]))
+
+        frozen_stat = os.stat(sample)
+        self.assertEqual(replacement.stat().st_size, frozen_stat.st_size)
+        self.assertEqual(inplace_src.stat().st_size, frozen_stat.st_size)
+
+        with patch("deepmd.utils.path.os.stat", return_value=frozen_stat):
+            first = DPH5Path(str(sample), "r")
+            self.addCleanup(first.root.close)
+            np.testing.assert_array_equal((first / "energy").load_numpy(), [[1.0]])
+
+            # Atomic replacement with identical stat metadata must give new
+            # readers the new snapshot while keeping old readers pinned.
+            os.replace(replacement, sample)
+            second = DPH5Path(str(sample), "r")
+            self.addCleanup(second.root.close)
+            np.testing.assert_array_equal((second / "energy").load_numpy(), [[42.0]])
+            np.testing.assert_array_equal((first / "energy").load_numpy(), [[1.0]])
+
+            # Same-size in-place rewrite preserving mtime must also be visible.
+            new_bytes = inplace_src.read_bytes()
+            with sample.open("r+b") as fp:
+                fp.write(new_bytes)
+            os.utime(sample, ns=(frozen_stat.st_atime_ns, frozen_stat.st_mtime_ns))
+            third = DPH5Path(str(sample), "r")
+            self.addCleanup(third.root.close)
+            np.testing.assert_array_equal((third / "energy").load_numpy(), [[99.0]])
 
 
 class TestSystemDiscovery(unittest.TestCase):
