@@ -291,6 +291,7 @@ def scan_redu_stats(
     min_pair_dist: float = 0.0,
     *,
     model_forward: Callable | None = None,
+    type_mask: np.ndarray | None = None,
     filter_enabled_by_system: Sequence[bool] | None = None,
 ) -> ReduScanResult:
     """Accumulate exact reduced-label statistics over every training frame.
@@ -354,6 +355,14 @@ def scan_redu_stats(
                 natoms = to_numpy_array(batch[natoms_key])[:, 2:]
                 natoms_total += natoms.sum(axis=0).astype(np.int64)
                 nframes += natoms.shape[0]
+                if intensive and type_mask is not None:
+                    natoms = natoms * type_mask
+                    valid = natoms.sum(axis=1) > 0
+                    if not valid.any():
+                        continue
+                    if not valid.all():
+                        batch = select_batch_frames(batch, torch.from_numpy(valid))
+                        natoms = natoms[valid]
                 present = [
                     key
                     for key in keys
@@ -365,6 +374,8 @@ def scan_redu_stats(
                     }
                     if float(batch.get("find_fparam", 1.0)) == 0.0:
                         inputs.pop("fparam", None)
+                    if float(batch.get("find_charge_spin", 1.0)) == 0.0:
+                        inputs.pop("charge_spin", None)
                     dict_to_device(inputs)
                     with torch.device(inputs["coord"].device):
                         predictions, masks = _compute_model_predict(
@@ -667,8 +678,14 @@ def compute_output_stats(
             model_pred = None
             model_mask = []
 
+        excluded_types = sampled[0].get("atom_exclude_types")
+        type_mask = (
+            to_numpy_array(AtomExcludeMask(ntypes, excluded_types).get_type_mask())
+            if intensive and excluded_types is not None
+            else None
+        )
         residual_scan = (
-            redu_scanner.scan_residual(ntypes, keys, intensive, model_forward)
+            redu_scanner.scan_residual(ntypes, keys, intensive, model_forward, type_mask)
             if redu_scanner is not None and model_forward is not None
             else None
         )

@@ -585,3 +585,29 @@ def test_full_delta_bias_includes_late_type_and_preserves_absolute_cache(
     np.testing.assert_allclose(
         _compute_energy_stats(cache, _energy_scan_sampler(99.0)), 7.0
     )
+
+
+def test_intensive_delta_bias_excludes_masked_atoms() -> None:
+    sample = _energy_stat_sample()[0]
+    frame = {
+        key: value[:1] if isinstance(value, torch.Tensor) else value
+        for key, value in sample.items()
+    }
+    frame["atype"] = frame["atype"].new_tensor([[0, 1]])
+    frame["natoms"] = frame["natoms"].new_tensor([[2, 2, 1, 1]])
+    frame["atom_exclude_types"] = [1]
+    loader = torch.utils.data.DataLoader([frame], batch_size=None, collate_fn=lambda item: item)
+    sampled = Mock(return_value=[frame])
+    sampled.redu_stat_scanner = ReduStatScanner(
+        lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
+            [loader], ntypes, keys, intensive, **kwargs
+        )
+    )
+
+    def forward(coord, atype, box, **kwargs):
+        return {"energy": coord.new_zeros((*atype.shape, 1)), "mask": atype == 0}
+
+    bias, _ = compute_output_stats(
+        sampled, 2, ["energy"], intensive=True, model_forward=forward
+    )
+    np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [2.0, 0.0])

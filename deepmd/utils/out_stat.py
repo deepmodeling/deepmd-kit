@@ -399,11 +399,12 @@ class ReduStatScanner:
         return self._cache[cache_key]
 
     def scan_residual(
-        self, ntypes: int, keys: Sequence[str], intensive: bool, model_forward: Callable
+        self, ntypes: int, keys: Sequence[str], intensive: bool, model_forward: Callable,
+        type_mask: np.ndarray | None = None,
     ) -> ReduScanResult:
         """Evaluate the current model without caching parameter-dependent residuals."""
         return self._scan_fn(
-            ntypes, tuple(keys), intensive, model_forward=model_forward
+            ntypes, tuple(keys), intensive, model_forward=model_forward, type_mask=type_mask
         )
 
     def natoms_total(self, ntypes: int) -> np.ndarray:
