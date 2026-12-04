@@ -132,10 +132,7 @@ struct MidtownDoneEventGuard {
   cudaStream_t stream = nullptr;
   bool capturing = false;
 
-  MidtownDoneEventGuard(MidtownState& st,
-                        cudaStream_t strm,
-                        int dev,
-                        bool cap)
+  MidtownDoneEventGuard(MidtownState& st, cudaStream_t strm, int dev, bool cap)
       : stream(strm), capturing(cap) {
     cudaEvent_t& ev = st.done_events[dev];
     if (ev == nullptr) {
