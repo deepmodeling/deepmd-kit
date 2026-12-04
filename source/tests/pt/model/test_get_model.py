@@ -48,8 +48,15 @@ class TestGetModel(unittest.TestCase):
     def test_dpa4c_backend_hint(self) -> None:
         params = copy.deepcopy(model_se_e2_a)
         params["descriptor"] = {"type": "dpa4c"}
-        with self.assertRaisesRegex(NotImplementedError, "dp --pt-expt freeze"):
-            get_model(params)
+        for config in (
+            params,
+            dict(params, spin={"scheme": "native"}),
+            dict(params, bridging_method="zbl"),
+            {"type": "linear_ener", "models": [params]},
+        ):
+            with self.subTest(config=config):
+                with self.assertRaisesRegex(NotImplementedError, "dp --pt-expt freeze"):
+                    get_model(config)
 
     def test_model_attr(self) -> None:
         model_params = copy.deepcopy(model_se_e2_a)
