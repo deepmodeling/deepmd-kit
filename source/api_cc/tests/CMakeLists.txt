@@ -38,6 +38,10 @@ if(ENABLE_PADDLE)
   target_compile_definitions(runUnitTests_cc PRIVATE BUILD_PADDLE)
 endif()
 
+if(UNIX)
+  target_link_libraries(runUnitTests_cc ${CMAKE_DL_LIBS})
+endif()
+
 if(UNIX AND NOT APPLE)
   find_library(RT_LIBRARY rt)
   if(RT_LIBRARY)
