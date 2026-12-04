@@ -116,6 +116,46 @@ struct MidtownState {
   }
 };
 
+// RAII guard that waits on the previous solve's shared MidtownState/d_red
+// completion event on entry and records the new event on scope exit (both
+// normal return and exception unwinding, e.g. a cuFFT error TORCH_CHECK after
+// asynchronous work was already queued on `stream`).
+struct MidtownDoneEventGuard {
+  MidtownState& state;
+  cudaStream_t stream;
+  int device;
+  bool active;
+
+  MidtownDoneEventGuard(MidtownState& st,
+                        cudaStream_t strm,
+                        int dev,
+                        bool capturing)
+      : state(st), stream(strm), device(dev), active(!capturing) {
+    if (active && state.done_event != nullptr && state.done_device == device) {
+      cudaStreamWaitEvent(stream, state.done_event, 0);
+    }
+  }
+
+  ~MidtownDoneEventGuard() {
+    if (!active) {
+      return;
+    }
+    if (state.done_event == nullptr || state.done_device != device) {
+      if (state.done_event != nullptr) {
+        cudaEventDestroy(state.done_event);
+        state.done_event = nullptr;
+      }
+      if (cudaEventCreateWithFlags(&state.done_event, cudaEventDisableTiming) ==
+          cudaSuccess) {
+        state.done_device = device;
+      }
+    }
+    if (state.done_event != nullptr && state.done_device == device) {
+      cudaEventRecord(state.done_event, stream);
+    }
+  }
+};
+
 // The replicated path can convert its green table to Form A; the local-spread
 // and slab paths cannot.  Refuse loudly rather than silently running Form B,
 // which would read as an MPI bug (the two forms differ by up to 66x in the
@@ -593,10 +633,7 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
   }
   const int cur_dev = coord.device().index();
-  if (!call_capturing && local.done_event != nullptr &&
-      local.done_device == cur_dev) {
-    cudaStreamWaitEvent(call_stream, local.done_event, 0);
-  }
+  MidtownDoneEventGuard done_guard(local, call_stream, cur_dev, call_capturing);
 
   int64_t begin = 0;
   for (int64_t f = 0; f < frame_count; ++f) {
@@ -885,21 +922,6 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     tm.mark("finish");
     begin += count;
   }
-  if (!call_capturing) {
-    if (local.done_event == nullptr || local.done_device != cur_dev) {
-      if (local.done_event != nullptr) {
-        cudaEventDestroy(local.done_event);
-        local.done_event = nullptr;
-      }
-      if (cudaEventCreateWithFlags(&local.done_event, cudaEventDisableTiming) ==
-          cudaSuccess) {
-        local.done_device = cur_dev;
-      }
-    }
-    if (local.done_event != nullptr && local.done_device == cur_dev) {
-      cudaEventRecord(local.done_event, call_stream);
-    }
-  }
   tm.mark("postloop");
   // The caller keeps only the nodes this rank owns.
   //
@@ -1031,9 +1053,8 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
   }
   const int cur_dev = coord.device().index();
-  if (local.done_event != nullptr && local.done_device == cur_dev) {
-    cudaStreamWaitEvent(local_stream, local.done_event, 0);
-  }
+  MidtownDoneEventGuard done_guard(local, local_stream, cur_dev,
+                                   /*capturing=*/false);
   const int nx = midtown_axis(lx, spacing);
   const int ny = midtown_axis(ly, spacing);
   const int nz = midtown_axis(lz, spacing);
@@ -1158,19 +1179,6 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
                      .to(torch::kFloat64)
                      .sum(0)
                      .reshape({1, 9}));
-  }
-  if (local.done_event == nullptr || local.done_device != cur_dev) {
-    if (local.done_event != nullptr) {
-      cudaEventDestroy(local.done_event);
-      local.done_event = nullptr;
-    }
-    if (cudaEventCreateWithFlags(&local.done_event, cudaEventDisableTiming) ==
-        cudaSuccess) {
-      local.done_device = cur_dev;
-    }
-  }
-  if (local.done_event != nullptr && local.done_device == cur_dev) {
-    cudaEventRecord(local.done_event, local_stream);
   }
   return {atom_energy, charge_gradient, force, atom_virial, virial};
 }
@@ -1419,9 +1427,8 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
   }
   const int cur_dev = coord.device().index();
-  if (local.done_event != nullptr && local.done_device == cur_dev) {
-    cudaStreamWaitEvent(slab_stream, local.done_event, 0);
-  }
+  MidtownDoneEventGuard done_guard(local, slab_stream, cur_dev,
+                                   /*capturing=*/false);
 
   // Green tables: rebuilt whenever the cell changes, as in the replicated
   // path, and sliced to this rank's y-pencils.
@@ -1872,19 +1879,6 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
                      .to(torch::kFloat64)
                      .sum(0)
                      .reshape({1, 9}));
-  }
-  if (local.done_event == nullptr || local.done_device != cur_dev) {
-    if (local.done_event != nullptr) {
-      cudaEventDestroy(local.done_event);
-      local.done_event = nullptr;
-    }
-    if (cudaEventCreateWithFlags(&local.done_event, cudaEventDisableTiming) ==
-        cudaSuccess) {
-      local.done_device = cur_dev;
-    }
-  }
-  if (local.done_event != nullptr && local.done_device == cur_dev) {
-    cudaEventRecord(local.done_event, slab_stream);
   }
   return {atom_energy, charge_gradient, force_out, atom_virial, virial};
 }

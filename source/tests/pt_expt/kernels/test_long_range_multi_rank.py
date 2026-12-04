@@ -448,13 +448,9 @@ def test_local_spread_ignores_trailing_padding_and_keeps_nonperiodic_direct(
         box=box,
         **common,
     )
-    for got, ref in zip(padded[:4], plain[:4], strict=True):
-        torch.testing.assert_close(got[:n_real], ref, rtol=1e-5, atol=1e-5)
-        assert torch.all(got[n_real:] == 0)
-    torch.testing.assert_close(padded[4], plain[4], rtol=1e-5, atol=1e-5)
-
-    # Non-periodic multi-rank call under SOG_MIDTOWN_DIST=1 must reach direct_sum
-    # rather than failing on periodicity inside local-spread dispatch.
+    # Complete all collective MPI operator calls (including the non-periodic
+    # gather_domain_rows call) before asserting per-rank parity so a local
+    # mismatch on one rank can never strand peer ranks inside a collective.
     nonperiodic = latent_charge_sum(
         coord[owned].contiguous(),
         charge[owned].contiguous(),
@@ -464,8 +460,32 @@ def test_local_spread_ignores_trailing_padding_and_keeps_nonperiodic_direct(
         box=None,
         **common,
     )
-    for tensor in nonperiodic:
-        assert torch.isfinite(tensor).all()
+    errors: list[str] = []
+    for name, got, ref in zip(
+        ("energy", "charge_gradient", "force", "atom_virial"),
+        padded[:4],
+        plain[:4],
+        strict=True,
+    ):
+        if got[:n_real].shape != ref.shape:
+            errors.append(
+                f"{name} of rank {rank}: shape {tuple(got[:n_real].shape)} != {tuple(ref.shape)}"
+            )
+            continue
+        try:
+            torch.testing.assert_close(got[:n_real], ref, rtol=1e-5, atol=1e-5)
+        except AssertionError as exc:
+            errors.append(f"{name} of rank {rank}: {exc}")
+        if not bool(torch.all(got[n_real:] == 0)):
+            errors.append(f"{name} of rank {rank}: non-zero trailing padding rows")
+    try:
+        torch.testing.assert_close(padded[4], plain[4], rtol=1e-5, atol=1e-5)
+    except AssertionError as exc:
+        errors.append(f"virial of rank {rank}: {exc}")
+    for idx, tensor in enumerate(nonperiodic):
+        if not bool(torch.isfinite(tensor).all()):
+            errors.append(f"nonperiodic[{idx}] of rank {rank}: non-finite values")
+    assert not errors, "; ".join(errors)
 
 
 @pytest.mark.parametrize("mode", ["slab", "local"])
