@@ -699,9 +699,19 @@ class DPATrainer:
         r"Energy\s+MAE\s+:\s*([0-9eE.+-]+)\s*\S+", re.IGNORECASE
     )
     _N_FRAMES_PATTERNS: ClassVar[list] = [
-        re.compile(r"number of test data\s*[:=]?\s*(\d+)", re.IGNORECASE),
-        re.compile(r"#\s*of test data\s*[:=]?\s*(\d+)", re.IGNORECASE),
-        re.compile(r"\bn_frames\b\s*[:=]?\s*(\d+)", re.IGNORECASE),
+        re.compile(
+            r"^[ \t]*(?:\[[^\]\n]+\][ \t]*)?"
+            r"(?:DEEPMD[ \t]+(?:rank:\d+[ \t]+)?INFO[ \t]+"
+            r"(?:(?:deepmd\.[\w.]+|\[rank=\d+\])[ \t]+)?)?"
+            + label
+            + r"[ \t]*[:=]?[ \t]*(\d+)[ \t]*$",
+            re.IGNORECASE | re.MULTILINE,
+        )
+        for label in (
+            r"(?:#[ \t]*)?number of test data",
+            r"#[ \t]*of test data",
+            "n_frames",
+        )
     ]
 
     @classmethod
@@ -757,14 +767,11 @@ class DPATrainer:
         mae = float(mae_matches[-1]) if mae_matches else float("nan")
         rmse = float(rmse_matches[-1]) if rmse_matches else float("nan")
 
-        # TODO: for the total across systems we'd need to sum all matches;
-        # here we take the last (per-system) match. `n_frames` is currently
-        # only used for logging, so this approximation is acceptable.
         n_frames = 0
         for pat in cls._N_FRAMES_PATTERNS:
             matches = pat.findall(stdout)
             if matches:
-                n_frames = int(matches[-1])
+                n_frames = sum(map(int, matches))
                 break
 
         pattern_used = f"{tag} MAE (last); {tag} RMSE (last)"
