@@ -45,6 +45,12 @@ model_se_e2_a = {
 
 
 class TestGetModel(unittest.TestCase):
+    def test_dpa4c_backend_hint(self) -> None:
+        params = copy.deepcopy(model_se_e2_a)
+        params["descriptor"] = {"type": "dpa4c"}
+        with self.assertRaisesRegex(NotImplementedError, "dp --pt-expt freeze"):
+            get_model(params)
+
     def test_model_attr(self) -> None:
         model_params = copy.deepcopy(model_se_e2_a)
         self.model = get_model(model_params).to(env.DEVICE)

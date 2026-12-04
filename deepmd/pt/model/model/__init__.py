@@ -122,6 +122,11 @@ def _get_standard_model_components(model_params: dict, ntypes: int) -> tuple:
         raise ValueError(
             "In the PyTorch backend, type_embedding is not at the model level, but within the descriptor. See type embedding documentation for details."
         )
+    if model_params["descriptor"].get("type") == "dpa4c":
+        raise NotImplementedError(
+            "DPA4C requires the PyTorch Exportable backend. "
+            "To freeze this checkpoint, use dp --pt-expt freeze."
+        )
     # descriptor
     model_params["descriptor"]["ntypes"] = ntypes
     model_params["descriptor"]["type_map"] = copy.deepcopy(model_params["type_map"])

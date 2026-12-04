@@ -705,7 +705,7 @@ downstream `pair_coeff` mapping.
 ## Limitations
 
 - DPA4C is implemented for the PyTorch Exportable backend (`dp --pt-expt`).
-- Export uses `.pt2` (AOTInductor); the TorchScript freeze path is not used.
+- Export a checkpoint with `dp --pt-expt freeze -c model.ckpt.pt -o frozen_model.pt2`. DPA4C uses the PyTorch Exportable backend.
 - Model compression requires `float32` and supported values of `channels`,
   `lmax` and `radial_modes` (see [Model compression](#model-compression)). A
   compressed archive runs fast on a GPU or a CPU host; a spin model and a model
