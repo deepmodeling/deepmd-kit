@@ -316,6 +316,11 @@ class LmdbDataSystem:
         return [self._sampler.total_batches]
 
     @property
+    def sampling_weights_ready(self) -> bool:
+        """Return whether batch counts and weights are cached without scanning."""
+        return self._sampler.has_cached_plan
+
+    @property
     def sys_probs(self) -> list[float]:
         """Return the sampling probability of each logical system."""
         return [1.0]

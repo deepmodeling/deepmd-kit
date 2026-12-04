@@ -121,6 +121,13 @@ class GroupedDataSystem:
         self.mixed_type = any(source.mixed_type for source in sources)
 
     @property
+    def sampling_weights_ready(self) -> bool:
+        """Return whether component probabilities can be resolved without scanning."""
+        return all(
+            getattr(child, "sampling_weights_ready", True) for child in self.children
+        )
+
+    @property
     def component_probabilities(self) -> np.ndarray:
         """Return this sampling pass's probabilities over child datasets."""
         if self._probabilities is None:
@@ -371,21 +378,46 @@ class GroupedDataSystem:
     def add_dict(self, requirements: dict[str, dict[str, Any]]) -> None:
         for child in self.children:
             child.add_dict(requirements)
+        self._invalidate_sampling()
 
     def add(self, *args: Any, **kwargs: Any) -> None:
         for child in self.children:
             child.add(*args, **kwargs)
+        self._invalidate_sampling()
 
     def reduce(self, key_out: str, key_in: str) -> None:
         for child in self.children:
             child.reduce(key_out, key_in)
 
     def print_summary(self, name: str, prob: Any = None) -> None:
-        for index, (child, probability) in enumerate(
-            zip(self.children, self.component_probabilities, strict=True)
+        if self.sampling_weights_ready:
+            for index, (child, probability) in enumerate(
+                zip(self.children, self.component_probabilities, strict=True)
+            ):
+                label = f"{name}/group_{index}"
+                log.info("%s: batch probability %.6g", label, probability)
+                child.print_summary(label)
+            return
+        # Avoid materializing exact LMDB availability plans before optional
+        # loss requirements and batch layouts are registered.
+        for index, (child, assigned) in enumerate(
+            zip(self.children, self._assigned_probabilities, strict=True)
         ):
             label = f"{name}/group_{index}"
-            log.info("%s: batch probability %.6g", label, probability)
+            if assigned is not None:
+                log.info(
+                    "%s: configured batch probability %.6g "
+                    "(final weights deferred until sampling plan is built)",
+                    label,
+                    assigned,
+                )
+            else:
+                mode = "uniform" if self._uniform else "auto"
+                log.info(
+                    "%s: batch probability deferred (%s; sampling plan not yet built)",
+                    label,
+                    mode,
+                )
             child.print_summary(label)
 
 

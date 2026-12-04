@@ -423,7 +423,9 @@ def _lock_owner_is_alive(payload: dict[str, Any]) -> bool | None:
     except ProcessLookupError:
         return False
     except PermissionError:
-        pass
+        # EPERM means a process holds this PID, which without a start token
+        # still cannot be verified as the original writer.
+        return None
     # A process with the same PID may be unrelated. Without a start token,
     # wait on the heartbeat lease instead of assuming the owner is alive.
     return None

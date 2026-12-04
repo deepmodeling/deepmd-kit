@@ -4002,6 +4002,16 @@ class LmdbBatchSampler:
         self._availability_keys: tuple[str, ...] | None = None
         self._ragged_batches: bool | None = None
 
+    @property
+    def has_cached_plan(self) -> bool:
+        """Return whether the pending batch plan matches the current contract."""
+        ragged = self._reader.mixed_nloc and self._reader.ragged_batches
+        return (
+            self._batches is not None
+            and self._availability_keys == self._reader.availability_keys
+            and self._ragged_batches == ragged
+        )
+
     def batches(self) -> _LmdbBatchPlan:
         """Return the indexed batches of the pending pass, building it if needed.
 
@@ -4139,6 +4149,11 @@ class DistributedLmdbBatchSampler:
         self._pad_to_multiple = pad_to_multiple
         self._global: LmdbBatchSampler | None = None
         self._batch_frame_counts: np.ndarray | None = None
+
+    @property
+    def has_cached_plan(self) -> bool:
+        """Return whether the global batch plan matches the current contract."""
+        return self._global is not None and self._global.has_cached_plan
 
     def set_seed(self, seed: int) -> None:
         """Restore the common seed, invalidating any cached global pass."""

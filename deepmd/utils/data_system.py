@@ -954,6 +954,11 @@ class LmdbDataSystem:
         """Return nominal training batch counts once requirements are known."""
         return [self._sampler.total_batches]
 
+    @property
+    def sampling_weights_ready(self) -> bool:
+        """Return whether batch counts and weights are cached without scanning."""
+        return self._sampler.has_cached_plan
+
     @cached_property
     def _group_views(self) -> _LmdbGroupViews:
         """Build exact groups only when statistics or validation needs them."""

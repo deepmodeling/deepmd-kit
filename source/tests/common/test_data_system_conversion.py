@@ -26,6 +26,9 @@ import lmdb
 import msgpack
 import numpy as np
 
+from deepmd.dpmodel.train.data import (
+    print_data_summaries,
+)
 from deepmd.dpmodel.utils.lmdb_data import (
     LmdbDataReader,
     LmdbTestDataNlocView,
@@ -576,6 +579,176 @@ class TestDpdataFormatConversion(unittest.TestCase):
             self.assertIs(data._stat_groups, groups)
             np.testing.assert_array_equal(data.get_stat_batch(0)["energy"], [[0.0]])
             self.assertEqual(scan.call_count, 1)
+
+    def test_grouped_lmdb_summary_defers_scan_until_requirements_are_registered(
+        self,
+    ) -> None:
+        """Preliminary grouped summary must not scan LMDB leaves before loss labels."""
+        leaf_a = self.root / "grouped-leaf-a.lmdb"
+        leaf_b = self.root / "grouped-leaf-b.lmdb"
+        _write_repeated_lmdb(str(leaf_a), 4)
+        with lmdb.open(str(leaf_a)) as env, env.begin(write=True) as txn:
+            for frame_number, field in ((1, "energies"), (2, "forces"), (3, "cells")):
+                key = f"{frame_number:012d}".encode()
+                frame = msgpack.unpackb(txn.get(key), raw=False)
+                del frame[field]
+                txn.put(key, msgpack.packb(frame, use_bin_type=True))
+        _write_mixed_pbc_lmdb(str(leaf_b))
+
+        requirements = [
+            DataRequirementItem("energy", 1, atomic=False, must=False),
+            DataRequirementItem("force", 3, atomic=True, must=False),
+        ]
+
+        def native_factory(
+            path: str, batch_size: int | str, auto_prob: str | None
+        ) -> NativeLmdbDataSystem:
+            return NativeLmdbDataSystem(
+                path,
+                type_map=["H"],
+                batch_size=batch_size,
+                auto_prob_style=auto_prob,
+                seed=0,
+                num_workers=0,
+            )
+
+        for adapter_name, lmdb_factory in (
+            ("native", native_factory),
+            ("legacy", None),
+        ):
+            for auto_prob in ("prob_sys_size", "prob_uniform"):
+                with self.subTest(adapter=adapter_name, auto_prob=auto_prob):
+                    config = {
+                        "systems": [str(leaf_a), str(leaf_b)],
+                        "batch_size": 4,
+                        "auto_prob": auto_prob,
+                    }
+                    # Reference group registering requirements before any summary.
+                    ref = get_data(
+                        config, 0, ["H"], None, lmdb_factory=lmdb_factory, seed=0
+                    )
+                    self.addCleanup(ref.close)
+                    ref.add_data_requirements(requirements)
+                    expected_probs = ref.component_probabilities.copy()
+                    expected_nbatches = list(ref.nbatches)
+                    ref.close()
+
+                    with patch.object(
+                        LmdbDataReader,
+                        "_scan_exact_availability",
+                        autospec=True,
+                        side_effect=LmdbDataReader._scan_exact_availability,
+                    ) as scan:
+                        data = get_data(
+                            config, 0, ["H"], None, lmdb_factory=lmdb_factory, seed=0
+                        )
+                        self.addCleanup(data.close)
+                        self.assertFalse(data.sampling_weights_ready)
+                        scan.assert_not_called()
+
+                        # Entrypoint order: summary before loss requirements.
+                        with self.assertLogs(
+                            "deepmd.utils.data_group", level="INFO"
+                        ) as early_logs:
+                            print_data_summaries({"Default": data}, {"Default": None})
+                        scan.assert_not_called()
+                        self.assertTrue(
+                            any(
+                                "batch probability deferred" in msg
+                                for msg in early_logs.output
+                            )
+                        )
+
+                        data.add_data_requirements(requirements)
+                        scan.assert_not_called()
+
+                        # First stats + batch-plan access scans each leaf once
+                        # with the final optional keys.
+                        self.assertEqual(data.get_stat_nsystems(), 6)
+                        self.assertEqual(data.nbatches, expected_nbatches)
+                        self.assertEqual(data.nbatches, [4, 2])
+                        np.testing.assert_allclose(
+                            data.component_probabilities, expected_probs
+                        )
+                        batch = data.get_batch()
+                        self.assertIn("coord", batch)
+                        self.assertEqual(scan.call_count, 2)
+                        self.assertEqual(
+                            [call.args[1] for call in scan.call_args_list],
+                            [("box", "energy", "force"), ("box", "energy", "force")],
+                        )
+                        # Exact periodic/nonperiodic separation is preserved.
+                        pbc_flags = {
+                            bool(float(data.get_stat_batch(i)["find_box"]) > 0.5)
+                            for i in range(data.get_stat_nsystems())
+                        }
+                        self.assertEqual(pbc_flags, {False, True})
+
+                        # Once plans are cached, print_summary logs exact
+                        # probabilities without triggering any extra scan.
+                        self.assertTrue(data.sampling_weights_ready)
+                        with self.assertLogs(
+                            "deepmd.utils.data_group", level="INFO"
+                        ) as ready_logs:
+                            data.print_summary("training")
+                        self.assertEqual(scan.call_count, 2)
+                        self.assertTrue(
+                            any(
+                                "batch probability " in msg and "deferred" not in msg
+                                for msg in ready_logs.output
+                            )
+                        )
+
+    def test_grouped_lmdb_configured_prob_summary_and_legacy_add_invalidation(
+        self,
+    ) -> None:
+        """Configured group probabilities defer scans, and legacy add invalidates."""
+        leaf_a = self.root / "grouped-cfg-a.lmdb"
+        leaf_b = self.root / "grouped-cfg-b.lmdb"
+        _write_repeated_lmdb(str(leaf_a), 4)
+        with lmdb.open(str(leaf_a)) as env, env.begin(write=True) as txn:
+            key = b"000000000001"
+            frame = msgpack.unpackb(txn.get(key), raw=False)
+            del frame["energies"]
+            txn.put(key, msgpack.packb(frame, use_bin_type=True))
+        _write_repeated_lmdb(str(leaf_b), 2)
+
+        config = [
+            {"systems": str(leaf_a), "batch_size": 4, "prob": 0.25},
+            {"systems": str(leaf_b), "batch_size": 4},
+        ]
+        with patch.object(
+            LmdbDataReader,
+            "_scan_exact_availability",
+            autospec=True,
+            side_effect=LmdbDataReader._scan_exact_availability,
+        ) as scan:
+            data = get_data(config, 0, ["H"], None, seed=0)
+            self.addCleanup(data.close)
+            with self.assertLogs("deepmd.utils.data_group", level="INFO") as logs:
+                data.print_summary("training")
+            scan.assert_not_called()
+            self.assertTrue(
+                any("configured batch probability 0.25" in msg for msg in logs.output)
+            )
+            self.assertTrue(
+                any("batch probability deferred" in msg for msg in logs.output)
+            )
+
+        # Legacy add() on GroupedDataSystem must invalidate cached probabilities.
+        unassigned = get_data(
+            {"systems": [str(leaf_a), str(leaf_b)], "batch_size": 4},
+            0,
+            ["H"],
+            None,
+            seed=0,
+        )
+        self.addCleanup(unassigned.close)
+        np.testing.assert_allclose(unassigned.component_probabilities, [0.5, 0.5])
+        unassigned.add("energy", 1)
+        np.testing.assert_allclose(
+            unassigned.component_probabilities, [2.0 / 3.0, 1.0 / 3.0]
+        )
 
     def test_mix_batch_pads_different_atom_counts(self) -> None:
         lmdb_path = self.root / "mixed.lmdb"
