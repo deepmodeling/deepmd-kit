@@ -5,6 +5,8 @@ from typing import (
     Any,
 )
 
+import numpy as np
+import torch
 from torch.utils.data import (
     Dataset,
 )
@@ -79,3 +81,29 @@ class DeepmdDataSetForLoader(Dataset):
 
     def preload_and_modify_all_data_torch(self) -> None:
         self._data_system.preload_and_modify_all_data_torch(max(1, NUM_WORKERS))
+
+    def get_stat_possible_types(self, dataloader: Any = None) -> np.ndarray | None:
+        """Return model type indices that can occur in this dataset."""
+        del dataloader
+        return self._data_system.get_mixed_type_possible_types()
+
+    def get_stat_type_coverage(
+        self, dataloader: Any = None
+    ) -> tuple[np.ndarray | None, list[list[int]] | None]:
+        """Return full-system type counts and candidate frame indices."""
+        del dataloader
+        return self._data_system.get_mixed_type_coverage()
+
+    def get_stat_frame_batch(
+        self, token: int, dataloader: Any = None
+    ) -> dict[str, Any]:
+        """Load and collate one candidate frame through the dataset's loader path."""
+        collate_fn = getattr(dataloader, "collate_fn", None)
+        if collate_fn is None:
+            from deepmd.pt.utils.dataloader import (
+                collate_batch,
+            )
+
+            collate_fn = collate_batch
+        with torch.device("cpu"):
+            return collate_fn([self[int(token)]])

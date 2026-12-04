@@ -11,6 +11,7 @@ from typing import (
     Any,
 )
 
+import numpy as np
 import torch
 from torch.utils.data import (
     DataLoader,
@@ -430,3 +431,27 @@ class LmdbDataset(Dataset):
     @property
     def sampler_list(self) -> list:
         return [self._batch_sampler]
+
+    def get_stat_possible_types(self, dataloader: Any = None) -> np.ndarray | None:
+        """Return model type indices that can appear in this LMDB dataset."""
+        del dataloader
+        return self._reader.possible_types()
+
+    def get_stat_type_coverage(
+        self, dataloader: Any = None
+    ) -> tuple[np.ndarray | None, list[list[int]] | None]:
+        """Return type counts and candidate frame indices for one LMDB stat group."""
+        subset = getattr(dataloader, "dataset", None)
+        if isinstance(subset, torch.utils.data.Subset) and subset.dataset is self:
+            indices = subset.indices
+        else:
+            indices = range(len(self))
+        return self._reader.scan_type_coverage(indices)
+
+    def get_stat_frame_batch(
+        self, token: int, dataloader: Any = None
+    ) -> dict[str, Any]:
+        """Load and collate one candidate LMDB frame through the loader's collate path."""
+        collate_fn = getattr(dataloader, "collate_fn", None) or self._collate
+        with torch.device("cpu"):
+            return collate_fn([self[int(token)]])

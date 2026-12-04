@@ -247,6 +247,36 @@ class LmdbDataSystem:
         batch_size = self._reader.get_batch_size_for_nloc(nloc)
         return (nframes + batch_size - 1) // batch_size
 
+    def get_stat_possible_types(self, sys_idx: int) -> np.ndarray | None:
+        """Return model type indices that can appear in statistical system ``sys_idx``."""
+        if not 0 <= sys_idx < len(self._stat_groups):
+            raise IndexError(
+                f"Statistical system index {sys_idx} is out of range for "
+                f"{len(self._stat_groups)} homogeneous groups."
+            )
+        return self._reader.possible_types()
+
+    def get_stat_type_coverage(
+        self, sys_idx: int
+    ) -> tuple[np.ndarray | None, list[list[int]] | None]:
+        """Return type counts and candidate frame indices for one LMDB stat group."""
+        if not 0 <= sys_idx < len(self._stat_groups):
+            raise IndexError(
+                f"Statistical system index {sys_idx} is out of range for "
+                f"{len(self._stat_groups)} homogeneous groups."
+            )
+        _nloc, group_indices = self._stat_groups[sys_idx]
+        return self._reader.scan_type_coverage(group_indices)
+
+    def get_stat_frame_batch(self, sys_idx: int, token: int) -> dict[str, Any]:
+        """Decode one candidate LMDB frame in rectangular statistics layout."""
+        if not 0 <= sys_idx < len(self._stat_groups):
+            raise IndexError(
+                f"Statistical system index {sys_idx} is out of range for "
+                f"{len(self._stat_groups)} homogeneous groups."
+            )
+        return self._reader.decode_batch([int(token)], ragged=False)
+
     def add_data_requirements(
         self, data_requirement: list[DataRequirementItem]
     ) -> None:

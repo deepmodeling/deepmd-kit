@@ -845,6 +845,157 @@ class DeepmdData:
                 self._modified_frame_cache[index] = copy.deepcopy(frame_data)
         return frame_data
 
+    def get_mixed_type_possible_types(self) -> np.ndarray | None:
+        """Return model type indices that can occur in this mixed-type system.
+
+        Returns ``None`` for standard fixed-composition systems.
+        """
+        if not self.mixed_type:
+            return None
+        if self.enforce_type_map:
+            # The trailing entry in type_idx_map is the -1 virtual-atom sentinel.
+            return np.unique(self.type_idx_map[:-1]).astype(np.int64, copy=False)
+        return np.arange(self.get_ntypes(), dtype=np.int64)
+
+    def get_mixed_type_coverage(
+        self,
+    ) -> tuple[np.ndarray | None, list[list[int]] | None]:
+        """Return full-system type counts and candidate frame indices.
+
+        Atom-type arrays are validated and remapped through
+        :meth:`_mixed_frame_types` so integral floating-point arrays, ``-1``
+        padding, and ``type_map`` remapping match normal batch loading.
+        """
+        if not self.mixed_type:
+            return None, None
+        ntypes = self.get_ntypes()
+        counts = np.zeros(ntypes, dtype=np.int64)
+        frames_for_type: list[list[int]] = [[] for _ in range(ntypes)]
+        frame_offset = 0
+        for set_dir, frame_end in zip(self.dirs, self.prefix_sum, strict=True):
+            raw_types = self._load_type_mix(set_dir)
+            _, real_natoms_vec = self._mixed_frame_types(raw_types, set_dir)
+            per_frame_counts = real_natoms_vec[:, 2:]
+            expected_nframes = frame_end - frame_offset
+            if len(per_frame_counts) != expected_nframes:
+                raise ValueError(
+                    f"Mixed atom types in {set_dir} have {len(per_frame_counts)} "
+                    f"frames, expected {expected_nframes}."
+                )
+            counts += per_frame_counts.sum(axis=0, dtype=np.int64)
+            for type_i in range(ntypes):
+                frame_hits = np.flatnonzero(per_frame_counts[:, type_i] > 0)
+                frames_for_type[type_i].extend((frame_hits + frame_offset).tolist())
+            frame_offset = frame_end
+        return counts, frames_for_type
+
+    def get_single_batch(self, index: int) -> dict[str, Any]:
+        """Load one frame in the exact batch layout returned by :meth:`get_batch`.
+
+        Unlike :meth:`get_single_frame`, atomic arrays are flattened to
+        ``(1, natoms * ndof)`` (with ``repeat`` applied), non-atomic arrays
+        have shape ``(1, ndof)``, ``box`` retains its array layout, and
+        single-frame-only keys (``atype``, ``fid``) are omitted.
+        """
+        if index < 0 or index >= self.nframes:
+            raise IndexError(f"Frame index {index} out of range [0, {self.nframes})")
+        set_idx = bisect.bisect_right(self.prefix_sum, index)
+        set_dir = self.dirs[set_idx]
+        if not isinstance(set_dir, DPPath):
+            set_dir = DPPath(set_dir)
+        local_idx = index - (0 if set_idx == 0 else self.prefix_sum[set_idx - 1])
+        set_nframes = (
+            self.prefix_sum[set_idx]
+            if set_idx == 0
+            else self.prefix_sum[set_idx] - self.prefix_sum[set_idx - 1]
+        )
+
+        # Reuse the already-loaded set cache when it matches without advancing
+        # batch iteration counters or mutating RNG state.
+        if (
+            hasattr(self, "batch_set")
+            and getattr(self, "_batch_set_name", None) == set_dir
+        ):
+            batch = self._get_subdata(
+                self.batch_set, np.array([local_idx], dtype=np.int64)
+            )
+            if "pair_margin" in self.data_dict:
+                batch["find_pair_margin"] = np.float32(1.0)
+                batch["pair_margin"] = self._derive_pair_margin_batch(
+                    batch["coord"],
+                    batch["box"] if self.pbc else None,
+                    batch["type"],
+                )
+            return batch
+
+        batch_data: dict[str, Any] = {}
+        for kk, vv in self.data_dict.items():
+            if vv["reduce"] is not None:
+                continue
+            find_val, raw = self._load_single_data(set_dir, kk, local_idx, set_nframes)
+            batch_data["find_" + kk] = find_val
+            if vv.get("special_shape") == "frame_major":
+                arr = raw[None, ...]
+            else:
+                arr = raw.reshape(1, -1)
+                if vv["repeat"] != 1:
+                    arr = np.repeat(arr, vv["repeat"]).reshape(1, -1)
+            batch_data[kk] = arr
+
+        for kk, vv in self.data_dict.items():
+            if vv["reduce"] is not None:
+                k_in = vv["reduce"]
+                ndof = vv["ndof"]
+                batch_data["find_" + kk] = batch_data["find_" + k_in]
+                tmp_in = batch_data[k_in].astype(GLOBAL_ENER_FLOAT_PRECISION)
+                batch_data[kk] = np.sum(
+                    np.reshape(tmp_in, [1, self.natoms, ndof]), axis=1
+                )
+
+        frame_major_extents = {}
+        for kk, vv in self.data_dict.items():
+            if (
+                vv.get("special_shape") == "frame_major"
+                and kk in batch_data
+                and float(batch_data.get("find_" + kk, 0.0)) == 1.0
+            ):
+                arr = batch_data[kk]
+                extent = arr.shape[-2] if arr.ndim >= 3 else arr.shape[-1] // vv["ndof"]
+                frame_major_extents[kk] = extent
+        if len(set(frame_major_extents.values())) > 1:
+            raise ValueError(
+                f"The frame-major data in {set_dir} have inconsistent "
+                f"extents {frame_major_extents}; grid and density labels "
+                "must share the same number of points"
+            )
+
+        if self.mixed_type:
+            type_path = set_dir / "real_atom_types.npy"
+            if isinstance(type_path, DPH5Path):
+                mmap_types = type_path.load_numpy()
+            else:
+                mmap_types = self._get_memmap(type_path)
+            frame_types = mmap_types.reshape(set_nframes, self.natoms)[
+                local_idx : local_idx + 1
+            ]
+            batch_data["type"], batch_data["real_natoms_vec"] = self._mixed_frame_types(
+                frame_types, set_dir
+            )
+        else:
+            batch_data["type"] = self.atom_type[self.idx_map].reshape(1, -1)
+
+        batch_data = {kk.replace("atomic", "atom"): vv for kk, vv in batch_data.items()}
+        if self.modifier is not None:
+            self.modifier.modify_data(batch_data, self)
+        if "pair_margin" in self.data_dict:
+            batch_data["find_pair_margin"] = np.float32(1.0)
+            batch_data["pair_margin"] = self._derive_pair_margin_batch(
+                batch_data["coord"],
+                batch_data["box"] if self.pbc else None,
+                batch_data["type"],
+            )
+        return batch_data
+
     def preload_and_modify_all_data_torch(self, num_worker: int) -> None:
         """Preload all frames and apply modifier to cache them.
 
