@@ -42,6 +42,7 @@ __all__ = [
     "SUPPORTED_COMPILE_TORCH",
     "apply_global_compile_patches",
     "build_inductor_compile_options",
+    "build_make_fx_decompositions",
     "check_compile_torch_version",
     "get_task_buffer_names",
     "get_task_buffer_values",
@@ -49,9 +50,11 @@ __all__ = [
     "next_safe_prime",
     "patch_inductor_autotune_benchmark_tolerance",
     "patch_inductor_force_int64_indexing",
+    "patch_inductor_stable_sort_fallback",
     "patch_inductor_symbolic_divisibility",
     "rebuild_graph_module",
     "relax_views_to_reshapes",
+    "replace_sym_numel_with_method",
     "strip_saved_tensor_detach",
     "trace_pad_dim",
     "traced_output_keys",
@@ -148,10 +151,13 @@ def apply_global_compile_patches() -> None:
     import torch._dynamo.config as dynamo_config
 
     dynamo_config.optimize_ddp = False
+    # Cutoff-specific edge compaction carries data-dependent leading sizes.
+    dynamo_config.capture_dynamic_output_shape_ops = True
 
     # Force int64 tensor indexing in every compiled kernel.  Applies on all
     # supported PyTorch versions and is independent of runtime shapes.
     patch_inductor_force_int64_indexing()
+    patch_inductor_stable_sort_fallback()
 
     # Let GEMM autotuning survive a candidate whose benchmark harness is
     # broken; only the opt-in ``max_autotune_gemm`` (``DP_TUNE_TRAIN=2``)
@@ -194,6 +200,27 @@ def patch_inductor_force_int64_indexing() -> None:
     # forces int64 indexing in every generated kernel.
     SIMDScheduling.can_use_32bit_indexing = staticmethod(lambda numel, buffers: False)
     SIMDScheduling._dp_force_int64_patched = True
+
+
+def patch_inductor_stable_sort_fallback() -> None:
+    """Lower every stable sort to the native ATen implementation.
+
+    Persistent Triton reductions are disabled by the compiler contract, so a
+    Triton sort never runs; its lowering nevertheless checks an int16
+    eligibility bound first, and a data-dependent size that passes through it
+    (the compact edge count of a per-block cutoff) inherits the bound of
+    32766 elements, which a later ``nonzero`` then enforces. Routing stable
+    sorts to the native fallback keeps those sizes unbounded. A PyTorch release
+    without ``lowering.sort_fallback`` keeps its own lowering.
+    """
+    from torch._inductor import (
+        lowering,
+    )
+
+    sort_fallback = getattr(lowering, "sort_fallback", None)
+    if sort_fallback is None:
+        return
+    lowering.lowerings[torch.ops.aten.sort.stable] = sort_fallback
 
 
 def patch_inductor_autotune_benchmark_tolerance() -> None:
@@ -537,6 +564,72 @@ def relax_views_to_reshapes(gm: torch.fx.GraphModule) -> None:
         gm.recompile()
 
 
+def replace_sym_numel_with_method(gm: torch.fx.GraphModule) -> None:
+    """Rewrite every ``aten.sym_numel`` in a ``make_fx`` graph to ``Tensor.numel``.
+
+    ``make_fx`` emits ``aten.sym_numel`` for a symbolic size that the trace
+    first meets as the element count of a tensor; the length of an
+    ``index_select`` output, which is the element count of its index, is such
+    a size. ``torch.compile`` retraces the graph with Dynamo for every shape
+    specialization, and Dynamo specializes an axis of length one. The element
+    count of a tensor whose axes are all specialized is a Python integer,
+    which Dynamo does not accept as the result of an ATen operator: it breaks
+    the graph at the node and resumes in a separate frame. ``Tensor.numel``
+    returns the same value; Dynamo folds it to a constant for a specialized
+    shape and keeps it symbolic otherwise, so the rewritten graph is traced as
+    one frame for every specialization.
+
+    Parameters
+    ----------
+    gm : torch.fx.GraphModule
+        The ``make_fx`` graph to rewrite in place.
+    """
+    sym_numel = torch.ops.aten.sym_numel.default
+    replaced = False
+    for node in gm.graph.nodes:
+        if node.op == "call_function" and node.target is sym_numel:
+            node.op = "call_method"
+            node.target = "numel"
+            replaced = True
+    if replaced:
+        gm.graph.lint()
+        gm.recompile()
+
+
+def build_make_fx_decompositions() -> dict[Any, Any]:
+    """Return the operator decompositions required when tracing force graphs.
+
+    ``make_fx`` materializes the first-order force ``autograd.grad`` into the
+    forward FX graph before ``torch.compile`` differentiates that graph a
+    second time for parameter gradients. Two ATen operators require explicit
+    decomposition at trace time:
+
+    * ``aten.silu_backward.default`` has no registered higher-order autograd
+      formula; decomposing it into ``sigmoid`` and pointwise products makes the
+      traced first derivative twice differentiable.
+    * ``aten.sgn.default`` (emitted by ``aten.abs`` backward) queries concrete
+      ``aten.size.default`` in its C++ backward formula, which forces symbolic
+      node and edge dimensions to specialize to constants during AOTAutograd
+      joint tracing. Decomposing it lowers real inputs to ``aten.sign.default``,
+      whose backward preserves symbolic shapes.
+
+    Returns
+    -------
+    dict[Any, Any]
+        Mapping suitable for ``make_fx(..., decomposition_table=...)``.
+    """
+    from torch._decomp import (
+        get_decompositions,
+    )
+
+    return get_decompositions(
+        [
+            torch.ops.aten.silu_backward.default,
+            torch.ops.aten.sgn.default,
+        ]
+    )
+
+
 def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]:
     """Return the conservative Inductor options used to lower the dynamic graph.
 
@@ -559,6 +652,21 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         Inductor with hint-less data-dependent symbols, which breaks the
         peak-memory reordering pass (see below); training graphs carry real
         size hints from the first traced call and benefit from the pass.
+
+        For CPU inference artifacts (which bake these options into the frozen
+        ``.pt2`` kernels at export time), threading policy varies by PyTorch
+        release:
+
+        * PyTorch 2.12 and 2.14+ force dynamic multi-threaded loops
+          (``cpp.min_chunk_size=1``, ``cpp.dynamic_threads=True``).
+        * PyTorch 2.11 keeps PyTorch's default loop threshold and thread
+          policy and disables CPU SIMD (``cpp.simdlen=1``).
+        * PyTorch 2.13 lowers generated CPU inference kernels single-threaded
+          (``cpp.threads=1``, ``cpp.dynamic_threads=False``,
+          ``cpp.max_horizontal_fusion_size=1``) while keeping SIMD enabled,
+          trading multicore CPU parallelism for correctness until upstream
+          parallel atomic-add lowering handles scalar destination indices.
+          Training and CUDA kernels are unaffected.
 
     Returns
     -------
@@ -648,12 +756,17 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
     if tune_train >= 2:
         compile_options["max_autotune_gemm"] = True
     if inference:
+        release = _torch_release()
+        # A masked SIMD tail in a dynamic CPU scatter can accumulate forces
+        # into the wrong rows or outside the output. Scalar tails preserve
+        # full-width SIMD blocks and parallel loops.
+        compile_options["cpp.enable_loop_tail_vec"] = False
         # PyTorch 2.11 CPU SIMD codegen can reuse a scatter's index array
         # in an earlier gather before its declaration, even without
         # horizontal fusion. Scalar codegen preserves the dynamic graph.
-        if _torch_release() == (2, 11):
+        if release == (2, 11):
             compile_options["cpp.simdlen"] = 1
-        elif _torch_release() == (2, 13):
+        elif release == (2, 13):
             # Its serial lowering still needs separate scatter/gather loops
             # to keep their temporary index arrays declared before use.
             compile_options["cpp.max_horizontal_fusion_size"] = 1
@@ -679,17 +792,23 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         # system sized at run time, so the guard is removed rather than
         # retuned.
         under_lsan = os.environ.get("DP_GEN_UNDER_SANITIZER") == "lsan"
-        # PyTorch 2.11 corrupts the process heap with forced parallel loops.
+        # PyTorch 2.11 corrupts the process heap with forced parallel loops,
+        # so it keeps PyTorch's default loop threshold and thread policy.
         # PyTorch 2.13's vectorized atomic-add codegen also mishandles scalar
         # destination indices, including in DPA2's with-comm artifact. Merely
         # restoring its default loop threshold is insufficient: use the
         # single-thread lowering until the parallel path is qualified. This
-        # affects CPU inference kernels, not SIMD, training or CUDA kernels.
-        if under_lsan or _torch_release() == (2, 13):
+        # affects deployed CPU inference artifacts frozen with PyTorch 2.13
+        # (not SIMD, training, or CUDA kernels): on an AMD EPYC 7K62 CPU,
+        # 2.13 CPU .pt2 steps plateau near ~1.1-1.3x single-thread speed
+        # (~2.4-3.6x slower at 8 threads and ~3.0-4.7x at 16 threads than
+        # PyTorch 2.12 on 375-atom DPA2 with-comm and 648/1536-atom DPA4C).
+        # PyTorch 2.12 and 2.14+ keep the forced dynamic-thread policy below.
+        if under_lsan or release == (2, 13):
             # LeakSanitizer likewise requires serial force/virial reductions.
             compile_options["cpp.dynamic_threads"] = False
             compile_options["cpp.threads"] = 1
-        elif _torch_release() == (2, 12):
+        elif release != (2, 11):
             compile_options["cpp.min_chunk_size"] = 1
             # Resolve the thread count at run time instead of baking the
             # freezing host's into the generated code. A deployed artifact is

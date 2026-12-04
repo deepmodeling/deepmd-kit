@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Kokkos halo exchange for an active two-block canonical energy model."""
+"""Kokkos domain-decomposition regressions for canonical energy models.
+
+The multi-block cases exchange halo features; the single-block case pads the
+extended graph without exchanging model features.
+"""
 
 import json
 import os
@@ -22,16 +26,21 @@ from write_lmp_data import (
 )
 
 
-def test_multiblock_halo_survives_neighbor_rebuild(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "fixture", ["deeppot_dpa4c_canonical_multiblock", "deeppot_dpa4_canonical"]
+)
+def test_multiblock_halo_survives_neighbor_rebuild(
+    tmp_path: Path, fixture: str
+) -> None:
     """Owned and ghost rows agree with one rank across rebuild and reuse."""
     if os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
         pytest.skip("Enable the dedicated CUDA Kokkos plugin regression explicitly")
     infer = Path(__file__).resolve().parents[2] / "tests/infer"
-    model = infer / "deeppot_dpa4c_canonical_multiblock.pt2"
+    model = infer / f"{fixture}.pt2"
     assert model.is_file(), f"Generate the multiblock canonical fixture: {model}"
     with zipfile.ZipFile(model) as archive:
         metadata = json.loads(archive.read("model/extra/metadata.json"))
-    assert metadata["lower_input_kind"] == "dpa4c_canonical"
+    assert metadata["lower_input_kind"] == "dpa_canonical"
     assert metadata["has_message_passing"]
     assert not metadata["has_comm_artifact"]
     system = read_expected_ref(model.with_suffix(".expected"))["system"]
@@ -77,3 +86,31 @@ def test_multiblock_halo_survives_neighbor_rebuild(tmp_path: Path) -> None:
         rtol=1e-4,
         atol=1e-5,
     )
+
+
+def test_single_block_padded_rows(tmp_path: Path) -> None:
+    if os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
+        pytest.skip("requires the CUDA Kokkos plugin")
+    model = (
+        Path(__file__).resolve().parents[2] / "tests/infer/deeppot_dpa4c_canonical.pt2"
+    )
+    system = read_expected_ref(model.with_suffix(".expected"))["system"]
+    lx, ly, lz = np.diag(system["box"].reshape(3, 3))
+    data = tmp_path / "lattice.lmp"
+    write_lmp_data(
+        [0, lx, 0, ly, 0, lz, 0, 0, 0],
+        system["coord"].reshape(-1, 3),
+        system["atype"].astype(int) + 1,
+        data,
+    )
+    result = run_mpi_pair_runner(
+        Path(__file__).with_name("run_mpi_pair_deepmd_dpa3_pt2.py"),
+        data,
+        model,
+        nprocs=2,
+        processors="2 1 1",
+        runner_args=["--kokkos", "--neigh-every", "1", "--check-padded-rows"],
+        capture=True,
+        timeout=180,
+    )
+    assert result["returncode"] == 0, result["stdout"] + result["stderr"]

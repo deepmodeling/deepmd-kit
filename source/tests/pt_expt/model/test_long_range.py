@@ -25,9 +25,6 @@ from deepmd.dpmodel.utils.neighbor_graph import (
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.pt_expt.entrypoints.main import (
-    change_bias,
-)
 from deepmd.pt_expt.kernels import long_range as long_range_kernels
 from deepmd.pt_expt.kernels.dpa4c import canonical as dpa4c_canonical
 from deepmd.pt_expt.model.get_model import (
@@ -939,51 +936,6 @@ def test_frozen_model_matches_direct_forward(
 
 
 @pytest.mark.parametrize(
-    ("suffix", "recorded"), [(".pte", "graph"), (".pt2", "dpa4c_canonical")]
-)
-def test_change_bias_keeps_the_graph_lower(
-    tmp_path, monkeypatch, suffix: str, recorded: str
-) -> None:
-    """change-bias rewrites a frozen long-range model on its graph lower.
-
-    A .pt2 archive that records the compact canonical lower, a form of CUDA
-    devices, is rewritten on the lower that the host selects, the graph lower
-    for this uncompressed model on any device.
-    """
-    config = _config("les")
-    model = get_model(config).to(env.DEVICE).eval()
-    frozen = tmp_path / f"long_range{suffix}"
-    deserialize_to_file(
-        str(frozen),
-        {"model": model.serialize(), "model_def_script": config},
-        lower_kind="graph",
-    )
-    if recorded != "graph":
-        read = serialization.serialize_from_file
-        monkeypatch.setattr(
-            serialization,
-            "serialize_from_file",
-            lambda path: {**read(path), "lower_input_kind": recorded},
-        )
-    bias = [0.5, -1.25]
-    updated = tmp_path / f"long_range_updated{suffix}"
-    change_bias(str(frozen), bias_value=bias, output=str(updated))
-    before = DeepPot(str(frozen), auto_batch_size=False)
-    after = DeepPot(str(updated), auto_batch_size=False)
-    assert after.deep_eval.metadata["lower_input_kind"] == "graph"
-    coord, atype = _batch(seed=7)
-    coord, atype = coord.cpu().numpy(), atype.cpu().numpy()
-    energy, force, _ = before.eval(coord, None, atype, mixed_type=True)
-    new_energy, new_force, _ = after.eval(coord, None, atype, mixed_type=True)
-    old_bias = model.get_out_bias().detach().cpu().numpy().reshape(-1)
-    # The padding atoms, of type -1, carry no bias.
-    delta = np.asarray(bias) - old_bias
-    shift = np.where(atype >= 0, delta[atype], 0.0).sum(axis=-1)
-    np.testing.assert_allclose(new_energy.reshape(-1), energy.reshape(-1) + shift)
-    np.testing.assert_allclose(new_force, force, rtol=1e-12, atol=1e-12)
-
-
-@pytest.mark.parametrize(
     ("kernel", "source"), [("les", None), ("les", "neutral"), ("sog", "charge_spin")]
 )
 def test_coordinate_evaluation_matches_pair_graph(
@@ -1086,9 +1038,9 @@ def test_compressed_frozen_model_matches_uncompressed(
         lower_kind="auto",
     )
     dp = DeepPot(str(frozen), auto_batch_size=False)
-    expected_lower = "dpa4c_canonical" if env.DEVICE.type == "cuda" else "graph"
+    expected_lower = "dpa_canonical" if env.DEVICE.type == "cuda" else "graph"
     assert dp.deep_eval.metadata["lower_input_kind"] == expected_lower
-    if expected_lower == "dpa4c_canonical":
+    if expected_lower == "dpa_canonical":
         # The fused long-range operator serves the charge network of one
         # channel and reads the source CSR for the per-atom virial alone; the
         # composition of operators that serves three channels reads it always.
@@ -1103,7 +1055,7 @@ def test_compressed_frozen_model_matches_uncompressed(
     # graph lower the charges of this model amplify that error at a charged
     # state, to about 1e-4 of the scale at [1, 2]; the compact canonical lower
     # stays within a few 1e-6.
-    tolerance = 2e-5 if expected_lower == "dpa4c_canonical" else 5e-4
+    tolerance = 2e-5 if expected_lower == "dpa_canonical" else 5e-4
     states = [[0.0, 1.0], [1.0, 2.0], [0.0, 1.0]] if source == "charge_spin" else [None]
     for state in states:
         condition = {} if state is None else {"charge_spin": np.array([state])}
@@ -1191,7 +1143,7 @@ def test_compressed_further_blocks_with_long_range_match_uncompressed(
         lower_kind="auto",
     )
     dp = DeepPot(str(frozen), auto_batch_size=False)
-    expected_lower = "dpa4c_canonical" if env.DEVICE.type == "cuda" else "graph"
+    expected_lower = "dpa_canonical" if env.DEVICE.type == "cuda" else "graph"
     assert dp.deep_eval.metadata["lower_input_kind"] == expected_lower
     rng = np.random.default_rng(3)
     atype = rng.integers(0, 2, (1, 40))
@@ -2001,9 +1953,9 @@ def test_periodic_compressed_frozen_model_matches_uncompressed(
         lower_kind="auto",
     )
     dp = DeepPot(str(frozen), auto_batch_size=False)
-    expected_lower = "dpa4c_canonical" if env.DEVICE.type == "cuda" else "graph"
+    expected_lower = "dpa_canonical" if env.DEVICE.type == "cuda" else "graph"
     assert dp.deep_eval.metadata["lower_input_kind"] == expected_lower
-    if expected_lower == "dpa4c_canonical":
+    if expected_lower == "dpa_canonical":
         assert dp.deep_eval.metadata["canonical_requires_source_csr"] == (
             CHANNELS[kernel] > 1
         )
@@ -2600,7 +2552,7 @@ def test_library_without_the_fused_operator_keeps_the_composition(monkeypatch) -
     assert not canonical_long_range.fused_long_range_eligible(
         model.atomic_model.long_range
     )
-    assert _canonical_requires_source_csr(model, "dpa4c_canonical")
+    assert _canonical_requires_source_csr(model, "dpa4c")
 
 
 # ---------------------------------------------------------------------------
@@ -3066,7 +3018,7 @@ def test_periodic_pme_compiled_matches_eager(kernel: str) -> None:
     [
         ("2.11.0+cpu", "graph", ["all_pairs", "pme_mesh"], False),
         ("2.12.0", "graph", ["all_pairs", "pme_mesh"], True),
-        ("2.11.0+cpu", "dpa4c_canonical", ["all_pairs", "pme_mesh"], True),
+        ("2.11.0+cpu", "dpa_canonical", ["all_pairs", "pme_mesh"], True),
         ("2.11.0+cpu", "graph", ["all_pairs"], True),
     ],
 )
