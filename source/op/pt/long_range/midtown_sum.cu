@@ -100,16 +100,20 @@ struct MidtownState {
   // Only the replicated path converts, so this must be part of every
   // cache key or a rebuild in another path silently changes the physics.
   int form = 0;
-  // Cross-stream completion event guarding the shared `d_red` buffer so
-  // concurrent solves on different CUDA streams never overlap resets/reads.
-  cudaEvent_t done_event = nullptr;
-  int done_device = -1;
+  // Per-device cross-stream completion events guarding shared `d_red` and
+  // scratch buffers so concurrent eager and CUDA-graph-replayed solves on
+  // different CUDA streams never overlap resets and reads.  Events stay alive
+  // for the lifetime of MidtownState so external event nodes captured inside a
+  // CUDA graph never reference a destroyed event handle.
+  std::map<int, cudaEvent_t> done_events;
 
   ~MidtownState() {
-    if (done_event != nullptr) {
-      cudaEventDestroy(done_event);
-      done_event = nullptr;
+    for (auto& kv : done_events) {
+      if (kv.second != nullptr) {
+        cudaEventDestroy(kv.second);
+      }
     }
+    done_events.clear();
     if (state != nullptr) {
       sog_gpu_destroy(state);
     }
@@ -119,40 +123,57 @@ struct MidtownState {
 // RAII guard that waits on the previous solve's shared MidtownState/d_red
 // completion event on entry and records the new event on scope exit (both
 // normal return and exception unwinding, e.g. a cuFFT error TORCH_CHECK after
-// asynchronous work was already queued on `stream`).
+// asynchronous work was already queued on `stream`).  During CUDA graph stream
+// capture, external event wait/record nodes are emitted so every subsequent
+// graph replay on any stream waits for prior solves and records completion for
+// later eager or replayed solves.
 struct MidtownDoneEventGuard {
-  MidtownState& state;
-  cudaStream_t stream;
-  int device;
-  bool active;
+  cudaEvent_t event = nullptr;
+  cudaStream_t stream = nullptr;
+  bool capturing = false;
 
   MidtownDoneEventGuard(MidtownState& st,
                         cudaStream_t strm,
                         int dev,
-                        bool capturing)
-      : state(st), stream(strm), device(dev), active(!capturing) {
-    if (active && state.done_event != nullptr && state.done_device == device) {
-      cudaStreamWaitEvent(stream, state.done_event, 0);
+                        bool cap)
+      : stream(strm), capturing(cap) {
+    cudaEvent_t& ev = st.done_events[dev];
+    if (ev == nullptr) {
+      cudaEvent_t created = nullptr;
+      if (cudaEventCreateWithFlags(&created, cudaEventDisableTiming) ==
+          cudaSuccess) {
+        ev = created;
+      }
+    }
+    event = ev;
+    if (event != nullptr) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+      const unsigned int wait_flags =
+          capturing ? cudaEventWaitExternal : cudaEventWaitDefault;
+      cudaStreamWaitEvent(stream, event, wait_flags);
+#else
+      if (!capturing) {
+        cudaStreamWaitEvent(stream, event, 0);
+      }
+#endif
     }
   }
 
   ~MidtownDoneEventGuard() {
-    if (!active) {
+    if (event == nullptr) {
       return;
     }
-    if (state.done_event == nullptr || state.done_device != device) {
-      if (state.done_event != nullptr) {
-        cudaEventDestroy(state.done_event);
-        state.done_event = nullptr;
-      }
-      if (cudaEventCreateWithFlags(&state.done_event, cudaEventDisableTiming) ==
-          cudaSuccess) {
-        state.done_device = device;
-      }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (capturing) {
+      cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal);
+    } else {
+      cudaEventRecord(event, stream);
     }
-    if (state.done_event != nullptr && state.done_device == device) {
-      cudaEventRecord(state.done_event, stream);
+#else
+    if (!capturing) {
+      cudaEventRecord(event, stream);
     }
+#endif
   }
 };
 

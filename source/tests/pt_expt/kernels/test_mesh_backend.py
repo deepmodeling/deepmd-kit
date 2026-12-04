@@ -344,3 +344,54 @@ def test_slab_solve_matches_replicated(
         scale = max(float(ref.abs().max()), 1e-12)
         error = float((ref - got).abs().max()) / scale
         assert error < 1e-3, f"{mesh_backend}-{order} {name}: {error:.3e}"
+
+
+def test_midtown_cuda_graph_replay_and_cross_stream_eager(monkeypatch) -> None:
+    """Replayed CUDA-graph midtown solves stay ordered with eager solves on other streams."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    monkeypatch.delenv("SOG_MIDTOWN_DIST", raising=False)
+    coord, charge_a, mask, n_node, total, box = _system()
+    charge_b = (-1.35 * charge_a).contiguous()
+    common = {
+        "kernel": _kernel().to("cuda"),
+        "channel": 0,
+        "prefactor": COULOMB,
+        "box": box,
+        "order": 6,
+        "spacing": 0.4,
+        "mesh_backend": "midtown",
+    }
+
+    # Reference outputs computed cleanly in isolation.
+    ref_a = latent_charge_sum(coord, charge_a, mask, n_node, total, **common)
+    ref_b = latent_charge_sum(coord, charge_b, mask, n_node, total, **common)
+    torch.cuda.synchronize()
+
+    # Capture solve A into a CUDA graph after eager warmup.
+    stream_a = torch.cuda.Stream()
+    stream_b = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream_a):
+        _ = latent_charge_sum(coord, charge_a, mask, n_node, total, **common)
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph, stream=stream_a):
+        out_a = latent_charge_sum(coord, charge_a, mask, n_node, total, **common)
+    torch.cuda.synchronize()
+
+    # Interleave graph replays on stream_a with eager solves on stream_b without
+    # host synchronization between launches so shared d_red relies on the
+    # external event wait/record nodes.
+    last_b = None
+    for _ in range(8):
+        with torch.cuda.stream(stream_a):
+            graph.replay()
+        with torch.cuda.stream(stream_b):
+            last_b = latent_charge_sum(coord, charge_b, mask, n_node, total, **common)
+    torch.cuda.synchronize()
+
+    assert last_b is not None
+    names = ("atom_energy", "charge_gradient", "force", "atom_virial", "virial")
+    for name, ref, got in zip(names, ref_a, out_a, strict=True):
+        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5, msg=f"graph {name}")
+    for name, ref, got in zip(names, ref_b, last_b, strict=True):
+        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5, msg=f"eager {name}")

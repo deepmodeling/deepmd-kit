@@ -467,9 +467,10 @@ def test_local_spread_ignores_trailing_padding_and_keeps_nonperiodic_direct(
         plain[:4],
         strict=True,
     ):
-        if got[:n_real].shape != ref.shape:
+        expected_shape = (n_real + pad, *ref.shape[1:])
+        if tuple(got.shape) != expected_shape:
             errors.append(
-                f"{name} of rank {rank}: shape {tuple(got[:n_real].shape)} != {tuple(ref.shape)}"
+                f"{name} of rank {rank}: shape {tuple(got.shape)} != {expected_shape}"
             )
             continue
         try:
