@@ -12,6 +12,24 @@ concurrency:
   cancel-in-progress: true
 name: Build C++
 jobs:
+  legacy_lammps_headers:
+    name: Compile host pair styles with LAMMPS 23Jun2022
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: lammps/lammps
+          ref: stable_23Jun2022
+          path: lammps-2022
+          sparse-checkout: src
+      - run: |
+          echo 'configure_file(source/lmp/deepmd_version.h.in "$ENV{RUNNER_TEMP}/deepmd_version.h" @ONLY)' > "$RUNNER_TEMP/version.cmake"
+          cmake -P "$RUNNER_TEMP/version.cmake"
+          c++ -std=c++17 -fsyntax-only -DLMPPLUGIN -DLAMMPS_VERSION_NUMBER=20220623 \
+            -I"$RUNNER_TEMP" -Isource/api_c/include -Isource/api_cc/include \
+            -Ilammps-2022/src -Ilammps-2022/src/STUBS -Ilammps-2022/src/EXTRA-FIX \
+            source/lmp/{pair_base,pair_deepmd,pair_deepspin}.cpp
   buildcc:
     name: Build C++
     runs-on: ubuntu-22.04
@@ -60,7 +78,7 @@ jobs:
         if: matrix.variant == 'rocm'
       - name: Restore LAMMPS source
         id: lammps-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.LAMMPS_SOURCE_DIR }}
           key: lammps-source-${{ env.LAMMPS_VERSION }}-v1
@@ -82,7 +100,7 @@ jobs:
           tar -xJf "$RUNNER_TEMP/$CCACHE_ARCHIVE" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/ccache-${CCACHE_VERSION}-linux-x86_64-musl-static" >> "$GITHUB_PATH"
       - name: Restore ccache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-build-cc-${{ matrix.variant }}-v${{ env.CCACHE_VERSION }}-${{ github.run_id }}-${{ github.run_attempt }}

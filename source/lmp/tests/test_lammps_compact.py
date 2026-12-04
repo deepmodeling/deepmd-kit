@@ -135,6 +135,17 @@ def _make_system(
     return lammps
 
 
+def _pressure_tensor(lammps: PyLammps) -> np.ndarray:
+    """Return global pressure and its six symmetric virial-derived components."""
+    return np.array(
+        [
+            float(lammps.eval(name))
+            for name in ("press", "pxx", "pyy", "pzz", "pxy", "pxz", "pyz")
+        ],
+        dtype=np.float64,
+    )
+
+
 def _snapshot(lammps: PyLammps, natoms: int) -> tuple[float, np.ndarray, np.ndarray]:
     """Return energy, force, and atomic energy ordered by global atom ID."""
     atom_ids = np.array(
@@ -150,7 +161,7 @@ def _snapshot(lammps: PyLammps, natoms: int) -> tuple[float, np.ndarray, np.ndar
 
 def _run_compact_mpi_scenario(
     model: Path, tmp_path: Path, scenario: str, nprocs: int
-) -> tuple[float, np.ndarray]:
+) -> tuple[float, np.ndarray, np.ndarray]:
     """Run a compact selection scenario through the MPI LAMMPS executable."""
     mpirun = shutil.which("mpirun")
     lmp = shutil.which("lmp")
@@ -184,6 +195,7 @@ def _run_compact_mpi_scenario(
     run_dir.mkdir()
     input_file = run_dir / "in.compact"
     energy_file = run_dir / "energy.out"
+    pressure_file = run_dir / "pressure.out"
     force_file = run_dir / "forces.dump"
     commands = []
     if plugin := os.environ.get("DEEPMD_TEST_PLUGIN"):
@@ -215,7 +227,17 @@ def _run_compact_mpi_scenario(
             "pair_coeff * *",
             "run 0",
             "variable compact_energy equal pe",
+            "variable compact_press equal press",
+            "variable compact_pxx equal pxx",
+            "variable compact_pyy equal pyy",
+            "variable compact_pzz equal pzz",
+            "variable compact_pxy equal pxy",
+            "variable compact_pxz equal pxz",
+            "variable compact_pyz equal pyz",
             f'print "${{compact_energy}}" file {energy_file} screen no',
+            'print "${compact_press} ${compact_pxx} ${compact_pyy} ${compact_pzz} '
+            '${compact_pxy} ${compact_pxz} ${compact_pyz}" '
+            f"file {pressure_file} screen no",
             f"write_dump all custom {force_file} id fx fy fz modify sort id",
         ]
     )
@@ -230,11 +252,15 @@ def _run_compact_mpi_scenario(
     )
     assert result.returncode == 0, result.stdout + result.stderr
     energy = float(energy_file.read_text().strip())
+    pressure = np.fromstring(
+        pressure_file.read_text().strip(), sep=" ", dtype=np.float64
+    )
+    assert pressure.shape == (7,)
     force_rows = np.loadtxt(force_file, skiprows=9, ndmin=2)
     assert force_rows[:, 0].astype(np.int64).tolist() == list(
         range(1, len(atom_rows) + 1)
     )
-    return energy, force_rows[:, 1:]
+    return energy, force_rows[:, 1:], pressure
 
 
 def _make_selection_transition_system(
@@ -376,6 +402,9 @@ def test_compact_matches_explicit_selected_subsystem(
             reference_lmp, 3
         )
         assert compact_energy == pytest.approx(reference_energy)
+        assert _pressure_tensor(compact_lmp) == pytest.approx(
+            _pressure_tensor(reference_lmp)
+        )
         assert compact_force[:3] == pytest.approx(reference_force)
         assert compact_atom_energy[:3] == pytest.approx(reference_atom_energy)
         assert compact_force[3:] == pytest.approx(0.0)
@@ -416,6 +445,9 @@ def test_compact_packing_matches_generic_backend_selection(
         packed = _snapshot(packed_lmp, 5)
         generic = _snapshot(generic_lmp, 5)
         assert packed[0] == pytest.approx(generic[0])
+        assert _pressure_tensor(packed_lmp) == pytest.approx(
+            _pressure_tensor(generic_lmp)
+        )
         assert packed[1] == pytest.approx(generic[1])
         assert packed[2] == pytest.approx(generic[2])
         if interleave:
@@ -432,6 +464,9 @@ def test_compact_packing_matches_generic_backend_selection(
             try:
                 reference = _snapshot(reference_lmp, 3)
                 assert packed[0] == pytest.approx(reference[0])
+                assert _pressure_tensor(packed_lmp) == pytest.approx(
+                    _pressure_tensor(reference_lmp)
+                )
                 assert packed[1][[1, 3, 4]] == pytest.approx(reference[1])
                 assert packed[2][[1, 3, 4]] == pytest.approx(reference[2])
             finally:
@@ -590,11 +625,181 @@ def test_compact_model_deviation_uses_selected_atoms_only(
         deviation_file=reference_output,
     )
     try:
+        assert _pressure_tensor(compact_lmp) == pytest.approx(
+            _pressure_tensor(reference_lmp)
+        )
         compact_deviation = np.loadtxt(compact_output, ndmin=1)
         reference_deviation = np.loadtxt(reference_output, ndmin=1)
         assert compact_deviation[:7] == pytest.approx(reference_deviation[:7])
         assert compact_deviation[7:10] == pytest.approx(reference_deviation[7:])
         assert compact_deviation[10:] == pytest.approx(0.0)
+    finally:
+        compact_lmp.close()
+        reference_lmp.close()
+
+
+@pytest.mark.parametrize("disable_packing", [False, True])
+def test_compact_centroid_stress_matches_explicit_subsystem(
+    compact_models: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    disable_packing: bool,
+) -> None:
+    """Per-atom 9-component centroid stress matches active atoms and zeroes inactive ones."""
+    model, _ = compact_models
+    if disable_packing:
+        monkeypatch.setenv("DP_LAMMPS_DISABLE_COMPACT_PACKING", "1")
+    else:
+        monkeypatch.delenv("DP_LAMMPS_DISABLE_COMPACT_PACKING", raising=False)
+    compact_lmp = _make_system(
+        (model,),
+        with_inactive_molecule=True,
+        compact=True,
+        triclinic=True,
+    )
+    reference_lmp = _make_system(
+        (model,),
+        with_inactive_molecule=False,
+        compact=False,
+        triclinic=True,
+    )
+    try:
+        for lammps in (compact_lmp, reference_lmp):
+            lammps.compute("cstress all centroid/stress/atom NULL virial")
+            lammps.run(0)
+        compact_ids = np.array(
+            compact_lmp.lmp.numpy.extract_atom("id")[:5], dtype=np.int64, copy=True
+        )
+        reference_ids = np.array(
+            reference_lmp.lmp.numpy.extract_atom("id")[:3], dtype=np.int64, copy=True
+        )
+        compact_stress = np.array(
+            compact_lmp.lmp.numpy.extract_compute("cstress", 1, 2)[:5],
+            dtype=np.float64,
+            copy=True,
+        )[np.argsort(compact_ids)]
+        reference_stress = np.array(
+            reference_lmp.lmp.numpy.extract_compute("cstress", 1, 2)[:3],
+            dtype=np.float64,
+            copy=True,
+        )[np.argsort(reference_ids)]
+        assert compact_stress[:3] == pytest.approx(reference_stress)
+        assert compact_stress[3:] == pytest.approx(0.0)
+        assert _pressure_tensor(compact_lmp) == pytest.approx(
+            _pressure_tensor(reference_lmp)
+        )
+    finally:
+        compact_lmp.close()
+        reference_lmp.close()
+
+
+@pytest.mark.parametrize("disable_packing", [False, True])
+@pytest.mark.parametrize("out_freq", [1, 2])
+def test_compact_model_deviation_clears_atom_leaving_selection(
+    compact_models: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disable_packing: bool,
+    out_freq: int,
+) -> None:
+    """An atom leaving selection before a later deviation step must keep zero force and deviation."""
+    if disable_packing:
+        monkeypatch.setenv("DP_LAMMPS_DISABLE_COMPACT_PACKING", "1")
+    else:
+        monkeypatch.delenv("DP_LAMMPS_DISABLE_COMPACT_PACKING", raising=False)
+
+    compact_out = tmp_path / f"compact_leave_{int(disable_packing)}_{out_freq}.out"
+    reference_out = tmp_path / f"reference_leave_{int(disable_packing)}_{out_freq}.out"
+
+    compact_lmp = PyLammps()
+    reference_lmp = PyLammps()
+    try:
+        for lammps in (compact_lmp, reference_lmp):
+            if plugin := os.environ.get("DEEPMD_TEST_PLUGIN"):
+                lammps.lmp.command(f"plugin load {plugin}")
+            lammps.lmp.commands_list(
+                [
+                    "units metal",
+                    "boundary p p p",
+                    "atom_style molecular",
+                    "atom_modify map array",
+                    "region box block 0 20 0 20 0 20 units box",
+                    "create_box 2 box",
+                    "create_atoms 1 single 5 5 5 units box",
+                ]
+            )
+        # Atom 2 starts inside environment_cutoff=1.5 at step 0, then moves out
+        # on step 1 without triggering a LAMMPS neighbor rebuild.
+        compact_lmp.lmp.commands_list(
+            [
+                "create_atoms 2 single 6.0 5 5 units box",
+                "set atom 1 mol 1",
+                "set atom 2 mol 10",
+                "group qm id 1",
+                "group environment id 2",
+                "mass 1 16",
+                "mass 2 2",
+                "neighbor 2.0 bin",
+                "neigh_modify every 10 delay 0 check no",
+                "pair_style deepmd "
+                + " ".join(str(model.resolve()) for model in compact_models)
+                + f" out_file {compact_out.resolve()} out_freq {out_freq} atomic"
+                " center_group qm environment_cutoff 1.5 include_molecule yes",
+                "pair_coeff * *",
+                "compute peatom all pe/atom pair",
+                "variable peatom atom c_peatom",
+                "compute vpress all pressure NULL virial",
+                "timestep 1.0",
+                "fix mover environment move linear 1.0 0.0 0.0 units box",
+                f"run {out_freq}",
+            ]
+        )
+        reference_lmp.lmp.commands_list(
+            [
+                "set atom 1 mol 1",
+                "mass 1 16",
+                "mass 2 2",
+                "neighbor 2.0 bin",
+                "neigh_modify every 10 delay 0 check no",
+                "pair_style deepmd "
+                + " ".join(str(model.resolve()) for model in compact_models)
+                + f" out_file {reference_out.resolve()} out_freq 1 atomic",
+                "pair_coeff * *",
+                "compute peatom all pe/atom pair",
+                "variable peatom atom c_peatom",
+                "compute vpress all pressure NULL virial",
+                "run 0",
+            ]
+        )
+
+        compact = _snapshot(compact_lmp, 2)
+        reference = _snapshot(reference_lmp, 1)
+        assert compact[0] == pytest.approx(reference[0])
+        assert compact[1][0] == pytest.approx(reference[1][0])
+        assert compact[1][1] == pytest.approx(0.0)
+        assert compact[2][0] == pytest.approx(reference[2][0])
+        assert compact[2][1] == pytest.approx(0.0)
+        compact_vpress = np.array(
+            [float(compact_lmp.eval("c_vpress"))]
+            + [float(compact_lmp.eval(f"c_vpress[{i}]")) for i in range(1, 7)],
+            dtype=np.float64,
+        )
+        reference_vpress = np.array(
+            [float(reference_lmp.eval("c_vpress"))]
+            + [float(reference_lmp.eval(f"c_vpress[{i}]")) for i in range(1, 7)],
+            dtype=np.float64,
+        )
+        assert compact_vpress == pytest.approx(reference_vpress)
+
+        compact_rows = np.loadtxt(compact_out, ndmin=2)
+        reference_row = np.loadtxt(reference_out, ndmin=1)
+        assert compact_rows.shape[0] == 2
+        # Step 0 selected both atoms, so atom 2 initially had nonzero deviation.
+        assert compact_rows[0, 8] > 0.0
+        # On the later deviation step after leaving selection, atom 2 must have
+        # zero atomic deviation and summary statistics match the 1-atom reference.
+        assert compact_rows[-1, 1:7] == pytest.approx(reference_row[1:7])
+        assert compact_rows[-1, 7] == pytest.approx(reference_row[7])
+        assert compact_rows[-1, 8] == pytest.approx(0.0)
     finally:
         compact_lmp.close()
         reference_lmp.close()
@@ -797,15 +1002,138 @@ def test_compact_rejects_neighbor_inclusion_groups(
         lammps.close()
 
 
+@pytest.mark.parametrize(
+    "hybrid_coeffs",
+    [
+        ["pair_coeff * * deepmd", "pair_coeff 1 2 lj/cut 1.0 1.0"],
+        [
+            "pair_coeff * * deepmd",
+            "pair_coeff 1 1 lj/cut 1.0 1.0",
+            "pair_coeff 1 2 lj/cut 1.0 1.0",
+        ],
+    ],
+)
+def test_compact_rejects_hybrid_skipped_model_pairs(
+    compact_models: tuple[Path, Path], hybrid_coeffs: list[str]
+) -> None:
+    """Reject hybrid sub-style skip lists that omit pairs between model types."""
+    model, _ = compact_models
+    lammps = PyLammps()
+    try:
+        if plugin := os.environ.get("DEEPMD_TEST_PLUGIN"):
+            lammps.lmp.command(f"plugin load {plugin}")
+        lammps.lmp.commands_list(
+            [
+                "units metal",
+                "boundary p p p",
+                "atom_style atomic",
+                "atom_modify map array",
+                "region box block 0 20 0 20 0 20 units box",
+                "create_box 2 box",
+                "create_atoms 1 single 5 5 5 units box",
+                "create_atoms 2 single 6 5 5 units box",
+                "group qm id 1",
+                "mass 1 16",
+                "mass 2 2",
+                "neighbor 2.0 bin",
+                f"pair_style hybrid deepmd {model.resolve()} center_group qm "
+                "environment_cutoff 1.5 include_molecule no lj/cut 5.0",
+                *hybrid_coeffs,
+            ]
+        )
+        with pytest.raises(
+            Exception,
+            match=r"compact pair_style deepmd does not support hybrid neighbor "
+            r"lists that skip model atom types or pairs",
+        ):
+            lammps.run(0)
+    finally:
+        lammps.close()
+
+
+def test_compact_allows_hybrid_skipping_non_model_type(
+    compact_models: tuple[Path, Path],
+) -> None:
+    """Skipping only non-model atom types in hybrid mode must remain valid."""
+    model, _ = compact_models
+    hybrid_lmp = PyLammps()
+    reference_lmp = PyLammps()
+    try:
+        for lammps in (hybrid_lmp, reference_lmp):
+            if plugin := os.environ.get("DEEPMD_TEST_PLUGIN"):
+                lammps.lmp.command(f"plugin load {plugin}")
+            lammps.lmp.commands_list(
+                [
+                    "units metal",
+                    "boundary p p p",
+                    "atom_style atomic",
+                    "atom_modify map array",
+                    "region box block 0 20 0 20 0 20 units box",
+                ]
+            )
+        hybrid_lmp.lmp.commands_list(
+            [
+                "create_box 3 box",
+                "create_atoms 1 single 5 5 5 units box",
+                "create_atoms 2 single 6 5 5 units box",
+                "create_atoms 3 single 6.2 5 5 units box",
+                "create_atoms 2 single 15 15 15 units box",
+                "group qm id 1",
+                "mass 1 16",
+                "mass 2 2",
+                "mass 3 40",
+                "neighbor 2.0 bin",
+                f"pair_style hybrid deepmd {model.resolve()} center_group qm "
+                "environment_cutoff 1.5 include_molecule no lj/cut 5.0",
+                "pair_coeff * * deepmd",
+                "pair_coeff * 3 lj/cut 0.0 1.0",
+                "compute peatom all pe/atom pair",
+                "variable peatom atom c_peatom",
+                "run 0",
+            ]
+        )
+        reference_lmp.lmp.commands_list(
+            [
+                "create_box 2 box",
+                "create_atoms 1 single 5 5 5 units box",
+                "create_atoms 2 single 6 5 5 units box",
+                "mass 1 16",
+                "mass 2 2",
+                "neighbor 2.0 bin",
+                f"pair_style deepmd {model.resolve()}",
+                "pair_coeff * *",
+                "compute peatom all pe/atom pair",
+                "variable peatom atom c_peatom",
+                "run 0",
+            ]
+        )
+        hybrid_snap = _snapshot(hybrid_lmp, 4)
+        ref_snap = _snapshot(reference_lmp, 2)
+        assert hybrid_snap[0] == pytest.approx(ref_snap[0])
+        assert hybrid_snap[1][:2] == pytest.approx(ref_snap[1])
+        assert hybrid_snap[1][2:] == pytest.approx(0.0)
+        assert hybrid_snap[2][:2] == pytest.approx(ref_snap[2])
+        assert hybrid_snap[2][2:] == pytest.approx(0.0)
+        assert _pressure_tensor(hybrid_lmp) == pytest.approx(
+            _pressure_tensor(reference_lmp)
+        )
+    finally:
+        hybrid_lmp.close()
+        reference_lmp.close()
+
+
 @pytest.mark.parametrize("scenario", ["cross_domain_molecule", "empty_selected_rank"])
 def test_compact_mpi_matches_serial(
     compact_models: tuple[Path, Path], tmp_path: Path, scenario: str
 ) -> None:
     """Two-rank selection matches serial, including remote and empty ranks."""
     model, _ = compact_models
-    serial_energy, serial_force = _run_compact_mpi_scenario(
+    serial_energy, serial_force, serial_pressure = _run_compact_mpi_scenario(
         model, tmp_path, scenario, 1
     )
-    mpi_energy, mpi_force = _run_compact_mpi_scenario(model, tmp_path, scenario, 2)
+    mpi_energy, mpi_force, mpi_pressure = _run_compact_mpi_scenario(
+        model, tmp_path, scenario, 2
+    )
     assert mpi_energy == pytest.approx(serial_energy)
     assert mpi_force == pytest.approx(serial_force)
+    assert mpi_pressure == pytest.approx(serial_pressure)

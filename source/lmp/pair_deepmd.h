@@ -28,18 +28,14 @@ namespace deepmd_compat = deepmd;
 namespace deepmd_compat = deepmd::hpp;
 #endif
 
-#include <fstream>
+#include <deque>
 #include <iostream>
 #include <map>
 
-#include "comm_brick.h"
 #include "pair_base.h"
 #define FLOAT_PREC double
 
 namespace LAMMPS_NS {
-class CommBrickDeepMD : public CommBrick {
-  friend class PairDeepMD;
-};
 class PairDeepMD : public PairDeepBaseModel {
  public:
   PairDeepMD(class LAMMPS*);
@@ -56,8 +52,10 @@ class PairDeepMD : public PairDeepBaseModel {
   bool compact_selection_enabled() const { return compact_selection_enabled_; }
 
  protected:
+  // The first model of the ensemble, which drives the dynamics, and the
+  // others, evaluated at the steps that write the model deviation.
   deepmd_compat::DeepPot deep_pot;
-  deepmd_compat::DeepPotModelDevi deep_pot_model_devi;
+  std::deque<deepmd_compat::DeepPot> ensemble;
   // Assemble the send/recv swap metadata (a comm-only neighbor list; its
   // geometry fields are unused) for the device-resident message-passing path,
   // where ghost features are exchanged across ranks inside the forward pass.
@@ -69,6 +67,8 @@ class PairDeepMD : public PairDeepBaseModel {
  private:
   // Run compact-only validation after the common and long-range setup.
   void init_compact_selection();
+  // Reject hybrid skip lists that omit model-mapped atom types or pairs.
+  void validate_compact_neighbor_list() const;
 
   // Compact evaluation is implemented by assigning type -1 to atoms outside
   // the selected subsystem. Every supported DeepPot backend already compacts
@@ -124,13 +124,6 @@ class PairDeepMD : public PairDeepBaseModel {
   void scatter_compact_output(std::vector<double>& values,
                               int stride,
                               int full_nall) const;
-  void analyze_model_deviation(double& max,
-                               double& min,
-                               double& sum,
-                               const std::vector<double>& deviation,
-                               int nlocal) const;
-
-  CommBrickDeepMD* commdata_;
 };
 
 }  // namespace LAMMPS_NS

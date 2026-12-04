@@ -119,10 +119,11 @@ def _checkpoint_freezer(
             freeze,
         )
 
-        # The checkpoint loader selects Default when no head is supplied.
+        # Reuse eager selection: the original argument may be an alias, a
+        # case-insensitive name, or None resolved through a Default alias.
         return partial(
             freeze,
-            head="Default" if head is None else head,
+            head=evaluator._selected_head,
             lower_kind="graph",
             with_comm=False,
             compress=(
