@@ -16,6 +16,7 @@
 #include "error.h"
 #include "fix.h"
 #include "force.h"
+#include "lammps.h"
 #include "memory.h"
 #include "modify.h"
 #include "neigh_list.h"
@@ -127,18 +128,25 @@ void PairDeepBaseModel::parse_spin_vector_option(
 
 void PairDeepBaseModel::make_fparam_from_compute(vector<double>& fparam) {
   assert(do_compute_fparam);
+  LAMMPS_NS::make_fparam_from_compute(lmp, compute_fparam_id, dim_fparam,
+                                      fparam);
+}
 
-  Compute* compute = deepmd_compute_by_id(modify, compute_fparam_id);
+void LAMMPS_NS::make_fparam_from_compute(LAMMPS* lmp,
+                                         const std::string& compute_fparam_id,
+                                         int dim_fparam,
+                                         std::vector<double>& fparam) {
+  Compute* compute = deepmd_compute_by_id(lmp->modify, compute_fparam_id);
   if (!compute) {
-    error->all(FLERR,
-               "compute " + compute_fparam_id + " for fparam is not found");
+    lmp->error->all(
+        FLERR, "compute " + compute_fparam_id + " for fparam is not found");
   }
   fparam.resize(dim_fparam);
 
   if (dim_fparam == 1) {
     if (!compute->scalar_flag) {
-      error->all(FLERR, "compute " + compute_fparam_id +
-                            " does not provide a scalar for fparam");
+      lmp->error->all(FLERR, "compute " + compute_fparam_id +
+                                 " does not provide a scalar for fparam");
     }
     if (!(compute->invoked_flag & Compute::INVOKED_SCALAR)) {
       compute->compute_scalar();
@@ -147,8 +155,8 @@ void PairDeepBaseModel::make_fparam_from_compute(vector<double>& fparam) {
     fparam[0] = compute->scalar;
   } else if (dim_fparam > 1) {
     if (!compute->vector_flag) {
-      error->all(FLERR, "compute " + compute_fparam_id +
-                            " does not provide a vector for fparam");
+      lmp->error->all(FLERR, "compute " + compute_fparam_id +
+                                 " does not provide a vector for fparam");
     }
     if (!(compute->invoked_flag & Compute::INVOKED_VECTOR)) {
       compute->compute_vector();
@@ -157,13 +165,13 @@ void PairDeepBaseModel::make_fparam_from_compute(vector<double>& fparam) {
     // Variable-length computes update size_vector when they are invoked, so
     // validate the realized length rather than their initial zero capacity.
     if (compute->size_vector < dim_fparam) {
-      error->all(FLERR, "compute " + compute_fparam_id +
-                            " vector is shorter than fparam dimension");
+      lmp->error->all(FLERR, "compute " + compute_fparam_id +
+                                 " vector is shorter than fparam dimension");
     }
     double* cvector = compute->vector;
     if (!cvector) {
-      error->all(FLERR, "compute " + compute_fparam_id +
-                            " returned a null vector for fparam");
+      lmp->error->all(FLERR, "compute " + compute_fparam_id +
+                                 " returned a null vector for fparam");
     }
     for (int jj = 0; jj < dim_fparam; ++jj) {
       fparam[jj] = cvector[jj];
@@ -173,24 +181,32 @@ void PairDeepBaseModel::make_fparam_from_compute(vector<double>& fparam) {
 
 void PairDeepBaseModel::make_fparam_from_fix(vector<double>& fparam) {
   assert(do_fix_fparam);
+  LAMMPS_NS::make_fparam_from_fix(lmp, fix_fparam_id, dim_fparam,
+                                  fix_fparam_index, fparam);
+}
 
-  Fix* fix = deepmd_fix_by_id(modify, fix_fparam_id);
+void LAMMPS_NS::make_fparam_from_fix(LAMMPS* lmp,
+                                     const std::string& fix_fparam_id,
+                                     int dim_fparam,
+                                     int fix_fparam_index,
+                                     std::vector<double>& fparam) {
+  Fix* fix = deepmd_fix_by_id(lmp->modify, fix_fparam_id);
   if (!fix) {
-    error->all(FLERR, "fix id is not found: " + fix_fparam_id);
+    lmp->error->all(FLERR, "fix id is not found: " + fix_fparam_id);
   }
   fparam.resize(dim_fparam);
 
   if (fix_fparam_index < 0) {
     if (dim_fparam == 1) {
       if (!fix->scalar_flag) {
-        error->all(FLERR, "fix " + fix_fparam_id +
-                              " does not provide a scalar for fparam");
+        lmp->error->all(FLERR, "fix " + fix_fparam_id +
+                                   " does not provide a scalar for fparam");
       }
       fparam[0] = fix->compute_scalar();
     } else if (dim_fparam > 1) {
       if (!fix->scalar_flag) {
-        error->all(FLERR, "fix " + fix_fparam_id +
-                              " does not provide a scalar for fparam");
+        lmp->error->all(FLERR, "fix " + fix_fparam_id +
+                                   " does not provide a scalar for fparam");
       }
       double value = fix->compute_scalar();
       for (int jj = 0; jj < dim_fparam; ++jj) {
@@ -199,12 +215,12 @@ void PairDeepBaseModel::make_fparam_from_fix(vector<double>& fparam) {
     }
   } else {
     if (!fix->vector_flag) {
-      error->all(FLERR, "fix " + fix_fparam_id +
-                            " does not provide a vector for fparam");
+      lmp->error->all(FLERR, "fix " + fix_fparam_id +
+                                 " does not provide a vector for fparam");
     }
     if (fix_fparam_index > fix->size_vector - dim_fparam) {
-      error->all(FLERR, "fix " + fix_fparam_id +
-                            " vector is shorter than fparam dimension");
+      lmp->error->all(FLERR, "fix " + fix_fparam_id +
+                                 " vector is shorter than fparam dimension");
     }
     for (int jj = 0; jj < dim_fparam; ++jj) {
       fparam[jj] = fix->compute_vector(fix_fparam_index + jj);
@@ -214,62 +230,97 @@ void PairDeepBaseModel::make_fparam_from_fix(vector<double>& fparam) {
 
 void PairDeepBaseModel::make_aparam_from_compute(vector<double>& aparam) {
   assert(do_compute_aparam);
+  LAMMPS_NS::make_aparam_from_compute(lmp, compute_aparam_id, dim_aparam,
+                                      aparam);
+}
 
-  Compute* compute = deepmd_compute_by_id(modify, compute_aparam_id);
-  if (!compute) {
-    error->all(FLERR,
-               "compute " + compute_aparam_id + " for aparam is not found");
-  }
-  if (!compute->peratom_flag) {
-    error->all(FLERR, "compute " + compute_aparam_id +
-                          " does not provide per-atom data for aparam");
+template <typename Source, typename Prepare>
+static void copy_atomic_parameters(LAMMPS* lmp,
+                                   Source* source,
+                                   const std::string& label,
+                                   int dim_aparam,
+                                   std::vector<double>& aparam,
+                                   Prepare prepare) {
+  if (!source->peratom_flag) {
+    lmp->error->all(FLERR,
+                    label + " does not provide per-atom data for aparam");
   }
   // LAMMPS represents per-atom vectors with zero columns and per-atom
   // arrays with a positive column count. Validate that layout before
   // invoking the compute so the corresponding result pointer is safe to use.
-  if (dim_aparam == 1 && compute->size_peratom_cols != 0) {
-    error->all(FLERR, "compute " + compute_aparam_id +
-                          " does not provide a per-atom vector for aparam");
+  if (dim_aparam == 1 && source->size_peratom_cols != 0) {
+    lmp->error->all(FLERR,
+                    label + " does not provide a per-atom vector for aparam");
   }
-  if (dim_aparam > 1 && compute->size_peratom_cols < dim_aparam) {
-    error->all(FLERR, "compute " + compute_aparam_id +
-                          " array has fewer columns than aparam dimension");
+  if (dim_aparam > 1 && source->size_peratom_cols < dim_aparam) {
+    lmp->error->all(FLERR,
+                    label + " array has fewer columns than aparam dimension");
   }
-  int nlocal = atom->nlocal;
+  prepare();
+  int nlocal = lmp->atom->nlocal;
   aparam.resize(static_cast<size_t>(dim_aparam) * nlocal);
 
-  if (!(compute->invoked_flag & Compute::INVOKED_PERATOM)) {
-    compute->compute_peratom();
-    compute->invoked_flag |= Compute::INVOKED_PERATOM;
-  }
   // Empty MPI subdomains legitimately have no per-atom storage. The result is
   // already an empty vector, so do not require output pointers in that case.
   if (nlocal == 0) {
     return;
   }
   if (dim_aparam == 1) {
-    double* cvector = compute->vector_atom;
+    double* cvector = source->vector_atom;
     if (!cvector) {
-      error->one(FLERR, "compute " + compute_aparam_id +
-                            " returned a null per-atom vector for aparam");
+      lmp->error->one(FLERR,
+                      label + " returned a null per-atom vector for aparam");
     }
     aparam.assign(cvector, cvector + nlocal);
   } else if (dim_aparam > 1) {
-    double** carray = compute->array_atom;
+    double** carray = source->array_atom;
     if (!carray) {
-      error->one(FLERR, "compute " + compute_aparam_id +
-                            " returned a null per-atom array for aparam");
+      lmp->error->one(FLERR,
+                      label + " returned a null per-atom array for aparam");
     }
     for (int ii = 0; ii < nlocal; ++ii) {
       if (!carray[ii]) {
-        error->one(FLERR, "compute " + compute_aparam_id +
-                              " returned a null per-atom array row for aparam");
+        lmp->error->one(
+            FLERR, label + " returned a null per-atom array row for aparam");
       }
       for (int jj = 0; jj < dim_aparam; ++jj) {
         aparam[ii * dim_aparam + jj] = carray[ii][jj];
       }
     }
   }
+}
+
+void LAMMPS_NS::make_aparam_from_fix(LAMMPS* lmp,
+                                     const std::string& id,
+                                     int dim_aparam,
+                                     std::vector<double>& aparam) {
+  auto* fix = deepmd_fix_by_id(lmp->modify, id);
+  if (!fix || !fix->peratom_flag || fix->peratom_freq <= 0 ||
+      lmp->update->ntimestep % fix->peratom_freq != 0) {
+    lmp->error->all(
+        FLERR,
+        "Fix " + id + " does not provide per-atom data on this timestep");
+  }
+  copy_atomic_parameters(lmp, fix, "fix " + id, dim_aparam, aparam, [] {});
+}
+
+void LAMMPS_NS::make_aparam_from_compute(LAMMPS* lmp,
+                                         const std::string& compute_aparam_id,
+                                         int dim_aparam,
+                                         std::vector<double>& aparam) {
+  Compute* compute = deepmd_compute_by_id(lmp->modify, compute_aparam_id);
+  if (!compute) {
+    lmp->error->all(
+        FLERR, "compute " + compute_aparam_id + " for aparam is not found");
+  }
+  copy_atomic_parameters(
+      lmp, compute, "compute " + compute_aparam_id, dim_aparam, aparam,
+      [compute] {
+        if (!(compute->invoked_flag & Compute::INVOKED_PERATOM)) {
+          compute->compute_peratom();
+          compute->invoked_flag |= Compute::INVOKED_PERATOM;
+        }
+      });
 }
 
 #ifdef USE_TTM
