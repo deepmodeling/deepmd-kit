@@ -653,6 +653,21 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         peak-memory reordering pass (see below); training graphs carry real
         size hints from the first traced call and benefit from the pass.
 
+        For CPU inference artifacts (which bake these options into the frozen
+        ``.pt2`` kernels at export time), threading policy varies by PyTorch
+        release:
+
+        * PyTorch 2.12 and 2.14+ force dynamic multi-threaded loops
+          (``cpp.min_chunk_size=1``, ``cpp.dynamic_threads=True``).
+        * PyTorch 2.11 keeps PyTorch's default loop threshold and thread
+          policy and disables CPU SIMD (``cpp.simdlen=1``).
+        * PyTorch 2.13 lowers generated CPU inference kernels single-threaded
+          (``cpp.threads=1``, ``cpp.dynamic_threads=False``,
+          ``cpp.max_horizontal_fusion_size=1``) while keeping SIMD enabled,
+          trading multicore CPU parallelism for correctness until upstream
+          parallel atomic-add lowering handles scalar destination indices.
+          Training and CUDA kernels are unaffected.
+
     Returns
     -------
     dict[str, Any]
@@ -751,6 +766,10 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         # horizontal fusion. Scalar codegen preserves the dynamic graph.
         if release == (2, 11):
             compile_options["cpp.simdlen"] = 1
+        elif release == (2, 13):
+            # Its serial lowering still needs separate scatter/gather loops
+            # to keep their temporary index arrays declared before use.
+            compile_options["cpp.max_horizontal_fusion_size"] = 1
         # The peak-memory reordering pass sizes buffers through
         # ``sizevars.size_hint(numel, fallback=0)``.  The inference graph is
         # lowered from ``make_fx`` fake placeholders whose edge-count symbols
@@ -773,13 +792,20 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         # system sized at run time, so the guard is removed rather than
         # retuned.
         under_lsan = os.environ.get("DP_GEN_UNDER_SANITIZER") == "lsan"
-        # PyTorch 2.11 corrupts the process heap when its CPU backend lowers
-        # the dynamic SeZM inference graph with forced parallel loops. Keeping
-        # its default threshold and thread policy preserves the same graph
-        # semantics without activating the defective codegen path.
-        if under_lsan:
-            # LeakSanitizer fails on the generated OpenMP force/virial
-            # reductions, so its memory-safety fixtures use serial codegen.
+        # PyTorch 2.11 corrupts the process heap with forced parallel loops,
+        # so it keeps PyTorch's default loop threshold and thread policy.
+        # PyTorch 2.13's vectorized atomic-add codegen also mishandles scalar
+        # destination indices, including in DPA2's with-comm artifact. Merely
+        # restoring its default loop threshold is insufficient: use the
+        # single-thread lowering until the parallel path is qualified. This
+        # affects deployed CPU inference artifacts frozen with PyTorch 2.13
+        # (not SIMD, training, or CUDA kernels): on an AMD EPYC 7K62 CPU,
+        # 2.13 CPU .pt2 steps plateau near ~1.1-1.3x single-thread speed
+        # (~2.4-3.6x slower at 8 threads and ~3.0-4.7x at 16 threads than
+        # PyTorch 2.12 on 375-atom DPA2 with-comm and 648/1536-atom DPA4C).
+        # PyTorch 2.12 and 2.14+ keep the forced dynamic-thread policy below.
+        if under_lsan or release == (2, 13):
+            # LeakSanitizer likewise requires serial force/virial reductions.
             compile_options["cpp.dynamic_threads"] = False
             compile_options["cpp.threads"] = 1
         elif release != (2, 11):
