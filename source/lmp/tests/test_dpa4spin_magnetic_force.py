@@ -258,3 +258,73 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
     )
     assert run.returncode != 0
     assert "requires units metal" in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize(
+    ("options", "setup", "frame", "atomic"),
+    [
+        ("fparam 0.3 -0.2 aparam 0.1", [], [0.3, -0.2], [0.1, 0.1]),
+        (
+            "fparam_from_compute cm aparam_from_compute ids",
+            ["compute cm all com", "compute ids all property/atom id"],
+            [16.5, 6.0],
+            [1.0, 2.0],
+        ),
+        (
+            "fparam_from_fix spring aparam_from_fix ids",
+            ["fix spring all spring/self 1.0", "fix ids all store/state 0 id"],
+            [0.0, 0.0],
+            [1.0, 2.0],
+        ),
+    ],
+)
+def test_host_parameter_sources(tmp_path, options, setup, frame, atomic):
+    from deepmd.infer import (
+        DeepPot,
+    )
+
+    model = _MODEL.with_name("deeppot_dpa4c_spin_graph.pt2")
+    lmp = shutil.which("lmp")
+    if not model.is_file():
+        pytest.skip("parameterized native-spin graph fixture is not installed")
+    if not lmp:
+        _unavailable("requires LAMMPS and the gen_dpa4c_spin.py graph fixture")
+    commands = [
+        "units metal",
+        "atom_style spin",
+        "atom_modify map yes",
+        "region cell block 0 64 0 13 0 13 units box",
+        "create_box 2 cell",
+        "create_atoms 1 single 16 6 6 units box",
+        "create_atoms 2 single 17 6 6 units box",
+        "mass * 12",
+        "set atom * spin/atom 1.2 0 0 1",
+        *setup,
+        f'pair_style dpa4spin "{model}" {options}',
+        "pair_coeff * * Ni O",
+        "thermo_style custom step pe",
+        "thermo_modify format float %.16g",
+        "run 0",
+        "write_dump all custom forces id fx fy fz modify sort id format float %.16g",
+    ]
+    result = subprocess.run(
+        [lmp, "-log", "none"],
+        input="\n".join(commands) + "\n",
+        cwd=tmp_path,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    assert result.returncode == 0, result.stdout
+    energy = float(result.stdout.split("PotEng", 1)[1].split()[1])
+    forces = np.loadtxt(tmp_path / "forces", skiprows=9)[:, 1:]
+    ref = DeepPot(str(model)).eval(
+        np.array([[16.0, 6.0, 6.0, 17.0, 6.0, 6.0]]),
+        np.diag([64.0, 13.0, 13.0]).reshape(1, 9),
+        [0, 1],
+        spin=np.array([[[0.0, 0.0, 1.2], [0.0, 0.0, 1.2]]]),
+        fparam=np.array([frame]),
+        aparam=np.array(atomic).reshape(1, 2, 1),
+    )
+    np.testing.assert_allclose(energy, ref[0].item(), atol=1e-9)
+    np.testing.assert_allclose(forces, ref[1][0], atol=1e-9)

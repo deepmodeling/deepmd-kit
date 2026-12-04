@@ -587,8 +587,7 @@ uses only physical atoms. It runs on one MPI rank or several, in single or
 double precision, on a GPU or a CPU; see
 [its reference](../third-party/lammps-command.md#pair_style-dpa4spin). The
 `deepspin` pair style runs the same models. Use it for a model frozen with
-`dp --pt freeze`, or for a model with atomic parameters or with frame
-parameters that have no default; see
+`dp --pt freeze`; see
 [its reference](../third-party/lammps-command.md#pair_style-deepspin).
 
 Several models on the `pair_style` line form an ensemble: the first one drives
