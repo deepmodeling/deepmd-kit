@@ -365,7 +365,7 @@ On PyTorch, PyTorch Exportable, JAX and TensorFlow 2, setting `f_use_norm` to `t
 }
 ```
 
-For a quadratic penalty near zero and a linear penalty for larger errors, enable `use_huber` with the default `loss_func="mse"` setting. On PyTorch, `loss_func="mae"` takes precedence even when `use_huber` is enabled. Huber loss is incompatible with `relative_f`, atom-prefactor force loss, generalized force loss and Hessian loss. `huber_delta` sets the transition threshold. A scalar (default `0.01`) applies to all three terms. A list must contain exactly three thresholds in energy, force, virial order, even if a term has zero weight:
+Enable `use_huber` with the default `loss_func="mse"` setting. On backends that support `loss_func="mae"`, MAE takes precedence even when `use_huber` is enabled. Huber loss is incompatible with `relative_f`, atom-prefactor force loss, generalized force loss and Hessian loss. `huber_delta` sets the transition threshold. Huber uses per-atom energy and virial residuals. Atomic-energy loss shares the energy threshold. A scalar (default `0.01`) applies to all three terms. A list must contain exactly three thresholds in energy, force, virial order, even if a term has zero weight:
 
 ```json
 {
