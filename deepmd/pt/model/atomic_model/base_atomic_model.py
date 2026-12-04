@@ -699,8 +699,20 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
         fitted_keys = self.bias_keys
         if preset:
             if observed_type is None:
-                sampled = sample_merged() if callable(sample_merged) else sample_merged
-                observed_type = collect_observed_types(sampled, self.type_map)
+                scanner = get_redu_stat_scanner(sample_merged)
+                if scanner is not None:
+                    from deepmd.dpmodel.utils.stat import (
+                        observed_types_from_counts,
+                    )
+
+                    observed_type = observed_types_from_counts(
+                        scanner.natoms_total(self.get_ntypes()), self.type_map
+                    )
+                else:
+                    sampled = (
+                        sample_merged() if callable(sample_merged) else sample_merged
+                    )
+                    observed_type = collect_observed_types(sampled, self.type_map)
             rows = preset_out_bias_rows(
                 preset,
                 self.type_map,

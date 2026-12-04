@@ -33,6 +33,7 @@ from deepmd.pt.utils.env import (
 )
 from deepmd.pt.utils.stat import (
     compute_output_stats,
+    scan_redu_stats,
 )
 from deepmd.utils.argcheck import (
     normalize,
@@ -536,3 +537,51 @@ def test_stat_file_mode_configuration_validation() -> None:
     config["training"].pop("stat_file")
     with pytest.raises(ValueError, match="stat_file_mode"):
         normalize(config)
+
+
+def test_full_delta_bias_includes_late_type_and_preserves_absolute_cache(
+    tmp_path: Path,
+) -> None:
+    full = _energy_stat_sample()[0]
+    frames = [
+        {k: v[i : i + 1] if isinstance(v, torch.Tensor) else v for k, v in full.items()}
+        for i in range(2)
+    ]
+    for frame in frames:
+        frame["pair_margin"] = torch.ones(1, device=DEVICE)
+        frame["find_pair_margin"] = np.float32(1.0)
+    rejected = dict(
+        frames[1],
+        pair_margin=torch.zeros(1, device=DEVICE),
+        energy=100 * full["energy"][1:],
+    )
+    loader = torch.utils.data.DataLoader(
+        [*frames, rejected], batch_size=None, collate_fn=lambda frame: frame
+    )
+    sampled = Mock(return_value=frames[:1])
+    cache = tmp_path / "absolute.hdf5"
+    _compute_energy_stats(cache, _energy_scan_sampler(7.0))
+    sampled.redu_stat_scanner = ReduStatScanner(
+        lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
+            [loader], ntypes, keys, intensive, min_pair_dist=1.0, **kwargs
+        )
+    )
+    counts = full["natoms"][:, 2:].cpu().numpy()
+    labels = full["energy"].cpu().numpy()
+    for scale in (0.25, 0.5):
+
+        def forward(coord, atype, box, **kwargs):
+            return {"energy": ((atype.to(coord.dtype) + 1) * scale).unsqueeze(-1)}
+
+        with open_stat_file(StatFileSpec(str(cache))) as stat_path:
+            bias, _ = compute_output_stats(
+                sampled, 2, ["energy"], stat_file_path=stat_path, model_forward=forward
+            )
+        expected = np.linalg.lstsq(
+            counts, labels - counts @ np.array([[scale], [2 * scale]]), rcond=None
+        )[0]
+        np.testing.assert_allclose(bias["energy"].cpu().numpy().reshape(2, 1), expected)
+    assert _full_scan_claim(cache)
+    np.testing.assert_allclose(
+        _compute_energy_stats(cache, _energy_scan_sampler(99.0)), 7.0
+    )
