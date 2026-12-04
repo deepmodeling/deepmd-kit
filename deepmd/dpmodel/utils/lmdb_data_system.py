@@ -4,6 +4,9 @@
 from collections.abc import (
     Callable,
 )
+from functools import (
+    cached_property,
+)
 from typing import (
     Any,
 )
@@ -84,53 +87,70 @@ class LmdbDataSystem:
         world_size: int = 1,
         batch_multiple: int = 1,
     ) -> None:
-        self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
+        self._closed = False
         self._lmdb_path = lmdb_path
         self._test_data: LmdbTestData | None = None
         self._test_views: list[LmdbTestDataNlocView] | None = None
-
-        block_targets = None
-        if auto_prob_style is not None and self._reader.frame_system_ids is not None:
-            block_targets = compute_block_targets(
-                auto_prob_style,
-                self._reader.nsystems,
-                self._reader.system_nframes,
+        self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
+        try:
+            # Training, statistics, and validation must not mix periodic frames
+            # with frames whose cell is missing or zero.
+            self._reader.add_data_requirement(
+                [DataRequirementItem("box", 9, atomic=False, must=False)]
             )
 
-        if world_size > 1:
-            self._sampler: LmdbBatchSampler | DistributedLmdbBatchSampler = (
-                DistributedLmdbBatchSampler(
+            block_targets = None
+            if (
+                auto_prob_style is not None
+                and self._reader.frame_system_ids is not None
+            ):
+                block_targets = compute_block_targets(
+                    auto_prob_style,
+                    self._reader.nsystems,
+                    self._reader.system_nframes,
+                )
+
+            if world_size > 1:
+                self._sampler: LmdbBatchSampler | DistributedLmdbBatchSampler = (
+                    DistributedLmdbBatchSampler(
+                        self._reader,
+                        rank=rank,
+                        world_size=world_size,
+                        shuffle=True,
+                        seed=seed,
+                        block_targets=block_targets,
+                        pad_to_multiple=batch_multiple,
+                    )
+                )
+            else:
+                self._sampler = LmdbBatchSampler(
                     self._reader,
-                    rank=rank,
-                    world_size=world_size,
                     shuffle=True,
                     seed=seed,
                     block_targets=block_targets,
                     pad_to_multiple=batch_multiple,
                 )
+            num_workers = (
+                get_lmdb_num_workers() if num_workers is None else int(num_workers)
             )
-        else:
-            self._sampler = LmdbBatchSampler(
+            self._batch_iterator = LmdbBatchIterator(
                 self._reader,
-                shuffle=True,
-                seed=seed,
-                block_targets=block_targets,
-                pad_to_multiple=batch_multiple,
+                self._sampler,
+                num_workers,
             )
-        self._refresh_stat_groups()
-        num_workers = (
-            get_lmdb_num_workers() if num_workers is None else int(num_workers)
-        )
-        self._batch_iterator = LmdbBatchIterator(
-            self._reader,
-            self._sampler,
-            num_workers,
-        )
+        except BaseException:
+            self.close()
+            raise
 
-    def _refresh_stat_groups(self) -> None:
-        """Build statistical systems from stack-compatible reader groups."""
-        self._stat_groups = collect_lmdb_sampling_groups(self._reader)
-        self._stat_offsets = [0] * len(self._stat_groups)
+    @cached_property
+    def _stat_groups(self) -> list[tuple[int, np.ndarray]]:
+        """Defer the exact scan until the trainer has registered its labels."""
+        return collect_lmdb_sampling_groups(self._reader)
+
+    @cached_property
+    def _stat_offsets(self) -> list[int]:
+        """Track independent read cursors for the current groups."""
+        return [0] * len(self._stat_groups)
 
     # ------------------------------------------------------------------
     # NumPy trainer surface
@@ -250,11 +270,15 @@ class LmdbDataSystem:
     def add_data_requirements(
         self, data_requirement: list[DataRequirementItem]
     ) -> None:
+        """Register decoding requirements, regrouping only if availability changes."""
+        previous_keys = self._reader.availability_keys
         self._reader.add_data_requirement(data_requirement)
-        self._refresh_stat_groups()
+        if self._reader.availability_keys != previous_keys:
+            self.__dict__.pop("_stat_groups", None)
+            self.__dict__.pop("_stat_offsets", None)
+            self._test_views = None
         if self._test_data is not None:
             self._test_data.add_data_requirement(data_requirement)
-            self._test_views = None
 
     def set_frame_transform(
         self,
@@ -264,15 +288,21 @@ class LmdbDataSystem:
         self._reader.set_frame_transform(transform)
 
     def close(self) -> None:
-        """Cancel prefetched work and release decoder processes."""
+        """Cancel prefetched work and release decoder processes and LMDB handles."""
+        if getattr(self, "_closed", True):
+            return
         iterator = getattr(self, "_batch_iterator", None)
         if iterator is not None:
             iterator.close()
+        test_data = getattr(self, "_test_data", None)
+        if test_data is not None:
+            test_data.close()
         reader = getattr(self, "_reader", None)
         if reader is not None:
             reader.close()
         self._test_views = None
         self._test_data = None
+        self._closed = True
 
     def __del__(self) -> None:
         """Release worker processes during interpreter teardown."""
@@ -300,6 +330,11 @@ class LmdbDataSystem:
         return [self._sampler.total_batches]
 
     @property
+    def sampling_weights_ready(self) -> bool:
+        """Return whether batch counts and weights are cached without scanning."""
+        return self._sampler.has_cached_plan
+
+    @property
     def sys_probs(self) -> list[float]:
         """Return the sampling probability of each logical system."""
         return [1.0]
@@ -324,6 +359,8 @@ class LmdbDataSystem:
         availability is uniform within a view, so scalar ``find_*`` flags
         retain the same meaning as in the ordinary data-system interface.
         """
+        if self._closed:
+            return []
         if self._test_data is None:
             self._test_data = LmdbTestData(
                 self._lmdb_path,
