@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <sstream>
+#include <unordered_map>
 
 #include "atom.h"
 #include "brick_neighbor_list.h"
@@ -20,6 +22,7 @@
 #include "error.h"
 #include "fix.h"
 #include "force.h"
+#include "group.h"
 #include "memory.h"
 #include "modify.h"
 #include "neigh_list.h"
@@ -122,13 +125,548 @@ static const char cite_user_deepmd_package[] =
     "  doi =      {10.1021/acs.jctc.5c00340},\n"
     "}\n\n";
 
+namespace {
+// LAMMPS 2025 added leading (file, line) arguments to Domain::minimum_image.
+// Dispatch via SFINAE so both legacy (e.g. 23Jun2022) and current headers
+// build.
+template <class DomainT>
+auto apply_minimum_image(DomainT* domain,
+                         const char* file,
+                         int line,
+                         double& dx,
+                         double& dy,
+                         double& dz,
+                         int)
+    -> decltype(domain->minimum_image(file, line, dx, dy, dz), void()) {
+  domain->minimum_image(file, line, dx, dy, dz);
+}
+
+template <class DomainT>
+auto apply_minimum_image(
+    DomainT* domain, const char*, int, double& dx, double& dy, double& dz, long)
+    -> decltype(domain->minimum_image(dx, dy, dz), void()) {
+  domain->minimum_image(dx, dy, dz);
+}
+}  // namespace
+
 PairDeepMD::PairDeepMD(LAMMPS* lmp)
-    : PairDeepBaseModel(lmp, cite_user_deepmd_package, deep_pot) {
+    : PairDeepBaseModel(lmp, cite_user_deepmd_package, deep_pot),
+      compact_selection_enabled_(false),
+      compact_include_molecule_(true),
+      compact_center_group_dynamic_(false),
+      compact_center_group_bit_(0),
+      compact_environment_cutoff_(0.0),
+      compact_natoms_(0),
+      compact_packing_disabled_(
+          std::getenv("DP_LAMMPS_DISABLE_COMPACT_PACKING") != nullptr),
+      compact_packing_valid_(false),
+      deep_pot_cache_representation_(-1),
+      compact_packing_state_(0.0),
+      compact_packing_nlocal_(0),
+      compact_packing_nghost_(0) {
   print_summary("  ");
 }
 
 PairDeepMD::~PairDeepMD() {
   // Ensure base class destructor is called
+}
+
+void* PairDeepMD::extract(const char* name, int& dim) {
+  if (strcmp(name, "compact_packing") == 0) {
+    dim = 0;
+    return &compact_packing_state_;
+  }
+  return PairDeepBaseModel::extract(name, dim);
+}
+
+std::vector<tagint> PairDeepMD::allgather_unique_tagints(
+    std::vector<tagint> local_values) const {
+  std::sort(local_values.begin(), local_values.end());
+  local_values.erase(std::unique(local_values.begin(), local_values.end()),
+                     local_values.end());
+  if (comm->nprocs == 1) {
+    return local_values;
+  }
+
+  // LAMMPS serial MPI stubs declare send buffers as void*, so MPI send
+  // scalars must remain mutable even though the collective does not alter them.
+  int local_count = static_cast<int>(local_values.size());
+  std::vector<int> counts(comm->nprocs, 0);
+  std::vector<int> displacements(comm->nprocs, 0);
+  MPI_Allgather(&local_count, 1, MPI_INT, counts.data(), 1, MPI_INT, world);
+  int total_count = 0;
+  for (int rank = 0; rank < comm->nprocs; ++rank) {
+    displacements[rank] = total_count;
+    total_count += counts[rank];
+  }
+  if (total_count == 0) {
+    return {};
+  }
+
+  std::vector<tagint> gathered(total_count);
+  MPI_Allgatherv(local_values.data(), local_count, MPI_LMP_TAGINT,
+                 gathered.data(), counts.data(), displacements.data(),
+                 MPI_LMP_TAGINT, world);
+  std::sort(gathered.begin(), gathered.end());
+  gathered.erase(std::unique(gathered.begin(), gathered.end()), gathered.end());
+  return gathered;
+}
+
+void PairDeepMD::refresh_compact_center_tags() {
+  std::vector<tagint> local_center_tags;
+  local_center_tags.reserve(atom->nlocal);
+  for (int ii = 0; ii < atom->nlocal; ++ii) {
+    if (atom->mask[ii] & compact_center_group_bit_) {
+      local_center_tags.push_back(atom->tag[ii]);
+    }
+  }
+  compact_center_tags_ = allgather_unique_tagints(std::move(local_center_tags));
+  if (compact_center_tags_.empty()) {
+    error->all(FLERR, "center_group for pair_style deepmd is empty");
+  }
+}
+
+bool PairDeepMD::apply_compact_selection(std::vector<int>& model_types) {
+  if (!compact_selection_enabled_) {
+    return false;
+  }
+
+  if (compact_center_tags_.empty() || compact_center_group_dynamic_ ||
+      neighbor->ago == 0) {
+    refresh_compact_center_tags();
+  }
+
+  const int nlocal = atom->nlocal;
+  const int nall = nlocal + atom->nghost;
+  const int model_ntypes = deep_pot.numb_types();
+  double** const x = atom->x;
+  tagint* const tag = atom->tag;
+  tagint* const molecule = atom->molecule;
+  const auto is_model_atom = [&model_types, model_ntypes](int index) {
+    return model_types[index] >= 0 && model_types[index] < model_ntypes;
+  };
+
+  // Atom order and the ghost set remain stable between neighbor rebuilds.
+  // Dynamic groups are the exception because their membership may change on
+  // any step even when the neighbor topology does not.
+  if (compact_is_center_.size() != static_cast<size_t>(nall) ||
+      compact_center_group_dynamic_ || neighbor->ago == 0) {
+    compact_is_center_.resize(nall);
+    for (int ii = 0; ii < nall; ++ii) {
+      compact_is_center_[ii] = std::binary_search(
+          compact_center_tags_.begin(), compact_center_tags_.end(), tag[ii]);
+    }
+  }
+
+  int invalid_center_local = 0;
+  for (int ii = 0; ii < nlocal; ++ii) {
+    if (compact_is_center_[ii] && !is_model_atom(ii)) {
+      invalid_center_local = 1;
+    }
+  }
+  int invalid_center = 0;
+  MPI_Allreduce(&invalid_center_local, &invalid_center, 1, MPI_INT, MPI_MAX,
+                world);
+  if (invalid_center) {
+    error->all(FLERR,
+               "center_group for pair_style deepmd contains an atom whose "
+               "type is not represented by the DeepMD model");
+  }
+
+  if (!list) {
+    error->all(FLERR,
+               "compact pair_style deepmd requires an available pair "
+               "neighbor list");
+  }
+  // NeighList::post_constructor populates iskip/ijskip after Pair::init_list,
+  // so validate the finalized skip tables here before reading neighbor rows.
+  validate_compact_neighbor_list();
+
+  // The DeepMD full neighbor list already contains every ordinary atom pair
+  // within the environment cutoff (plus skin), including the correct ghost
+  // image in triclinic cells.  Walking only center rows avoids an O(Ncenter*N)
+  // all-atom scan on every step.  Pairs removed by special_bonds are handled
+  // separately below so compact selection remains independent of force-field
+  // exclusions.
+  const double environment_cutsq =
+      compact_environment_cutoff_ * compact_environment_cutoff_;
+  std::vector<tagint> local_selection_keys;
+  int invalid_molecule_local = 0;
+  const auto select_environment_atom = [&](int center, int environment,
+                                           bool apply_minimum_image) {
+    if (compact_is_center_[environment] || !is_model_atom(environment)) {
+      return;
+    }
+    double dx = x[environment][0] - x[center][0];
+    double dy = x[environment][1] - x[center][1];
+    double dz = x[environment][2] - x[center][2];
+    if (apply_minimum_image) {
+      ::apply_minimum_image(domain, FLERR, dx, dy, dz, 0);
+    }
+    if (dx * dx + dy * dy + dz * dz >= environment_cutsq) {
+      return;
+    }
+    if (compact_include_molecule_) {
+      if (molecule[environment] <= 0) {
+        invalid_molecule_local = 1;
+        return;
+      }
+      local_selection_keys.push_back(molecule[environment]);
+    } else {
+      local_selection_keys.push_back(tag[environment]);
+    }
+  };
+
+  for (int ii = 0; ii < nlocal; ++ii) {
+    if (!compact_is_center_[ii]) {
+      continue;
+    }
+    const int jnum = list->numneigh[ii];
+    int* const jlist = list->firstneigh[ii];
+    for (int jj = 0; jj < jnum; ++jj) {
+      select_environment_atom(ii, jlist[jj] & NEIGHMASK, false);
+    }
+  }
+
+  // Both zero-valued special_bonds factors remove the corresponding pair
+  // from the neighbor list.  Recover only those few pairs by tag.  Building
+  // the tag lookup is deferred until a non-center excluded partner is found;
+  // the usual DPRc case has an entire bonded QM molecule in center_group and
+  // therefore pays no hash-table cost.
+  if (atom->molecular != Atom::ATOMIC && atom->special && atom->nspecial) {
+    // Note: duplicate ghost tags map to the first encountered periodic image.
+    // Callers must only read image-invariant fields (tag, molecule) or apply
+    // minimum-image distance conventions to the returned index.
+    std::unordered_map<tagint, int> tag_to_index;
+    const auto find_atom_by_tag = [&](tagint atom_tag) {
+      if (tag_to_index.empty()) {
+        tag_to_index.reserve(nall);
+        for (int jj = 0; jj < nall; ++jj) {
+          tag_to_index.emplace(tag[jj], jj);
+        }
+      }
+      const auto found = tag_to_index.find(atom_tag);
+      return found == tag_to_index.end() ? -1 : found->second;
+    };
+
+    for (int ii = 0; ii < nlocal; ++ii) {
+      if (!compact_is_center_[ii]) {
+        continue;
+      }
+      for (int level = 1; level <= 3; ++level) {
+        if (force->special_lj[level] != 0.0 ||
+            force->special_coul[level] != 0.0) {
+          continue;
+        }
+        const int begin = level == 1 ? 0 : atom->nspecial[ii][level - 2];
+        const int end = atom->nspecial[ii][level - 1];
+        for (int jj = begin; jj < end; ++jj) {
+          const tagint special_tag = atom->special[ii][jj];
+          if (std::binary_search(compact_center_tags_.begin(),
+                                 compact_center_tags_.end(), special_tag)) {
+            continue;
+          }
+          const int special_index = find_atom_by_tag(special_tag);
+          if (special_index >= 0) {
+            select_environment_atom(ii, special_index, true);
+          }
+        }
+      }
+    }
+  }
+  int invalid_molecule = 0;
+  MPI_Allreduce(&invalid_molecule_local, &invalid_molecule, 1, MPI_INT, MPI_MAX,
+                world);
+  if (invalid_molecule) {
+    error->all(FLERR,
+               "include_molecule yes requires positive molecule IDs for all "
+               "environment atoms selected by pair_style deepmd");
+  }
+
+  const std::vector<tagint> selected_keys =
+      allgather_unique_tagints(std::move(local_selection_keys));
+  std::vector<unsigned char> selected(nall, 0);
+  int selected_nlocal = 0;
+  for (int ii = 0; ii < nall; ++ii) {
+    const tagint key = compact_include_molecule_ ? molecule[ii] : tag[ii];
+    const bool selected_environment =
+        std::binary_search(selected_keys.begin(), selected_keys.end(), key);
+    const bool active =
+        is_model_atom(ii) && (compact_is_center_[ii] || selected_environment);
+    selected[ii] = active;
+    if (!active) {
+      model_types[ii] = -1;
+    } else if (ii < nlocal) {
+      ++selected_nlocal;
+    }
+  }
+
+  // Keep MPI send scalars mutable for compatibility with LAMMPS STUBS/mpi.h.
+  bigint selected_local = selected_nlocal;
+  MPI_Allreduce(&selected_local, &compact_natoms_, 1, MPI_LMP_BIGINT, MPI_SUM,
+                world);
+  if (compact_natoms_ == 0) {
+    error->all(FLERR, "compact pair_style deepmd selected no model atoms");
+  }
+
+  int local_changed = compact_selected_ != selected;
+  compact_selected_ = std::move(selected);
+  int global_changed = 0;
+  MPI_Allreduce(&local_changed, &global_changed, 1, MPI_INT, MPI_MAX, world);
+  return global_changed != 0;
+}
+
+bool PairDeepMD::can_use_compact_packing() const {
+  // MPI communication metadata must be remapped together with the atom and
+  // neighbor indices.  Keep the optimized path deliberately single-rank for
+  // now; computed or TTM atom parameters also require atom-wise remapping,
+  // while a uniform aparam can simply be regenerated for the packed local
+  // count. All unsupported configurations retain the backend's generic
+  // compact selection implementation.
+  return compact_selection_enabled_ && !compact_packing_disabled_ && list &&
+         comm->nprocs == 1 && !do_compute_aparam && !do_ttm &&
+         (dim_aparam == 0 || !aparam.empty());
+}
+
+void PairDeepMD::update_deep_pot_cache_representation(bool compact_packing,
+                                                      int& ago) {
+  compact_packing_state_ = compact_packing ? 1.0 : 0.0;
+  const int representation = compact_packing ? 1 : 0;
+  if (deep_pot_cache_representation_ != representation) {
+    // The same DeepPot instance serves packed force evaluations and generic
+    // auxiliary energy evaluations. Their atom indices are incompatible even
+    // when the compact membership and LAMMPS neighbor list are unchanged.
+    ago = 0;
+    deep_pot_cache_representation_ = representation;
+    model_deviation.start_run();
+  }
+}
+
+void PairDeepMD::rebuild_compact_packing() {
+  const int nlocal = atom->nlocal;
+  const int nall = nlocal + atom->nghost;
+  if (compact_selected_.size() != static_cast<size_t>(nall)) {
+    error->all(FLERR,
+               "internal error while packing compact pair_style deepmd "
+               "selection");
+  }
+
+  compact_packing_old_to_new_.assign(nall, -1);
+  compact_packing_new_to_old_.clear();
+  compact_packing_new_to_old_.reserve(nall);
+
+  // DeepMD requires owned atoms before ghosts so nghost unambiguously defines
+  // the local/ghost boundary in the packed coordinate and type arrays.
+  for (int old_index = 0; old_index < nlocal; ++old_index) {
+    if (!compact_selected_[old_index]) {
+      continue;
+    }
+    compact_packing_old_to_new_[old_index] =
+        static_cast<int>(compact_packing_new_to_old_.size());
+    compact_packing_new_to_old_.push_back(old_index);
+  }
+  compact_packing_nlocal_ =
+      static_cast<int>(compact_packing_new_to_old_.size());
+  for (int old_index = nlocal; old_index < nall; ++old_index) {
+    if (!compact_selected_[old_index]) {
+      continue;
+    }
+    compact_packing_old_to_new_[old_index] =
+        static_cast<int>(compact_packing_new_to_old_.size());
+    compact_packing_new_to_old_.push_back(old_index);
+  }
+  compact_packing_nghost_ =
+      static_cast<int>(compact_packing_new_to_old_.size()) -
+      compact_packing_nlocal_;
+
+  compact_packing_ilist_.resize(compact_packing_nlocal_);
+  compact_packing_numneigh_.resize(compact_packing_nlocal_);
+  compact_packing_neighbors_.clear();
+  compact_packing_neighbors_.resize(compact_packing_nlocal_);
+  for (int new_index = 0; new_index < compact_packing_nlocal_; ++new_index) {
+    compact_packing_ilist_[new_index] = new_index;
+    const int old_index = compact_packing_new_to_old_[new_index];
+    const int old_numneigh = list->numneigh[old_index];
+    int* const old_neighbors = list->firstneigh[old_index];
+    auto& packed_neighbors = compact_packing_neighbors_[new_index];
+    packed_neighbors.reserve(old_numneigh);
+    for (int jj = 0; jj < old_numneigh; ++jj) {
+      const int old_neighbor = old_neighbors[jj] & NEIGHMASK;
+      if (old_neighbor < 0 || old_neighbor >= nall) {
+        error->all(FLERR,
+                   "invalid neighbor index while packing compact pair_style "
+                   "deepmd data");
+      }
+      const int new_neighbor = compact_packing_old_to_new_[old_neighbor];
+      if (new_neighbor >= 0) {
+        packed_neighbors.push_back(new_neighbor);
+      }
+    }
+    compact_packing_numneigh_[new_index] =
+        static_cast<int>(packed_neighbors.size());
+  }
+
+  compact_packing_firstneigh_.resize(compact_packing_nlocal_);
+  for (int ii = 0; ii < compact_packing_nlocal_; ++ii) {
+    compact_packing_firstneigh_[ii] = compact_packing_neighbors_[ii].data();
+  }
+
+  compact_packing_mapping_.clear();
+  if (atom->map_style != Atom::MAP_NONE) {
+    compact_packing_mapping_.assign(compact_packing_new_to_old_.size(), -1);
+    for (int new_index = 0;
+         new_index < static_cast<int>(compact_packing_new_to_old_.size());
+         ++new_index) {
+      const int old_index = compact_packing_new_to_old_[new_index];
+      const int old_owner = atom->map(atom->tag[old_index]);
+      if (old_owner >= 0 && old_owner < nall) {
+        compact_packing_mapping_[new_index] =
+            compact_packing_old_to_new_[old_owner];
+      }
+    }
+  }
+  compact_packing_valid_ = true;
+}
+
+void PairDeepMD::pack_compact_inputs(
+    const std::vector<int>& full_types,
+    std::vector<int>& packed_types,
+    std::vector<double>& packed_coordinates) const {
+  const int packed_nall = static_cast<int>(compact_packing_new_to_old_.size());
+  packed_types.resize(packed_nall);
+  packed_coordinates.resize(3 * packed_nall);
+  for (int new_index = 0; new_index < packed_nall; ++new_index) {
+    const int old_index = compact_packing_new_to_old_[new_index];
+    packed_types[new_index] = full_types[old_index];
+    for (int dd = 0; dd < 3; ++dd) {
+      packed_coordinates[3 * new_index + dd] =
+          (atom->x[old_index][dd] - domain->boxlo[dd]) / dist_unit_cvt_factor;
+    }
+  }
+}
+
+deepmd_compat::InputNlist PairDeepMD::make_compact_packing_nlist() {
+  deepmd_compat::InputNlist packed_list(
+      compact_packing_nlocal_, compact_packing_ilist_.data(),
+      compact_packing_numneigh_.data(), compact_packing_firstneigh_.data());
+  if (!compact_packing_mapping_.empty()) {
+    packed_list.set_mapping(compact_packing_mapping_.data());
+  }
+  return packed_list;
+}
+
+void PairDeepMD::scatter_compact_output(std::vector<double>& values,
+                                        int stride,
+                                        int full_nall) const {
+  const size_t packed_size = compact_packing_new_to_old_.size() * stride;
+  if (values.size() != packed_size) {
+    error->all(FLERR,
+               "unexpected DeepMD output size from compact packed "
+               "evaluation");
+  }
+  std::vector<double> full_values(static_cast<size_t>(full_nall) * stride, 0.0);
+  for (int new_index = 0;
+       new_index < static_cast<int>(compact_packing_new_to_old_.size());
+       ++new_index) {
+    const int old_index = compact_packing_new_to_old_[new_index];
+    for (int dd = 0; dd < stride; ++dd) {
+      full_values[stride * old_index + dd] = values[stride * new_index + dd];
+    }
+  }
+  values.swap(full_values);
+}
+
+void PairDeepMD::validate_compact_neighbor_list() const {
+  if (!compact_selection_enabled_ || list == nullptr) {
+    return;
+  }
+  if (list->iskip == nullptr && list->ijskip == nullptr) {
+    return;
+  }
+  // Under pair_style hybrid, assigning a type pair between model-mapped types
+  // to another sub-style sets iskip/ijskip so LAMMPS omits those pairs from
+  // this style's neighbor list. Compact environment discovery walks this list
+  // and would silently drop atoms that full-system evaluation still evaluates.
+  // Skipping types mapped to NULL (not represented by the model) is safe.
+  const int ntypes = atom->ntypes;
+  const int model_ntypes = deep_pot.numb_types();
+  const auto is_model_type = [&](int lmp_type) {
+    const int idx = lmp_type - 1;
+    return idx >= 0 && static_cast<size_t>(idx) < type_idx_map.size() &&
+           type_idx_map[idx] >= 0 && type_idx_map[idx] < model_ntypes;
+  };
+  for (int itype = 1; itype <= ntypes; ++itype) {
+    if (!is_model_type(itype)) {
+      continue;
+    }
+    if (list->iskip && list->iskip[itype]) {
+      error->all(FLERR,
+                 "compact pair_style deepmd does not support hybrid neighbor "
+                 "lists that skip model atom types or pairs");
+    }
+    if (list->ijskip) {
+      for (int jtype = 1; jtype <= ntypes; ++jtype) {
+        if (is_model_type(jtype) && list->ijskip[itype][jtype]) {
+          error->all(FLERR,
+                     "compact pair_style deepmd does not support hybrid "
+                     "neighbor lists that skip model atom types or pairs");
+        }
+      }
+    }
+  }
+}
+
+void PairDeepMD::init_compact_selection() {
+  if (!compact_selection_enabled_) {
+    return;
+  }
+  // Compact selection reconstructs the environment from the pair neighbor
+  // list. User exclusions remove otherwise eligible pairs before that list
+  // reaches this style, and unlike special_bonds there is no bounded topology
+  // list from which every excluded partner can be recovered.
+  if (neighbor->nex_type || neighbor->nex_group || neighbor->nex_mol) {
+    error->all(
+        FLERR,
+        "compact pair_style deepmd does not support neigh_modify exclude");
+  }
+  // Inclusion groups leave neighbor rows outside atom->nfirst uninitialized.
+  // Compact centers and whole-molecule promotion can select those atoms, so
+  // rebuilding their environment requires a list covering every local atom.
+  if (neighbor->includegroup) {
+    error->all(
+        FLERR,
+        "compact pair_style deepmd does not support neigh_modify include");
+  }
+  if (!atom->tag_enable) {
+    error->all(FLERR,
+               "compact pair_style deepmd requires atom IDs to be enabled");
+  }
+  const int center_group_index = group->find(compact_center_group_id_.c_str());
+  if (center_group_index < 0) {
+    error->all(FLERR, "center_group " + compact_center_group_id_ +
+                          " for pair_style deepmd does not exist");
+  }
+  compact_center_group_bit_ = group->bitmask[center_group_index];
+  compact_center_group_dynamic_ = group->dynamic[center_group_index] != 0;
+  if (compact_include_molecule_ && !atom->molecule_flag) {
+    error->all(FLERR,
+               "include_molecule yes requires an atom style with molecule "
+               "IDs");
+  }
+  for (int ii = 0; ii < modify->nfix; ++ii) {
+    if (strcmp(modify->fix[ii]->style, "dplr") == 0) {
+      error->all(FLERR, "compact pair_style deepmd does not support fix dplr");
+    }
+  }
+  refresh_compact_center_tags();
+}
+
+double PairDeepMD::init_one(int i, int j) {
+  const double model_neighbor_cutoff = PairDeepBaseModel::init_one(i, j);
+  if (!compact_selection_enabled_) {
+    return model_neighbor_cutoff;
+  }
+  return std::max(model_neighbor_cutoff, compact_environment_cutoff_);
 }
 
 double PairDeepMD::eval_energy_with_fparam(
@@ -158,9 +696,16 @@ double PairDeepMD::eval_energy_with_fparam(
   for (int ii = 0; ii < nall; ++ii) {
     dtype[ii] = type_idx_map[type[ii] - 1];
   }
+  const bool compact_selection_changed = apply_compact_selection(dtype);
+  if (compact_selection_changed) {
+    // This auxiliary energy path deliberately keeps the generic backend
+    // representation.  Invalidate any packed topology so a following force
+    // evaluation cannot reuse atom indices from the previous selection.
+    compact_packing_valid_ = false;
+  }
 
   double dener(0);
-  std::vector<double> dforce(nall * 3);
+  std::vector<double> dforce(nall * 3, 0.0);
   std::vector<double> dvirial(9, 0);
   std::vector<double> dcoord(nall * 3, 0.);
   std::vector<double> dbox(9, 0);
@@ -212,6 +757,10 @@ double PairDeepMD::eval_energy_with_fparam(
 #endif
   }
   int ago = neighbor->ago;
+  if (compact_selection_changed) {
+    ago = 0;
+  }
+  update_deep_pot_cache_representation(false, ago);
 
   if (do_ghost) {
     if (!list) {
@@ -275,11 +824,25 @@ void PairDeepMD::compute(int eflag, int vflag) {
   for (int ii = 0; ii < nall; ++ii) {
     dtype[ii] = type_idx_map[type[ii] - 1];
   }
+  const bool compact_selection_changed = apply_compact_selection(dtype);
+
+  const bool compact_packing = can_use_compact_packing();
+  if (compact_packing && (!compact_packing_valid_ ||
+                          compact_selection_changed || neighbor->ago == 0)) {
+    rebuild_compact_packing();
+  }
+  const int deepmd_nall =
+      compact_packing ? static_cast<int>(compact_packing_new_to_old_.size())
+                      : nall;
+  const int deepmd_nghost = compact_packing ? compact_packing_nghost_ : nghost;
 
   double dener(0);
-  vector<double> dforce(nall * 3);
+  // Zero-initialize forces so excluded atoms (type -1) remain zero when
+  // backend select_map writes only active atom slots.
+  vector<double> dforce(deepmd_nall * 3, 0.0);
+  bool dforce_is_packed = compact_packing;
   vector<double> dvirial(9, 0);
-  vector<double> dcoord(nall * 3, 0.);
+  vector<double> dcoord;
   vector<double> dbox(9, 0);
   vector<double> daparam;
 
@@ -296,18 +859,26 @@ void PairDeepMD::compute(int eflag, int vflag) {
     dbox.clear();
   }
 
-  // get coord
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      dcoord[ii * 3 + dd] =
-          (x[ii][dd] - domain->boxlo[dd]) / dist_unit_cvt_factor;
+  if (compact_packing) {
+    vector<int> packed_types;
+    pack_compact_inputs(dtype, packed_types, dcoord);
+    dtype.swap(packed_types);
+  } else {
+    dcoord.resize(nall * 3, 0.0);
+    for (int ii = 0; ii < nall; ++ii) {
+      for (int dd = 0; dd < 3; ++dd) {
+        dcoord[ii * 3 + dd] =
+            (x[ii][dd] - domain->boxlo[dd]) / dist_unit_cvt_factor;
+      }
     }
   }
 
   // Owner mapping for message-passing .pt2 models that gather ghost features
   // through the LAMMPS atom map; unused by other models.
-  std::vector<int> mapping_vec(nall, -1);
-  if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
+  std::vector<int> mapping_vec;
+  if (!compact_packing && comm->nprocs == 1 &&
+      atom->map_style != Atom::MAP_NONE) {
+    mapping_vec.assign(nall, -1);
     for (size_t ii = 0; ii < nall; ++ii) {
       mapping_vec[ii] = atom->map(atom->tag[ii]);
     }
@@ -317,7 +888,9 @@ void PairDeepMD::compute(int eflag, int vflag) {
     make_aparam_from_compute(daparam);
   } else if (aparam.size() > 0) {
     // uniform aparam
-    make_uniform_aparam(daparam, aparam, nlocal);
+    const int aparam_nlocal =
+        compact_packing ? compact_packing_nlocal_ : nlocal;
+    make_uniform_aparam(daparam, aparam, aparam_nlocal);
   } else if (do_ttm) {
 #ifdef USE_TTM
     if (dim_aparam > 0) {
@@ -335,32 +908,48 @@ void PairDeepMD::compute(int eflag, int vflag) {
   }
 
   int ago = neighbor->ago;
+  if (compact_selection_changed) {
+    ago = 0;
+    model_deviation.start_run();
+  }
+  update_deep_pot_cache_representation(compact_packing, ago);
   if (do_ghost) {
-    auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
-        comm, error, &world, list);
+    deepmd_compat::InputNlist lmp_list;
+    if (compact_packing) {
+      lmp_list = make_compact_packing_nlist();
+    } else {
+      lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
+          comm, error, &world, list);
+    }
     lmp_list.set_mask(NEIGHMASK);
-    if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
+    if (!compact_packing && comm->nprocs == 1 &&
+        atom->map_style != Atom::MAP_NONE) {
       lmp_list.set_mapping(mapping_vec.data());
     }
     // cvflag_atom is the right flag for the cvatom matrix
     if (!(eflag_atom || cvflag_atom)) {
       try {
-        deep_pot.compute(dener, dforce, dvirial, dcoord, dtype, dbox, nghost,
-                         lmp_list, ago, fparam, daparam, charge_spin);
+        deep_pot.compute(dener, dforce, dvirial, dcoord, dtype, dbox,
+                         deepmd_nghost, lmp_list, ago, fparam, daparam,
+                         charge_spin);
       } catch (deepmd_compat::deepmd_exception& e) {
         error->one(FLERR, e.what());
       }
     }
     // do atomic energy and virial
     else {
-      vector<double> deatom(nall * 1, 0);
-      vector<double> dvatom(nall * 9, 0);
+      vector<double> deatom(deepmd_nall * 1, 0.0);
+      vector<double> dvatom(deepmd_nall * 9, 0.0);
       try {
         deep_pot.compute(dener, dforce, dvirial, deatom, dvatom, dcoord, dtype,
-                         dbox, nghost, lmp_list, ago, fparam, daparam,
+                         dbox, deepmd_nghost, lmp_list, ago, fparam, daparam,
                          charge_spin);
       } catch (deepmd_compat::deepmd_exception& e) {
         error->one(FLERR, e.what());
+      }
+      if (compact_packing) {
+        scatter_compact_output(deatom, 1, nall);
+        scatter_compact_output(dvatom, 9, nall);
       }
       if (eflag_atom) {
         for (int ii = 0; ii < nlocal; ++ii) {
@@ -395,17 +984,28 @@ void PairDeepMD::compute(int eflag, int vflag) {
     // The further models of the ensemble are evaluated on the same neighbor
     // list at the steps that write the model deviation.
     if (model_deviation.due()) {
+      if (compact_packing) {
+        scatter_compact_output(dforce, 3, nall);
+        dforce_is_packed = false;
+      }
       model_deviation.store(0, dforce, dvirial);
       const int ensemble_ago = model_deviation.ensemble_ago();
       for (std::size_t kk = 0; kk < ensemble.size(); ++kk) {
         double energy = 0.0;
-        vector<double> model_force, model_virial;
+        // Zero-initialize per-model forces so atoms excluded by compact
+        // selection (type -1) keep zero force when backend select_map writes
+        // only active atom slots.
+        vector<double> model_force(deepmd_nall * 3, 0.0);
+        vector<double> model_virial(9, 0.0);
         try {
           ensemble[kk].compute(energy, model_force, model_virial, dcoord, dtype,
-                               dbox, nghost, lmp_list, ensemble_ago, fparam,
-                               daparam, charge_spin);
+                               dbox, deepmd_nghost, lmp_list, ensemble_ago,
+                               fparam, daparam, charge_spin);
         } catch (deepmd_compat::deepmd_exception& e) {
           error->one(FLERR, e.what());
+        }
+        if (compact_packing) {
+          scatter_compact_output(model_force, 3, nall);
         }
         model_deviation.store(kk + 1, model_force, model_virial);
       }
@@ -416,7 +1016,11 @@ void PairDeepMD::compute(int eflag, int vflag) {
         comm->reverse_comm_pair(this);
 #endif
       }
-      model_deviation.write();
+      if (compact_selection_enabled_) {
+        model_deviation.write(&compact_selected_, compact_natoms_);
+      } else {
+        model_deviation.write();
+      }
     }
   } else {
     if (ensemble.empty()) {
@@ -430,10 +1034,25 @@ void PairDeepMD::compute(int eflag, int vflag) {
     }
   }
 
-  // get force
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      f[ii][dd] += scale[1][1] * dforce[3 * ii + dd] * force_unit_cvt_factor;
+  // Add compact forces directly on ordinary steps.  Expanding to a zero-filled
+  // full-system array is necessary only on model-deviation steps, where LAMMPS
+  // reverse communication and per-atom statistics address the native atom
+  // indices through all_force.
+  if (dforce_is_packed) {
+    for (int new_index = 0;
+         new_index < static_cast<int>(compact_packing_new_to_old_.size());
+         ++new_index) {
+      const int old_index = compact_packing_new_to_old_[new_index];
+      for (int dd = 0; dd < 3; ++dd) {
+        f[old_index][dd] +=
+            scale[1][1] * dforce[3 * new_index + dd] * force_unit_cvt_factor;
+      }
+    }
+  } else {
+    for (int ii = 0; ii < nall; ++ii) {
+      for (int dd = 0; dd < 3; ++dd) {
+        f[ii][dd] += scale[1][1] * dforce[3 * ii + dd] * force_unit_cvt_factor;
+      }
     }
   }
 
@@ -465,6 +1084,9 @@ static bool is_key(const string& input) {
   keys.push_back("ttm");
   keys.push_back("virtual_len");
   keys.push_back("spin_norm");
+  keys.push_back("center_group");
+  keys.push_back("environment_cutoff");
+  keys.push_back("include_molecule");
 
   for (int ii = 0; ii < keys.size(); ++ii) {
     if (input == keys[ii]) {
@@ -511,6 +1133,31 @@ void PairDeepMD::settings(int narg, char** arg) {
   fparam.clear();
   aparam.clear();
   charge_spin.clear();
+  compact_selection_enabled_ = false;
+  compact_include_molecule_ = true;
+  compact_center_group_dynamic_ = false;
+  compact_center_group_bit_ = 0;
+  compact_environment_cutoff_ = 0.0;
+  compact_natoms_ = 0;
+  compact_center_group_id_.clear();
+  compact_center_tags_.clear();
+  compact_is_center_.clear();
+  compact_selected_.clear();
+  compact_packing_valid_ = false;
+  deep_pot_cache_representation_ = -1;
+  compact_packing_state_ = 0.0;
+  compact_packing_nlocal_ = 0;
+  compact_packing_nghost_ = 0;
+  compact_packing_old_to_new_.clear();
+  compact_packing_new_to_old_.clear();
+  compact_packing_ilist_.clear();
+  compact_packing_numneigh_.clear();
+  compact_packing_neighbors_.clear();
+  compact_packing_firstneigh_.clear();
+  compact_packing_mapping_.clear();
+  bool center_group_set = false;
+  bool environment_cutoff_set = false;
+  bool include_molecule_set = false;
   while (iarg < narg) {
     if (!is_key(arg[iarg])) {
       error->all(FLERR,
@@ -519,6 +1166,45 @@ void PairDeepMD::settings(int narg, char** arg) {
     if (const int used = model_deviation.parse(narg, arg, iarg,
                                                ener_unit_cvt_factor, is_key)) {
       iarg += used;
+    } else if (string(arg[iarg]) == string("center_group")) {
+      if (center_group_set) {
+        error->all(FLERR, "center_group may be specified only once");
+      }
+      if (iarg + 1 >= narg || is_key(arg[iarg + 1])) {
+        error->all(FLERR, "Illegal center_group, group ID is not provided");
+      }
+      compact_selection_enabled_ = true;
+      compact_center_group_id_ = arg[iarg + 1];
+      center_group_set = true;
+      iarg += 2;
+    } else if (string(arg[iarg]) == string("environment_cutoff")) {
+      if (environment_cutoff_set) {
+        error->all(FLERR, "environment_cutoff may be specified only once");
+      }
+      if (iarg + 1 >= narg || is_key(arg[iarg + 1])) {
+        error->all(FLERR, "Illegal environment_cutoff, value is not provided");
+      }
+      compact_environment_cutoff_ =
+          utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+      if (!std::isfinite(compact_environment_cutoff_) ||
+          compact_environment_cutoff_ <= 0.0) {
+        error->all(FLERR,
+                   "environment_cutoff must be a finite value greater than "
+                   "zero");
+      }
+      environment_cutoff_set = true;
+      iarg += 2;
+    } else if (string(arg[iarg]) == string("include_molecule")) {
+      if (include_molecule_set) {
+        error->all(FLERR, "include_molecule may be specified only once");
+      }
+      if (iarg + 1 >= narg || is_key(arg[iarg + 1])) {
+        error->all(FLERR, "Illegal include_molecule, yes/no is not provided");
+      }
+      compact_include_molecule_ =
+          utils::logical(FLERR, arg[iarg + 1], false, lmp) != 0;
+      include_molecule_set = true;
+      iarg += 2;
     } else if (string(arg[iarg]) == string("fparam")) {
       for (int ii = 0; ii < dim_fparam; ++ii) {
         if (iarg + 1 + ii >= narg || is_key(arg[iarg + 1 + ii])) {
@@ -628,6 +1314,17 @@ void PairDeepMD::settings(int narg, char** arg) {
     }
   }
 
+  if (compact_selection_enabled_ && !environment_cutoff_set) {
+    error->all(FLERR,
+               "center_group requires environment_cutoff in pair_style "
+               "deepmd");
+  }
+  if (!compact_selection_enabled_ &&
+      (environment_cutoff_set || include_molecule_set)) {
+    error->all(FLERR,
+               "environment_cutoff and include_molecule require center_group "
+               "in pair_style deepmd");
+  }
   if ((int)do_ttm + (int)do_compute_aparam + (int)(aparam.size() > 0) > 1) {
     error->all(FLERR,
                "aparam, aparam_from_compute, and ttm should NOT be set "
@@ -681,6 +1378,14 @@ void PairDeepMD::settings(int narg, char** arg) {
     cout << endl
          << pre << "rcut in model:      " << cutoff << endl
          << pre << "ntypes in model:    " << numb_types << endl;
+    if (compact_selection_enabled_) {
+      cout << pre << "compact center group: " << compact_center_group_id_
+           << endl
+           << pre << "environment cutoff: " << compact_environment_cutoff_
+           << endl
+           << pre << "include molecules:  "
+           << (compact_include_molecule_ ? "yes" : "no") << endl;
+    }
     if (fparam.size() > 0) {
       cout << pre << "using fparam(s):    ";
       for (int ii = 0; ii < dim_fparam; ++ii) {
@@ -755,6 +1460,12 @@ void PairDeepMD::init_style() {
                "every model carries one; use models with long-range modules "
                "throughout, or a periodic system.");
   }
+  if (long_range && compact_selection_enabled_) {
+    error->all(FLERR,
+               "compact pair_style deepmd does not support models with a "
+               "long-range module");
+  }
+  init_compact_selection();
 }
 
 /* ----------------------------------------------------------------------
