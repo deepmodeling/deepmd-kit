@@ -290,6 +290,8 @@ def scan_redu_stats(
     intensive: bool = False,
     min_pair_dist: float = 0.0,
     *,
+    model_forward: Callable | None = None,
+    type_mask: np.ndarray | None = None,
     filter_enabled_by_system: Sequence[bool] | None = None,
 ) -> ReduScanResult:
     """Accumulate exact reduced-label statistics over every training frame.
@@ -353,10 +355,39 @@ def scan_redu_stats(
                 natoms = to_numpy_array(batch[natoms_key])[:, 2:]
                 natoms_total += natoms.sum(axis=0).astype(np.int64)
                 nframes += natoms.shape[0]
-                for key in keys:
-                    if key not in batch or float(batch.get(f"find_{key}", 0.0)) <= 0.0:
+                if intensive and type_mask is not None:
+                    natoms = natoms * type_mask
+                    valid = natoms.sum(axis=1) > 0
+                    if not valid.any():
                         continue
+                    if not valid.all():
+                        batch = select_batch_frames(batch, torch.from_numpy(valid))
+                        natoms = natoms[valid]
+                present = [
+                    key
+                    for key in keys
+                    if key in batch and float(batch.get(f"find_{key}", 0.0)) > 0.0
+                ]
+                if present and model_forward is not None:
+                    inputs = {
+                        k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
+                    }
+                    if float(batch.get("find_fparam", 1.0)) == 0.0:
+                        inputs.pop("fparam", None)
+                    if float(batch.get("find_charge_spin", 1.0)) == 0.0:
+                        inputs.pop("charge_spin", None)
+                    dict_to_device(inputs)
+                    with torch.device(inputs["coord"].device):
+                        predictions, masks = _compute_model_predict(
+                            [inputs], present, model_forward
+                        )
+                for key in present:
                     label = to_numpy_array(batch[key])
+                    if model_forward is not None:
+                        prediction = _reduce_model_prediction(
+                            predictions[key][0], masks[0], intensive
+                        )
+                        label = label - prediction.reshape(label.shape)
                     if key not in stats:
                         var_shape = list(label.shape[1:])
                         stats[key] = ReduStatAccumulator(
@@ -589,15 +620,10 @@ def compute_output_stats(
         for kk in keys
     }
 
-    # a full scan cannot replace the sampled path for delta bias or type-blind
-    # statistics, so resolve it before the cache is consulted
     redu_scanner = get_redu_stat_scanner(merged)
-    if redu_scanner is not None and (
-        model_forward is not None or not stats_distinguish_types
-    ):
+    if redu_scanner is not None and not stats_distinguish_types:
         log.warning(
-            "Falling back to sampled output statistics: a full scan supports "
-            "neither delta bias nor stats_distinguish_types=False."
+            "Falling back to sampled output statistics for type-blind statistics."
         )
         redu_scanner = None
 
@@ -637,7 +663,12 @@ def compute_output_stats(
                 "Output statistics require at least one sampled system with a "
                 "valid frame."
             )
-        if model_forward is not None:
+        needs_sampled_predictions = redu_scanner is None or any(
+            float(system.get(f"find_atom_{key}", 0.0)) > 0.0
+            for system in sampled
+            for key in keys
+        )
+        if model_forward is not None and needs_sampled_predictions:
             model_pred, model_mask = _compute_model_predict(
                 sampled,
                 keys,
@@ -647,11 +678,26 @@ def compute_output_stats(
             model_pred = None
             model_mask = []
 
-        # remove the keys that are not in the sample
+        excluded_types = sampled[0].get("atom_exclude_types")
+        type_mask = (
+            to_numpy_array(AtomExcludeMask(ntypes, excluded_types).get_type_mask())
+            if intensive and excluded_types is not None
+            else None
+        )
+        residual_scan = (
+            redu_scanner.scan_residual(
+                ntypes, keys, intensive, model_forward, type_mask
+            )
+            if redu_scanner is not None and model_forward is not None
+            else None
+        )
+        # A reduced label first encountered after the sample still contributes.
         new_keys = [
             ii
             for ii in keys
-            if (ii in sampled[0].keys()) or ("atom_" + ii in sampled[0].keys())
+            if (residual_scan is not None and ii in residual_scan.stats)
+            or (ii in sampled[0])
+            or ("atom_" + ii in sampled[0])
         ]
         keys = new_keys
         # split system based on label
@@ -725,6 +771,7 @@ def compute_output_stats(
             intensive,
             model_pred_g,
             redu_scanner,
+            residual_scan,
         )
         bias_atom_a, std_atom_a = _compute_output_stats_atomic(
             sampled,
@@ -783,17 +830,18 @@ def _compute_output_stats_global(
     intensive: bool = False,
     model_pred: dict[str, np.ndarray] | None = None,
     redu_scanner: ReduStatScanner | None = None,
+    residual_scan: ReduScanResult | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """This function only handle stat computation from reduced global labels.
 
     When *redu_scanner* is given, the bias and std come from a scan of every
     training frame instead of the sampled batches, which keeps rare elements
     from being under-represented in the regression. The caller decides whether
-    a scan is admissible; it is ignored for delta bias and type-blind statistics.
+    a scan is admissible.
     """
     # return directly if no global samples
-    if global_sampled_idx is None or all(
-        len(v) == 0 for v in global_sampled_idx.values()
+    if global_sampled_idx is None or (
+        residual_scan is None and all(len(v) == 0 for v in global_sampled_idx.values())
     ):
         return {}, {}
 
@@ -843,11 +891,14 @@ def _compute_output_stats_global(
             if kk in merged_output
         }
 
-    scan = (
-        redu_scanner.scan(ntypes, keys, intensive)
-        if redu_scanner is not None and model_pred is None and stats_distinguish_types
-        else None
-    )
+    scan = residual_scan
+    if (
+        scan is None
+        and redu_scanner is not None
+        and model_pred is None
+        and stats_distinguish_types
+    ):
+        scan = redu_scanner.scan(ntypes, keys, intensive)
     # one model-level source writes atom_exclude_types onto every sample, so
     # the first one carries the mask the whole scan needs
     type_mask = (
