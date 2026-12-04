@@ -772,6 +772,67 @@ class DeepmdDataSystem:
         """Return optimizer workloads for the replicated NumPy data reader."""
         return np.asarray(self.nbatches, dtype=np.float64) / world_size
 
+    def get_stat_possible_types(self, sys_idx: int) -> np.ndarray | None:
+        """Return model type indices that can appear in statistical system ``sys_idx``."""
+        if self.mixed_systems:
+            return np.arange(self.get_ntypes(), dtype=np.int64)
+        return self.data_systems[sys_idx].get_mixed_type_possible_types()
+
+    def get_stat_type_coverage(
+        self, sys_idx: int
+    ) -> tuple[np.ndarray | None, list[list[tuple[int, int]]] | None]:
+        """Return type counts and candidate ``(system_idx, frame_idx)`` tokens."""
+        if self.mixed_systems:
+            ntypes = int(self.get_ntypes())
+            counts = np.zeros(ntypes, dtype=np.int64)
+            candidate_frames: list[list[tuple[int, int]]] = [[] for _ in range(ntypes)]
+            for system_idx, data_system in enumerate(self.data_systems):
+                system_counts, frames_for_type = data_system.get_mixed_type_coverage()
+                if system_counts is None or frames_for_type is None:
+                    system_counts = np.asarray(
+                        self.natoms_vec[system_idx][2:], dtype=np.int64
+                    )
+                    # Fixed composition does not imply identical geometry: a later
+                    # frame may pass the pair-margin filter when the first one fails.
+                    nframes = int(data_system.nframes)
+                    frames_for_type = [
+                        list(range(nframes)) if count > 0 else []
+                        for count in system_counts
+                    ]
+                counts[: len(system_counts)] += system_counts
+                for type_i, frames in enumerate(frames_for_type):
+                    candidate_frames[type_i].extend(
+                        (system_idx, frame_idx) for frame_idx in frames
+                    )
+            return counts, candidate_frames
+
+        counts, frames_for_type = self.data_systems[sys_idx].get_mixed_type_coverage()
+        if counts is None or frames_for_type is None:
+            return None, None
+        return counts, [
+            [(sys_idx, frame_idx) for frame_idx in frames] for frames in frames_for_type
+        ]
+
+    def get_stat_frame_batch(
+        self, sys_idx: int, token: tuple[int, int]
+    ) -> dict[str, Any]:
+        """Load one candidate frame in the batch layout of statistical system ``sys_idx``."""
+        del sys_idx
+        system_idx, frame_idx = token
+        frame_batch = self.data_systems[system_idx].get_single_batch(frame_idx)
+        frame_batch["natoms_vec"] = self.natoms_vec[system_idx].astype(np.int32)
+        frame_batch["default_mesh"] = self.default_mesh[system_idx]
+        if not self.mixed_systems:
+            return frame_batch
+        # Reuse the production mixed-batch merger so atomic arrays and labels
+        # follow the exact same padding rules as randomly sampled mixed batches.
+        merged_batch = self._merge_batch_data([frame_batch])
+        if "real_natoms_vec" in frame_batch:
+            # _merge_batch_data derives this field from fixed system composition;
+            # preserve the actual per-frame composition for mixed-type children.
+            merged_batch["real_natoms_vec"] = frame_batch["real_natoms_vec"]
+        return merged_batch
+
     def print_summary(self, name: str) -> None:
         print_summary(
             name,
