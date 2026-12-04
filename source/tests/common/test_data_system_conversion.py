@@ -1882,6 +1882,231 @@ class TestDpdataFormatConversion(unittest.TestCase):
             labeled=False,
         )
 
+    def test_long_and_utf8_source_stems_convert_within_name_max(self) -> None:
+        """Long legal source stems stay under NAME_MAX including LMDB generations."""
+        frame = (
+            "1\nProperties=species:S:1:pos:R:3:forces:R:3 energy=1.0\nH 0 0 0 0 0 0\n"
+        )
+        # 220-byte ASCII stems well above the 189-byte threshold where
+        # stem + format + 16-hex digest + 32-hex generation would exceed 255 B.
+        long_a = self.root / f"{'a' * 219}1.extxyz"
+        long_b = self.root / f"{'a' * 219}2.extxyz"
+        long_a.write_text(frame)
+        long_b.write_text(frame.replace("energy=1.0", "energy=2.0"))
+
+        (lmdb_a,) = process_systems(str(long_a), fmt="extxyz")
+        (lmdb_b,) = process_systems(str(long_b), fmt="extxyz")
+        self.assertNotEqual(lmdb_a, lmdb_b)
+        for path_str in (lmdb_a, lmdb_b):
+            name_bytes = len(Path(path_str).name.encode("utf-8"))
+            self.assertLessEqual(name_bytes, 200)
+
+        for path_str, expected_energy in ((lmdb_a, 1.0), (lmdb_b, 2.0)):
+            data = LmdbDataSystem(path_str, ["H"], batch_size=1)
+            self.addCleanup(data.close)
+            data.add_data_requirements(
+                [DataRequirementItem("energy", 1, atomic=False, must=True)]
+            )
+            np.testing.assert_array_equal(
+                data.get_batch()["energy"], [[expected_energy]]
+            )
+
+        # Multi-byte UTF-8 stem near POSIX 255-byte filename limit (240 + 7 B).
+        utf8_source = self.root / f"{'水' * 80}.extxyz"
+        utf8_source.write_text(frame)
+        (lmdb_utf8,) = process_systems(str(utf8_source), fmt="extxyz")
+        self.assertLessEqual(len(Path(lmdb_utf8).name.encode("utf-8")), 200)
+        self.assertTrue(is_lmdb(lmdb_utf8))
+
+    def test_partially_labeled_extxyz_does_not_truncate_via_single_system_fallback(
+        self,
+    ) -> None:
+        """Per-frame ValueError in MultiSystems must not fall back to frame 1."""
+        labeled = (
+            "1\nProperties=species:S:1:pos:R:3:forces:R:3 energy=1.0\nH 0 0 0 0 0 0\n"
+        )
+        unlabeled = "1\nProperties=species:S:1:pos:R:3:forces:R:3\nH 1 0 0 0 0 0\n"
+        for name, fmt in (("partial.extxyz", "extxyz"), ("partial.xyz", "auto")):
+            source = self.root / name
+            source.write_text(labeled + unlabeled)
+            with self.assertRaisesRegex(ValueError, "No energy field"):
+                process_systems(str(source), fmt=fmt)
+            output = data_conversion._conversion_cache_path(
+                source, "extxyz", "deepmd/lmdb"
+            )
+            self.assertFalse(output.exists())
+            self.assertFalse(data_conversion._conversion_manifest_path(output).exists())
+            self.assertFalse(list(output.parent.glob(f"{output.stem}*.lmdb")))
+
+    def test_single_system_format_still_converts_without_multisystems_reader(
+        self,
+    ) -> None:
+        """Formats without MultiSystems.from still load through System/LabeledSystem."""
+        xyz = self.root / "plain.xyz"
+        xyz.write_text("1\nplain comment\nH 0 0 0\n")
+        (lmdb_path,) = process_systems(str(xyz), fmt="xyz", labeled=False)
+        self.assertTrue(is_lmdb(lmdb_path))
+        data = LmdbDataSystem(lmdb_path, ["H"], batch_size=1)
+        self.addCleanup(data.close)
+        batch = data.get_batch()
+        self.assertEqual(batch["coord"].shape, (1, 3))
+
+    def test_heartbeat_avoids_follow_symlinks_when_unsupported(self) -> None:
+        """Windows lacks follow_symlinks=False on os.utime; heartbeat must still run."""
+        lock_path = self.root / "win.lock"
+        calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        real_utime = os.utime
+
+        def record_utime(*args: object, **kwargs: object) -> None:
+            calls.append((args, kwargs))
+            real_utime(args[0], args[1])
+
+        with (
+            patch.object(data_conversion, "_CONVERSION_LOCK_HEARTBEAT_SECONDS", 0.01),
+            patch.object(data_conversion.os, "supports_follow_symlinks", set()),
+            patch.object(data_conversion.os, "utime", side_effect=record_utime),
+        ):
+            lock = data_conversion._ConversionLock(lock_path)
+            try:
+                deadline = data_conversion.time.monotonic() + 2.0
+                while not calls and data_conversion.time.monotonic() < deadline:
+                    data_conversion.time.sleep(0.01)
+            finally:
+                lock.release()
+        self.assertTrue(calls)
+        for _args, kwargs in calls:
+            self.assertNotIn("follow_symlinks", kwargs)
+
+    def test_grouped_npy_and_lmdb_match_legacy_dtypes_and_support_add_dict(
+        self,
+    ) -> None:
+        """Mixed-type NPY and LMDB children expose identical dtypes for tf.py_func."""
+        npy = self.root / "npy_mixed"
+        set0 = npy / "set.000"
+        set0.mkdir(parents=True)
+        (npy / "type.raw").write_text("0\n")
+        (npy / "type_map.raw").write_text("H\n")
+        np.save(set0 / "coord.npy", np.zeros((2, 3), dtype=np.float64))
+        np.save(
+            set0 / "box.npy",
+            np.broadcast_to(np.eye(3).reshape(1, 9) * 10.0, (2, 9)).copy(),
+        )
+        np.save(set0 / "real_atom_types.npy", np.zeros((2, 1), dtype=np.int32))
+        np.save(set0 / "energy.npy", np.ones((2, 1), dtype=np.float64))
+        np.save(set0 / "force.npy", np.zeros((2, 3), dtype=np.float64))
+
+        lmdb_path = self.root / "grouped.lmdb"
+        _write_minimal_lmdb(str(lmdb_path))
+
+        grouped = get_data(
+            {"systems": [str(npy), str(lmdb_path)], "batch_size": 1},
+            4.0,
+            ["H"],
+            None,
+        )
+        self.addCleanup(data_system.close_data_systems, grouped)
+        grouped.add_dict(
+            {
+                "energy": DataRequirementItem("energy", 1, atomic=False).dict,
+                "force": DataRequirementItem("force", 3, atomic=True).dict,
+            }
+        )
+        npy_batch = grouped.children[0].get_batch()
+        lmdb_batch = grouped.children[1].get_batch()
+        self.assertEqual(set(npy_batch), set(lmdb_batch))
+        for key in npy_batch:
+            self.assertEqual(
+                np.asarray(npy_batch[key]).dtype,
+                np.asarray(lmdb_batch[key]).dtype,
+                f"dtype mismatch for key {key!r}",
+            )
+
+    def test_get_neighbor_stat_data_validates_lmdb_before_conversion(self) -> None:
+        """Invalid LMDB neighbor-stat configs must fail before dpdata writes cache."""
+        with patch.dict(sys.modules, {"dpdata": self.fake_dpdata}):
+            with self.assertRaisesRegex(ValueError, "model/type_map"):
+                data_system.get_neighbor_stat_data(
+                    {"systems": str(self.source), "format": "extxyz"}, None
+                )
+            with self.assertRaisesRegex(ValueError, "sys_probs"):
+                data_system.get_neighbor_stat_data(
+                    {
+                        "systems": str(self.source),
+                        "format": "extxyz",
+                        "sys_probs": [1.0],
+                    },
+                    ["H"],
+                )
+        self.assertEqual(_FakeMultiSystems.write_count, 0)
+
+    def test_lmdb_cleanup_and_auto_prob_validation(self) -> None:
+        """LMDB handles close on close(), init error, and dp test errors."""
+        from deepmd.dpmodel.utils import (
+            lmdb_data,
+        )
+        from deepmd.dpmodel.utils.lmdb_data_system import (
+            LmdbDataSystem as DpmodelLmdbDataSystem,
+        )
+
+        # Convert via dpdata so system_info / frame_system_ids are populated
+        # and auto_prob_style validation runs inside __init__.
+        frame = (
+            "1\nProperties=species:S:1:pos:R:3:forces:R:3 energy=1.0\nH 0 0 0 0 0 0\n"
+        )
+        self.source.write_text(frame)
+        (lmdb_path,) = process_systems(str(self.source), fmt="extxyz")
+        resolved = os.path.realpath(lmdb_path)
+
+        # compute_block_targets rejects malformed prefixes and negative weights
+        # on blocks emptied by filtering.
+        with self.assertRaisesRegex(RuntimeError, "Unknown auto prob style"):
+            lmdb_data.compute_block_targets("prob_sys_size_typo", 2, [2, 2])
+        with self.assertRaisesRegex(ValueError, "no less than 0"):
+            lmdb_data.compute_block_targets("prob_sys_size;0:1:-1;1:2:1", 2, [0, 2])
+
+        # Failed __init__ releases LMDB env refcount cleanly.
+        with self.assertRaisesRegex(RuntimeError, "Unknown auto prob style"):
+            LmdbDataSystem(lmdb_path, ["H"], auto_prob_style="prob_sys_size_typo")
+        self.assertNotIn(resolved, lmdb_data._ENV_CACHE)
+
+        with self.assertRaisesRegex(RuntimeError, "Unknown auto prob style"):
+            DpmodelLmdbDataSystem(
+                lmdb_path, ["H"], auto_prob_style="prob_sys_size_typo"
+            )
+        self.assertNotIn(resolved, lmdb_data._ENV_CACHE)
+
+        # dpmodel LmdbDataSystem.close() closes lazy _test_data and prevents reopen.
+        ds = DpmodelLmdbDataSystem(lmdb_path, ["H"], batch_size=1, num_workers=0)
+        self.assertTrue(ds.data_systems)
+        self.assertIn(resolved, lmdb_data._ENV_CACHE)
+        ds.close()
+        self.assertNotIn(resolved, lmdb_data._ENV_CACHE)
+        self.assertEqual(ds.data_systems, [])
+        self.assertNotIn(resolved, lmdb_data._ENV_CACHE)
+
+        # dp test closes LmdbTestData even when tester.run raises.
+        fake_dp = types.SimpleNamespace(get_type_map=lambda: ["H"])
+        fake_tester = types.SimpleNamespace(
+            run=Mock(side_effect=RuntimeError("test failed"))
+        )
+        with (
+            patch("deepmd.entrypoints.test.DeepEval", return_value=fake_dp),
+            patch("deepmd.entrypoints.test.build_tester", return_value=fake_tester),
+            self.assertRaisesRegex(RuntimeError, "test failed"),
+        ):
+            run_model_test(
+                model="unused.pb",
+                system=lmdb_path,
+                datafile=None,
+                train_json=None,
+                numb_test=1,
+                rand_seed=None,
+                shuffle_test=False,
+                detail_file=None,
+                atomic=False,
+            )
+        self.assertNotIn(resolved, lmdb_data._ENV_CACHE)
+
 
 if __name__ == "__main__":
     unittest.main()

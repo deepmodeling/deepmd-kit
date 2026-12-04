@@ -40,6 +40,11 @@ log = logging.getLogger(__name__)
 _DPDATA_CACHE_DIR = ".deepmd_dpdata_cache"
 _DPDATA_DEFAULT_OUT_FORMAT = "deepmd/lmdb"
 _DPDATA_CONVERSION_SCHEMA_VERSION = "4"
+# Bound human-readable cache name components so derived paths (including
+# 32-hex LMDB generations and dpdata's `.tmp-*` staging directories) always
+# fit well within POSIX NAME_MAX (255 bytes) even for 255-byte or UTF-8 stems.
+_DPDATA_CACHE_STEM_MAX_BYTES = 48
+_DPDATA_CACHE_FMT_MAX_BYTES = 32
 _DPDATA_SOURCE_HASH_LIMIT = 1024 * 1024
 _CONVERSION_LOCK_HEARTBEAT_SECONDS = 5.0
 # Allow for shared-filesystem attribute caching before diagnosing a stalled
@@ -129,6 +134,16 @@ def _iter_conversion_inputs(path: str, patterns: list[str] | None) -> list[str]:
     return sorted(set(matches))
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate *text* to at most *max_bytes* UTF-8 bytes on a char boundary."""
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8", errors="ignore")
+    if len(encoded) <= max_bytes:
+        return encoded.decode("utf-8")
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _conversion_cache_path(
     source: Path, fmt: str, out_fmt: str, *, labeled: bool = True
 ) -> Path:
@@ -144,8 +159,17 @@ def _conversion_cache_path(
             f"labeled={labeled}"
         ).encode()
     ).hexdigest()[:16]
-    stem = source_resolved.stem or source_resolved.name or "dataset"
-    safe_out_fmt = out_fmt.replace("/", "-")
+    # The 16-hex digest hashes the full resolved path, so truncating the
+    # readable prefix preserves cache uniqueness while preventing ENAMETOOLONG.
+    raw_stem = source_resolved.stem or source_resolved.name or "dataset"
+    stem = _truncate_utf8(raw_stem, _DPDATA_CACHE_STEM_MAX_BYTES) or "dataset"
+    safe_out_fmt = (
+        _truncate_utf8(
+            out_fmt.replace("/", "-").replace("\\", "-"),
+            _DPDATA_CACHE_FMT_MAX_BYTES,
+        )
+        or "dpdata"
+    )
     suffix = ".lmdb" if _is_dpdata_lmdb_format(out_fmt) else ""
     return Path.cwd() / _DPDATA_CACHE_DIR / f"{stem}-{safe_out_fmt}-{digest}{suffix}"
 
@@ -389,7 +413,13 @@ class _ConversionLock:
             with _conversion_lock_guard(self.path):
                 if not _same_lock_file(self.path, self._stat):
                     return
-                os.utime(self.path, None, follow_symlinks=False)
+                # Windows does not support follow_symlinks=False on os.utime;
+                # _same_lock_file already verified under the guard that this
+                # path still names our regular lock inode.
+                if os.utime in os.supports_follow_symlinks:
+                    os.utime(self.path, None, follow_symlinks=False)
+                else:
+                    os.utime(self.path, None)
 
     def release(self) -> None:
         """Stop heartbeating and remove only the lock inode we own."""
@@ -518,6 +548,30 @@ def _publish_conversion_output(tmp_output: Path, output: Path) -> None:
         _remove_path(backup)
 
 
+def _dpdata_format_supports_multi_systems(dpdata_mod: Any, fmt: str) -> bool | None:
+    """Return whether *fmt* implements dpdata's MultiSystems reader, if known.
+
+    Returns ``None`` when the format registry is unavailable (for example,
+    minimal test doubles) or *fmt* is not directly registered (such as
+    ``"auto"`` on extensionless filenames like ``OUTCAR``).
+    """
+    format_mod = getattr(dpdata_mod, "format", None)
+    format_base = getattr(format_mod, "Format", None)
+    get_formats = getattr(format_base, "get_formats", None)
+    if format_base is None or not callable(get_formats):
+        return None
+    fmt_cls = get_formats().get(fmt.lower())
+    if fmt_cls is None:
+        return None
+    not_implemented_mode = getattr(
+        getattr(format_base, "MultiModes", None), "NotImplemented", 0
+    )
+    return (
+        fmt_cls.from_multi_systems is not format_base.from_multi_systems
+        or getattr(fmt_cls, "MultiMode", not_implemented_mode) != not_implemented_mode
+    )
+
+
 def _write_dpdata_conversion(
     source: Path, fmt: str, out_fmt: str, output: Path, *, labeled: bool = True
 ) -> None:
@@ -528,7 +582,9 @@ def _write_dpdata_conversion(
 
     Loading is labeled unless explicitly disabled by the user. A failed
     labeled read must never silently discard labels and cache unsupervised
-    data, even when an unlabeled reader would accept the same input.
+    data, even when an unlabeled reader would accept the same input. Likewise,
+    a per-frame failure in a MultiSystems-capable reader must never fall back
+    to the single-system reader, which may return only the first frame.
     """
     try:
         import dpdata
@@ -539,19 +595,34 @@ def _write_dpdata_conversion(
             "automatic dataset conversion."
         ) from exc
 
-    multi_systems = dpdata.MultiSystems()
-    try:
-        multi_systems.load_systems_from_file(str(source), fmt=fmt, labeled=labeled)
-    except (NotImplementedError, ValueError) as load_error:
-        # Some formats implement the single-system reader but not the
-        # MultiSystems reader. Preserve the user's label contract here too.
+    supports_multi = _dpdata_format_supports_multi_systems(dpdata, fmt)
+    if supports_multi is False:
+        # Format only implements the single-system reader; load directly so
+        # parse errors are reported verbatim while keeping the label contract.
         system_class = dpdata.LabeledSystem if labeled else dpdata.System
+        multi_systems = dpdata.MultiSystems(system_class(str(source), fmt=fmt))
+    else:
+        multi_systems = dpdata.MultiSystems()
         try:
-            system = system_class(str(source), fmt=fmt)
-        except Exception:
-            raise load_error from None
-        multi_systems = dpdata.MultiSystems(system)
-    if len(multi_systems) == 0:
+            multi_systems.load_systems_from_file(str(source), fmt=fmt, labeled=labeled)
+        except NotImplementedError as load_error:
+            if supports_multi is True:
+                # Never retry a MultiSystems-capable format with a single-system
+                # reader, which may read only the first frame and silently drop
+                # later frames after a per-frame NotImplementedError.
+                raise
+            # When the format registry is unavailable or fmt is unresolved
+            # (e.g. "auto" on an extensionless file like OUTCAR), fall back
+            # only on NotImplementedError while preserving the label contract.
+            system_class = dpdata.LabeledSystem if labeled else dpdata.System
+            try:
+                system = system_class(str(source), fmt=fmt)
+            except Exception:
+                raise load_error from None
+            multi_systems = dpdata.MultiSystems(system)
+    if len(multi_systems) == 0 or (
+        hasattr(multi_systems, "get_nframes") and multi_systems.get_nframes() == 0
+    ):
         raise RuntimeError(f"No frames were loaded by dpdata from {source}")
 
     if _is_dpdata_lmdb_format(out_fmt):
@@ -589,7 +660,7 @@ def _convert_system_by_dpdata(
     published = _current_conversion(source, output)
     is_lmdb = _is_dpdata_lmdb_format(out_fmt)
 
-    lock_path = output.with_suffix(output.suffix + ".lock")
+    lock_path = output.with_name(output.name + ".lock")
     # Reuse only this pre-lock check. Waiting, acquiring the lock and writing
     # each require fresh scans because the source can change between phases.
     while published is None:

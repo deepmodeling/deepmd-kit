@@ -3320,7 +3320,9 @@ def compute_block_targets(
             return []
         return [([index], target) for index in retained]
 
-    if not auto_prob_style.startswith("prob_sys_size"):
+    if auto_prob_style != "prob_sys_size" and not auto_prob_style.startswith(
+        "prob_sys_size;"
+    ):
         raise RuntimeError(f"Unknown auto prob style: {auto_prob_style}")
 
     # Parse block definitions from the auto_prob string
@@ -3336,6 +3338,14 @@ def compute_block_targets(
     # uniformly already gives. There is nothing to reweight.
     if not blocks:
         return []
+
+    # Validate all configured block weights before dropping empty blocks so
+    # negative or non-finite weights on filtered blocks are never ignored.
+    all_block_weights = np.asarray([weight for _, _, weight in blocks], dtype=float)
+    if not np.all(np.isfinite(all_block_weights)):
+        raise ValueError("block weights must be finite")
+    if np.any(all_block_weights < 0):
+        raise ValueError("the weight of a block should be no less than 0")
 
     # Drop blocks that retain zero frames (can happen when ``filter:N``
     # eliminates every system in a block). prob_sys_size_ext's per-block
@@ -3376,10 +3386,6 @@ def compute_block_targets(
         blocks = nonempty
 
     block_weights = np.asarray([weight for _, _, weight in blocks], dtype=float)
-    if not np.all(np.isfinite(block_weights)):
-        raise ValueError("block weights must be finite")
-    if np.any(block_weights < 0):
-        raise ValueError("the weight of a block should be no less than 0")
     if np.sum(block_weights) <= 0:
         raise ValueError("the sum of block weights should be greater than 0")
 

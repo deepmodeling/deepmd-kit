@@ -907,47 +907,56 @@ class LmdbDataSystem:
         }
 
         self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
-        # Box availability is part of stack compatibility. Register it before
-        # any grouping so periodic and non-periodic frames never share the
-        # scalar ``find_box`` flag of one legacy batch.
-        box_requirement = DataRequirementItem(
-            "box",
-            9,
-            atomic=False,
-            must=False,
-            default=np.zeros(9, dtype=GLOBAL_NP_FLOAT_PRECISION),
-        )
-        self._reader.add_data_requirement([box_requirement])
-        self._test_data = LmdbTestData(
-            lmdb_path,
-            type_map=type_map,
-            shuffle_test=False,
-        )
-        self._test_data.add_data_requirement([box_requirement])
-        # LMDB is defined as mixed-type by its reader contract; determining
-        # this must not scan every frame during data-system initialization.
-        self.mixed_type = self._reader.mixed_type
-        self.nsystems = 1
-        self.natoms = [
-            int(self._reader.frame_nlocs.max()) if len(self._reader.frame_nlocs) else 0
-        ]
-        self.batch_size = [self._reader.batch_size]
-        self.sys_probs = [1.0]
-
-        block_targets = None
-        if auto_prob_style is not None and self._reader.frame_system_ids is not None:
-            block_targets = compute_block_targets(
-                auto_prob_style,
-                self._reader.nsystems,
-                self._reader.system_nframes,
+        try:
+            # Box availability is part of stack compatibility. Register it before
+            # any grouping so periodic and non-periodic frames never share the
+            # scalar ``find_box`` flag of one legacy batch.
+            box_requirement = DataRequirementItem(
+                "box",
+                9,
+                atomic=False,
+                must=False,
+                default=np.zeros(9, dtype=GLOBAL_NP_FLOAT_PRECISION),
             )
-        self._sampler = LmdbBatchSampler(
-            self._reader,
-            shuffle=True,
-            seed=seed,
-            block_targets=block_targets,
-        )
-        self._batch_iterator = LmdbBatchIterator(self._reader, self._sampler, 0)
+            self._reader.add_data_requirement([box_requirement])
+            self._test_data = LmdbTestData(
+                lmdb_path,
+                type_map=type_map,
+                shuffle_test=False,
+            )
+            self._test_data.add_data_requirement([box_requirement])
+            # LMDB is defined as mixed-type by its reader contract; determining
+            # this must not scan every frame during data-system initialization.
+            self.mixed_type = self._reader.mixed_type
+            self.nsystems = 1
+            self.natoms = [
+                int(self._reader.frame_nlocs.max())
+                if len(self._reader.frame_nlocs)
+                else 0
+            ]
+            self.batch_size = [self._reader.batch_size]
+            self.sys_probs = [1.0]
+
+            block_targets = None
+            if (
+                auto_prob_style is not None
+                and self._reader.frame_system_ids is not None
+            ):
+                block_targets = compute_block_targets(
+                    auto_prob_style,
+                    self._reader.nsystems,
+                    self._reader.system_nframes,
+                )
+            self._sampler = LmdbBatchSampler(
+                self._reader,
+                shuffle=True,
+                seed=seed,
+                block_targets=block_targets,
+            )
+            self._batch_iterator = LmdbBatchIterator(self._reader, self._sampler, 0)
+        except BaseException:
+            self.close()
+            raise
 
     @cached_property
     def nbatches(self) -> list[int]:
@@ -1058,6 +1067,28 @@ class LmdbDataSystem:
             self.__dict__.pop("_group_views", None)
             self.__dict__.pop("nbatches", None)
 
+    def add_dict(self, adict: dict[str, dict[str, Any]]) -> None:
+        """Add items to the data system by a ``dict``."""
+        items = [
+            DataRequirementItem(
+                key,
+                spec["ndof"],
+                atomic=spec["atomic"],
+                must=spec["must"],
+                high_prec=spec["high_prec"],
+                type_sel=spec["type_sel"],
+                repeat=spec["repeat"],
+                default=spec["default"],
+                dtype=spec.get("dtype"),
+                output_natoms_for_type_sel=spec.get(
+                    "output_natoms_for_type_sel", False
+                ),
+            )
+            for key, spec in adict.items()
+        ]
+        if items:
+            self.add_data_requirements(items)
+
     def add_data_requirement(self, data_requirement: list[DataRequirementItem]) -> None:
         """Alias used by DataLoader-style backends."""
         self.add_data_requirements(data_requirement)
@@ -1143,7 +1174,9 @@ class LmdbDataSystem:
         # Legacy mixed-type consumers require the per-type slots to sum to
         # nloc. Composition is frame-specific and lives in real_natoms_vec;
         # independent type maxima can exceed the size of every actual frame.
-        natoms_vec = np.zeros(2 + len(self._type_map), dtype=np.int32)
+        # Match DeepmdDataSystem's platform ``int`` dtype so TF DatasetLoader
+        # (tf.py_func) sees identical dtypes across grouped NPY and LMDB data.
+        natoms_vec = np.zeros(2 + len(self._type_map), dtype=int)
         natoms_vec[:3] = pad_nloc
 
         out["type"] = atype
@@ -1156,7 +1189,7 @@ class LmdbDataSystem:
             out["find_box"] = np.float32(0.0 if np.allclose(out["box"], 0.0) else 1.0)
         out.setdefault("find_coord", np.float32(1.0))
         if "numb_copy" not in out:
-            out["numb_copy"] = np.ones((nframes, 1), dtype=np.int64)
+            out["numb_copy"] = np.ones((nframes, 1), dtype=int)
             out["find_numb_copy"] = np.float32(0.0)
         out["default_mesh"] = np.asarray(
             make_default_mesh(bool(float(out["find_box"]) > 0.5), self.mixed_type),
@@ -1666,6 +1699,16 @@ def get_data(
 
 def get_neighbor_stat_data(jdata: DataConfig, type_map: list[str] | None) -> Any:
     """Expose every discovered source to backend neighbor-statistic kernels."""
+    # Validate LMDB requirements before resolve_data_groups triggers dpdata
+    # conversion so invalid configs fail fast without writing cache files.
+    for config in data_group_configs(jdata):
+        if conversion_will_write_lmdb(config):
+            validate_lmdb_sampling_options(config)
+            if not type_map:
+                raise ValueError(
+                    "LMDB training data requires model/type_map to be set."
+                )
+
     sources = []
     for group in resolve_data_groups(jdata):
         for source in resolve_data_sources(group):
@@ -1680,6 +1723,10 @@ def get_neighbor_stat_data(jdata: DataConfig, type_map: list[str] | None) -> Any
                     )
                 )
             else:
+                if not type_map:
+                    raise ValueError(
+                        "LMDB training data requires model/type_map to be set."
+                    )
                 from deepmd.dpmodel.utils.lmdb_data import (
                     make_neighbor_stat_data,
                 )

@@ -87,52 +87,60 @@ class LmdbDataSystem:
         world_size: int = 1,
         batch_multiple: int = 1,
     ) -> None:
-        self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
-        # Training, statistics, and validation must not mix periodic frames
-        # with frames whose cell is missing or zero.
-        self._reader.add_data_requirement(
-            [DataRequirementItem("box", 9, atomic=False, must=False)]
-        )
+        self._closed = False
         self._lmdb_path = lmdb_path
         self._test_data: LmdbTestData | None = None
         self._test_views: list[LmdbTestDataNlocView] | None = None
-
-        block_targets = None
-        if auto_prob_style is not None and self._reader.frame_system_ids is not None:
-            block_targets = compute_block_targets(
-                auto_prob_style,
-                self._reader.nsystems,
-                self._reader.system_nframes,
+        self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
+        try:
+            # Training, statistics, and validation must not mix periodic frames
+            # with frames whose cell is missing or zero.
+            self._reader.add_data_requirement(
+                [DataRequirementItem("box", 9, atomic=False, must=False)]
             )
 
-        if world_size > 1:
-            self._sampler: LmdbBatchSampler | DistributedLmdbBatchSampler = (
-                DistributedLmdbBatchSampler(
+            block_targets = None
+            if (
+                auto_prob_style is not None
+                and self._reader.frame_system_ids is not None
+            ):
+                block_targets = compute_block_targets(
+                    auto_prob_style,
+                    self._reader.nsystems,
+                    self._reader.system_nframes,
+                )
+
+            if world_size > 1:
+                self._sampler: LmdbBatchSampler | DistributedLmdbBatchSampler = (
+                    DistributedLmdbBatchSampler(
+                        self._reader,
+                        rank=rank,
+                        world_size=world_size,
+                        shuffle=True,
+                        seed=seed,
+                        block_targets=block_targets,
+                        pad_to_multiple=batch_multiple,
+                    )
+                )
+            else:
+                self._sampler = LmdbBatchSampler(
                     self._reader,
-                    rank=rank,
-                    world_size=world_size,
                     shuffle=True,
                     seed=seed,
                     block_targets=block_targets,
                     pad_to_multiple=batch_multiple,
                 )
+            num_workers = (
+                get_lmdb_num_workers() if num_workers is None else int(num_workers)
             )
-        else:
-            self._sampler = LmdbBatchSampler(
+            self._batch_iterator = LmdbBatchIterator(
                 self._reader,
-                shuffle=True,
-                seed=seed,
-                block_targets=block_targets,
-                pad_to_multiple=batch_multiple,
+                self._sampler,
+                num_workers,
             )
-        num_workers = (
-            get_lmdb_num_workers() if num_workers is None else int(num_workers)
-        )
-        self._batch_iterator = LmdbBatchIterator(
-            self._reader,
-            self._sampler,
-            num_workers,
-        )
+        except BaseException:
+            self.close()
+            raise
 
     @cached_property
     def _stat_groups(self) -> list[tuple[int, np.ndarray]]:
@@ -280,15 +288,21 @@ class LmdbDataSystem:
         self._reader.set_frame_transform(transform)
 
     def close(self) -> None:
-        """Cancel prefetched work and release decoder processes."""
+        """Cancel prefetched work and release decoder processes and LMDB handles."""
+        if getattr(self, "_closed", True):
+            return
         iterator = getattr(self, "_batch_iterator", None)
         if iterator is not None:
             iterator.close()
+        test_data = getattr(self, "_test_data", None)
+        if test_data is not None:
+            test_data.close()
         reader = getattr(self, "_reader", None)
         if reader is not None:
             reader.close()
         self._test_views = None
         self._test_data = None
+        self._closed = True
 
     def __del__(self) -> None:
         """Release worker processes during interpreter teardown."""
@@ -345,6 +359,8 @@ class LmdbDataSystem:
         availability is uniform within a view, so scalar ``find_*`` flags
         retain the same meaning as in the ordinary data-system interface.
         """
+        if self._closed:
+            return []
         if self._test_data is None:
             self._test_data = LmdbTestData(
                 self._lmdb_path,

@@ -220,57 +220,64 @@ class LmdbDataset(Dataset):
         seed: int | list[int] | None = None,
     ) -> None:
         self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
-        # A batch has one periodicity: zero/missing cells must be separated
-        # exactly, including in statistics and full-validation snapshots.
-        self._reader.add_data_requirement(
-            [DataRequirementItem("box", 9, atomic=False, must=False)]
-        )
-        self._collate = functools.partial(
-            _collate_lmdb_batch, config=self._reader.decode_config
-        )
-
-        # Compute block_targets from auto_prob_style if provided. An empty
-        # result means the configured probabilities need no reweighting, which
-        # is the common case and worth no log line of its own.
-        self._block_targets = None
-        if auto_prob_style is not None and self._reader.frame_system_ids is not None:
-            self._block_targets = compute_block_targets(
-                auto_prob_style,
-                self._reader.nsystems,
-                self._reader.system_nframes,
+        try:
+            # A batch has one periodicity: zero/missing cells must be separated
+            # exactly, including in statistics and full-validation snapshots.
+            self._reader.add_data_requirement(
+                [DataRequirementItem("box", 9, atomic=False, must=False)]
             )
-            if self._block_targets:
-                log.info(
-                    f"LMDB auto_prob: {len(self._block_targets)} blocks, "
-                    f"nsystems={self._reader.nsystems}"
+            self._collate = functools.partial(
+                _collate_lmdb_batch, config=self._reader.decode_config
+            )
+
+            # Compute block_targets from auto_prob_style if provided. An empty
+            # result means the configured probabilities need no reweighting, which
+            # is the common case and worth no log line of its own.
+            self._block_targets = None
+            if (
+                auto_prob_style is not None
+                and self._reader.frame_system_ids is not None
+            ):
+                self._block_targets = compute_block_targets(
+                    auto_prob_style,
+                    self._reader.nsystems,
+                    self._reader.system_nframes,
+                )
+                if self._block_targets:
+                    log.info(
+                        f"LMDB auto_prob: {len(self._block_targets)} blocks, "
+                        f"nsystems={self._reader.nsystems}"
+                    )
+
+            # The common sampler advances integer seeds by epoch. Fold the
+            # rank/seed pair into one reproducible integer before handing it off.
+            sampler_seed = (
+                int(np.random.SeedSequence(seed).generate_state(1)[0])
+                if isinstance(seed, list)
+                else seed
+            )
+            sampler = LmdbBatchSampler(
+                self._reader,
+                shuffle=True,
+                seed=sampler_seed,
+                block_targets=self._block_targets,
+            )
+            self._batch_sampler = _LmdbBatchSamplerTorch(sampler)
+
+            with torch.device("cpu"):
+                self._inner_dataloader = DataLoader(
+                    self,
+                    batch_sampler=self._batch_sampler,
+                    num_workers=0,
+                    collate_fn=self._collate,
                 )
 
-        # The common sampler advances integer seeds by epoch. Fold the
-        # rank/seed pair into one reproducible integer before handing it off.
-        sampler_seed = (
-            int(np.random.SeedSequence(seed).generate_state(1)[0])
-            if isinstance(seed, list)
-            else seed
-        )
-        sampler = LmdbBatchSampler(
-            self._reader,
-            shuffle=True,
-            seed=sampler_seed,
-            block_targets=self._block_targets,
-        )
-        self._batch_sampler = _LmdbBatchSamplerTorch(sampler)
-
-        with torch.device("cpu"):
-            self._inner_dataloader = DataLoader(
-                self,
-                batch_sampler=self._batch_sampler,
-                num_workers=0,
-                collate_fn=self._collate,
-            )
-
-        # Homogeneous dataloaders for make_stat_input, built on first use and
-        # discarded whenever new requirements change how frames decode.
-        self._nloc_dataloaders: list[DataLoader] | None = None
+            # Homogeneous dataloaders for make_stat_input, built on first use and
+            # discarded whenever new requirements change how frames decode.
+            self._nloc_dataloaders: list[DataLoader] | None = None
+        except BaseException:
+            self.close()
+            raise
 
     def _build_nloc_dataloaders(self) -> None:
         """Build the homogeneous loaders used by model-stat collection."""
