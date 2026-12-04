@@ -421,7 +421,8 @@ void PairDeepMD::compute(int eflag, int vflag) {
   } else {
     if (ensemble.empty()) {
       try {
-        deep_pot.compute(dener, dforce, dvirial, dcoord, dtype, dbox);
+        deep_pot.compute(dener, dforce, dvirial, dcoord, dtype, dbox, fparam,
+                         daparam, charge_spin);
       } catch (deepmd_compat::deepmd_exception& e) {
         error->one(FLERR, e.what());
       }
@@ -437,9 +438,28 @@ void PairDeepMD::compute(int eflag, int vflag) {
     }
   }
 
-  // accumulate energy and virial
+  double reported_energy = dener;
+  free_energy_val = scale[1][1] * dener * ener_unit_cvt_factor;
+  internal_energy_val = 0.0;
+#ifdef DP_USE_CXX_API
+  const auto& entropy = deep_pot.get_ele_entropy();
+  const auto& internal = deep_pot.get_internal_energy();
+  electronic_thermo_available = !entropy.empty() && !internal.empty();
+  if (out_internal_energy && nlocal > 0 && !electronic_thermo_available) {
+    error->one(FLERR,
+               "out_internal_energy requires an electronic-temperature model");
+  }
+  ele_entropy_val =
+      entropy.empty() ? 0.0 : scale[1][1] * entropy[0] * ener_unit_cvt_factor;
+  if (!internal.empty()) {
+    internal_energy_val = scale[1][1] * internal[0] * ener_unit_cvt_factor;
+  }
+  if (out_internal_energy && !internal.empty()) {
+    reported_energy = internal[0];
+  }
+#endif
   if (eflag) {
-    eng_vdwl += scale[1][1] * dener * ener_unit_cvt_factor;
+    eng_vdwl += scale[1][1] * reported_energy * ener_unit_cvt_factor;
   }
   if (vflag) {
     virial[0] += 1.0 * dvirial[0] * scale[1][1] * ener_unit_cvt_factor;
@@ -465,6 +485,7 @@ static bool is_key(const string& input) {
   keys.push_back("ttm");
   keys.push_back("virtual_len");
   keys.push_back("spin_norm");
+  keys.push_back("out_internal_energy");
 
   for (int ii = 0; ii < keys.size(); ++ii) {
     if (input == keys[ii]) {
@@ -475,6 +496,7 @@ static bool is_key(const string& input) {
 }
 
 void PairDeepMD::settings(int narg, char** arg) {
+  out_internal_energy = false;
   if (narg <= 0) {
     error->all(FLERR, "Illegal pair_style command");
   }
@@ -625,6 +647,18 @@ void PairDeepMD::settings(int narg, char** arg) {
                                is_key);
     } else if (string(arg[iarg]) == string("spin_norm")) {
       parse_spin_vector_option(spin_norm, "spin_norm", iarg, narg, arg, is_key);
+    } else if (string(arg[iarg]) == string("out_internal_energy")) {
+      if (!supports_thermo()) {
+        error->all(FLERR,
+                   "out_internal_energy requires a deepmd pair style with "
+                   "thermodynamic output support");
+      }
+#ifdef DP_USE_CXX_API
+      out_internal_energy = true;
+#else
+      error->all(FLERR, "out_internal_energy requires the DeePMD C++ API");
+#endif
+      iarg += 1;
     }
   }
 

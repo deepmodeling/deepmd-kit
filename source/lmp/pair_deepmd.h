@@ -48,6 +48,12 @@ class PairDeepMD : public PairDeepBaseModel {
   void unpack_reverse_comm(int, int*, double*) override;
   double eval_energy_with_fparam(const std::vector<double>& fparam_override);
 
+  virtual bool supports_thermo() const { return true; }
+  double get_free_energy_LAMMPS() const { return free_energy_val; }
+  bool has_electronic_thermo() const { return electronic_thermo_available; }
+  double get_ele_entropy_LAMMPS() const { return ele_entropy_val; }
+  double get_internal_energy_LAMMPS() const { return internal_energy_val; }
+
  protected:
   // The first model of the ensemble, which drives the dynamics, and the
   // others, evaluated at the steps that write the model deviation.
@@ -60,6 +66,13 @@ class PairDeepMD : public PairDeepBaseModel {
   // The model carries a long-range module, which reads the cell of a
   // periodic system and no cell for a non-periodic one.
   bool long_range = false;
+
+ private:
+  bool out_internal_energy = false;
+  bool electronic_thermo_available = false;
+  double free_energy_val = 0.0;
+  double ele_entropy_val = 0.0;
+  double internal_energy_val = 0.0;
 };
 
 }  // namespace LAMMPS_NS

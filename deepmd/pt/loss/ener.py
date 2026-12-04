@@ -73,6 +73,11 @@ class EnergyStdLoss(TaskLoss):
         f_use_norm: bool = False,
         huber_delta: float | list[float] = 0.01,
         intensive_ener_virial: bool = False,
+        start_pref_se: float = 0.0,
+        limit_pref_se: float = 0.0,
+        start_pref_ts: float = 0.0,
+        limit_pref_ts: float = 0.0,
+        relative_ts: float | None = None,
         **kwargs: Any,
     ) -> None:
         r"""Construct a layer to compute loss on energy, force and virial.
@@ -146,6 +151,20 @@ class EnergyStdLoss(TaskLoss):
             first normalized by 1/N before applying the Huber formula, so this option does not
             provide a pure 1/N versus 1/N^2 toggle in that path. The default is false for
             backward compatibility with models trained using deepmd-kit <= 3.1.3.
+        start_pref_se : float
+            The prefactor of electronic entropy loss at the start of the training.
+        limit_pref_se : float
+            The prefactor of electronic entropy loss at the end of the training.
+        start_pref_ts : float
+            The prefactor of entropy contribution (T*S) loss at the start of the training.
+        limit_pref_ts : float
+            The prefactor of entropy contribution (T*S) loss at the end of the training.
+        relative_ts : float
+            If provided, relative error will be used for the T*S loss. The difference
+            of T*S will be normalized by the magnitude of the T*S label with a shift
+            given by relative_ts, i.e. D(TS) / ( |TS| + relative_ts ). This helps
+            balance the loss contribution across wide temperature ranges where T*S
+            spans multiple orders of magnitude.
         **kwargs
             Other keyword arguments.
         """
@@ -170,6 +189,8 @@ class EnergyStdLoss(TaskLoss):
         # linear-size labels above, do not request them merely because a mock
         # inference loss is collecting requirements for ``dp change-bias``.
         self.has_h = start_pref_h != 0.0 or limit_pref_h != 0.0
+        self.has_se = start_pref_se != 0.0 or limit_pref_se != 0.0
+        self.has_ts = start_pref_ts != 0.0 or limit_pref_ts != 0.0
 
         self.start_pref_e = start_pref_e
         self.limit_pref_e = limit_pref_e
@@ -185,8 +206,15 @@ class EnergyStdLoss(TaskLoss):
         self.limit_pref_gf = limit_pref_gf
         self.start_pref_h = start_pref_h
         self.limit_pref_h = limit_pref_h
+        self.start_pref_se = start_pref_se
+        self.limit_pref_se = limit_pref_se
+        self.start_pref_ts = start_pref_ts
+        self.limit_pref_ts = limit_pref_ts
         self.use_default_pf = use_default_pf
         self.relative_f = relative_f
+        self.relative_ts = relative_ts
+        if relative_ts is not None and relative_ts <= 0.0:
+            raise ValueError("relative_ts must be positive.")
         self.enable_atom_ener_coeff = enable_atom_ener_coeff
         self.numb_generalized_coord = numb_generalized_coord
         if self.has_gf and self.numb_generalized_coord < 1:
@@ -247,6 +275,21 @@ class EnergyStdLoss(TaskLoss):
         more_loss: dict[str, torch.Tensor]
             Other losses for display.
         """
+        entropy_enabled = self.has_se or self.has_ts
+        find_entropy = (
+            label.get("find_ele_entropy", 0.0) if "ele_entropy" in label else 0.0
+        )
+        entropy_supervised = entropy_enabled and find_entropy != 0.0
+        fparam = input_dict.get("fparam")
+        if entropy_supervised and fparam is None:
+            raise ValueError(
+                "Entropy fitting requires electronic temperatures in fparam."
+            )
+        if entropy_supervised and natoms == 0:
+            raise ValueError(
+                "Entropy fitting requires at least one real atom per frame."
+            )
+
         model_pred = self._inject_atom_mask(model(**input_dict), input_dict)
         coef = learning_rate / self.starter_learning_rate
         pref_e = self.limit_pref_e + (self.start_pref_e - self.limit_pref_e) * coef
@@ -256,6 +299,8 @@ class EnergyStdLoss(TaskLoss):
         pref_pf = self.limit_pref_pf + (self.start_pref_pf - self.limit_pref_pf) * coef
         pref_gf = self.limit_pref_gf + (self.start_pref_gf - self.limit_pref_gf) * coef
         pref_h = self.limit_pref_h + (self.start_pref_h - self.limit_pref_h) * coef
+        pref_se = self.limit_pref_se + (self.start_pref_se - self.limit_pref_se) * coef
+        pref_ts = self.limit_pref_ts + (self.start_pref_ts - self.limit_pref_ts) * coef
 
         loss = torch.zeros(1, dtype=env.GLOBAL_PT_FLOAT_PRECISION, device=env.DEVICE)[0]
         more_loss = {}
@@ -267,6 +312,10 @@ class EnergyStdLoss(TaskLoss):
         if "mask" in model_pred:
             maskf = model_pred["mask"]  # [nf, nloc], float
             real_natoms_f = torch.sum(maskf, dim=-1)  # [nf]
+            if entropy_supervised and torch.any(real_natoms_f == 0):
+                raise ValueError(
+                    "Entropy fitting requires at least one real atom per frame."
+                )
             inv = (1.0 / real_natoms_f).reshape(-1)  # [nf]
             _nf = maskf.shape[0]
             _nloc = maskf.shape[1]
@@ -828,6 +877,79 @@ class EnergyStdLoss(TaskLoss):
             if mae:
                 more_loss["mae_h"] = self.display_if_exist(mae_h.detach(), find_hessian)
 
+        if entropy_enabled and "ele_entropy" not in model_pred:
+            raise ValueError("Entropy fitting requires model.electronic_temperature.")
+        if entropy_enabled and not entropy_supervised:
+            # Keep backward valid when entropy is the only enabled loss.
+            if not loss.requires_grad:
+                loss += model_pred["energy"].reshape(-1)[:0].sum()
+            prefix = "rmse" if self.loss_func == "mse" else "mae"
+            for term, enabled in (("se", self.has_se), ("ts", self.has_ts)):
+                if enabled:
+                    more_loss[f"{prefix}_{term}"] = torch.nan
+                    if self.loss_func == "mse" and not self.inference:
+                        more_loss[f"l2_{term}_loss"] = torch.nan
+        entropy_atom_norm = inv.reshape(-1, 1) if maskf is not None else atom_norm
+        if self.has_se and entropy_supervised:
+            pref_se = pref_se * find_entropy
+            se_pred = model_pred["ele_entropy"]
+            diff_se = se_pred - label["ele_entropy"].reshape_as(se_pred)
+            if self.loss_func == "mse":
+                weighted_se = fparam.to(se_pred) * diff_se.square()
+                if not self.inference:
+                    more_loss["l2_se_loss"] = self.display_if_exist(
+                        weighted_se.mean().detach(), find_entropy
+                    )
+                loss += pref_se * (weighted_se * entropy_atom_norm**norm_exp).mean()
+                rmse_se = (diff_se * entropy_atom_norm).square().mean().sqrt()
+                more_loss["rmse_se"] = self.display_if_exist(
+                    rmse_se.detach(), find_entropy
+                )
+            elif self.loss_func == "mae":
+                abs_se = diff_se.abs() * entropy_atom_norm
+                loss += pref_se * (fparam.to(se_pred) * abs_se).mean()
+                more_loss["mae_se"] = self.display_if_exist(
+                    abs_se.mean().detach(),
+                    find_entropy,
+                )
+            else:
+                raise NotImplementedError(
+                    f"Loss type {self.loss_func} is not implemented for "
+                    "electronic entropy loss."
+                )
+
+        if self.has_ts and entropy_supervised:
+            entropy = model_pred["ele_entropy"]
+            ts_label = fparam.to(entropy) * label["ele_entropy"].reshape_as(entropy)
+            residual = fparam.to(entropy) * entropy - ts_label
+            if self.relative_ts is not None:
+                residual = residual / (ts_label.abs() + self.relative_ts)
+            if self.loss_func == "mse":
+                squared_ts = residual.square()
+                loss += (
+                    pref_ts
+                    * find_entropy
+                    * (squared_ts * entropy_atom_norm**norm_exp).mean()
+                )
+                if not self.inference:
+                    more_loss["l2_ts_loss"] = self.display_if_exist(
+                        squared_ts.mean().detach(), find_entropy
+                    )
+                more_loss["rmse_ts"] = self.display_if_exist(
+                    (residual.detach() * entropy_atom_norm).square().mean().sqrt(),
+                    find_entropy,
+                )
+            elif self.loss_func == "mae":
+                ts_loss = (residual.abs() * entropy_atom_norm).mean()
+                loss += pref_ts * find_entropy * ts_loss
+                more_loss["mae_ts"] = self.display_if_exist(
+                    ts_loss.detach(), find_entropy
+                )
+            else:
+                raise NotImplementedError(
+                    f"Loss type {self.loss_func} is not implemented for entropy fitting."
+                )
+
         if not self.inference:
             more_loss["rmse"] = torch.sqrt(loss.detach())
         return model_pred, loss, more_loss
@@ -839,7 +961,7 @@ class EnergyStdLoss(TaskLoss):
         names = () if self.inference else ("rmse",)
         names += tuple(
             f"{prefix}_{term}"
-            for term in ("e", "f", "v", "ae", "pf")
+            for term in ("e", "f", "v", "ae", "pf", "se", "ts")
             if getattr(self, f"has_{term}")
         )
         return names + tuple(
@@ -936,6 +1058,16 @@ class EnergyStdLoss(TaskLoss):
                     special_shape="hessian",
                 )
             )
+        if self.has_se or self.has_ts:
+            label_requirement.append(
+                DataRequirementItem(
+                    "ele_entropy",
+                    ndof=1,
+                    atomic=False,
+                    must=False,
+                    high_prec=True,
+                )
+            )
         return label_requirement
 
     def serialize(self) -> dict:
@@ -948,9 +1080,7 @@ class EnergyStdLoss(TaskLoss):
         """
         data = {
             "@class": "EnergyLoss",
-            # Only Hessian-bearing payloads need the version-5 schema. Keeping
-            # ordinary energy losses at version 4 preserves existing readers.
-            "@version": 5 if self.has_h else 4,
+            "@version": 6 if (self.has_se or self.has_ts) else (5 if self.has_h else 4),
             "starter_learning_rate": self.starter_learning_rate,
             "start_pref_e": self.start_pref_e,
             "limit_pref_e": self.limit_pref_e,
@@ -974,9 +1104,17 @@ class EnergyStdLoss(TaskLoss):
             "use_default_pf": self.use_default_pf,
             "intensive_ener_virial": self.intensive_ener_virial,
         }
-        if self.start_pref_h != 0.0 or self.limit_pref_h != 0.0:
+        if self.has_h:
             data["start_pref_h"] = self.start_pref_h
             data["limit_pref_h"] = self.limit_pref_h
+        if self.has_se or self.has_ts:
+            data.update(
+                start_pref_se=self.start_pref_se,
+                limit_pref_se=self.limit_pref_se,
+                start_pref_ts=self.start_pref_ts,
+                limit_pref_ts=self.limit_pref_ts,
+                relative_ts=self.relative_ts,
+            )
         return data
 
     @classmethod
@@ -995,13 +1133,11 @@ class EnergyStdLoss(TaskLoss):
         """
         data = data.copy()
         version = data.pop("@version")
-        check_version_compatibility(version, 5, 1)
+        check_version_compatibility(version, 6, 1)
         data.pop("@class")
         # Handle backward compatibility for older versions without intensive_ener_virial
         if version < 3:
             data.setdefault("intensive_ener_virial", False)
-        # Version 5 introduced explicit Hessian prefactors. Version 1-4
-        # payloads therefore default to the standard non-Hessian loss.
         if version < 5:
             data.setdefault("start_pref_h", 0.0)
             data.setdefault("limit_pref_h", 0.0)
