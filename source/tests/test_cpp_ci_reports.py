@@ -310,7 +310,7 @@ def test_kokkos_report_commands_preserve_pytest_status(
         "                 'test_lammps_kokkos_atom_energy.py',\n"
         "                 'test_lammps_dpa4c_multiblock_kokkos.py',\n"
         "                 'test_lammps_model_devi_canonical.py'},\n"
-        "    'long-range.xml': {'test_lammps_dpa4c_long_range_kokkos.py'},\n"
+        "    'long-range.xml': {'test_lammps_dpa4c_long_range_kokkos.py', 'test_lammps_dpa4_2l_canonical.py'},\n"
         "}\n"
         "assert {Path(a).name for a in sys.argv if a.endswith('.py')} == expected[report.name]\n"
         "if report.name == 'spin.xml':\n"
@@ -343,3 +343,114 @@ def test_kokkos_report_commands_preserve_pytest_status(
     if failure != "spin.xml":
         expected.add("long-range.xml")
     assert {path.name for path in directories[0].iterdir()} == expected
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires GNU/Linux shell tools")
+@pytest.mark.parametrize(
+    ("cuda_visible_devices", "gpu_count", "ranks", "expected"),
+    [
+        (None, 4, 4, ["0", "1", "2", "3"]),
+        ("4,5,6,7", 4, 4, ["4", "5", "6", "7"]),
+        (
+            "GPU-aaa, GPU-bbb, GPU-ccc, GPU-ddd",
+            4,
+            4,
+            ["GPU-aaa", "GPU-bbb", "GPU-ccc", "GPU-ddd"],
+        ),
+        ("4,5", 2, 4, ["4", "5", "4", "5"]),
+    ],
+)
+def test_long_range_mpi_preserves_inherited_cuda_visible_devices(
+    tmp_path: Path,
+    cuda_visible_devices: str | None,
+    gpu_count: int,
+    ranks: int,
+    expected: list[str],
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_path = tmp_path / "ranks.jsonl"
+    python_stub = bin_dir / "python"
+    python_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "if sys.argv[1:2] == ['-c']:\n"
+        "    print(os.environ['MOCK_GPU_COUNT'])\n"
+        "    sys.exit(0)\n"
+        "with open(os.environ['MOCK_LOG'], 'a') as stream:\n"
+        "    stream.write(json.dumps({\n"
+        "        'rank': int(os.environ['OMPI_COMM_WORLD_LOCAL_RANK']),\n"
+        "        'cuda': os.environ.get('CUDA_VISIBLE_DEVICES'),\n"
+        "        'visible': os.environ.get('DP_VISIBLE_GPUS'),\n"
+        "    }) + '\\n')\n"
+    )
+    python_stub.chmod(0o755)
+    mpiexec_stub = bin_dir / "mpiexec"
+    mpiexec_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys\n"
+        "assert sys.argv[1] == '-n'\n"
+        "n = int(sys.argv[2])\n"
+        "cmd = sys.argv[3:]\n"
+        "for r in range(n):\n"
+        "    env = {**os.environ, 'OMPI_COMM_WORLD_LOCAL_RANK': str(r)}\n"
+        "    rc = subprocess.call(cmd, env=env)\n"
+        "    if rc != 0:\n"
+        "        sys.exit(rc)\n"
+    )
+    mpiexec_stub.chmod(0o755)
+    env = {
+        **os.environ,
+        "PYTHON": str(python_stub),
+        "MPIEXEC": str(mpiexec_stub),
+        "DP_LONG_RANGE_RANKS": str(ranks),
+        "DP_REQUIRE_LONG_RANGE_SLAB": "0",
+        "MOCK_GPU_COUNT": str(gpu_count),
+        "MOCK_LOG": str(log_path),
+    }
+    if cuda_visible_devices is None:
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
+    result = subprocess.run(
+        ["bash", str(ROOT / "source/install/test_long_range_mpi.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert [r["cuda"] for r in records] == expected
+    assert all(r["visible"] == str(gpu_count) for r in records)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires GNU/Linux shell tools")
+def test_long_range_mpi_fails_when_kokkos_required_and_unset(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python_stub = bin_dir / "python"
+    python_stub.write_text(f"#!{sys.executable}\nimport sys\nprint(2)\n")
+    python_stub.chmod(0o755)
+    mpiexec_stub = bin_dir / "mpiexec"
+    mpiexec_stub.write_text("#!/bin/bash\nexit 0\n")
+    mpiexec_stub.chmod(0o755)
+    env = {
+        **os.environ,
+        "PYTHON": str(python_stub),
+        "MPIEXEC": str(mpiexec_stub),
+        "DP_LONG_RANGE_RANKS": "2",
+        "DP_REQUIRE_LONG_RANGE_SLAB": "0",
+        "DP_REQUIRE_LAMMPS_KK": "1",
+    }
+    env.pop("LMP_KK", None)
+    env.pop("WATER_SCAN0_PLUGIN_KK", None)
+    result = subprocess.run(
+        ["bash", str(ROOT / "source/install/test_long_range_mpi.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "DP_REQUIRE_LAMMPS_KK=1" in result.stderr

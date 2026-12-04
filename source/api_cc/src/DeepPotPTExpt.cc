@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -126,9 +127,12 @@ FrameParameterLayout resolve_frame_parameter_layout(const char* name,
 // or zero for a system that one rank holds whole. The handle itself is read
 // only by the operator, with the width of ``MPI_Comm`` in its MPI library.
 at::Tensor communicator_tensor(const void* world) {
+  // Pinned when a CUDA runtime is present: it is a host input of an exported
+  // graph that may be captured.
+  const bool pin = torch::cuda::is_available();
   return torch::full(
       {1}, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(world)),
-      torch::TensorOptions().dtype(torch::kInt64));
+      torch::TensorOptions().dtype(torch::kInt64).pinned_memory(pin));
 }
 
 // A capture waits for the device, empties the cache of the allocator and
@@ -144,8 +148,11 @@ constexpr std::int64_t kStableMeshCalls = 64;
 // tensor of shape (1, 9), the rows of the row-major cell its lattice vectors,
 // zero for a non-periodic frame.
 at::Tensor cell_tensor(const std::vector<double>& box) {
-  auto cell =
-      torch::zeros({1, 9}, torch::TensorOptions().dtype(torch::kFloat64));
+  // Pinned when a CUDA runtime is present: ATen refuses a pageable H2D copy
+  // while a CUDA graph is being captured.
+  const bool pin = torch::cuda::is_available();
+  auto cell = torch::zeros(
+      {1, 9}, torch::TensorOptions().dtype(torch::kFloat64).pinned_memory(pin));
   if (!box.empty()) {
     std::copy(box.begin(), box.begin() + 9, cell.data_ptr<double>());
   }
@@ -933,6 +940,12 @@ void DeepPotPTExpt::extract_outputs(
   for (size_t i = 0; i < output_keys.size(); ++i) {
     output_map[output_keys[i]] = flat_outputs[i];
   }
+  // Every caller reads some of these slots with reshape(), so an undefined one
+  // -- an operator exception the AOTI proxy executor caught and never
+  // rethrew -- must be reported HERE, by name.  Checking in the individual
+  // callers was not enough: the canonical-graph GPU entry point, which is the
+  // one `pair deepmd/kk` uses, reshapes the slots directly.
+  deepmd::require_defined_outputs(output_map, "DeepPotPTExpt");
 }
 
 template <typename VALUETYPE, typename ENERGYVTYPE>
