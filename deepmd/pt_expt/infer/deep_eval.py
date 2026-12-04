@@ -2939,8 +2939,8 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         natoms = len(atom_types) if len(atom_types.shape) == 1 else atom_types.shape[1]
         # Canonicalize shared parameter shorthands before _prepare_nlist_inputs
-        # reshapes them; otherwise a shared per-atom array can be mistaken for
-        # a batch of frames.
+        # forwards them to _prepare_optional_lower_inputs, which reshapes to
+        # full frame-major shapes.
         fparam, aparam = _standardize_fparam_aparam(
             fparam,
             aparam,
@@ -3028,8 +3028,8 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         natoms = len(atom_types) if len(atom_types.shape) == 1 else atom_types.shape[1]
         # Canonicalize shared parameter shorthands before _prepare_nlist_inputs
-        # reshapes them; otherwise a shared per-atom array can be mistaken for
-        # a batch of frames.
+        # forwards them to _prepare_optional_lower_inputs, which reshapes to
+        # full frame-major shapes.
         fparam, aparam = _standardize_fparam_aparam(
             fparam,
             aparam,
@@ -3160,6 +3160,16 @@ class DeepEval(DeepEvalBackend):
             cells = np.array(cells)
         natoms, numb_test = self._get_natoms_and_nframes(
             coords, atom_types, len(atom_types.shape) > 1
+        )
+        # Normalize shared parameter shorthands before auto batching so every
+        # batch receives frame-major arrays rather than shared shorthand.
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            numb_test,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
         )
         # Validate the whole request before batching can split distinct states.
         self._folded_charge_state(charge_spin)
