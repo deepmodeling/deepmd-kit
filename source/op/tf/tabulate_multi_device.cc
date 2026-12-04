@@ -167,7 +167,7 @@ REGISTER_OP("TabulateFusionSeRGradGrad")
 
 template <typename Device>
 static deepmd::tf_compat::Status validate_gpu_last_layer_size(
-    const int last_layer_size) {
+    const int64_t last_layer_size) {
   // GPU tabulation kernels use this dimension either as the block size or to
   // size dynamic shared memory, so reject invalid models before any launch.
   if (std::is_same<Device, GPUDevice>::value &&
@@ -326,6 +326,8 @@ class TabulateFusionSeAOp : public OpKernel {
     const Tensor& table_info_tensor = context->input(context_input_index++);
     const Tensor& em_x_tensor = context->input(context_input_index++);
     const Tensor& em_tensor = context->input(context_input_index++);
+    OP_REQUIRES_OK(context,
+                   validate_gpu_last_layer_size<Device>(last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeAInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_x_tensor,
                                 em_tensor, nullptr, last_layer_size));
@@ -336,8 +338,6 @@ class TabulateFusionSeAOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (em_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 3"));
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     TensorShape descriptor_shape;
     descriptor_shape.AddDim(em_tensor.shape().dim_size(0));
     descriptor_shape.AddDim(4);  // be careful here;
@@ -398,6 +398,8 @@ class TabulateFusionSeAGradOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument(
                     "descriptor must have shape [nloc, 4, last_layer_size]"));
     const int64_t validated_last_layer_size = descriptor_tensor.dim_size(2);
+    OP_REQUIRES_OK(context, validate_gpu_last_layer_size<Device>(
+                                validated_last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeAInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_x_tensor,
                                 em_tensor, nullptr, validated_last_layer_size));
@@ -414,8 +416,6 @@ class TabulateFusionSeAGradOp : public OpKernel {
     OP_REQUIRES(context, (dy_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of table should be 3"));
     const int last_layer_size = descriptor_tensor.shape().dim_size(2);
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     int context_output_index = 0;
     Tensor* dy_dem_x_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -480,6 +480,8 @@ class TabulateFusionSeAGradGradOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument(
                     "descriptor must have shape [nloc, 4, last_layer_size]"));
     const int64_t validated_last_layer_size = descriptor_tensor.dim_size(2);
+    OP_REQUIRES_OK(context, validate_gpu_last_layer_size<Device>(
+                                validated_last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeAInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_x_tensor,
                                 em_tensor, nullptr, validated_last_layer_size));
@@ -502,8 +504,6 @@ class TabulateFusionSeAGradGradOp : public OpKernel {
     OP_REQUIRES(context, (dz_dy_dem_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 3"));
     const int last_layer_size = descriptor_tensor.shape().dim_size(2);
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     int context_output_index = 0;
     Tensor* dz_dy_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -564,6 +564,8 @@ class TabulateFusionSeAttenOp : public OpKernel {
     const Tensor& em_x_tensor = context->input(context_input_index++);
     const Tensor& em_tensor = context->input(context_input_index++);
     const Tensor& two_embed_tensor = context->input(context_input_index++);
+    OP_REQUIRES_OK(context,
+                   validate_gpu_last_layer_size<Device>(last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeAInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_x_tensor,
                                 em_tensor, &two_embed_tensor, last_layer_size));
@@ -576,8 +578,6 @@ class TabulateFusionSeAttenOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 3"));
     OP_REQUIRES(context, (two_embed_tensor.shape().dims() == 2),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     TensorShape descriptor_shape;
     descriptor_shape.AddDim(em_tensor.shape().dim_size(0));
     descriptor_shape.AddDim(4);  // be careful here;
@@ -644,6 +644,8 @@ class TabulateFusionSeAttenGradOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument(
                     "descriptor must have shape [nloc, 4, last_layer_size]"));
     const int64_t validated_last_layer_size = descriptor_tensor.dim_size(2);
+    OP_REQUIRES_OK(context, validate_gpu_last_layer_size<Device>(
+                                validated_last_layer_size));
     OP_REQUIRES_OK(context,
                    ValidateTabulateSeAInputs<FPTYPE>(
                        table_tensor, table_info_tensor, em_x_tensor, em_tensor,
@@ -661,8 +663,6 @@ class TabulateFusionSeAttenGradOp : public OpKernel {
     OP_REQUIRES(context, (dy_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of table should be 3"));
     const int last_layer_size = descriptor_tensor.shape().dim_size(2);
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     int context_output_index = 0;
     Tensor* dy_dem_x_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -739,6 +739,8 @@ class TabulateFusionSeAttenGradGradOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument(
                     "descriptor must have shape [nloc, 4, last_layer_size]"));
     const int64_t validated_last_layer_size = descriptor_tensor.dim_size(2);
+    OP_REQUIRES_OK(context, validate_gpu_last_layer_size<Device>(
+                                validated_last_layer_size));
     OP_REQUIRES_OK(context,
                    ValidateTabulateSeAInputs<FPTYPE>(
                        table_tensor, table_info_tensor, em_x_tensor, em_tensor,
@@ -765,8 +767,6 @@ class TabulateFusionSeAttenGradGradOp : public OpKernel {
     OP_REQUIRES(context, (dz_dy_dem_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 3"));
     const int last_layer_size = descriptor_tensor.shape().dim_size(2);
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     int context_output_index = 0;
     Tensor* dz_dy_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -825,6 +825,8 @@ class TabulateFusionSeTOp : public OpKernel {
     const Tensor& table_info_tensor = context->input(context_input_index++);
     const Tensor& em_x_tensor = context->input(context_input_index++);
     const Tensor& em_tensor = context->input(context_input_index++);
+    OP_REQUIRES_OK(context,
+                   validate_gpu_last_layer_size<Device>(last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeTInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_x_tensor,
                                 em_tensor, last_layer_size));
@@ -837,8 +839,6 @@ class TabulateFusionSeTOp : public OpKernel {
     OP_REQUIRES(
         context, (em_tensor.shape().dims() == 3),
         deepmd::tf_compat::InvalidArgument("Dim of em_tensor should be 3"));
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     TensorShape descriptor_shape;
     descriptor_shape.AddDim(em_tensor.shape().dim_size(0));
     descriptor_shape.AddDim(last_layer_size);
@@ -897,6 +897,8 @@ class TabulateFusionSeTGradOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument(
                     "descriptor must have shape [nloc, last_layer_size]"));
     const int64_t validated_last_layer_size = descriptor_tensor.dim_size(1);
+    OP_REQUIRES_OK(context, validate_gpu_last_layer_size<Device>(
+                                validated_last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeTInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_x_tensor,
                                 em_tensor, validated_last_layer_size));
@@ -913,8 +915,6 @@ class TabulateFusionSeTGradOp : public OpKernel {
         context, (dy_tensor.shape().dims() == 2),
         deepmd::tf_compat::InvalidArgument("Dim of dy_tensor should be 2"));
     const int last_layer_size = descriptor_tensor.shape().dim_size(1);
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     int context_output_index = 0;
     Tensor* dy_dem_x_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -975,6 +975,8 @@ class TabulateFusionSeTGradGradOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument(
                     "descriptor must have shape [nloc, last_layer_size]"));
     const int64_t validated_last_layer_size = descriptor_tensor.dim_size(1);
+    OP_REQUIRES_OK(context, validate_gpu_last_layer_size<Device>(
+                                validated_last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeTInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_x_tensor,
                                 em_tensor, validated_last_layer_size));
@@ -996,8 +998,6 @@ class TabulateFusionSeTGradGradOp : public OpKernel {
     OP_REQUIRES(context, (dz_dy_dem_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 3"));
     const int last_layer_size = descriptor_tensor.shape().dim_size(1);
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     int context_output_index = 0;
     Tensor* dz_dy_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -1052,6 +1052,8 @@ class TabulateFusionSeROp : public OpKernel {
     const Tensor& table_tensor = context->input(context_input_index++);
     const Tensor& table_info_tensor = context->input(context_input_index++);
     const Tensor& em_tensor = context->input(context_input_index++);
+    OP_REQUIRES_OK(context,
+                   validate_gpu_last_layer_size<Device>(last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeRInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_tensor,
                                 last_layer_size));
@@ -1060,8 +1062,6 @@ class TabulateFusionSeROp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument("Dim of table should be 2"));
     OP_REQUIRES(context, (em_tensor.shape().dims() == 2),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     TensorShape descriptor_shape;
     descriptor_shape.AddDim(em_tensor.shape().dim_size(0));
     descriptor_shape.AddDim(em_tensor.shape().dim_size(1));  // be careful here;
@@ -1119,6 +1119,8 @@ class TabulateFusionSeRGradOp : public OpKernel {
                     "descriptor must have shape [nloc, nnei, "
                     "last_layer_size]"));
     const int64_t validated_last_layer_size = descriptor_tensor.dim_size(2);
+    OP_REQUIRES_OK(context, validate_gpu_last_layer_size<Device>(
+                                validated_last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeRInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_tensor,
                                 validated_last_layer_size));
@@ -1135,8 +1137,6 @@ class TabulateFusionSeRGradOp : public OpKernel {
     OP_REQUIRES(context, (dy_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of table should be 3"));
     const int last_layer_size = descriptor_tensor.shape().dim_size(2);
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     int context_output_index = 0;
     Tensor* dy_dem_tensor = NULL;
     OP_REQUIRES_OK(context,
@@ -1187,6 +1187,8 @@ class TabulateFusionSeRGradGradOp : public OpKernel {
                     "descriptor must have shape [nloc, nnei, "
                     "last_layer_size]"));
     const int64_t validated_last_layer_size = descriptor_tensor.dim_size(2);
+    OP_REQUIRES_OK(context, validate_gpu_last_layer_size<Device>(
+                                validated_last_layer_size));
     OP_REQUIRES_OK(context, ValidateTabulateSeRInputs<FPTYPE>(
                                 table_tensor, table_info_tensor, em_tensor,
                                 validated_last_layer_size));
@@ -1204,8 +1206,6 @@ class TabulateFusionSeRGradGradOp : public OpKernel {
     OP_REQUIRES(context, (dz_dy_dem_tensor.shape().dims() == 2),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     const int last_layer_size = descriptor_tensor.shape().dim_size(2);
-    OP_REQUIRES_OK(context,
-                   validate_gpu_last_layer_size<Device>(last_layer_size));
     int context_output_index = 0;
     Tensor* dz_dy_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,

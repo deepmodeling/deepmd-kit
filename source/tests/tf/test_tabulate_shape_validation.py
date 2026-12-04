@@ -138,13 +138,19 @@ class TestTabulateShapeValidation(unittest.TestCase):
         ):
             sess.run(descriptor)
 
-    def test_fractional_regions_require_every_reachable_row(self) -> None:
-        table_info = tf.constant([0, 1.2, 2.4, 1, 1, -1], dtype=tf.float64)
-        em_x = tf.constant([[2.4, 3.0]], dtype=tf.float64)
-        em = tf.zeros((1, 2, 4), dtype=tf.float64)
+    def _assert_table_row_boundary(
+        self,
+        table_info: list[float],
+        em_x_values: list[float],
+        short_rows: int,
+        required_rows: int,
+    ) -> None:
+        info = tf.constant(table_info, dtype=tf.float64)
+        em_x = tf.constant([em_x_values], dtype=tf.float64)
+        em = tf.zeros((1, len(em_x_values), 4), dtype=tf.float64)
         short_descriptor = op_module.tabulate_fusion_se_a(
-            tf.zeros((2, 12), dtype=tf.float64),
-            table_info,
+            tf.zeros((short_rows, 12), dtype=tf.float64),
+            info,
             em_x,
             em,
             last_layer_size=2,
@@ -158,25 +164,31 @@ class TestTabulateShapeValidation(unittest.TestCase):
             sess.run(short_descriptor)
 
         descriptor = op_module.tabulate_fusion_se_a(
-            tf.zeros((3, 12), dtype=tf.float64),
-            table_info,
+            tf.zeros((required_rows, 12), dtype=tf.float64),
+            info,
             em_x,
             em,
             last_layer_size=2,
         )
         with tf.Session() as sess:
             self.assertEqual(sess.run(descriptor).shape, (1, 4, 2))
+
+    def test_fractional_regions_require_every_reachable_row(self) -> None:
+        self._assert_table_row_boundary(
+            [0, 1.2, 2.4, 1, 1, -1], [2.4, 3.0], short_rows=2, required_rows=3
+        )
 
     def test_max_equal_to_upper_requires_high_tail_row(self) -> None:
-        table_info = tf.constant([0, 1, 1, 1, 1, -1], dtype=tf.float64)
-        em_x = tf.constant([[1.0, 2.0]], dtype=tf.float64)
-        em = tf.zeros((1, 2, 4), dtype=tf.float64)
-        short_descriptor = op_module.tabulate_fusion_se_a(
-            tf.zeros((1, 12), dtype=tf.float64),
-            table_info,
-            em_x,
-            em,
-            last_layer_size=2,
+        self._assert_table_row_boundary(
+            [0, 1, 1, 1, 1, -1], [1.0, 2.0], short_rows=1, required_rows=2
+        )
+
+    def test_se_t_forward_enforces_symmetric_table_and_shapes(self) -> None:
+        info = tf.constant([0.0, 1.0, 2.0, 0.5, 0.5, -1.0], dtype=tf.float64)
+        em_x = tf.constant([[0.25, 0.5]], dtype=tf.float64)
+        em = tf.zeros((1, 1, 2), dtype=tf.float64)
+        short_table_op = op_module.tabulate_fusion_se_t(
+            tf.zeros((7, 12), dtype=tf.float64), info, em_x, em, last_layer_size=2
         )
         with (
             self.assertRaisesRegex(
@@ -184,17 +196,53 @@ class TestTabulateShapeValidation(unittest.TestCase):
             ),
             tf.Session() as sess,
         ):
-            sess.run(short_descriptor)
+            sess.run(short_table_op)
 
-        descriptor = op_module.tabulate_fusion_se_a(
-            tf.zeros((2, 12), dtype=tf.float64),
-            table_info,
-            em_x,
+        short_em_x_op = op_module.tabulate_fusion_se_t(
+            tf.zeros((8, 12), dtype=tf.float64),
+            info,
+            em_x[:, :1],
             em,
             last_layer_size=2,
         )
+        with (
+            self.assertRaisesRegex(
+                tf.errors.InvalidArgumentError, "em_x must be rank 2"
+            ),
+            tf.Session() as sess,
+        ):
+            sess.run(short_em_x_op)
+
+        valid_op = op_module.tabulate_fusion_se_t(
+            tf.zeros((8, 12), dtype=tf.float64), info, em_x, em, last_layer_size=2
+        )
         with tf.Session() as sess:
-            self.assertEqual(sess.run(descriptor).shape, (1, 4, 2))
+            self.assertEqual(sess.run(valid_op).shape, (1, 2))
+
+    def test_se_r_forward_rejects_short_table_and_bad_em_rank(self) -> None:
+        em_r = tf.zeros((1, 2), dtype=tf.float64)
+        short_table_op = op_module.tabulate_fusion_se_r(
+            self.table[:, :-1], self.table_info, em_r, last_layer_size=2
+        )
+        with (
+            self.assertRaisesRegex(
+                tf.errors.InvalidArgumentError, "table does not contain enough"
+            ),
+            tf.Session() as sess,
+        ):
+            sess.run(short_table_op)
+
+        bad_rank_op = op_module.tabulate_fusion_se_r(
+            self.table,
+            self.table_info,
+            tf.zeros((1, 2, 1), dtype=tf.float64),
+            last_layer_size=2,
+        )
+        with (
+            self.assertRaisesRegex(tf.errors.InvalidArgumentError, "em must be rank 2"),
+            tf.Session() as sess,
+        ):
+            sess.run(bad_rank_op)
 
 
 if __name__ == "__main__":

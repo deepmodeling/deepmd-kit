@@ -29,7 +29,10 @@ class TestTabulateGpuSizeValidation(unittest.TestCase):
         return torch.zeros(shape, dtype=self.dtype, device="cuda")
 
     def _table(self, last_layer_size: int) -> torch.Tensor:
-        return self._zeros(1, max(1, 6 * last_layer_size))
+        # _table_info() has [lower=0, upper=1, max=1, stride0=1, stride1=1],
+        # which requires 2 rows for non-symmetric ops and 3 rows for symmetric
+        # ops ([-1, 0), [0, 1), and the high-tail row) on valid forward passes.
+        return self._zeros(3, max(1, 6 * last_layer_size))
 
     def _table_info(self) -> torch.Tensor:
         # table_info stays on the CPU for every backend.

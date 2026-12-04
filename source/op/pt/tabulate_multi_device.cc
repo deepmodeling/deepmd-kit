@@ -307,6 +307,11 @@ void TabulateFusionSeAGradForward(const torch::Tensor& table_tensor,
   // Saved-tensor hooks may replace inputs after forward validation.
   TORCH_CHECK(descriptor_tensor.dim() == 3, "descriptor must be rank 3");
   const int64_t last_layer_size = descriptor_tensor.size(2);
+  // Enforce the GPU width cap before table capacity checks so invalid widths
+  // report the launch-bound error consistently across forward and derivatives.
+  if (table_tensor.device().is_cuda()) {
+    ValidateGpuLastLayerSize(last_layer_size);
+  }
   CheckTabulateSeAInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                  em_tensor, two_embed_tensor, last_layer_size);
   CheckTabulateTensorShape(
@@ -389,6 +394,11 @@ void TabulateFusionSeAGradGradForward(const torch::Tensor& table_tensor,
   // Saved-tensor hooks may replace inputs after forward validation.
   TORCH_CHECK(descriptor_tensor.dim() == 3, "descriptor must be rank 3");
   const int64_t last_layer_size = descriptor_tensor.size(2);
+  // Enforce the GPU width cap before table capacity checks so invalid widths
+  // report the launch-bound error consistently across forward and derivatives.
+  if (table_tensor.device().is_cuda()) {
+    ValidateGpuLastLayerSize(last_layer_size);
+  }
   CheckTabulateSeAInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                  em_tensor, two_embed_tensor, last_layer_size);
   CheckTabulateTensorShape(
@@ -518,6 +528,9 @@ void TabulateFusionSeTGradForward(const torch::Tensor& table_tensor,
   // Saved-tensor hooks may replace inputs after forward validation.
   TORCH_CHECK(descriptor_tensor.dim() == 2, "descriptor must be rank 2");
   const int64_t last_layer_size = descriptor_tensor.size(1);
+  if (table_tensor.device().is_cuda()) {
+    ValidateGpuLastLayerSize(last_layer_size);
+  }
   CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                  em_tensor, last_layer_size);
   CheckTabulateTensorShape(descriptor_tensor, table_tensor,
@@ -580,6 +593,9 @@ void TabulateFusionSeTGradGradForward(const torch::Tensor& table_tensor,
   // Saved-tensor hooks may replace inputs after forward validation.
   TORCH_CHECK(descriptor_tensor.dim() == 2, "descriptor must be rank 2");
   const int64_t last_layer_size = descriptor_tensor.size(1);
+  if (table_tensor.device().is_cuda()) {
+    ValidateGpuLastLayerSize(last_layer_size);
+  }
   CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                  em_tensor, last_layer_size);
   CheckTabulateTensorShape(descriptor_tensor, table_tensor,
@@ -696,6 +712,9 @@ void TabulateFusionSeTTebdGradForward(const torch::Tensor& table_tensor,
   // Saved-tensor hooks may replace inputs after forward validation.
   TORCH_CHECK(descriptor_tensor.dim() == 4, "descriptor must be rank 4");
   const int64_t last_layer_size = descriptor_tensor.size(3);
+  if (table_tensor.device().is_cuda()) {
+    ValidatePositiveLastLayerSize(last_layer_size);
+  }
   CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                  em_tensor, last_layer_size);
   CheckTabulateTensorShape(descriptor_tensor, table_tensor,
@@ -759,6 +778,9 @@ void TabulateFusionSeTTebdGradGradForward(
   // Saved-tensor hooks may replace inputs after forward validation.
   TORCH_CHECK(descriptor_tensor.dim() == 4, "descriptor must be rank 4");
   const int64_t last_layer_size = descriptor_tensor.size(3);
+  if (table_tensor.device().is_cuda()) {
+    ValidatePositiveLastLayerSize(last_layer_size);
+  }
   CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                  em_tensor, last_layer_size);
   CheckTabulateTensorShape(descriptor_tensor, table_tensor,
@@ -861,6 +883,9 @@ void TabulateFusionSeRGradForward(const torch::Tensor& table_tensor,
   // Saved-tensor hooks may replace inputs after forward validation.
   TORCH_CHECK(descriptor_tensor.dim() == 3, "descriptor must be rank 3");
   const int64_t last_layer_size = descriptor_tensor.size(2);
+  if (table_tensor.device().is_cuda()) {
+    ValidateGpuLastLayerSize(last_layer_size);
+  }
   CheckTabulateSeRInputs<FPTYPE>(table_tensor, table_info_tensor, em_tensor,
                                  last_layer_size);
   CheckTabulateTensorShape(
@@ -914,6 +939,9 @@ void TabulateFusionSeRGradGradForward(const torch::Tensor& table_tensor,
   // Saved-tensor hooks may replace inputs after forward validation.
   TORCH_CHECK(descriptor_tensor.dim() == 3, "descriptor must be rank 3");
   const int64_t last_layer_size = descriptor_tensor.size(2);
+  if (table_tensor.device().is_cuda()) {
+    ValidateGpuLastLayerSize(last_layer_size);
+  }
   CheckTabulateSeRInputs<FPTYPE>(table_tensor, table_info_tensor, em_tensor,
                                  last_layer_size);
   CheckTabulateTensorShape(
@@ -1131,6 +1159,8 @@ class TabulateFusionSeAOp
       const torch::Tensor& em_tensor,
       int64_t last_layer_size) {
     ValidateGpuLastLayerSizeBeforeAllocation(table_tensor, last_layer_size);
+    CheckTabulateDevices(table_tensor, table_info_tensor,
+                         {{"em_x", em_x_tensor}, {"em", em_tensor}});
     CheckTabulateSeAInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                    em_tensor, at::Tensor(), last_layer_size);
     // allocate output tensors
@@ -1322,6 +1352,10 @@ class TabulateFusionSeAttenOp
       int64_t last_layer_size,
       bool is_sorted) {
     ValidateGpuLastLayerSizeBeforeAllocation(table_tensor, last_layer_size);
+    CheckTabulateDevices(table_tensor, table_info_tensor,
+                         {{"em_x", em_x_tensor},
+                          {"em", em_tensor},
+                          {"two_embed", two_embed_tensor}});
     CheckTabulateSeAInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                    em_tensor, two_embed_tensor,
                                    last_layer_size);
@@ -1494,6 +1528,8 @@ class TabulateFusionSeTOp
       const torch::Tensor& em_tensor,
       int64_t last_layer_size) {
     ValidateGpuLastLayerSizeBeforeAllocation(table_tensor, last_layer_size);
+    CheckTabulateDevices(table_tensor, table_info_tensor,
+                         {{"em_x", em_x_tensor}, {"em", em_tensor}});
     CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                    em_tensor, last_layer_size);
     // allocate output tensors
@@ -1650,6 +1686,7 @@ class TabulateFusionSeROp
       const torch::Tensor& em_tensor,
       int64_t last_layer_size) {
     ValidateGpuLastLayerSizeBeforeAllocation(table_tensor, last_layer_size);
+    CheckTabulateDevices(table_tensor, table_info_tensor, {{"em", em_tensor}});
     CheckTabulateSeRInputs<FPTYPE>(table_tensor, table_info_tensor, em_tensor,
                                    last_layer_size);
     // allocate output tensors
@@ -1812,6 +1849,8 @@ class TabulateFusionSeTTebdOp
       int64_t last_layer_size) {
     ValidatePositiveGpuLastLayerSizeBeforeAllocation(table_tensor,
                                                      last_layer_size);
+    CheckTabulateDevices(table_tensor, table_info_tensor,
+                         {{"em_x", em_x_tensor}, {"em", em_tensor}});
     CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
                                    em_tensor, last_layer_size);
     // allocate output tensors
