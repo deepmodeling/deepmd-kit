@@ -19,6 +19,7 @@ from __future__ import (
     annotations,
 )
 
+import functools
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -38,6 +39,7 @@ from deepmd.pt.utils.utils import (
 )
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
+    triton_infer_level,
     triton_train_level,
 )
 
@@ -67,6 +69,22 @@ if TYPE_CHECKING:
 GridNetLayout = Literal["ndfc", "nfdc", "fndc", "flat"]
 GridNetMode = Literal["self", "cross"]
 GridNetOp = Literal["glu", "mlp", "branch"]
+
+
+def _grid_layout_infer(module: nn.Module) -> bool:
+    """Whether the routed grid composition uses the grid-major layout.
+
+    The layout rides the cumulative Triton inference level -- the levels are
+    the single control, with no per-optimization opt-in -- and never applies
+    to a training forward, matching how every other level consumer gates by
+    mode. Read per call so a compiled graph bakes the value observed at
+    trace time. The branch count of the routed product is tiny, so a
+    broadcast multiply plus a sum over the branch axis fuses into one
+    kernel, while the einsum formulation lowers to a bmm whose output
+    layout then needs a full-tensor transpose copy; the grid-major
+    projections let the projector GEMMs write their outputs directly.
+    """
+    return triton_infer_level() >= 1 and not module.training
 
 
 def _build_frame_degree_index(
@@ -197,6 +215,7 @@ class GridProduct(nn.Module):
         | None = None,
         scalar_product: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
         | None = None,
+        grid_major: bool = False,
     ) -> torch.Tensor:
         """
         Combine two coefficient operands by a point-wise grid product.
@@ -297,6 +316,7 @@ class GridMLP(nn.Module):
         | None = None,
         scalar_product: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
         | None = None,
+        grid_major: bool = False,
     ) -> torch.Tensor:
         """
         Apply the polynomial point-wise MLP on coefficient operands.
@@ -446,6 +466,7 @@ class GridBranch(nn.Module):
         | None = None,
         scalar_product: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
         | None = None,
+        grid_major: bool = False,
     ) -> torch.Tensor:
         """
         Apply scalar-routed grid branch mixing on coefficient operands.
@@ -461,6 +482,12 @@ class GridBranch(nn.Module):
         pair_grid, project_pair, scalar_product : Callable, optional
             Optional fused full composition, paired forward projection, and
             direct scalar coefficient contraction.
+        grid_major : bool, optional
+            The layout ``to_grid`` returns and ``from_grid`` takes: ``True``
+            for grid-major ``(G, N, F, ...)`` operands, ``False`` (the
+            default) for node-major ``(N, G, F, ...)``.  It states a fact
+            about the supplied projectors and is not a request to optimize;
+            the branch does not re-derive it from its own mode.
 
         Returns
         -------
@@ -487,7 +514,15 @@ class GridBranch(nn.Module):
                 self.channels,
             )
             router = torch.softmax(self.router(scalar_pair), dim=-1)
-            coeff = torch.einsum("ndfhc,nfh->ndfc", value, router)
+            if grid_major:
+                # The branch axis is tiny: a broadcast product plus a sum
+                # fuses into one kernel, while the einsum lowers to a bmm
+                # whose output then needs a full-tensor layout copy.  The
+                # form follows the layout the caller stated, like the
+                # projected path above.
+                coeff = (value * router.unsqueeze(1).unsqueeze(-1)).sum(dim=3)
+            else:
+                coeff = torch.einsum("ndfhc,nfh->ndfc", value, router)
         else:
             coeff = (
                 pair_grid(left, right)
@@ -501,13 +536,37 @@ class GridBranch(nn.Module):
                 to_grid=to_grid,
                 project_pair=project_pair,
             )
-            value = left_grid * right_grid  # (N, G, F, N_branches * C)
-            n_batch, n_grid, n_focus, _ = value.shape
-            value = value.reshape(
-                n_batch, n_grid, n_focus, self.n_branches, self.channels
-            )
+            value = left_grid * right_grid  # (N|G, G|N, F, N_branches * C)
             router = torch.softmax(self.router(scalar_pair), dim=-1)  # (N, F, Nb)
-            out = torch.einsum("ngfhc,nfh->ngfc", value, router)  # (N, G, F, C)
+            # ``grid_major`` states the layout of the operands the projectors
+            # returned; it is not a request to optimize.  The owning grid net
+            # already gates its projector on the inference level and on its
+            # own module mode, and passes the layout it produced -- while any
+            # other caller keeps the documented node-major (N, G, F, ...)
+            # layout.  This boundary must not re-derive the layout from the
+            # branch's own mode: the two modes can differ (``net.eval()``
+            # followed by ``net.grid_op.train()``), and re-reading the
+            # branch's gate would take a grid-major (G, N, F, ...) operand
+            # for node-major.  Sniffing the projector identity is not an
+            # option either: bound-method attributes resolve through
+            # Dynamo's hasattr path and silently read as absent, so an
+            # identity check always evaluates False under torch.compile
+            # while the projectors still emit grid-major.
+            if grid_major:
+                # Grid-major operands from the projector (G, N, F, Nb * C):
+                # the broadcast weight aligns on the node axis and the whole
+                # combination stays grid-major for the from-grid projection.
+                g_size, n_batch, n_focus, _ = value.shape
+                value5 = value.reshape(
+                    g_size, n_batch, n_focus, self.n_branches, self.channels
+                )
+                out = (value5 * router.unsqueeze(0).unsqueeze(-1)).sum(dim=3)
+            else:
+                n_batch, n_grid, n_focus, _ = value.shape
+                value5 = value.reshape(
+                    n_batch, n_grid, n_focus, self.n_branches, self.channels
+                )
+                out = torch.einsum("ngfhc,nfh->ngfc", value5, router)  # (N, G, F, C)
             coeff = from_grid(out)
 
         # === Step 3. Project back to coefficients and mix output channels ===
@@ -903,21 +962,31 @@ class BaseGridNet(nn.Module):
         left, right, scalar_pair = self._prepare_pair(query_ndfc, context)
 
         # === Step 2. Select the static projection plan and apply the grid op ===
+        # The layout is decided exactly once per forward; the projectors and
+        # the routed consumer below all consume this one decision instead of
+        # re-reading the inference level at each call site.
+        grid_major = _grid_layout_infer(self)
         direct_scalar = scalar_only and self._scalar_product_weight is not None
         coeff_out = self.grid_op(
             left.to(dtype=self.dtype),
             right.to(dtype=self.dtype),
             scalar_pair,
-            to_grid=self._to_grid,
+            to_grid=functools.partial(self._to_grid, grid_major=grid_major),
             project_pair=(
-                self._project_pair_in_one_transform
+                functools.partial(
+                    self._project_pair_in_one_transform, grid_major=grid_major
+                )
                 if not direct_scalar
                 and (scalar_only or (self.training and self._combine_grid_projection))
                 else None
             ),
-            from_grid=self._from_grid_scalar if scalar_only else self._from_grid,
+            from_grid=functools.partial(
+                self._from_grid_scalar if scalar_only else self._from_grid,
+                grid_major=grid_major,
+            ),
             pair_grid=None if scalar_only else self._pair_grid,
             scalar_product=self._scalar_so3_product if direct_scalar else None,
+            grid_major=grid_major,
         )
 
         # === Step 3. Apply scalar gating and contract Wigner-D frames ===
@@ -1136,16 +1205,20 @@ class BaseGridNet(nn.Module):
         self,
         left: torch.Tensor,
         right: torch.Tensor,
+        *,
+        grid_major: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project scalar-output operands with one shared linear transform."""
         return _project_pair_in_one_transform(
             left,
             right,
             n_frames=self.n_frames,
-            to_grid=self._to_grid,
+            to_grid=functools.partial(self._to_grid, grid_major=grid_major),
         )
 
-    def _to_grid(self, coeff: torch.Tensor) -> torch.Tensor:
+    def _to_grid(
+        self, coeff: torch.Tensor, *, grid_major: bool = False
+    ) -> torch.Tensor:
         # Derive the per-frame width from the channel axis so empty batches
         # and widened operands (e.g. ``n_branches * C``) are both valid.
         n_batch, coeff_dim, n_focus, n_channels = coeff.shape
@@ -1158,10 +1231,30 @@ class BaseGridNet(nn.Module):
             coeff_dim,
             self.n_frames,
         )
+        if grid_major:
+            # Grid-major output: the projector GEMM writes (G, N*F*C) rows
+            # directly, so no full-tensor output transpose is needed. The
+            # pair product and the routed combination are layout agnostic,
+            # and ``_from_grid`` consumes the same layout.
+            return torch.einsum("gdk,ndfkc->gnfc", to_grid, coeff_view)
         return torch.einsum("gdk,ndfkc->ngfc", to_grid, coeff_view)
 
-    def _from_grid(self, grid: torch.Tensor) -> torch.Tensor:
+    def _from_grid(
+        self, grid: torch.Tensor, *, grid_major: bool = False
+    ) -> torch.Tensor:
         # Channel width is inferred to match the (possibly widened) grid field.
+        if grid_major:
+            # Grid-major input (G, N, F, C): the flattened (G, N*F*C) view has
+            # contiguous rows and serves the projector GEMM directly, leaving
+            # one fused transpose copy on the coefficient side.
+            # ``from_grid_mat`` is already (D*K, G) row-major.
+            g_size, n_batch, n_focus, n_channels = grid.shape
+            coeff_dim = self.projector.coeff_dim // self.n_frames
+            out = torch.matmul(self.projector.from_grid_mat, grid.reshape(g_size, -1))
+            out5 = out.reshape(
+                coeff_dim, self.n_frames, n_batch, n_focus, n_channels
+            ).permute(2, 0, 3, 1, 4)
+            return out5.reshape(n_batch, coeff_dim, n_focus, self.n_frames * n_channels)
         n_batch, _, n_focus, n_channels = grid.shape
         coeff_dim = self.projector.coeff_dim // self.n_frames
         from_grid = self.projector.from_grid_mat.reshape(
@@ -1172,8 +1265,20 @@ class BaseGridNet(nn.Module):
         coeff = torch.einsum("dkg,ngfc->ndfkc", from_grid, grid)
         return coeff.reshape(n_batch, coeff_dim, n_focus, self.n_frames * n_channels)
 
-    def _from_grid_scalar(self, grid: torch.Tensor) -> torch.Tensor:
+    def _from_grid_scalar(
+        self, grid: torch.Tensor, *, grid_major: bool = False
+    ) -> torch.Tensor:
         """Project a grid field to the ``l=0`` coefficient only."""
+        if grid_major:
+            g_size, n_batch, n_focus, n_channels = grid.shape
+            proj = self.projector.from_grid_mat[
+                0 : self.n_frames
+            ]  # (K, G) of the l=0 degree
+            out = torch.matmul(proj, grid.reshape(g_size, -1))
+            out5 = out.reshape(1, self.n_frames, n_batch, n_focus, n_channels).permute(
+                2, 0, 3, 1, 4
+            )
+            return out5.reshape(n_batch, 1, n_focus, self.n_frames * n_channels)
         n_batch, _, n_focus, n_channels = grid.shape
         coeff_dim = self.projector.coeff_dim // self.n_frames
         from_grid = self.projector.from_grid_mat.reshape(
