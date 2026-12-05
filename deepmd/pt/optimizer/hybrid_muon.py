@@ -258,6 +258,29 @@ _PHYSMUON_CONFIG_KEYS: tuple[str, ...] = (
     "physmuon_spike_guard",
     "physmuon_spike_window",
 )
+_PHYSMUON_GROUP_RUNTIME_KEYS: tuple[str, ...] = (
+    "pm_step",
+    "pm_active_device",
+    "pm_spike_norm_in",
+    "pm_spike_ring",
+    "pm_spike_pos",
+    "pm_spike_count",
+    "pm_spike_frozen_steps",
+)
+_PHYSMUON_PARAM_RUNTIME_KEYS: tuple[str, ...] = (
+    "pm_m_fast",
+    "pm_m_slow",
+    "pm_osc",
+    "pm_drift",
+    "pm_budget_row",
+    "pm_budget_col",
+    "pm_budget_init",
+)
+_PHYSMUON_BUDGET_PARAM_KEYS: tuple[str, ...] = (
+    "pm_budget_row",
+    "pm_budget_col",
+    "pm_budget_init",
+)
 
 
 _GROUP_TENSOR_DTYPES = {
@@ -461,7 +484,11 @@ class DDPPhysMuonBudgetHook:
                 pid = id(param)
                 if not param.requires_grad or pid not in names:
                     continue
-                name = self.optimizer._param_name_map.get(pid, names[pid])
+                name = (
+                    self.optimizer._param_name_map.get(pid, f"module.{names[pid]}")
+                    if self.optimizer._has_param_names
+                    else None
+                )
                 if get_adam_route(
                     name
                 ) != "muon" or self.optimizer._matches_adam_pattern(name):
@@ -518,10 +545,11 @@ class DDPPhysMuonBudgetHook:
             self._tracked_params, self._slots, strict=True
         ):
             pid = id(param)
-            if pid in used and pid in raw:
+            if pid in raw:
                 r, c = raw[pid]
                 packed[row:col].copy_(r.flatten())
                 packed[col:count].copy_(c.flatten())
+            if pid in used:
                 packed[count] = 1
         world = dist.get_world_size(self.process_group)
         dist.all_reduce(packed, group=self.process_group)
@@ -535,7 +563,7 @@ class DDPPhysMuonBudgetHook:
                 observations[param] = (
                     packed[row:col].view(batch, rows),
                     packed[col:count].view(batch, cols),
-                    packed[count] == world,
+                    packed[count] > 0,
                 )
         # The channel observations are views. Average them after reading the counts.
         packed.div_(world)
@@ -1518,6 +1546,7 @@ class HybridMuonOptimizer(Optimizer):
             "physmuon_budget": physmuon_budget,
         }
         self._explicit_disables: list[set[str]] = []
+        self._explicit_enables: list[set[str]] = []
         self._defer_physmuon_finalize = False
         super().__init__(params, defaults)
         for group in self.param_groups:
@@ -1540,6 +1569,7 @@ class HybridMuonOptimizer(Optimizer):
         # Name patterns, like the names themselves, are routing configuration
         # of this run and stay out of ``defaults`` and the optimizer state.
         self._adam_patterns = tuple(str(p).lower() for p in adam_patterns)
+        self._has_param_names = False
         self._param_name_map: dict[int, str] = {}
         if named_parameters is not None:
             self.set_param_names(named_parameters)
@@ -1589,14 +1619,20 @@ class HybridMuonOptimizer(Optimizer):
         self._bias_corrections_migrated = False
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
-        """Remember explicit opt-outs before the base class fills group defaults."""
+        """Remember explicit opt-ins/opt-outs before the base class fills group defaults."""
         disabled = {
             key
             for key, default in self._requested_flags.items()
             if param_group.get(key, default) is False
         }
+        enabled = {
+            key
+            for key, default in self._requested_flags.items()
+            if param_group.get(key, default) is True
+        }
         super().add_param_group(param_group)
         self._explicit_disables.append(disabled)
+        self._explicit_enables.append(enabled)
 
     def _matches_adam_pattern(self, param_name: str | None) -> bool:
         """Return whether the full parameter name contains one of ``adam_patterns``."""
@@ -1616,6 +1652,7 @@ class HybridMuonOptimizer(Optimizer):
         ``(name, Parameter)`` tuples. Under ZeRO-1 this avoids gathering a
         duplicate model-sized object graph during ``consolidate_state_dict``.
         """
+        self._has_param_names = True
         self._param_name_map = {
             id(param): str(name) for name, param in named_parameters
         }
@@ -1794,7 +1831,8 @@ class HybridMuonOptimizer(Optimizer):
         *,
         wrapper_param_groups: list[dict[str, Any]] | None = None,
         resume_step: int | None = None,
-        respect_disable_flags: bool = False,
+        has_saved_state: bool = True,
+        resolved_policies: Sequence[tuple[bool, bool]] | None = None,
     ) -> None:
         """Re-apply newly enabled PhysMuon opt-in and invalidate runtime caches.
 
@@ -1810,19 +1848,71 @@ class HybridMuonOptimizer(Optimizer):
         for idx, (group, prior_cfg) in enumerate(
             zip(self.param_groups, prior_pm_configs, strict=True)
         ):
-            if not group.get("physmuon", False) and prior_cfg["physmuon"]:
-                # Resuming a non-PhysMuon (or pre-PhysMuon) checkpoint with
-                # PhysMuon newly enabled: keep the new PhysMuon configuration.
+            full_group = (
+                group if wrapper_param_groups is None else wrapper_param_groups[idx]
+            )
+            saved_physmuon = (
+                bool(group.get("physmuon", False)) if has_saved_state else False
+            )
+            saved_budget = (
+                bool(group.get("physmuon_budget", False)) if has_saved_state else False
+            )
+            if resolved_policies is not None:
+                want_physmuon, want_budget = resolved_policies[idx]
+            else:
+                disabled = self._explicit_disables[idx]
+                enabled = self._explicit_enables[idx]
+                if "physmuon" in disabled:
+                    want_physmuon = False
+                elif "physmuon" in enabled:
+                    want_physmuon = True
+                else:
+                    want_physmuon = saved_physmuon
+                if not want_physmuon or "physmuon_budget" in disabled:
+                    want_budget = False
+                elif "physmuon_budget" in enabled:
+                    want_budget = True
+                elif saved_physmuon:
+                    want_budget = saved_budget
+                else:
+                    want_budget = False
+
+            if not saved_physmuon and want_physmuon:
+                # Resuming a non-PhysMuon (or previously opted-out) checkpoint
+                # with PhysMuon newly enabled: adopt the new configuration and
+                # clear any stale pm_* runtime keys from an earlier run.
                 group.update(prior_cfg)
+                group["physmuon"] = True
+                for rkey in _PHYSMUON_GROUP_RUNTIME_KEYS:
+                    group.pop(rkey, None)
+                    if wrapper_param_groups is not None:
+                        full_group.pop(rkey, None)
+                for p in group["params"]:
+                    st = self.state.get(p)
+                    if st:
+                        for rkey in _PHYSMUON_PARAM_RUNTIME_KEYS:
+                            st.pop(rkey, None)
             else:
                 for key in _PHYSMUON_CONFIG_KEYS:
                     if key not in group:
                         group[key] = prior_cfg[key]
-            for key in ("physmuon", "physmuon_budget"):
-                if not prior_cfg[key] and (
-                    respect_disable_flags or key in self._explicit_disables[idx]
+                group["physmuon"] = want_physmuon
+
+            group["physmuon_budget"] = want_budget
+            if saved_physmuon and want_physmuon and not saved_budget and want_budget:
+                # Budget newly enabled on a checkpoint where it was off:
+                # adopt requested budget hyperparameters and clear stale EMAs.
+                for bkey in (
+                    "physmuon_budget_lam",
+                    "physmuon_budget_clamp",
+                    "physmuon_budget_beta",
                 ):
-                    group[key] = False
+                    group[bkey] = prior_cfg[bkey]
+                for p in group["params"]:
+                    st = self.state.get(p)
+                    if st:
+                        for rkey in _PHYSMUON_BUDGET_PARAM_KEYS:
+                            st.pop(rkey, None)
             self._validate_physmuon_group(group)
             if (
                 resume_step is not None
@@ -1832,9 +1922,6 @@ class HybridMuonOptimizer(Optimizer):
                 group["pm_step"] = int(resume_step)
             # ZeRO broadcasts group tensors on CPU and copies outer settings back
             # into the inner optimizer before every update. Keep both in sync.
-            full_group = (
-                group if wrapper_param_groups is None else wrapper_param_groups[idx]
-            )
             if full_group["params"]:
                 device = full_group["params"][0].device
                 for key, dtype in _GROUP_TENSOR_DTYPES.items():

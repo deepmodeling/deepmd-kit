@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import bisect
 import copy
+import json
 import math
+import pickle
+import socket
 import tempfile
 import unittest
 from datetime import (
@@ -2453,15 +2456,25 @@ class TestHybridMuonPhysMuonCudaGraph(unittest.TestCase):
             )
 
 
+def _ddp(module: torch.nn.Module, rank: int, **kwargs):
+    device = next(module.parameters()).device
+    device_ids = [rank] if device.type == "cuda" else None
+    return DDP(module, device_ids=device_ids, **kwargs)
+
+
 class _BudgetPair(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.active = torch.nn.Parameter(torch.ones(2, 2, 3))
         self.other = torch.nn.Parameter(torch.ones_like(self.active))
 
-    def forward(self, gradient, use_active=True):
-        weight = self.active if use_active else self.other
-        return (weight * gradient).sum()
+    def forward(self, gradient, use_active=True, zero_pad=False):
+        if not zero_pad:
+            weight = self.active if use_active else self.other
+            return (weight * gradient).sum()
+        if use_active:
+            return (self.active * gradient).sum() + 0.0 * self.other.sum()
+        return 0.0 * self.active.sum() + (self.other * gradient).sum()
 
 
 def _zero_unused_budget(rank):
@@ -2469,20 +2482,34 @@ def _zero_unused_budget(rank):
         ZeroRedundancyOptimizer,
     )
 
-    ddp = DDP(_BudgetPair(), find_unused_parameters=True)
+    torch.manual_seed(0)
+    ddp = _ddp(_BudgetPair(), rank, find_unused_parameters=True)
+    torch.manual_seed(0)
+    ref_ddp = _ddp(_BudgetPair(), rank, find_unused_parameters=True)
     a, b = ddp.module.active, ddp.module.other
+    ref_a, ref_b = ref_ddp.module.active, ref_ddp.module.other
+    opt_kwargs = {
+        "optimizer_class": HybridMuonOptimizer,
+        "muon_mode": "slice",
+        "physmuon": True,
+        "physmuon_budget": True,
+        "physmuon_shadow": False,
+        "physmuon_start_step": 1,
+    }
     opt = ZeroRedundancyOptimizer(
         [{"params": [a], "muon_mode": "flat"}, {"params": [b]}],
-        optimizer_class=HybridMuonOptimizer,
-        muon_mode="slice",
-        physmuon=True,
-        physmuon_budget=True,
-        physmuon_shadow=False,
-        physmuon_start_step=1,
+        **opt_kwargs,
+    )
+    ref_opt = ZeroRedundancyOptimizer(
+        [{"params": [ref_a], "muon_mode": "flat"}, {"params": [ref_b]}],
+        **opt_kwargs,
     )
     opt.optim.set_param_names(ddp.named_parameters())
+    ref_opt.optim.set_param_names(ref_ddp.named_parameters())
     owned = [p for group in opt.optim.param_groups for p in group["params"]]
-    assert len(owned) == 1
+    ref_owned = [p for group in ref_opt.optim.param_groups for p in group["params"]]
+    assert len(owned) == len(ref_owned) == 1
+    assert (owned[0] is a) == (ref_owned[0] is ref_a)
     owners = [None, None]
     dist.all_gather_object(owners, owned[0] is a)
     assert sorted(owners) == [False, True]
@@ -2492,43 +2519,79 @@ def _zero_unused_budget(rank):
     ):
         HybridMuonOptimizer.register_ddp_budget_hook(ddp, opt.optim)
     hook = install_ddp_hooks(ddp, opt)
+    ref_hook = install_ddp_hooks(ref_ddp, ref_opt)
     controller = HybridMuonStepController(opt, hook)
-    channel = torch.arange(1, 13, dtype=a.dtype).reshape_as(a)
-    for step in range(3):
+    ref_controller = HybridMuonStepController(ref_opt, ref_hook)
+    channel = torch.arange(1, 13, dtype=a.dtype, device=a.device).reshape_as(a)
+    for step in range(4):
         controller.begin_update(step)
         opt.zero_grad(set_to_none=True)
-        # First two backwards leave the entire owner of b empty. On the third
-        # each parameter has a gradient locally on only one rank.
+        # First two backwards leave the entire owner of b empty. Steps 2 and 3
+        # exercise partial participation (each rank uses only one parameter).
         use_active = step < 2 or rank == 0
-        ddp(channel * (1 + 2 * rank), use_active).backward()
+        scale = float(1 + 2 * rank)
+        ddp(channel * scale, use_active).backward()
         if step < 2 and owned[0] is b:
             assert all(p.grad is None for p in owned)
         controller.prepare_step(ddp.parameters())
-        if step == 2:
-            # DDP has already filled both .grads from the other rank.
+        if step >= 2:
             assert owned[0].grad is not None
             _, _, valid = opt.optim._pending_fluctuations[owned[0]]
             assert valid.ndim == 0 and valid.device == owned[0].device
-            assert not valid.item()
+            assert valid.item()
         opt.step()
         controller.finish_update()
+
+        # Explicit zero-padded reference: when b is globally active (step >= 2),
+        # the locally unused rank contributes an explicit 0 * param term through DDP.
+        ref_controller.begin_update(step)
+        ref_opt.zero_grad(set_to_none=True)
+        ref_ddp(channel * scale, use_active, zero_pad=(step >= 2)).backward()
+        ref_controller.prepare_step(ref_ddp.parameters())
+        ref_opt.step()
+        ref_controller.finish_update()
+
         for group in opt.param_groups + opt.optim.param_groups:
             assert group["pm_step"] == step + 1
+        _assert_exact(a, ref_a)
+        _assert_exact(b, ref_b)
         if owned[0] is a and step >= 1:
-            # Local gradients are x and 3x; the population variance is x^2.
             squared = channel.square().reshape(1, 4, 3)
             state = opt.optim.state[a]
-            _assert_exact(state["pm_budget_row"], squared.mean(-1))
-            _assert_exact(state["pm_budget_col"], squared.mean(-2))
+            ref_state = ref_opt.optim.state[ref_a]
             assert state["pm_budget_init"].item() == 1
+            if step == 1:
+                # Local gradients are x and 3x; the population variance is x^2.
+                _assert_exact(state["pm_budget_row"], squared.mean(-1))
+                _assert_exact(state["pm_budget_col"], squared.mean(-2))
+            elif step == 2:
+                # Local gradients are x and 0; variance is x^2 / 4, blended at beta=0.95.
+                expected_a = 0.9625 * squared
+                torch.testing.assert_close(
+                    state["pm_budget_row"], expected_a.mean(-1), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    state["pm_budget_col"], expected_a.mean(-2), rtol=1e-6, atol=1e-6
+                )
+            for key in ("pm_budget_row", "pm_budget_col", "pm_budget_init"):
+                _assert_exact(state[key], ref_state[key])
         if owned[0] is b:
             if step < 2:
                 assert "pm_budget_row" not in opt.optim.state.get(b, {})
             else:
                 state = opt.optim.state[b]
-                assert state["pm_budget_init"].item() == 0
-                _assert_exact(state["pm_budget_row"], torch.ones(2, 2))
-                _assert_exact(state["pm_budget_col"], torch.ones(2, 3))
+                ref_state = ref_opt.optim.state[ref_b]
+                assert state["pm_budget_init"].item() == 1
+                # Local gradients on b are 0 and 3x; population variance is (1.5x)^2 = 2.25x^2.
+                expected_b = 2.25 * channel.square()
+                torch.testing.assert_close(
+                    state["pm_budget_row"], expected_b.mean(-1), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    state["pm_budget_col"], expected_b.mean(-2), rtol=1e-6, atol=1e-6
+                )
+                for key in ("pm_budget_row", "pm_budget_col", "pm_budget_init"):
+                    _assert_exact(state[key], ref_state[key])
 
 
 class _ElementMoE(torch.nn.Module):
@@ -2556,7 +2619,11 @@ def _element_budget(rank):
         ElementRowReduction,
     )
 
-    ddp = DDP(_ElementMoE(), find_unused_parameters=True)
+    ddp = _ddp(
+        _ElementMoE().to(torch.get_default_device()),
+        rank,
+        find_unused_parameters=True,
+    )
     p = ddp.module.layer.element_weight
     opt = HybridMuonOptimizer(
         ddp.parameters(),
@@ -2930,6 +2997,49 @@ class TestPhysMuonDistributed(unittest.TestCase):
         self._spawn(_fsdp_fallback_norm)
 
 
+def _cuda_distributed_worker(rank, port, scenario):
+    torch.set_num_threads(1)
+    torch.cuda.set_device(rank)
+    torch.set_default_device(f"cuda:{rank}")
+    dist.init_process_group(
+        "nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        scenario(rank)
+    finally:
+        dist.destroy_process_group()
+
+
+@unittest.skipUnless(
+    dist.is_available()
+    and dist.is_nccl_available()
+    and torch.cuda.is_available()
+    and torch.cuda.device_count() >= 2,
+    "requires >=2 CUDA GPUs and NCCL",
+)
+class TestPhysMuonCudaDistributed(unittest.TestCase):
+    def _spawn_cuda(self, scenario):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        torch.multiprocessing.spawn(
+            _cuda_distributed_worker, (port, scenario), nprocs=2
+        )
+
+    def test_cuda_zero_empty_owner_and_partial_observation(self):
+        self._spawn_cuda(_zero_unused_budget)
+
+    def test_cuda_element_rows_and_budget_share_ddp_hook(self):
+        self._spawn_cuda(_element_budget)
+
+    def test_cuda_zero_fp16_checkpoint_precision(self):
+        self._spawn_cuda(_zero_fp16_resume)
+
+
 class TestPhysMuonIntegration(unittest.TestCase):
     def setUp(self):
         self.addCleanup(torch.set_default_device, torch.get_default_device())
@@ -3188,6 +3298,205 @@ class TestPhysMuonIntegration(unittest.TestCase):
                         sq = (local + 20000.0).reshape(1, -1, 4).square()
                         _assert_exact(row, sq.mean(-1))
                         _assert_exact(col, sq.mean(-2))
+
+    def test_unnamed_parameter_budget_hook_matches_optimizer_routing(self):
+        module = torch.nn.Module()
+        p = torch.nn.Parameter(torch.ones(2, 2))
+        module.register_parameter("adamw_weight", p)
+        opt = HybridMuonOptimizer([p], physmuon=True, physmuon_budget=True)
+        hook = DDPPhysMuonBudgetHook(
+            SimpleNamespace(module=module, process_group=None),
+            opt,
+            full_param_groups=[{"params": [p]}],
+            register=False,
+        )
+        self.assertEqual(hook._tracked_params, [p])
+
+        # Once set_param_names is used (even for a non-owning shard with 0 local names),
+        # non-owned parameters fall back to module.<subpath> so collective slots match.
+        opt.set_param_names(())
+        hook_named = DDPPhysMuonBudgetHook(
+            SimpleNamespace(module=module, process_group=None),
+            opt,
+            full_param_groups=[{"params": [p]}],
+            register=False,
+        )
+        self.assertEqual(hook_named._tracked_params, [])
+
+    def test_explicit_budget_opt_in_on_restart(self):
+        p = torch.nn.Parameter(torch.eye(2))
+        src_off = HybridMuonOptimizer(
+            [p],
+            physmuon=True,
+            physmuon_budget=False,
+            physmuon_start_step=0,
+            physmuon_beta_slow=0.8125,
+        )
+        p.grad = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        src_off.step()
+        saved_mom = src_off.state[p]["momentum_buffer"].clone()
+        saved_fast = src_off.state[p]["pm_m_fast"].clone()
+        saved_slow = src_off.state[p]["pm_m_slow"].clone()
+        ckpt_off = copy.deepcopy(src_off.state_dict())
+
+        # Direct constructor opt-in applies requested budget settings while keeping moments/step.
+        q1 = torch.nn.Parameter(p.detach().clone())
+        opt_direct = HybridMuonOptimizer(
+            [q1],
+            physmuon=True,
+            physmuon_budget=True,
+            physmuon_budget_lam=0.25,
+            physmuon_budget_clamp=3.0,
+            physmuon_budget_beta=0.8,
+        )
+        opt_direct.load_state_dict(copy.deepcopy(ckpt_off))
+        g1 = opt_direct.param_groups[0]
+        self.assertTrue(g1["physmuon"])
+        self.assertTrue(g1["physmuon_budget"])
+        self.assertEqual(g1["physmuon_beta_slow"], 0.8125)
+        self.assertEqual(g1["physmuon_budget_lam"], 0.25)
+        self.assertEqual(g1["physmuon_budget_clamp"], 3.0)
+        self.assertEqual(g1["physmuon_budget_beta"], 0.8)
+        self.assertEqual(g1["pm_step"], 1)
+        _assert_exact(opt_direct.state[q1]["momentum_buffer"], saved_mom)
+        _assert_exact(opt_direct.state[q1]["pm_m_fast"], saved_fast)
+        _assert_exact(opt_direct.state[q1]["pm_m_slow"], saved_slow)
+
+        # Trainer helper opt-in (even with omitted physmuon) turns budget on and applies budget hparams.
+        q2 = torch.nn.Parameter(p.detach().clone())
+        opt_helper = HybridMuonOptimizer([q2])
+        load_hybrid_muon_state(
+            opt_helper,
+            copy.deepcopy(ckpt_off),
+            load_fn=opt_helper.load_state_dict,
+            current_config={
+                "physmuon_budget": True,
+                "physmuon_budget_lam": 0.25,
+                "physmuon_budget_clamp": 3.0,
+                "physmuon_budget_beta": 0.8,
+            },
+            resume_step=1,
+            restart_training=True,
+        )
+        g2 = opt_helper.param_groups[0]
+        self.assertTrue(g2["physmuon"])
+        self.assertTrue(g2["physmuon_budget"])
+        self.assertTrue(opt_helper.needs_grad_fluctuations)
+        self.assertEqual(g2["physmuon_budget_lam"], 0.25)
+        self.assertEqual(g2["physmuon_budget_clamp"], 3.0)
+        self.assertEqual(g2["physmuon_budget_beta"], 0.8)
+        self.assertEqual(g2["pm_step"], 1)
+
+        # When checkpoint already had physmuon_budget=True, saved budget hparams are retained.
+        src_on = HybridMuonOptimizer(
+            [p],
+            physmuon=True,
+            physmuon_budget=True,
+            physmuon_budget_lam=0.75,
+            physmuon_budget_clamp=4.0,
+            physmuon_budget_beta=0.9,
+        )
+        p.grad = torch.ones_like(p)
+        src_on.step()
+        ckpt_on = copy.deepcopy(src_on.state_dict())
+        q3 = torch.nn.Parameter(p.detach().clone())
+        opt_keep = HybridMuonOptimizer(
+            [q3],
+            physmuon=True,
+            physmuon_budget=True,
+            physmuon_budget_lam=0.25,
+            physmuon_budget_clamp=2.5,
+            physmuon_budget_beta=0.8,
+        )
+        opt_keep.load_state_dict(ckpt_on)
+        g3 = opt_keep.param_groups[0]
+        self.assertEqual(g3["physmuon_budget_lam"], 0.75)
+        self.assertEqual(g3["physmuon_budget_clamp"], 4.0)
+        self.assertEqual(g3["physmuon_budget_beta"], 0.9)
+
+    def test_normalized_optimizer_config_preserves_explicit_keys(self):
+        from deepmd.utils.argcheck import (
+            normalize,
+        )
+
+        def make_norm(backend: str, **opt_overrides):
+            cfg = {
+                "model": {
+                    "type_map": ["H"],
+                    "descriptor": {"type": "se_e2_a", "sel": [2]},
+                    "fitting_net": {},
+                },
+                "training": {
+                    "numb_steps": 10,
+                    "training_data": {"systems": ["water"]},
+                },
+                "optimizer": {"type": "HybridMuon", **opt_overrides},
+            }
+            return normalize(cfg, backend=backend)["optimizer"]
+
+        for backend in ("pt", "pt_expt"):
+            with self.subTest(backend=backend):
+                omitted = make_norm(backend)
+                self.assertIs(omitted["physmuon"], False)
+                self.assertIs(omitted["physmuon_budget"], False)
+                # JSON and **kwargs carry no private metadata keys.
+                dumped = json.loads(json.dumps(omitted))
+                self.assertEqual(set(dumped), set(omitted))
+                self.assertEqual(set({**omitted}), set(omitted))
+                for cloned in (
+                    omitted.copy(),
+                    copy.copy(omitted),
+                    copy.deepcopy(omitted),
+                    pickle.loads(pickle.dumps(omitted)),
+                ):
+                    self.assertEqual(cloned._explicit_keys, frozenset({"type"}))
+
+                mutated = omitted.copy()
+                mutated |= {"physmuon": True}
+                self.assertIn("physmuon", mutated._explicit_keys)
+                popped_key, _ = mutated.popitem()
+                self.assertNotIn(popped_key, mutated._explicit_keys)
+                mutated.clear()
+                self.assertEqual(mutated._explicit_keys, frozenset())
+
+                # Fresh kwargs omit non-explicit switches so HybridMuonOptimizer uses None defaults.
+                fresh_kw = hybrid_muon_kwargs(omitted, 10, [])
+                self.assertNotIn("physmuon", fresh_kw)
+                self.assertNotIn("physmuon_budget", fresh_kw)
+
+                # Restarting an enabled checkpoint with omitted switches retains both True flags.
+                p = torch.nn.Parameter(torch.eye(2))
+                ckpt_on = HybridMuonOptimizer(
+                    [p], physmuon=True, physmuon_budget=True, physmuon_budget_lam=0.75
+                ).state_dict()
+                opt = HybridMuonOptimizer([p], **fresh_kw)
+                load_hybrid_muon_state(
+                    opt,
+                    copy.deepcopy(ckpt_on),
+                    load_fn=opt.load_state_dict,
+                    current_config=omitted,
+                    resume_step=4,
+                    restart_training=True,
+                )
+                self.assertTrue(opt.param_groups[0]["physmuon"])
+                self.assertTrue(opt.param_groups[0]["physmuon_budget"])
+                self.assertEqual(opt.param_groups[0]["physmuon_budget_lam"], 0.75)
+
+                # Explicit False disables while omitted sibling stays retained.
+                bgt_false = make_norm(backend, physmuon_budget=False)
+                opt_bf = HybridMuonOptimizer(
+                    [p], **hybrid_muon_kwargs(bgt_false, 10, [])
+                )
+                load_hybrid_muon_state(
+                    opt_bf,
+                    copy.deepcopy(ckpt_on),
+                    load_fn=opt_bf.load_state_dict,
+                    current_config=bgt_false,
+                    resume_step=4,
+                    restart_training=True,
+                )
+                self.assertTrue(opt_bf.param_groups[0]["physmuon"])
+                self.assertFalse(opt_bf.param_groups[0]["physmuon_budget"])
 
 
 if __name__ == "__main__":

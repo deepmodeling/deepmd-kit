@@ -32,11 +32,20 @@ if TYPE_CHECKING:
     )
 
 
+def _explicit_optimizer_keys(config: Mapping[str, Any]) -> frozenset[str]:
+    """Return user-supplied optimizer keys, preserving pre-normalization presence."""
+    explicit = getattr(config, "_explicit_keys", None)
+    if explicit is not None:
+        return frozenset(str(k) for k in explicit)
+    return frozenset(str(k) for k in config)
+
+
 def hybrid_muon_kwargs(
     optimizer_params: Mapping[str, Any], num_steps: int, adam_patterns: Sequence[str]
 ) -> dict[str, Any]:
     """Resolve trainer options against the original training horizon."""
     get = optimizer_params.get
+    explicit_keys = _explicit_optimizer_keys(optimizer_params)
     start = get("physmuon_start_step")
     if start is None:
         ratio = float(get("physmuon_start_ratio", 0.3077))
@@ -46,7 +55,7 @@ def hybrid_muon_kwargs(
     start = int(start)
     if start < 0:
         raise ValueError(f"physmuon_start_step must be >= 0, got {start}.")
-    return {
+    kwargs: dict[str, Any] = {
         "adam_betas": (float(get("adam_beta1", 0.9)), float(get("adam_beta2", 0.95))),
         "adam_patterns": tuple(adam_patterns),
         "momentum": float(get("momentum", 0.95)),
@@ -56,7 +65,6 @@ def hybrid_muon_kwargs(
         "enable_gram": bool(get("enable_gram", True)),
         "flash_muon": bool(get("flash_muon", True)),
         "magma_muon": bool(get("magma_muon", True)),
-        "physmuon": bool(get("physmuon", False)),
         "physmuon_start_step": start,
         "physmuon_beta_fast": float(get("physmuon_beta_fast", 0.90)),
         "physmuon_beta_slow": float(get("physmuon_beta_slow", 0.995)),
@@ -65,13 +73,17 @@ def hybrid_muon_kwargs(
         "physmuon_w_max": float(get("physmuon_w_max", 0.3)),
         "physmuon_gate_beta": float(get("physmuon_gate_beta", 0.9)),
         "physmuon_shadow": bool(get("physmuon_shadow", True)),
-        "physmuon_budget": bool(get("physmuon_budget", False)),
         "physmuon_budget_lam": float(get("physmuon_budget_lam", 0.5)),
         "physmuon_budget_clamp": float(get("physmuon_budget_clamp", 2.0)),
         "physmuon_budget_beta": float(get("physmuon_budget_beta", 0.95)),
         "physmuon_spike_guard": float(get("physmuon_spike_guard", 0.0)),
         "physmuon_spike_window": int(get("physmuon_spike_window", 1000)),
     }
+    if "physmuon" in explicit_keys:
+        kwargs["physmuon"] = bool(optimizer_params["physmuon"])
+    if "physmuon_budget" in explicit_keys:
+        kwargs["physmuon_budget"] = bool(optimizer_params["physmuon_budget"])
+    return kwargs
 
 
 _PARAMETER_MOMENTS = frozenset(
@@ -185,10 +197,17 @@ def load_hybrid_muon_state(
         return
     target = getattr(optimizer, "optim", optimizer)
     configs = target.snapshot_physmuon_configs()
-    for cfg, disabled in zip(configs, target._explicit_disables, strict=True):
-        for key in ("physmuon", "physmuon_budget"):
-            if key in current_config:
-                cfg[key] = bool(current_config[key]) and key not in disabled
+    explicit_keys = _explicit_optimizer_keys(current_config)
+    has_explicit_pm = "physmuon" in explicit_keys
+    has_explicit_budget = "physmuon_budget" in explicit_keys
+    for cfg in configs:
+        for bkey in (
+            "physmuon_budget_lam",
+            "physmuon_budget_clamp",
+            "physmuon_budget_beta",
+        ):
+            if bkey in explicit_keys:
+                cfg[bkey] = float(current_config[bkey])
 
     wrapped = target is not optimizer
     if state_dict is not None:
@@ -229,11 +248,45 @@ def load_hybrid_muon_state(
             finally:
                 target._defer_physmuon_finalize = False
 
+    has_saved_state = state_dict is not None
+    resolved_policies: list[tuple[bool, bool]] = []
+    for group, disabled, enabled in zip(
+        target.param_groups,
+        target._explicit_disables,
+        target._explicit_enables,
+        strict=True,
+    ):
+        saved_pm = bool(group.get("physmuon", False)) if has_saved_state else False
+        saved_bgt = (
+            bool(group.get("physmuon_budget", False)) if has_saved_state else False
+        )
+        if "physmuon" in disabled:
+            want_pm = False
+        elif has_explicit_pm:
+            want_pm = bool(current_config["physmuon"])
+        elif "physmuon" in enabled:
+            want_pm = True
+        else:
+            want_pm = saved_pm
+
+        if not want_pm or "physmuon_budget" in disabled:
+            want_bgt = False
+        elif has_explicit_budget:
+            want_bgt = bool(current_config["physmuon_budget"])
+        elif "physmuon_budget" in enabled:
+            want_bgt = True
+        elif saved_pm:
+            want_bgt = saved_bgt
+        else:
+            want_bgt = False
+        resolved_policies.append((want_pm, want_bgt))
+
     target.finalize_physmuon_state_load(
         configs,
         wrapper_param_groups=optimizer.param_groups if wrapped else None,
         resume_step=resume_step if restart_training else None,
-        respect_disable_flags=True,
+        has_saved_state=has_saved_state,
+        resolved_policies=resolved_policies,
     )
 
 

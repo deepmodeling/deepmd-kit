@@ -2096,6 +2096,186 @@ def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
         dist.destroy_process_group()
 
 
+def _worker_hybrid_muon_ddp_restart(
+    rank, world_size, port, data_dir, shared_dir, backend, result_dict
+):
+    """Worker: verify omitted/false/true HybridMuon restart through normalized PT/PT-expt entry points."""
+    from deepmd.utils.model_preset import (
+        expand_model_preset,
+    )
+
+    if backend == "pt":
+        from deepmd.pt.entrypoints.main import get_trainer as build_trainer
+    else:
+        build_trainer = get_trainer
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if _DDP_BACKEND == "nccl":
+        torch.cuda.set_device(rank)
+    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=world_size)
+    try:
+        tmpdir = tempfile.mkdtemp(prefix=f"ddp_hm_restart_{backend}_r{rank}_")
+        old_cwd = os.getcwd()
+        os.chdir(tmpdir)
+        try:
+            # Native PT records 0-based _step_id=0 after 1 step, whereas PT-expt
+            # records completed step=1. Run 2 updates on restart for both backends.
+            resume_step = 0 if backend == "pt" else 1
+            updates_on_restart = 2
+            restart_steps = resume_step + updates_on_restart
+
+            def make_cfg(numb_steps: int, save_name: str, **opt_opts):
+                cfg = _make_config(data_dir, numb_steps=numb_steps)
+                cfg["model"] = expand_model_preset(
+                    {
+                        "preset": "dpa4-nano-v20260911",
+                        "type_map": ["O", "H"],
+                        "descriptor": {
+                            "sel": 40,
+                            "seed": 1,
+                            "use_amp": False,
+                            "add_chg_spin_ebd": True,
+                            "default_chg_spin": [0.0, 1.0],
+                        },
+                        "fitting_net": {"seed": 1},
+                        "data_stat_nbatch": 1,
+                    }
+                )
+                cfg["training"].pop("validation_data", None)
+                cfg["training"]["save_ckpt"] = os.path.join(shared_dir, save_name)
+                cfg["training"]["save_freq"] = 1
+                cfg["optimizer"] = {"type": "HybridMuon", **opt_opts}
+                return normalize(
+                    update_deepmd_input(cfg, warning=False), backend=backend
+                )
+
+            def group_of(trainer):
+                opt = getattr(trainer.optimizer, "optim", trainer.optimizer)
+                return opt, opt.param_groups[0]
+
+            # 1. Seed checkpoints at step 1: (True, True), (True, False), and (False, False).
+            ckpt_tt = os.path.join(shared_dir, f"{backend}_tt.pt")
+            t_tt = build_trainer(
+                make_cfg(
+                    1,
+                    f"{backend}_tt",
+                    physmuon=True,
+                    physmuon_budget=True,
+                    physmuon_budget_lam=0.75,
+                    physmuon_start_step=0,
+                )
+            )
+            t_tt.run()
+
+            ckpt_tf = os.path.join(shared_dir, f"{backend}_tf.pt")
+            t_tf = build_trainer(
+                make_cfg(
+                    1,
+                    f"{backend}_tf",
+                    physmuon=True,
+                    physmuon_budget=False,
+                    physmuon_start_step=0,
+                )
+            )
+            t_tf.run()
+
+            ckpt_ff = os.path.join(shared_dir, f"{backend}_ff") + ".pt"
+            t_ff = build_trainer(
+                make_cfg(1, f"{backend}_ff", physmuon=False, physmuon_budget=False)
+            )
+            t_ff.run()
+            dist.barrier()
+
+            # 2. Restart (True, True): omitted retains (True, True, lam=0.75); false disables selectively.
+            r_tt_omit = build_trainer(
+                make_cfg(restart_steps, f"{backend}_r_tt_omit"), restart_model=ckpt_tt
+            )
+            _, grp = group_of(r_tt_omit)
+            assert r_tt_omit.start_step == resume_step
+            assert grp["physmuon"] is True and grp["physmuon_budget"] is True
+            assert grp["physmuon_budget_lam"] == 0.75 and grp["pm_step"] == 1
+            assert r_tt_omit._hybrid_muon_steps.budget_hook is not None
+            r_tt_omit.run()
+            assert grp["pm_step"] == 1 + updates_on_restart
+
+            r_tt_bfalse = build_trainer(
+                make_cfg(restart_steps, f"{backend}_r_tt_bf", physmuon_budget=False),
+                restart_model=ckpt_tt,
+            )
+            _, grp = group_of(r_tt_bfalse)
+            assert grp["physmuon"] is True and grp["physmuon_budget"] is False
+            assert r_tt_bfalse._hybrid_muon_steps.budget_hook is None
+
+            r_tt_pfalse = build_trainer(
+                make_cfg(restart_steps, f"{backend}_r_tt_pf", physmuon=False),
+                restart_model=ckpt_tt,
+            )
+            _, grp = group_of(r_tt_pfalse)
+            assert grp["physmuon"] is False and grp["physmuon_budget"] is False
+            assert r_tt_pfalse._hybrid_muon_steps.budget_hook is None
+
+            # 3. Restart (True, False): omitted retains False; explicit True enables budget + hparams.
+            r_tf_omit = build_trainer(
+                make_cfg(restart_steps, f"{backend}_r_tf_omit"), restart_model=ckpt_tf
+            )
+            _, grp = group_of(r_tf_omit)
+            assert grp["physmuon"] is True and grp["physmuon_budget"] is False
+            assert r_tf_omit._hybrid_muon_steps.budget_hook is None
+
+            r_tf_btrue = build_trainer(
+                make_cfg(
+                    restart_steps,
+                    f"{backend}_r_tf_bt",
+                    physmuon_budget=True,
+                    physmuon_budget_lam=0.25,
+                ),
+                restart_model=ckpt_tf,
+            )
+            opt_bt, grp = group_of(r_tf_btrue)
+            assert grp["physmuon"] is True and grp["physmuon_budget"] is True
+            assert grp["physmuon_budget_lam"] == 0.25 and grp["pm_step"] == 1
+            assert r_tf_btrue._hybrid_muon_steps.budget_hook is not None
+            assert any("pm_m_fast" in st for st in opt_bt.state.values())
+            r_tf_btrue.run()
+            assert grp["pm_step"] == 1 + updates_on_restart
+            assert any(
+                st.get("pm_budget_init", torch.tensor(0.0)).item() == 1.0
+                for st in opt_bt.state.values()
+            )
+
+            # 4. Restart (False, False): omitted stays False; explicit True enables from resume_step.
+            r_ff_omit = build_trainer(
+                make_cfg(restart_steps, f"{backend}_r_ff_omit"), restart_model=ckpt_ff
+            )
+            _, grp = group_of(r_ff_omit)
+            assert grp["physmuon"] is False and grp["physmuon_budget"] is False
+
+            r_ff_true = build_trainer(
+                make_cfg(
+                    restart_steps,
+                    f"{backend}_r_ff_t",
+                    physmuon=True,
+                    physmuon_budget=True,
+                ),
+                restart_model=ckpt_ff,
+            )
+            _, grp = group_of(r_ff_true)
+            assert grp["physmuon"] is True and grp["physmuon_budget"] is True
+            assert grp["pm_step"] == resume_step
+            assert r_ff_true._hybrid_muon_steps.budget_hook is not None
+            r_ff_true.run()
+            assert grp["pm_step"] == restart_steps
+
+            dist.barrier()
+            result_dict[rank] = "ok"
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    finally:
+        dist.destroy_process_group()
+
+
 class TestDDPExperts(unittest.TestCase):
     """DDP training of DPA4.5 with MoE, with HybridMuon."""
 
@@ -2185,6 +2365,32 @@ class TestDDPExperts(unittest.TestCase):
                 self.assertEqual(resumed._hybrid_muon_steps.step, 2)
             finally:
                 os.chdir(old_cwd)
+
+    def test_hybrid_muon_ddp_restart_omitted_false_true(self) -> None:
+        for backend in ("pt", "pt_expt"):
+            with (
+                self.subTest(backend=backend),
+                tempfile.TemporaryDirectory(
+                    prefix=f"ddp_hm_restart_{backend}_"
+                ) as shared_dir,
+            ):
+                port = _find_free_port()
+                result_dict = mp.Manager().dict()
+                mp.spawn(
+                    launch_worker,
+                    args=(
+                        "_worker_hybrid_muon_ddp_restart",
+                        2,
+                        port,
+                        self.data_dir,
+                        shared_dir,
+                        backend,
+                        result_dict,
+                    ),
+                    nprocs=2,
+                    join=True,
+                )
+                self.assertEqual(dict(result_dict), {0: "ok", 1: "ok"})
 
     def test_single_task(self) -> None:
         self._train(multi_task=False, compiled=False)

@@ -2624,6 +2624,15 @@ class Trainer(AbstractTrainer):
         # lambda initialize the optimizer to the requested warmup value.
         initial_lr = float(self.lr_schedule.start_lr)
         weight_decay = float(optimizer_params["weight_decay"])
+        if (
+            self.restart_training
+            and finetune_model is None
+            and optimizer_state_dict is None
+        ):
+            log.warning(
+                "The restart checkpoint has no optimizer state; optimizer "
+                "moments start at zero."
+            )
         if opt_type in ("Adam", "AdamW"):
             self.optimizer = self._create_optimizer(
                 torch.optim.Adam if opt_type == "Adam" else torch.optim.AdamW,
