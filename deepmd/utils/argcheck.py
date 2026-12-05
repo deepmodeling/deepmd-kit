@@ -4100,8 +4100,8 @@ def long_range_args() -> Argument:
         "A long-range module added to the atomic energy of the energy fitting. "
         "It reads the same descriptor and is evaluated on complete systems: "
         "non-periodic ones directly, periodic ones in reciprocal space when "
-        "the module serves them. Currently validated with the DPA4C "
-        "descriptor."
+        "the module serves them. Currently validated with the DPA4 and DPA4C "
+        "descriptors."
     )
     return Argument(
         "long_range",
@@ -4666,6 +4666,7 @@ def sezm_model_args() -> Argument:
                 default={},
                 doc=supported_backends("pt", "pt_expt") + doc_info,
             ),
+            long_range_args(),
             *_bridging_method_args(),
             Argument(
                 "lora",
