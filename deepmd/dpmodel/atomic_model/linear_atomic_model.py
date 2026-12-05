@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from collections.abc import (
     Callable,
+    Sequence,
 )
 from typing import (
     Any,
@@ -40,6 +41,13 @@ from .dp_atomic_model import (
 from .pairtab_atomic_model import (
     PairTabAtomicModel,
 )
+
+
+def _excluded_pair_names(
+    type_map: Sequence[str], pairs: Sequence[Sequence[int]]
+) -> set[frozenset[str]]:
+    """Identify unordered pairs independently of the model's type numbering."""
+    return {frozenset((type_map[i], type_map[j])) for i, j in pairs}
 
 
 @BaseAtomicModel.register("linear")
@@ -123,23 +131,36 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         # graph and reads the raw geometry itself -- the contact clamp of the
         # learned descriptor bounds the separation that descriptor reads, not
         # the pair sums of the composition -- so it combines with the module.
-        long_range = any(m.has_long_range() for m in models)
-        if long_range and not all(m.uses_graph_lower() for m in models):
-            raise NotImplementedError(
-                "a sub-model carrying a long-range module is evaluated on the "
-                "NeighborGraph lower, which every sub-model of the composition "
-                "must provide"
-            )
-        if self.atom_exclude_types and long_range:
-            raise NotImplementedError(
-                "`atom_exclude_types` is not supported with a sub-model carrying "
-                "a long-range module"
-            )
+        long_range_models = [m for m in models if m.has_long_range()]
+        if long_range_models:
+            if not all(m.uses_graph_lower() for m in models):
+                raise NotImplementedError(
+                    "a sub-model carrying a long-range module is evaluated on the "
+                    "NeighborGraph lower, which every sub-model of the composition "
+                    "must provide"
+                )
+            if self.atom_exclude_types:
+                raise NotImplementedError(
+                    "`atom_exclude_types` is not supported with a sub-model carrying "
+                    "a long-range module"
+                )
+            # A family builder or a serialized child can carry model-wide
+            # exclusions. The shared pair topology must already exclude them.
+            shared_pairs = _excluded_pair_names(type_map, self.pair_exclude_types)
+            for child in long_range_models:
+                child_pairs = _excluded_pair_names(
+                    child.get_type_map(), child.get_pair_exclude_types()
+                )
+                if not child_pairs.issubset(shared_pairs):
+                    raise ValueError(
+                        "a long-range sub-model takes its pair exclusions from the "
+                        "composition; set `pair_exclude_types` on the composition"
+                    )
         # The composition builds every topology once for all sub-models: the
         # pairs of a periodic batch are guards only, which would silence a
         # module serving non-periodic systems alone, and a reciprocal-space
         # topology is built with the parameters of a single module.
-        declared = [m.required_topologies() for m in models if m.has_long_range()]
+        declared = [m.required_topologies() for m in long_range_models]
         periodic = any(name != ALL_PAIRS for names in declared for name in names)
         if len(declared) > 1 and periodic:
             raise NotImplementedError(

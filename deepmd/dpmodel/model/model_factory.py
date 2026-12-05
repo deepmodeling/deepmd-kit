@@ -405,28 +405,24 @@ def get_linear_atomic_model(
                 "child's type_map to match the composition type_map."
             )
         if "descriptor" in sub:
+            if sub.get("long_range") is not None:
+                if sub.get("pair_exclude_types"):
+                    raise ValueError(
+                        "a linear_ener sub-model with a long-range module "
+                        "takes `pair_exclude_types` from the composition, "
+                        "whose sub-models share one neighbor graph and one "
+                        "pair topology; set it on the composition"
+                    )
+                if sub.get("atom_exclude_types"):
+                    raise NotImplementedError(
+                        "`atom_exclude_types` is not supported with a "
+                        "long-range module, which attributes each pair "
+                        "energy to both atoms of the pair"
+                    )
             child = None
             if descriptor_child_builder is not None:
                 child = descriptor_child_builder(sub)
             if child is None:
-                # A long-range child is checked as the same model alone: the
-                # pair exclusion of the composition shapes the graph and the
-                # pair topology the children share, and atom exclusion is
-                # unsupported with a long-range module.
-                if sub.get("long_range") is not None:
-                    if sub.get("pair_exclude_types"):
-                        raise ValueError(
-                            "a linear_ener sub-model with a long-range module "
-                            "takes `pair_exclude_types` from the composition, "
-                            "whose sub-models share one neighbor graph and one "
-                            "pair topology; set it on the composition"
-                        )
-                    if sub.get("atom_exclude_types"):
-                        raise NotImplementedError(
-                            "`atom_exclude_types` is not supported with a "
-                            "long-range module, which attributes each pair "
-                            "energy to both atoms of the pair"
-                        )
                 descriptor, fitting, _ = get_model_components(
                     sub,
                     descriptor_base=descriptor_base,

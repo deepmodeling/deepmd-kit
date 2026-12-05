@@ -186,11 +186,13 @@ constrained.
 
 ### Exclusions
 
-Pairs of the types in `pair_exclude_types` see each other neither in the
-descriptor nor in the long-range interaction, while the `exclude_types` of
-the descriptor act on the descriptor alone. In a `linear_ener` composition,
-`pair_exclude_types` belongs to the composition, whose sub-models share its
-neighbor graph and pair topology. The reciprocal-space sum of a periodic
+Pairs in `pair_exclude_types` interact neither through the descriptor nor
+through the long-range module. In a standard DPA4C model,
+`descriptor.exclude_types` masks only local descriptor edges. The DPA4/SeZM
+model and the `bridging_method` shorthand also apply that setting to the
+model's pair exclusions. In an explicit `linear_ener` composition, put
+`pair_exclude_types` on the composition: its children share one neighbor
+graph and one long-range pair topology. The reciprocal-space sum of a periodic
 system is global and excludes no pair, so `pair_exclude_types` is not
 supported with a module that serves periodic systems, nor
 `atom_exclude_types` with any long-range module.

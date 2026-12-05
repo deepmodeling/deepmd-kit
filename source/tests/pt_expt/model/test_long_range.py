@@ -131,10 +131,11 @@ def _message_sensitive(model: torch.nn.Module, seed: int = 99) -> torch.nn.Modul
     makes its read-out depend on the geometry, so the charges respond to it.
     The descriptor is replaced in place; the same model object is returned.
     """
-    data = jitter_zero_arrays(
-        model.atomic_model.descriptor.serialize(), np.random.default_rng(seed)
+    descriptor = model.atomic_model.descriptor
+    data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(seed))
+    model.atomic_model.descriptor = (
+        DescrptDPA4.deserialize(data).to(env.DEVICE).train(descriptor.training)
     )
-    model.atomic_model.descriptor = DescrptDPA4.deserialize(data).to(env.DEVICE)
     return model
 
 
@@ -579,15 +580,18 @@ def test_graph_lower_rejects_halo_nodes() -> None:
         lower(graph.n_node - 1)
 
 
-def test_linear_composition_takes_the_exclusions_of_the_composition() -> None:
+@pytest.mark.parametrize("descriptor", ["dpa4c", "dpa4"])
+def test_linear_composition_takes_the_exclusions_of_the_composition(
+    descriptor: str,
+) -> None:
     """A long-range child follows the pair exclusion of its composition.
 
     The children of a composition share its neighbor graph and pair topology,
     so the exclusions of the composition give the child the semantics of the
     same model alone, and an exclusion of the child itself is rejected.
     """
-    child = _config("les", constraint=None)
-    child["type"] = "standard"
+    child = _config("les", constraint=None, descriptor=descriptor)
+    child.setdefault("type", "standard")
     composition = {
         "type": "linear_ener",
         "type_map": child["type_map"],
@@ -621,6 +625,25 @@ def test_linear_composition_takes_the_exclusions_of_the_composition() -> None:
         config["models"][0][key] = value
         with pytest.raises(error, match=match):
             get_model(config)
+    config = copy.deepcopy(composition)
+    config.pop("pair_exclude_types")
+    config["models"][0]["descriptor"]["exclude_types"] = [[0, 1]]
+    if descriptor == "dpa4":
+        # DPA4 promotes its descriptor mask to a model-wide exclusion.
+        with pytest.raises(ValueError, match="from the composition"):
+            get_model(config)
+        # The shorthand already supplies the promoted pair on the composition.
+        bridged = get_model(
+            dict(config["models"][0], type_map=["O", "H"], bridging_method="ZBL")
+        )
+        record = bridged.serialize()
+        type(bridged).deserialize(record)
+        record["pair_exclude_types"] = []
+        with pytest.raises(ValueError, match="from the composition"):
+            type(bridged).deserialize(record)
+    else:
+        # A standard DPA4C descriptor can exclude a short-range edge alone.
+        get_model(config)
     # a periodic module shares its composition with no other long-range module
     periodic = copy.deepcopy(child)
     periodic["long_range"]["periodic"] = True
