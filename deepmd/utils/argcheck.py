@@ -4100,8 +4100,8 @@ def long_range_args() -> Argument:
         "A long-range module added to the atomic energy of the energy fitting. "
         "It reads the same descriptor and is evaluated on complete systems: "
         "non-periodic ones directly, periodic ones in reciprocal space when "
-        "the module serves them. Currently validated with the DPA4C "
-        "descriptor."
+        "the module serves them. Currently validated with the DPA4 and DPA4C "
+        "descriptors."
     )
     return Argument(
         "long_range",
@@ -4210,7 +4210,11 @@ def model_args(
     doc_compress_config = "Model compression configurations"
     doc_spin = "The settings for systems with spin."
     doc_atom_exclude_types = "Exclude the atomic contribution of the listed atom types"
-    doc_pair_exclude_types = "The atom pairs of the listed types are not treated to be neighbors, i.e. they do not see each other."
+    doc_pair_exclude_types = (
+        "The listed atom-type pairs are not treated as neighbors. No pairs are "
+        "excluded by default. DPA4/SeZM models and the `bridging_method` shorthand "
+        "inherit `descriptor.exclude_types` when this field is omitted."
+    )
     doc_preset_out_bias = (
         "Fix the atomic output bias of chosen elements instead of fitting it from the data, keyed by output name. "
         "For an energy model it is the energy of an isolated atom, so with `vacuum_ref` in the fitting net an atom "
@@ -4303,7 +4307,6 @@ def model_args(
                 "pair_exclude_types",
                 list,
                 optional=True,
-                default=[],
                 doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
                 + doc_pair_exclude_types,
             ),
@@ -4666,6 +4669,7 @@ def sezm_model_args() -> Argument:
                 default={},
                 doc=supported_backends("pt", "pt_expt") + doc_info,
             ),
+            long_range_args(),
             *_bridging_method_args(),
             Argument(
                 "lora",

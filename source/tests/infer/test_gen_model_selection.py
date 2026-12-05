@@ -42,7 +42,7 @@ def generator(monkeypatch):
 
 
 @pytest.mark.parametrize("compressed_only", [False, True])
-def test_kokkos_selection_keeps_both_compressed_models(
+def test_kokkos_selection_keeps_all_compressed_models(
     generator, monkeypatch, compressed_only
 ):
     module, calls = generator
@@ -51,20 +51,25 @@ def test_kokkos_selection_keeps_both_compressed_models(
     assert [Path(path).name for path, _ in calls["compressed"]] == [
         "deeppot_dpa4c_long_range_compressed.pt2",
         "deeppot_dpa4c_long_range_periodic_compressed.pt2",
+        "deeppot_dpa4c_long_range_periodic_bridged_compressed.pt2",
     ]
     assert calls["compressed"][0][1] == module.COMPRESSED_CONFIG
     assert calls["compressed"][1][1] == module._periodic(module.COMPRESSED_CONFIG)
-    assert len(calls["graph"]) == (0 if compressed_only else 2)
+    assert calls["compressed"][2][1] == {
+        **module._periodic(module.COMPRESSED_CONFIG),
+        "bridging_method": "ZBL",
+    }
+    assert len(calls["graph"]) == (0 if compressed_only else 3)
     assert len(calls["mesh"]) == (0 if compressed_only else 1)
-    assert len(calls["metadata"]) == (2 if compressed_only else 4)
-    assert len(calls["reference"]) == (2 if compressed_only else 4)
+    assert len(calls["metadata"]) == (3 if compressed_only else 6)
+    assert len(calls["reference"]) == (3 if compressed_only else 6)
 
 
 def test_cpu_default_preserves_graph_and_mesh_fixtures(generator, monkeypatch):
     module, calls = generator
     monkeypatch.delenv("DP_VARIANT", raising=False)
     module.main()
-    assert len(calls["graph"]) == 2
+    assert len(calls["graph"]) == 3
     assert len(calls["mesh"]) == 1
     assert not calls["compressed"]
     assert all(
@@ -94,5 +99,5 @@ def test_old_torch_keeps_mesh_reference_and_compressed_periodic_model(
     module.main()
     assert len(calls["graph"]) == 1
     assert len(calls["mesh"]) == 1
-    assert len(calls["compressed"]) == 2
-    assert len(calls["reference"]) == 3
+    assert len(calls["compressed"]) == 3
+    assert len(calls["reference"]) == 4
