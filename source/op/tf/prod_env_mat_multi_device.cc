@@ -662,6 +662,10 @@ class ProdEnvMatAOp : public OpKernel {
             FPTYPE* coord_cpy = coord_cpy_tensor.flat<FPTYPE>().data();
             int* type_cpy = type_cpy_tensor.flat<int>().data();
             idx_mapping = type_cpy + int_64(chunk_nframes) * mem_cpy;
+            // The memsets below run on the legacy default stream on buffers from
+            // allocate_temp: wait for TensorFlow's non-blocking stream first.
+            DPErrcheck(gpuGetLastError());
+            DPErrcheck(gpuDeviceSynchronize());
             DPErrcheck(
                 gpuMemset(type_cpy, -1,
                           sizeof(int) * int_64(chunk_nframes) * mem_cpy * 2));
@@ -1151,6 +1155,10 @@ class ProdEnvMatROp : public OpKernel {
             FPTYPE* coord_cpy = coord_cpy_tensor.flat<FPTYPE>().data();
             int* type_cpy = type_cpy_tensor.flat<int>().data();
             idx_mapping = type_cpy + int_64(chunk_nframes) * mem_cpy;
+            // The memsets below run on the legacy default stream on buffers from
+            // allocate_temp: wait for TensorFlow's non-blocking stream first.
+            DPErrcheck(gpuGetLastError());
+            DPErrcheck(gpuDeviceSynchronize());
             DPErrcheck(
                 gpuMemset(type_cpy, -1,
                           sizeof(int) * int_64(chunk_nframes) * mem_cpy * 2));
@@ -1715,6 +1723,10 @@ class ProdEnvMatAMixOp : public OpKernel {
             int* f_type_cpy = f_type_cpy_tensor.flat<int>().data();
             int* real_type_cpy = real_type_cpy_tensor.flat<int>().data();
             idx_mapping = f_type_cpy + int_64(chunk_nframes) * mem_cpy;
+            // The memsets below run on the legacy default stream on buffers from
+            // allocate_temp: wait for TensorFlow's non-blocking stream first.
+            DPErrcheck(gpuGetLastError());
+            DPErrcheck(gpuDeviceSynchronize());
             DPErrcheck(
                 gpuMemset(f_type_cpy, -1,
                           sizeof(int) * int_64(chunk_nframes) * mem_cpy * 2));
@@ -2411,14 +2423,6 @@ static int _norm_copy_coord_gpu(OpKernelContext* context,
                                 const int& max_cpy_trial,
                                 const float& rcut_r) {
   FPTYPE* tmp_coord = (*tensor_list).flat<FPTYPE>().data();
-  // coord and tmp_coord are produced and owned by TensorFlow's stream, while
-  // the copy below runs on the legacy default stream: wait for TensorFlow's
-  // work first, as the library functions in source/lib do before their own
-  // work.
-  DPErrcheck(gpuDeviceSynchronize());
-  DPErrcheck(gpuMemcpy(tmp_coord, coord, sizeof(FPTYPE) * nall * 3,
-                       gpuMemcpyDeviceToDevice));
-
   deepmd::Region<FPTYPE> region;
   init_region_cpu(region, box);
   FPTYPE box_info[18];
@@ -2438,6 +2442,13 @@ static int _norm_copy_coord_gpu(OpKernelContext* context,
   if (!status.ok()) {
     return false;
   }
+  // The work below runs on the legacy default stream, while coord and the
+  // allocate_temp buffers belong to TensorFlow's non-blocking stream: wait for
+  // TensorFlow's work first, as the functions in source/lib/src/gpu do.
+  DPErrcheck(gpuGetLastError());
+  DPErrcheck(gpuDeviceSynchronize());
+  DPErrcheck(gpuMemcpy(tmp_coord, coord, sizeof(FPTYPE) * nall * 3,
+                       gpuMemcpyDeviceToDevice));
   FPTYPE* box_info_dev = (*(tensor_list + 1)).flat<FPTYPE>().data();
   int* cell_info_dev = (*(tensor_list + 2)).flat<int>().data();
   int* int_data_dev = cell_info_dev + 23;
@@ -2498,10 +2509,6 @@ static int _norm_copy_coord_gpu_frame(OpKernelContext* context,
     return -1;
   }
   FPTYPE* tmp_coord = tmp_coord_tensor.flat<FPTYPE>().data();
-  // Same as in _norm_copy_coord_gpu: wait for TensorFlow's stream first.
-  DPErrcheck(gpuDeviceSynchronize());
-  DPErrcheck(gpuMemcpy(tmp_coord, coord, sizeof(FPTYPE) * nloc * 3,
-                       gpuMemcpyDeviceToDevice));
 
   deepmd::Region<FPTYPE> region;
   init_region_cpu(region, box);
@@ -2532,6 +2539,13 @@ static int _norm_copy_coord_gpu_frame(OpKernelContext* context,
     return -1;
   }
 
+  // The work below runs on the legacy default stream, while coord and the
+  // allocate_temp buffers belong to TensorFlow's non-blocking stream: wait for
+  // TensorFlow's work first, as the functions in source/lib/src/gpu do.
+  DPErrcheck(gpuGetLastError());
+  DPErrcheck(gpuDeviceSynchronize());
+  DPErrcheck(gpuMemcpy(tmp_coord, coord, sizeof(FPTYPE) * nloc * 3,
+                       gpuMemcpyDeviceToDevice));
   FPTYPE* box_info_dev = box_info_tensor.flat<FPTYPE>().data();
   int* cell_info_dev = int_tensor.flat<int>().data();
   int* int_data_dev = cell_info_dev + 23;
@@ -2636,6 +2650,10 @@ static tensorflow::Status _prepare_mesh_nlist_gpu_batch(
   // Decode the external mesh on host first so malformed neighbor counts are
   // rejected before allocating the flattened GPU list.
   std::vector<int> mesh_tensor_data_host(mesh_tensor_size);
+  // mesh is a device tensor written on TensorFlow's non-blocking stream; the
+  // copy below runs on the legacy default stream.
+  DPErrcheck(gpuGetLastError());
+  DPErrcheck(gpuDeviceSynchronize());
   deepmd::memcpy_device_to_host(mesh_tensor_data, mesh_tensor_data_host);
   const int* ilist_in = mesh_tensor_data_host.data() + 16;
   const int* numneigh_in = mesh_tensor_data_host.data() + 16 + nloc;
@@ -2714,6 +2732,9 @@ static tensorflow::Status _prepare_mesh_nlist_gpu_batch(
   int* ilist = (*tensor_list).flat<int>().data();
   int* numneigh = ilist + nrows;
   int* nbor_list = (*(tensor_list + 1)).flat<int>().data();
+  // These buffers came from allocate_temp after the synchronization above.
+  DPErrcheck(gpuGetLastError());
+  DPErrcheck(gpuDeviceSynchronize());
   deepmd::memcpy_host_to_device(ilist, ilist_host);
   deepmd::memcpy_host_to_device(numneigh, numneigh_host);
   deepmd::memcpy_host_to_device(nbor_list, nbor_list_host);
@@ -2830,7 +2851,10 @@ tensorflow::Status _prepare_coord_nlist_gpu(OpKernelContext* context,
     std::vector<int*> firstneigh_host(nloc);
     std::vector<int> fake_mesh(16);
 
-    // copy from gpu to cpu
+    // copy from gpu to cpu; mesh is written on TensorFlow's non-blocking
+    // stream, so wait for it first
+    DPErrcheck(gpuGetLastError());
+    DPErrcheck(gpuDeviceSynchronize());
     deepmd::memcpy_device_to_host(mesh_tensor_data, mesh_tensor_data_host);
     std::memcpy(&ilist_host[0], &mesh_tensor_data_host[16], sizeof(int) * nloc);
     std::memcpy(&numneigh_host[0], &mesh_tensor_data_host[16 + nloc],
