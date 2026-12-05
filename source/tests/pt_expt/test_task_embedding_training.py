@@ -85,8 +85,7 @@ def _multi_config(parents):
     return normalize(config, multi_task=True, backend="pt_expt"), links
 
 
-def _prediction(model):
-    model.eval()
+def _inputs():
     coord = torch.tensor(
         [
             [
@@ -104,11 +103,53 @@ def _prediction(model):
     )
     atype = torch.tensor([[0, 1, 1, 0, 1, 1]], device=DEVICE)
     box = (torch.eye(3, dtype=torch.float64, device=DEVICE) * 9).reshape(1, 9)
+    return coord, atype, box
+
+
+def _prediction(model):
+    model.eval()
+    coord, atype, box = _inputs()
     return {
         k: v.detach().clone()
         for k, v in model(coord, atype, box=box).items()
         if k in ("energy", "force", "virial")
     }
+
+
+def test_checkpoint_inference_selects_each_saved_vector(tmp_path, monkeypatch):
+    from deepmd.infer import (
+        DeepPot,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    config, links = _multi_config({"A": "Default", "B": "Default"})
+    trainer = get_trainer(config, shared_links=links)
+    assert not torch.equal(
+        trainer.models["A"].get_fitting_net().case_embd,
+        trainer.models["B"].get_fitting_net().case_embd,
+    )
+    trainer.save_checkpoint(0)
+    coord, atype, box = _inputs()
+    predictions = {}
+    for key, model in trainer.models.items():
+        evaluator = DeepPot(str(tmp_path / "model.ckpt-0.pt"), head=key)
+        energy, force, virial = evaluator.eval(
+            coord.detach().cpu().numpy().reshape(1, -1),
+            box.cpu().numpy(),
+            atype[0].cpu().numpy(),
+        )
+        expected = _prediction(model)
+        predictions[key] = energy
+        for name, value in zip(
+            ("energy", "force", "virial"), (energy, force, virial), strict=True
+        ):
+            torch.testing.assert_close(
+                torch.as_tensor(value, device=DEVICE),
+                expected[name].reshape(value.shape),
+                rtol=1e-10,
+                atol=1e-10,
+            )
+    assert not (predictions["A"] == predictions["B"]).all()
 
 
 def test_single_to_two_to_four_tasks_and_restart(tmp_path, monkeypatch):
