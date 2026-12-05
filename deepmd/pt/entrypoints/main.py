@@ -152,6 +152,11 @@ def get_trainer(
     shared_links: dict[str, Any] | None = None,
     finetune_links: dict[str, Any] | None = None,
 ) -> training.Trainer:
+    from deepmd.utils.argcheck import (
+        validate_task_embedding_configuration,
+    )
+
+    validate_task_embedding_configuration(config, "pt")
     validate_task_sampling_backend(config.get("training", {}), "pt")
     multi_task = "model_dict" in config.get("model", {})
 

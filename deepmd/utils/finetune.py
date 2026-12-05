@@ -585,6 +585,28 @@ class FinetuneRuleBuilder:
             single_config, single_config_chosen
         )
 
+        target_task = single_config.get("fitting_net", {}).get("task_embedding")
+        source_task = single_config_chosen.get("fitting_net", {}).get("task_embedding")
+        if not new_fitting:
+            if target_task is not None and source_task is None:
+                raise ValueError(
+                    "task_embedding fine-tuning requires new-format task_embedding "
+                    "pretraining; legacy one-hot checkpoints are not converted"
+                )
+            if (
+                source_task is not None
+                and target_task is None
+                and not self.change_model_params
+            ):
+                raise ValueError(
+                    "Fine-tuning must retain the pretrained task_embedding mode"
+                )
+            if target_task is not None and source_task is not None:
+                if target_task.get("dim", 16) != source_task.get("dim", 16):
+                    raise ValueError(
+                        "task_embedding.dim must match the pretrained fitting"
+                    )
+
         old_type_map = single_config_chosen["type_map"]
         new_type_map = single_config["type_map"]
         finetune_rule = FinetuneRuleItem(

@@ -96,5 +96,20 @@ register_dpmodel_mapping(
 class SeZMEnergyFittingNet(
     SharesInvarParams, ExpertFittingParameters, SeZMEnergyFittingNetDP
 ):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._promote_expert_parameters()
+
+    def initialize_task_embedding(self, task_id: str) -> None:
+        super().initialize_task_embedding(task_id)
+        if self.task_embedding is not None:
+            promote_buffers(self, ("case_embd",), all(self.trainable))
+
+    @classmethod
+    def deserialize(cls, data: dict) -> "SeZMEnergyFittingNet":
+        obj = super().deserialize(data)
+        obj._promote_expert_parameters()
+        return obj
+
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         return self.call(*args, **kwargs)

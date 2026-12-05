@@ -123,4 +123,49 @@ users can refer to [this section](./finetuning.md#fine-tuning-from-a-multi-task-
    :func: gen_args_multi_task
 ```
 
+## Learned task vectors for DPA4 fitting
+
+The PyTorch Exportable backend (`--pt-expt`) also supports learned task vectors
+for `dpa4_ener` / `sezm_ener` fitting networks. Enable them in the shared fitting:
+
+```json
+{
+  "type": "dpa4_ener",
+  "neuron": [
+    352
+  ],
+  "task_embedding": {
+    "dim": 16
+  }
+}
+```
+
+Each branch owns one trainable vector of this fixed width. The fitting weights
+are shared, but the task vectors and atomic-energy biases are private. The
+width does not depend on the number or ordering of branches: four tasks can
+use three-dimensional task vectors. Single-task training also trains and saves
+a vector, so a new-format single-task checkpoint can initialize multiple tasks.
+Vectors use Adam's vector route under HybridMuon.
+
+Initial vectors are seeded by the fitting seed and canonical branch name (the
+configured `task` or `Default` for a single-task model), independently of branch
+ordering. During fine-tuning, explicitly set `finetune_head` in every new branch
+to select its parent. Each new vector copies that parent's value into independent
+storage. Continue using the same embedding width and fitting architecture;
+additional branches do not resize the shared network. A task must be registered
+in the next training configuration before use. Training does not add heads to a
+running optimizer or distributed wrapper.
+
+For a fair comparison with one-hot conditioning, specify the same resolved
+`neuron` widths rather than allowing a changed input width to change automatic
+hidden widths. Learned vectors cannot be combined with `dim_case_embd`,
+`case_film_embd`, or fitting MoE. Other training backends reject this option.
+Legacy one-hot checkpoints are not automatically converted to learned vectors.
+
+Training checkpoints retain the vectors. Freezing a selected branch can absorb
+its fixed vector into the first affine layer, preserving that branch's outputs
+within floating-point precision. Adding a head preserves existing weights;
+subsequent updates of shared parameters can change predictions of old heads.
+Freezing shared weights and training only new vectors is a separate policy.
+
 [^1]: Duo Zhang, Xinzijian Liu, Xiangyu Zhang, Chengqian Zhang, Chun Cai, Hangrui Bi, Yiming Du, Xuejian Qin, Anyang Peng, Jiameng Huang, Bowen Li, Yifan Shan, Jinzhe Zeng, Yuzhi Zhang, Siyuan Liu, Yifan Li, Junhan Chang, Xinyan Wang, Shuo Zhou, Jianchuan Liu, Xiaoshan Luo, Zhenyu Wang, Wanrun Jiang, Jing Wu, Yudi Yang, Jiyuan Yang, Manyi Yang, Fu-Qiang Gong, Linshuang Zhang, Mengchao Shi, Fu-Zhi Dai, Darrin M. York, Shi Liu, Tong Zhu, Zhicheng Zhong, Jian Lv, Jun Cheng, Weile Jia, Mohan Chen, Guolin Ke, Weinan E, Linfeng Zhang, Han Wang, DPA-2: a large atomic model as a multi-task learner. npj Comput Mater 10, 293 (2024). [DOI: 10.1038/s41524-024-01493-2](https://doi.org/10.1038/s41524-024-01493-2) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).
