@@ -249,5 +249,11 @@ module on a CUDA device, on one MPI rank or on several.
 
 The following are not supported for a model with a long-range module:
 multi-rank (domain-decomposed) inference of a model that the dedicated
-operator does not evaluate, such as an uncompressed one, spin models, the
-tabulated ZBL potential, and short-range bridging.
+operator does not evaluate, such as an uncompressed one, spin models, and the
+tabulated ZBL potential.
+
+Short-range bridging (`bridging_method`) combines with the module. The
+composition evaluates the analytical pair term and the long-range term on the
+same neighbor graph, and on a CUDA device the compressed deployment adds the
+pair term in the same edge scan as the dedicated long-range operator, so a
+bridged module keeps the fused path.

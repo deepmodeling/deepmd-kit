@@ -3,6 +3,7 @@
 
 import copy
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -146,6 +147,108 @@ def _reference_energy(coord: np.ndarray, charge: np.ndarray, kernel: str) -> flo
                 k = np.sum(amplitude * np.exp(-(r**2) / (2 * width**2)))
             energy += COULOMB_CONSTANT * float(charge[i] @ charge[j]) * k
     return energy
+
+
+def _bridged_config(kernel: str = "les") -> dict:
+    """The long-range model of :func:`_config`, bridged with ZBL on real elements."""
+    config = _config(kernel, constraint=None)
+    config["type_map"] = ["O", "H"]
+    config["bridging_method"] = "ZBL"
+    return config
+
+
+def _truncated_pair_value(radius: float, row: np.ndarray) -> float:
+    """The truncated series of one pair row, evaluated from its constants alone."""
+    end = float(row[8])
+    if radius >= end:
+        return 0.0
+    h = end - radius
+    y = row[4:8] * h
+    z = np.where(y <= 1.0, y, 1.0)
+    tail = 1.0 / math.factorial(18)
+    for k in range(17, 3, -1):
+        tail = 1.0 / math.factorial(k) + z * tail
+    cubic = 1.0 + y * (1.0 + y * (0.5 + y / 6.0))
+    endpoint = row[12:16]
+    remainder = np.where(
+        y <= 1.0,
+        endpoint * (z * z) ** 2 * tail,
+        row[:4] * np.exp(-row[4:8] * radius) - endpoint * cubic,
+    )
+    return float((row[9] * (h * h) ** 2 + np.sum(remainder)) / radius)
+
+
+def _analytical_reference(
+    pair_table: np.ndarray, coord: np.ndarray, atype: np.ndarray
+) -> list[float]:
+    """Direct sum of the analytical pair term of every frame, in eV."""
+    stride = round(np.sqrt(pair_table.shape[0]))
+    energies = []
+    for types, xyz_all in zip(atype, coord, strict=True):
+        real = types >= 0
+        xyz = xyz_all[real]
+        kinds = types[real]
+        total = 0.0
+        for i in range(len(xyz)):
+            for j in range(i + 1, len(xyz)):
+                radius = float(np.linalg.norm(xyz[i] - xyz[j]))
+                total += _truncated_pair_value(
+                    radius, pair_table[kinds[i] * stride + kinds[j]]
+                )
+        energies.append(total)
+    return energies
+
+
+def test_bridging_sums_the_analytical_term_with_long_range() -> None:
+    """A bridged long-range model adds the analytical pair term to the learned energy.
+
+    The same model is evaluated with its pair table cleared, so the
+    difference isolates the analytical term: the contact clamp and the
+    charges act identically in both evaluations.
+    """
+    config = _bridged_config("les")
+    model = get_model(config).to(env.DEVICE).eval()
+    learned, inner = model.atomic_model.models
+    assert learned.long_range is not None
+    assert inner.potential.mode == "ZBL"
+    coord, atype = _batch(seed=11)
+    out = model(coord, atype)
+    table = inner.potential.pair_table.detach().cpu().numpy().copy()
+    with torch.no_grad():
+        inner.potential.pair_table.zero_()
+    base = model(coord, atype)
+    expected = _analytical_reference(table, coord.cpu().numpy(), atype.cpu().numpy())
+    difference = (out["energy"] - base["energy"]).detach().cpu().numpy().reshape(-1)
+    np.testing.assert_allclose(difference, expected, rtol=1e-10, atol=1e-12)
+
+
+def test_bridged_force_matches_finite_differences() -> None:
+    """The composition differentiates the complete energy once through the shared graph."""
+    config = _bridged_config("les")
+    # The clamp freezes the separation the descriptor reads below its inner
+    # fraction, which would put a kink into the energy along a finite step.
+    config["bridging_clamp"] = None
+    model = get_model(config).to(env.DEVICE).eval()
+    rng = np.random.default_rng(5)
+    coord = rng.uniform(0.4, 2.2, (1, 4, 3))
+    atype = np.array([[0, 1, 0, 1]])
+    atype_t = _tensor(atype, torch.int64)
+    out = model(_tensor(coord), atype_t)
+
+    def energy(c: np.ndarray) -> float:
+        return model(_tensor(c), atype_t)["energy"].item()
+
+    h = 1e-5
+    force_fd = np.zeros((4, 3))
+    for i in range(4):
+        for d in range(3):
+            plus, minus = coord.copy(), coord.copy()
+            plus[0, i, d] += h
+            minus[0, i, d] -= h
+            force_fd[i, d] = -(energy(plus) - energy(minus)) / (2 * h)
+    np.testing.assert_allclose(
+        out["force"][0].detach().cpu().numpy(), force_fd, atol=1e-8
+    )
 
 
 @pytest.mark.parametrize("kernel", ["les", "sog"])
@@ -1075,17 +1178,77 @@ def test_compressed_frozen_model_matches_uncompressed(
             )
 
 
+@pytest.mark.parametrize("kernel", ["les", "sog"])
+def test_compressed_bridged_model_matches_uncompressed(tmp_path, kernel: str) -> None:
+    """A bridged long-range model keeps both terms through the freeze.
+
+    On a CUDA device the fused long-range operator adds the analytical pair
+    term in the same edge scan, and a charge network of one channel takes it;
+    the other modules deploy on the graph lower. Both match the uncompressed
+    composition.
+    """
+    config = _bridged_config(kernel)
+    config["descriptor"].update(n_radial=8, precision="float32")
+    config["fitting_net"].update(
+        neuron=[32, 32], activation_function="silu", resnet_dt=False
+    )
+    config["fitting_net"]["precision"] = "float32"
+    config["long_range"]["charge_net"] = {"neuron": [16, 16], "seed": 23}
+    model = get_model(config).to(env.DEVICE).eval()
+    generator = torch.Generator().manual_seed(5)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            noise = torch.randn(parameter.shape, generator=generator)
+            parameter.add_(0.05 * noise.to(parameter))
+    reference = copy.deepcopy(model)
+    model.atomic_model.enable_compression(0.5)
+    frozen = tmp_path / f"bridged_long_range_compressed_{kernel}.pt2"
+    deserialize_to_file(
+        str(frozen),
+        {"model": model.serialize(), "model_def_script": config},
+        do_atomic_virial=True,
+        lower_kind="auto",
+    )
+    dp = DeepPot(str(frozen), auto_batch_size=False)
+    fused = env.DEVICE.type == "cuda" and CHANNELS[kernel] == 1
+    expected_lower = "dpa_canonical" if fused else "graph"
+    assert dp.deep_eval.metadata["lower_input_kind"] == expected_lower
+    rng = np.random.default_rng(3)
+    coord = rng.uniform(0.0, 7.0, (1, 40, 3)) + 100.0
+    atype = rng.integers(0, 2, (1, 40))
+    names = ("energy", "force", "virial", "atom_energy", "atom_virial")
+    # The tables of the compressed descriptor approximate its networks; the
+    # analytical term reads no table and adds the same energy either way.
+    tolerance = 2e-5 if fused else 5e-4
+    expected = reference(
+        _tensor(coord), _tensor(atype, torch.int64), do_atomic_virial=True
+    )
+    actual = dp.eval(coord, None, atype, atomic=True)
+    for name, value in zip(names, actual, strict=True):
+        target = expected[name].detach().cpu().numpy().reshape(value.shape)
+        scale = np.abs(target).max()
+        assert np.abs(value - target).max() <= tolerance * scale + 1e-5, name
+
+
 def _two_block_config(
-    kernel: str, periodic: bool, width: int = 32, charge: tuple[int, ...] = (16, 16)
+    kernel: str,
+    periodic: bool,
+    width: int = 32,
+    charge: tuple[int, ...] = (16, 16),
+    bridged: bool = False,
 ) -> dict:
     """Return a compressible model of two blocks whose long-range module the fused operator serves.
 
     The second block reads a cutoff below that of the first, and the charge
     network has one channel, which the fused fitting kernels reproduce. The
     energy fitting has two hidden layers of ``width`` and the charge network
-    the hidden layers ``charge``.
+    the hidden layers ``charge``. A bridged model takes real element symbols
+    for the analytical pair term.
     """
     config = _config(kernel, constraint=NEUTRAL if kernel == "les" else None)
+    if bridged:
+        config["type_map"] = ["O", "H"]
+        config["bridging_method"] = "ZBL"
     config["descriptor"].update(
         n_radial=8, precision="float32", n_blocks=2, rcut=[3.0, 2.5]
     )
@@ -1114,10 +1277,11 @@ def _perturbed_model(config: dict) -> torch.nn.Module:
     return model
 
 
+@pytest.mark.parametrize("bridged", [False, True])
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("kernel", ["les", "sog"])
 def test_compressed_further_blocks_with_long_range_match_uncompressed(
-    tmp_path, kernel: str, periodic: bool
+    tmp_path, kernel: str, periodic: bool, bridged: bool
 ) -> None:
     """A compressed model of two blocks keeps its long-range module through the freeze.
 
@@ -1125,17 +1289,19 @@ def test_compressed_further_blocks_with_long_range_match_uncompressed(
     fused long-range operator evaluates the further block between the first
     block and the charges; on the CPU the graph lower evaluates the equations
     of the descriptor. Both match the uncompressed model on a cluster and, for
-    a periodic module, on the mesh of a periodic frame.
+    a periodic module, on the mesh of a periodic frame. A bridged model adds
+    the analytical pair term in the same backward as the descriptor, in every
+    block layout.
     """
     if periodic and env.DEVICE.type != "cuda" and not mesh_freeze_supported():
         pytest.skip(f"torch {torch.__version__} cannot package the mesh evaluation")
-    config = _two_block_config(kernel, periodic)
+    config = _two_block_config(kernel, periodic, bridged=bridged)
     model = _perturbed_model(config)
     reference = copy.deepcopy(model)
     if periodic:
-        reference.atomic_model.long_range.use_mesh_evaluation()
+        reference.atomic_model.fused_decomposition()[0].long_range.use_mesh_evaluation()
     model.atomic_model.enable_compression(0.5)
-    frozen = tmp_path / f"two_block_long_range_{kernel}.pt2"
+    frozen = tmp_path / f"two_block_long_range_{kernel}_{bridged}.pt2"
     deserialize_to_file(
         str(frozen),
         {"model": model.serialize(), "model_def_script": config},
@@ -1457,11 +1623,6 @@ def test_unsupported_combinations_fail() -> None:
     config["use_srtab"] = "table.txt"
     config["sw_rmin"], config["sw_rmax"] = 0.5, 1.0
     with pytest.raises(NotImplementedError, match="ZBL"):
-        get_model(config)
-    config = _config("les")
-    config["type_map"] = ["O", "H"]
-    config["bridging_method"] = "ZBL"
-    with pytest.raises(NotImplementedError, match="bridging"):
         get_model(config)
     config = _config("les")
     config["atom_exclude_types"] = [1]

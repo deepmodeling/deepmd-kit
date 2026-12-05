@@ -112,6 +112,13 @@ COMPRESSED_CONFIG = {
     "long_range": LONG_RANGE,
 }
 
+# The periodic archives of the model with analytical ZBL bridging. The
+# learned weights are those of the configuration with ``bridging_method``
+# added, so the archives differ from their plain twins by the term and the
+# contact clamp alone.
+BRIDGED_CONFIG = dict(CONFIG, bridging_method="ZBL")
+BRIDGED_COMPRESSED_CONFIG = dict(COMPRESSED_CONFIG, bridging_method="ZBL")
+
 # Jitters the zero-initialized arrays, among them the charge-state head of the
 # descriptor, so that the charge state reaches the descriptor as well as the
 # constraint.
@@ -274,6 +281,73 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
     deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="auto")
 
 
+def _check_pair_table(config: dict) -> None:
+    """Assert the analytical term of the configuration is active.
+
+    The contact clamp starts from the covalent edges the bridged configuration
+    builds, and the pair table follows from the ZBL parameters, so a zero table
+    would mean the fixture exercises no bridging at all.
+    """
+    from deepmd.pt_expt.model.model import (
+        BaseModel,
+    )
+
+    model = BaseModel.deserialize(_model_dict(config))
+    model.atomic_model.enable_compression(0.5)
+    decomposed = model.atomic_model.fused_decomposition()
+    assert decomposed is not None and decomposed[1] is not None
+    assert float(decomposed[1].pair_table.abs().max()) > 0.0
+
+
+def _write_bridged(base_dir: str, stem: str) -> None:
+    """Write the periodic archives of the system with analytical ZBL bridging.
+
+    The fixtures carry the plain long-range module like their twins without
+    the term, so the C++ and LAMMPS suites check a composition in which the
+    module and the analytical term share the one graph.
+
+    Parameters
+    ----------
+    base_dir : str
+        Directory that receives the archives and the reference sidecars.
+    stem : str
+        Absolute path prefix of the periodic archives without bridging, whose
+        directory names the outputs.
+    """
+    from deepmd.pt_expt.utils.serialization import (
+        deserialize_to_file,
+        mesh_freeze_supported,
+    )
+
+    bridged_stem = f"{stem}_bridged"
+    graph_config = _periodic(BRIDGED_CONFIG)
+    if mesh_freeze_supported():
+        data = {
+            "model": _model_dict(graph_config),
+            "model_def_script": graph_config,
+            "backend": "dpmodel",
+            "software": "deepmd-kit",
+            "version": "3.0.0",
+        }
+        print(f"Exporting to {bridged_stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
+        deserialize_to_file(
+            f"{bridged_stem}.pt2", data, do_atomic_virial=True, lower_kind="graph"
+        )
+        _check_metadata(f"{bridged_stem}.pt2", "graph", periodic=True)
+        _write_ref(f"{bridged_stem}.pt2", f"{bridged_stem}.expected", periodic=True)
+    else:
+        print(  # noqa: T201
+            f"Skipping {bridged_stem}.pt2: the mesh evaluation needs torch >= 2.12"
+        )
+    if os.environ.get("DP_VARIANT") == "cuda":
+        compressed_config = _periodic(BRIDGED_COMPRESSED_CONFIG)
+        compressed = f"{bridged_stem}_compressed"
+        _export_compressed(f"{compressed}.pt2", compressed_config)
+        _check_metadata(f"{compressed}.pt2", "dpa_canonical", periodic=True)
+        _write_ref(f"{compressed}.pt2", f"{compressed}.expected", periodic=True)
+        _check_pair_table(compressed_config)
+
+
 def main(*, compressed_only: bool = False) -> None:
     from deepmd.pt_expt.utils.serialization import (
         deserialize_to_file,
@@ -321,6 +395,8 @@ def main(*, compressed_only: bool = False) -> None:
             _export_compressed(f"{compressed}.pt2", compressed_config)
             _check_metadata(f"{compressed}.pt2", "dpa_canonical", periodic)
             _write_ref(f"{compressed}.pt2", f"{compressed}.expected", periodic)
+        if periodic:
+            _write_bridged(base_dir, stem)
 
     print("\nDone!")  # noqa: T201
 

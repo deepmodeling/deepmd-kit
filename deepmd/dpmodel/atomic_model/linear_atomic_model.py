@@ -37,9 +37,6 @@ from .base_atomic_model import (
 from .dp_atomic_model import (
     DPAtomicModel,
 )
-from .inner_potential import (
-    InnerPotentialAtomicModel,
-)
 from .pairtab_atomic_model import (
     PairTabAtomicModel,
 )
@@ -121,20 +118,17 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         # A long-range module is evaluated on the NeighborGraph lower and
         # attributes each pair energy to both atoms of the pair. It is not
         # combined with a sub-model without that lower, which sends the whole
-        # composition to the dense route, with a bridging term, which defines
-        # the close-pair limit of a learned local energy, nor with atom
-        # exclusion, which removes atomic outputs.
+        # composition to the dense route, nor with atom exclusion, which
+        # removes atomic outputs. An analytical bridging term runs on the same
+        # graph and reads the raw geometry itself -- the contact clamp of the
+        # learned descriptor bounds the separation that descriptor reads, not
+        # the pair sums of the composition -- so it combines with the module.
         long_range = any(m.has_long_range() for m in models)
         if long_range and not all(m.uses_graph_lower() for m in models):
             raise NotImplementedError(
                 "a sub-model carrying a long-range module is evaluated on the "
                 "NeighborGraph lower, which every sub-model of the composition "
                 "must provide"
-            )
-        if long_range and any(isinstance(m, InnerPotentialAtomicModel) for m in models):
-            raise NotImplementedError(
-                "an inner_potential bridging term cannot be combined with a "
-                "sub-model carrying a long-range module"
             )
         if self.atom_exclude_types and long_range:
             raise NotImplementedError(
