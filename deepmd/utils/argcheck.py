@@ -3335,6 +3335,17 @@ def fitting_sezm_ener() -> list[Argument]:
     )
     doc_case_film_embd = "Whether to use case FiLM conditioning for shared DPA4/SeZM fitting. When enabled, the case embedding modulates fitting features instead of being concatenated to the fitting input."
     return [
+        Argument(
+            "task_embedding",
+            dict,
+            optional=True,
+            default=None,
+            sub_fields=[Argument("dim", int, optional=True, default=16)],
+            doc=supported_backends("pt_expt")
+            + "Learn a private fixed-width vector for each task, independent of the "
+            "number of branches. Single-task pretraining keeps the same structure. "
+            "Cannot be combined with one-hot case embeddings, FiLM, or fitting MoE.",
+        ),
         Argument("numb_fparam", int, optional=True, default=0, doc=doc_numb_fparam),
         Argument("numb_aparam", int, optional=True, default=0, doc=doc_numb_aparam),
         Argument(
@@ -7795,6 +7806,35 @@ def _apply_density_env_protection_default(data: dict[str, Any]) -> None:
         _fix(model)
 
 
+def validate_task_embedding_configuration(
+    data: dict[str, Any], backend: str | None = None
+) -> None:
+    """Reject unsupported task-conditioning modes before a backend builds data."""
+    model = data.get("model", {})
+    branches = model.get("model_dict", {"Default": model})
+    for key, branch in branches.items():
+        fitting = branch.get("fitting_net", {})
+        if not isinstance(fitting, dict) or fitting.get("task_embedding") is None:
+            continue
+        if backend not in (None, "pt_expt"):
+            raise ValueError("task_embedding is supported only by the pt_expt backend")
+        cfg = fitting["task_embedding"]
+        dim = cfg.get("dim", 16)
+        if type(dim) is not int or dim <= 0:
+            raise ValueError(
+                f"task_embedding.dim of {key!r} must be a positive integer"
+            )
+        if (
+            fitting.get("dim_case_embd", 0)
+            or fitting.get("case_film_embd", False)
+            or fitting.get("moe") is not None
+        ):
+            raise ValueError(
+                "task_embedding cannot be combined with dim_case_embd, "
+                "case_film_embd, or fitting MoE"
+            )
+
+
 def normalize(
     data: dict[str, Any],
     multi_task: bool = False,
@@ -7827,6 +7867,7 @@ def normalize(
     validate_full_validation_config(data, multi_task=multi_task)
     _check_dpa3_chg_spin_migration(data)
     validate_moe_configuration(data)
+    validate_task_embedding_configuration(data, backend)
     validate_no_multitask_lora(data, multi_task=multi_task, backend=backend)
     _apply_density_env_protection_default(data)
 

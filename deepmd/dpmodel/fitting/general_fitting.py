@@ -19,6 +19,7 @@ from deepmd.dpmodel import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_asarray_nodetach,
 )
 from deepmd.dpmodel.common import (
     get_xp_precision,
@@ -898,8 +899,8 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             columns.append((aparam - aparam_avg) * aparam_inv_std)
         if include_case_embedding and self.dim_case_embd > 0:
             assert self.case_embd is not None
-            case_embd = xp.asarray(
-                self.case_embd, dtype=descriptor.dtype, device=device
+            case_embd = xp_asarray_nodetach(
+                xp, self.case_embd, dtype=descriptor.dtype, device=device
             )
             columns.append(
                 xp.broadcast_to(
@@ -994,7 +995,8 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         if not include_case_embedding or self.dim_case_embd == 0:
             return vacuum_descriptor
         assert self.case_embd is not None
-        case_embd = xp.asarray(
+        case_embd = xp_asarray_nodetach(
+            xp,
             self.case_embd,
             dtype=vacuum_descriptor.dtype,
             device=array_api_compat.device(vacuum_descriptor),
