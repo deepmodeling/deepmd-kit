@@ -181,12 +181,19 @@ def test_single_to_two_to_four_tasks_and_restart(tmp_path, monkeypatch):
         k: m.get_fitting_net().case_embd.detach().clone()
         for k, m in four_trainer.models.items()
     }
+    config4["training"]["numb_steps"] = 4
     restarted = get_trainer(
         config4, restart_model=str(four / "model.ckpt-2.pt"), shared_links=links4
     )
     assert restarted.start_step == 2
     for key, model in restarted.models.items():
         torch.testing.assert_close(model.get_fitting_net().case_embd, saved[key])
+    restarted.run()
+    assert (four / "model.ckpt-4.pt").exists()
+    assert any(
+        not torch.equal(model.get_fitting_net().case_embd, saved[key])
+        for key, model in restarted.models.items()
+    )
 
 
 @pytest.mark.parametrize("use_source_config", [False, True])
