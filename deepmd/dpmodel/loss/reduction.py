@@ -248,3 +248,51 @@ def masked_atom_num(mask: Array | None, natoms: Any, dtype: Any) -> Any:
         return natoms
     xp = array_api_compat.array_namespace(mask)
     return xp.mean(xp.astype(xp.sum(mask, axis=-1), dtype))
+
+
+def masked_global_rmse(diff: Array, mask: Array | None, natoms: Any) -> Array:
+    """Display-only per-atom RMSE for extensive global labels.
+
+    When ``mask`` is provided, each frame's mean squared error over components
+    is divided by its own real atom count squared before averaging across
+    frames and taking the square root:
+
+    ``sqrt(mean_over_frames(mean_over_components(diff**2) / real_natoms**2))``.
+
+    Frames with zero real atoms are excluded. A batch with no real atoms
+    returns ``0``. When ``mask`` is ``None`` (or every frame has ``natoms`` real
+    atoms), this coincides with ``sqrt(mean(diff**2)) / natoms``.
+
+    Parameters
+    ----------
+    diff : Array
+        Per-frame residual tensor of shape ``[nf, k]``.
+    mask : Array or None
+        Per-atom mask of shape ``[nf, nloc]``, or ``None`` when not mixed_type.
+    natoms
+        Fallback atom count used when ``mask`` is ``None``.
+
+    Returns
+    -------
+    Array
+        Scalar per-atom RMSE display metric.
+    """
+    xp = (
+        array_api_compat.array_namespace(diff)
+        if mask is None
+        else array_api_compat.array_namespace(diff, mask)
+    )
+    if xp.finfo(diff.dtype).bits < 32:
+        diff = xp.astype(diff, xp.float32)
+    if mask is None:
+        return xp.sqrt(xp.mean(xp.square(diff))) / natoms
+    real_natoms = xp.sum(
+        xp.astype(mask, diff.dtype, copy=False), axis=-1, keepdims=True
+    )
+    has_atoms = real_natoms > 0
+    safe_natoms = xp.where(has_atoms, real_natoms, xp.ones_like(real_natoms))
+    diff = xp.where(has_atoms, diff, xp.zeros_like(diff)) / safe_natoms
+    per_frame_mse = xp.mean(xp.square(diff), axis=-1)
+    valid_frames = xp.sum(xp.astype(has_atoms, diff.dtype))
+    denominator = xp.where(valid_frames > 0, valid_frames, xp.ones_like(valid_frames))
+    return xp.sqrt(xp.sum(per_frame_mse) / denominator)
