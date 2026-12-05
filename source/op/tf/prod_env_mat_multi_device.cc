@@ -662,8 +662,9 @@ class ProdEnvMatAOp : public OpKernel {
             FPTYPE* coord_cpy = coord_cpy_tensor.flat<FPTYPE>().data();
             int* type_cpy = type_cpy_tensor.flat<int>().data();
             idx_mapping = type_cpy + int_64(chunk_nframes) * mem_cpy;
-            // The memsets below run on the legacy default stream on buffers from
-            // allocate_temp: wait for TensorFlow's non-blocking stream first.
+            // The memsets below run on the legacy default stream on buffers
+            // from allocate_temp: wait for TensorFlow's non-blocking stream
+            // first.
             DPErrcheck(gpuGetLastError());
             DPErrcheck(gpuDeviceSynchronize());
             DPErrcheck(
@@ -1155,8 +1156,9 @@ class ProdEnvMatROp : public OpKernel {
             FPTYPE* coord_cpy = coord_cpy_tensor.flat<FPTYPE>().data();
             int* type_cpy = type_cpy_tensor.flat<int>().data();
             idx_mapping = type_cpy + int_64(chunk_nframes) * mem_cpy;
-            // The memsets below run on the legacy default stream on buffers from
-            // allocate_temp: wait for TensorFlow's non-blocking stream first.
+            // The memsets below run on the legacy default stream on buffers
+            // from allocate_temp: wait for TensorFlow's non-blocking stream
+            // first.
             DPErrcheck(gpuGetLastError());
             DPErrcheck(gpuDeviceSynchronize());
             DPErrcheck(
@@ -1723,8 +1725,9 @@ class ProdEnvMatAMixOp : public OpKernel {
             int* f_type_cpy = f_type_cpy_tensor.flat<int>().data();
             int* real_type_cpy = real_type_cpy_tensor.flat<int>().data();
             idx_mapping = f_type_cpy + int_64(chunk_nframes) * mem_cpy;
-            // The memsets below run on the legacy default stream on buffers from
-            // allocate_temp: wait for TensorFlow's non-blocking stream first.
+            // The memsets below run on the legacy default stream on buffers
+            // from allocate_temp: wait for TensorFlow's non-blocking stream
+            // first.
             DPErrcheck(gpuGetLastError());
             DPErrcheck(gpuDeviceSynchronize());
             DPErrcheck(
