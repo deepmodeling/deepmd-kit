@@ -2411,9 +2411,10 @@ static int _norm_copy_coord_gpu(OpKernelContext* context,
                                 const int& max_cpy_trial,
                                 const float& rcut_r) {
   FPTYPE* tmp_coord = (*tensor_list).flat<FPTYPE>().data();
-  // coord and tmp_coord are produced and owned by TensorFlow's stream, while the
-  // copy below runs on the legacy default stream: wait for TensorFlow's work first,
-  // as the library functions in source/lib do before their own work.
+  // coord and tmp_coord are produced and owned by TensorFlow's stream, while
+  // the copy below runs on the legacy default stream: wait for TensorFlow's
+  // work first, as the library functions in source/lib do before their own
+  // work.
   DPErrcheck(gpuDeviceSynchronize());
   DPErrcheck(gpuMemcpy(tmp_coord, coord, sizeof(FPTYPE) * nall * 3,
                        gpuMemcpyDeviceToDevice));
