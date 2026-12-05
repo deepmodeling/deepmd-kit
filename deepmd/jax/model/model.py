@@ -67,6 +67,10 @@ def get_standard_model(data: dict) -> BaseModel:
 
 def get_sezm_model(data: dict) -> BaseModel:
     """Construct the DPA4 descriptor and gated energy fitting contract."""
+    if data.get("long_range") is not None:
+        raise NotImplementedError(
+            "long-range modules are not supported in the JAX backend"
+        )
     data = copy.deepcopy(data)
     if "spin" in data:
         return get_native_spin_model(data)

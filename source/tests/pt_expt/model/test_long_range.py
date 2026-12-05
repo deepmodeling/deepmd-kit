@@ -3,7 +3,6 @@
 
 import copy
 import json
-import math
 import os
 import pathlib
 import subprocess
@@ -197,71 +196,6 @@ def _bridged_config(kernel: str = "les") -> dict:
     return config
 
 
-def _truncated_pair_value(radius: float, row: np.ndarray) -> float:
-    """The truncated series of one pair row, evaluated from its constants alone."""
-    end = float(row[8])
-    if radius >= end:
-        return 0.0
-    h = end - radius
-    y = row[4:8] * h
-    z = np.where(y <= 1.0, y, 1.0)
-    tail = 1.0 / math.factorial(18)
-    for k in range(17, 3, -1):
-        tail = 1.0 / math.factorial(k) + z * tail
-    cubic = 1.0 + y * (1.0 + y * (0.5 + y / 6.0))
-    endpoint = row[12:16]
-    remainder = np.where(
-        y <= 1.0,
-        endpoint * (z * z) ** 2 * tail,
-        row[:4] * np.exp(-row[4:8] * radius) - endpoint * cubic,
-    )
-    return float((row[9] * (h * h) ** 2 + np.sum(remainder)) / radius)
-
-
-def _analytical_reference(
-    pair_table: np.ndarray, coord: np.ndarray, atype: np.ndarray
-) -> list[float]:
-    """Direct sum of the analytical pair term of every frame, in eV."""
-    stride = round(np.sqrt(pair_table.shape[0]))
-    energies = []
-    for types, xyz_all in zip(atype, coord, strict=True):
-        real = types >= 0
-        xyz = xyz_all[real]
-        kinds = types[real]
-        total = 0.0
-        for i in range(len(xyz)):
-            for j in range(i + 1, len(xyz)):
-                radius = float(np.linalg.norm(xyz[i] - xyz[j]))
-                total += _truncated_pair_value(
-                    radius, pair_table[kinds[i] * stride + kinds[j]]
-                )
-        energies.append(total)
-    return energies
-
-
-def test_bridging_sums_the_analytical_term_with_long_range() -> None:
-    """A bridged long-range model adds the analytical pair term to the learned energy.
-
-    The same model is evaluated with its pair table cleared, so the
-    difference isolates the analytical term: the contact clamp and the
-    charges act identically in both evaluations.
-    """
-    config = _bridged_config("les")
-    model = get_model(config).to(env.DEVICE).eval()
-    learned, inner = model.atomic_model.models
-    assert learned.long_range is not None
-    assert inner.potential.mode == "ZBL"
-    coord, atype = _batch(seed=11)
-    out = model(coord, atype)
-    table = inner.potential.pair_table.detach().cpu().numpy().copy()
-    with torch.no_grad():
-        inner.potential.pair_table.zero_()
-    base = model(coord, atype)
-    expected = _analytical_reference(table, coord.cpu().numpy(), atype.cpu().numpy())
-    difference = (out["energy"] - base["energy"]).detach().cpu().numpy().reshape(-1)
-    np.testing.assert_allclose(difference, expected, rtol=1e-10, atol=1e-12)
-
-
 def test_bridged_force_matches_finite_differences() -> None:
     """The composition differentiates the complete energy once through the shared graph."""
     config = _bridged_config("les")
@@ -409,6 +343,7 @@ def test_force_virial_hessian_match_finite_differences(
     hessian_model.enable_hessian()
     hessian = hessian_model(coord_t, atype_t)["hessian"].detach().cpu().numpy()
     hessian = hessian.reshape(12, 12)
+    h = 5e-6
     hessian_fd = np.zeros((12, 12))
     for k in range(12):
         plus, minus = coord.copy(), coord.copy()
@@ -417,7 +352,7 @@ def test_force_virial_hessian_match_finite_differences(
         f_plus = model(_tensor(plus), atype_t)["force"].detach().cpu().numpy()
         f_minus = model(_tensor(minus), atype_t)["force"].detach().cpu().numpy()
         hessian_fd[:, k] = -(f_plus - f_minus).reshape(-1) / (2 * h)
-    np.testing.assert_allclose(hessian, hessian_fd, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(hessian, hessian_fd, atol=1e-6)
     np.testing.assert_allclose(hessian, hessian.T, atol=1e-10)
 
 

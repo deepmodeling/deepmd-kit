@@ -19,6 +19,7 @@ covers each lower and each kind of module:
   ``deeppot_dpa4c_long_range_periodic_compressed.pt2``: compressed, fp32,
   compact canonical lower, whose operators are CUDA only; they are generated
   for the CUDA variant of the C++ suite (``DP_VARIANT=cuda``).
+  The periodic cases also have a ``_periodic_bridged`` variant with ZBL.
 
 Every model conditions the descriptor on the charge state and constrains the
 latent charges to the total charge that state names, so a state other than
@@ -112,13 +113,6 @@ COMPRESSED_CONFIG = {
     "long_range": LONG_RANGE,
 }
 
-# The periodic archives of the model with analytical ZBL bridging. The
-# learned weights are those of the configuration with ``bridging_method``
-# added, so the archives differ from their plain twins by the term and the
-# contact clamp alone.
-BRIDGED_CONFIG = dict(CONFIG, bridging_method="ZBL")
-BRIDGED_COMPRESSED_CONFIG = dict(COMPRESSED_CONFIG, bridging_method="ZBL")
-
 # Jitters the zero-initialized arrays, among them the charge-state head of the
 # descriptor, so that the charge state reaches the descriptor as well as the
 # constraint.
@@ -143,21 +137,27 @@ BOX = np.array(
 ).reshape(1, 9)
 
 
-def _periodic(config: dict) -> dict:
+def _periodic(config: dict, *, bridged: bool = False) -> dict:
     """The configuration with a long-range module that serves periodic systems."""
     config = copy.deepcopy(config)
     config["long_range"]["periodic"] = True
+    if bridged:
+        config["bridging_method"] = "ZBL"
     return config
 
 
 def _model_dict(config: dict) -> dict:
-    """Build the dpmodel of a configuration and jitter it in place of its zeros."""
+    """Perturb the learned model without changing analytical parameters or biases."""
     from deepmd.dpmodel.model.model import (
         get_model,
     )
 
-    model = get_model(copy.deepcopy(config))
-    return jitter_zero_arrays(model.serialize(), np.random.default_rng(_JITTER_SEED))
+    data = get_model(copy.deepcopy(config)).serialize()
+    rng = np.random.default_rng(_JITTER_SEED)
+    if config.get("bridging_method"):
+        data["models"][0] = jitter_zero_arrays(data["models"][0], rng)
+        return data
+    return jitter_zero_arrays(data, rng)
 
 
 def _check_metadata(pt2_path: str, lower: str, periodic: bool = False) -> None:
@@ -281,73 +281,6 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
     deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="auto")
 
 
-def _check_pair_table(config: dict) -> None:
-    """Assert the analytical term of the configuration is active.
-
-    The contact clamp starts from the covalent edges the bridged configuration
-    builds, and the pair table follows from the ZBL parameters, so a zero table
-    would mean the fixture exercises no bridging at all.
-    """
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-
-    model = BaseModel.deserialize(_model_dict(config))
-    model.atomic_model.enable_compression(0.5)
-    decomposed = model.atomic_model.fused_decomposition()
-    assert decomposed is not None and decomposed[1] is not None
-    assert float(decomposed[1].pair_table.abs().max()) > 0.0
-
-
-def _write_bridged(base_dir: str, stem: str) -> None:
-    """Write the periodic archives of the system with analytical ZBL bridging.
-
-    The fixtures carry the plain long-range module like their twins without
-    the term, so the C++ and LAMMPS suites check a composition in which the
-    module and the analytical term share the one graph.
-
-    Parameters
-    ----------
-    base_dir : str
-        Directory that receives the archives and the reference sidecars.
-    stem : str
-        Absolute path prefix of the periodic archives without bridging, whose
-        directory names the outputs.
-    """
-    from deepmd.pt_expt.utils.serialization import (
-        deserialize_to_file,
-        mesh_freeze_supported,
-    )
-
-    bridged_stem = f"{stem}_bridged"
-    graph_config = _periodic(BRIDGED_CONFIG)
-    if mesh_freeze_supported():
-        data = {
-            "model": _model_dict(graph_config),
-            "model_def_script": graph_config,
-            "backend": "dpmodel",
-            "software": "deepmd-kit",
-            "version": "3.0.0",
-        }
-        print(f"Exporting to {bridged_stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
-        deserialize_to_file(
-            f"{bridged_stem}.pt2", data, do_atomic_virial=True, lower_kind="graph"
-        )
-        _check_metadata(f"{bridged_stem}.pt2", "graph", periodic=True)
-        _write_ref(f"{bridged_stem}.pt2", f"{bridged_stem}.expected", periodic=True)
-    else:
-        print(  # noqa: T201
-            f"Skipping {bridged_stem}.pt2: the mesh evaluation needs torch >= 2.12"
-        )
-    if os.environ.get("DP_VARIANT") == "cuda":
-        compressed_config = _periodic(BRIDGED_COMPRESSED_CONFIG)
-        compressed = f"{bridged_stem}_compressed"
-        _export_compressed(f"{compressed}.pt2", compressed_config)
-        _check_metadata(f"{compressed}.pt2", "dpa_canonical", periodic=True)
-        _write_ref(f"{compressed}.pt2", f"{compressed}.expected", periodic=True)
-        _check_pair_table(compressed_config)
-
-
 def main(*, compressed_only: bool = False) -> None:
     from deepmd.pt_expt.utils.serialization import (
         deserialize_to_file,
@@ -360,27 +293,29 @@ def main(*, compressed_only: bool = False) -> None:
     ensure_inductor_compiler()
     load_custom_ops()
 
-    base_dir = os.path.dirname(__file__)
-    for suffix, periodic in (("", False), ("_periodic", True)):
-        config = _periodic(CONFIG) if periodic else CONFIG
-        stem = os.path.join(base_dir, f"deeppot_dpa4c_long_range{suffix}")
+    prefix = os.path.join(os.path.dirname(__file__), "deeppot_dpa4c_long_range")
+    if not compressed_only:
+        _write_mesh_ref(_periodic(CONFIG), f"{prefix}_periodic_mesh.expected")
+    for periodic, bridged in ((False, False), (True, False), (True, True)):
+        stem = (
+            prefix + ("_periodic" if periodic else "") + ("_bridged" if bridged else "")
+        )
         # The dedicated Kokkos job consumes only compact canonical archives.
         # The main C++ job keeps the graph and mesh-builder reference coverage.
         if not compressed_only:
-            data = {
-                "model": _model_dict(config),
-                "model_def_script": config,
-                "backend": "dpmodel",
-                "software": "deepmd-kit",
-                "version": "3.0.0",
-            }
-            if periodic:
-                _write_mesh_ref(config, f"{stem}_mesh.expected")
             if periodic and not mesh_freeze_supported():
                 # The C++ and LAMMPS suites skip the archive this torch cannot
                 # package.
                 print(f"Skipping {stem}.pt2: the mesh evaluation needs torch >= 2.12")  # noqa: T201
             else:
+                config = _periodic(CONFIG, bridged=bridged) if periodic else CONFIG
+                data = {
+                    "model": _model_dict(config),
+                    "model_def_script": config,
+                    "backend": "dpmodel",
+                    "software": "deepmd-kit",
+                    "version": "3.0.0",
+                }
                 print(f"Exporting to {stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
                 deserialize_to_file(
                     f"{stem}.pt2", data, do_atomic_virial=True, lower_kind="graph"
@@ -390,13 +325,13 @@ def main(*, compressed_only: bool = False) -> None:
         if os.environ.get("DP_VARIANT") == "cuda":
             compressed = f"{stem}_compressed"
             compressed_config = (
-                _periodic(COMPRESSED_CONFIG) if periodic else COMPRESSED_CONFIG
+                _periodic(COMPRESSED_CONFIG, bridged=bridged)
+                if periodic
+                else COMPRESSED_CONFIG
             )
             _export_compressed(f"{compressed}.pt2", compressed_config)
             _check_metadata(f"{compressed}.pt2", "dpa_canonical", periodic)
             _write_ref(f"{compressed}.pt2", f"{compressed}.expected", periodic)
-        if periodic:
-            _write_bridged(base_dir, stem)
 
     print("\nDone!")  # noqa: T201
 

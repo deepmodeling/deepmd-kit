@@ -249,8 +249,11 @@ non-periodic system with memory that grows with the square of the number of
 atoms. A module with one charge channel and a charge network in `float32` with
 `tanh` or `silu` hidden layers whose widths are multiples of four and without
 `resnet_dt`, which the defaults give in a compressed model, runs faster still.
-A compressed DPA4C model with several message-passing blocks requires such a
-module on a CUDA device, on one MPI rank or on several.
+For a bridged DPA4C model, this single-channel operator also evaluates the
+analytical pair potential in the descriptor's edge scan. A single-block
+bridged model with an incompatible charge network uses the graph lower on
+one rank. A DPA4C model with several message-passing blocks requires the fused
+operator for compressed CUDA deployment; otherwise freeze it uncompressed.
 
 The following are not supported for a model with a long-range module:
 multi-rank (domain-decomposed) inference of a model that the dedicated
@@ -258,7 +261,6 @@ operator does not evaluate, such as an uncompressed one, spin models, and the
 tabulated ZBL potential.
 
 Short-range bridging (`bridging_method`) combines with the module. The
-composition evaluates the analytical pair term and the long-range term on the
-same neighbor graph, and on a CUDA device the compressed deployment adds the
-pair term in the same edge scan as the dedicated long-range operator, so a
-bridged module keeps the fused path.
+composition uses the neighbor graph for the local energy and the analytical
+pair term, while the long-range module still includes interactions beyond the
+descriptor cutoff.

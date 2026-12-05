@@ -96,6 +96,24 @@ def _dimer(distance: float) -> np.ndarray:
     return np.array([[0.0, 0.0, 0.0], distance * DIRECTION])
 
 
+def test_bridging_adds_the_analytical_energy_with_long_range() -> None:
+    """Adding ZBL changes only the close pair, with charges and clamp held fixed."""
+    config = {**ZBL_CONFIG, "long_range": {"type": "latent_charge"}}
+    model = get_model(config).to(env.DEVICE).eval()
+    learned, inner = model.atomic_model.models
+    assert learned.long_range is not None
+    distances = (0.45, 2.0)
+    energies = [_evaluate(model, _dimer(r), DIMER)["energy"].item() for r in distances]
+    with torch.no_grad():
+        inner.potential.pair_table.zero_()
+    base = [_evaluate(model, _dimer(r), DIMER)["energy"].item() for r in distances]
+    expected = [_truncated_zbl(r, 0, 2) for r in distances]
+    assert expected[0] > 1e-3 and expected[1] == 0.0
+    np.testing.assert_allclose(
+        np.subtract(energies, base), expected, rtol=1e-10, atol=1e-12
+    )
+
+
 def _evaluate(
     model: torch.nn.Module, coord: np.ndarray, atype: np.ndarray = ATYPE
 ) -> dict[str, torch.Tensor]:
