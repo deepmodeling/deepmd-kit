@@ -45,6 +45,15 @@ def inputs():
     return x, atype
 
 
+def test_constructor_registers_a_trainable_default_vector():
+    fit = SeZMEnergyFittingNet(2, 4, task_embedding={"dim": 3}, seed=43)
+    assert isinstance(fit.case_embd, torch.nn.Parameter)
+    assert fit.case_embd.requires_grad
+    expected = fit.case_embd.detach().clone()
+    fit.initialize_task_embedding("Default")
+    torch.testing.assert_close(fit.case_embd, expected)
+
+
 @pytest.mark.parametrize("vacuum_ref", [False, True])
 def test_gradient_through_force_and_roundtrip(vacuum_ref):
     fit = fitting(vacuum_ref=vacuum_ref)

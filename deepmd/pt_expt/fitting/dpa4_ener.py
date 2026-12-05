@@ -96,6 +96,10 @@ register_dpmodel_mapping(
 class SeZMEnergyFittingNet(
     SharesInvarParams, ExpertFittingParameters, SeZMEnergyFittingNetDP
 ):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._promote_expert_parameters()
+
     def initialize_task_embedding(self, task_id: str) -> None:
         super().initialize_task_embedding(task_id)
         if self.task_embedding is not None:

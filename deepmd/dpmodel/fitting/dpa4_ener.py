@@ -678,7 +678,9 @@ class SeZMEnergyFittingNet(InvarFitting):
         self.bias_out = bool(bias_out)
         self.case_film_embd = bool(case_film_embd and self.dim_case_embd > 0)
         if self.task_embedding is not None:
-            self.initialize_task_embedding("Default")
+            # Build native state without dispatching into a partially built
+            # backend wrapper. The wrapper promotes it after construction.
+            SeZMEnergyFittingNet.initialize_task_embedding(self, "Default")
         self._build_glu_fitting_layers()
 
     def initialize_task_embedding(self, task_id: str) -> None:
