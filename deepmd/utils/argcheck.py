@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import copy
 import json
 import logging
 import warnings
 from collections.abc import (
     Callable,
+    Iterable,
+    Mapping,
 )
 from dataclasses import (
     dataclass,
@@ -5531,6 +5534,179 @@ def optimizer_hybrid_muon() -> list[Argument]:
             "per Muon block, applies EMA smoothing, and rescales Muon updates "
             "to improve stability. Adam/AdamW routes are unchanged.",
         ),
+        *physmuon_args(),
+    ]
+
+
+def physmuon_args() -> list[Argument]:
+    """Return the PyTorch-only options in the shared HybridMuon input schema."""
+    return [
+        Argument(
+            "physmuon",
+            bool,
+            optional=True,
+            default=False,
+            doc=supported_backends("pt", "pt_expt")
+            + "Enable the optimizer-side PhysMuon extensions (arXiv:2608.22994) "
+            "on the Muon route: two-mode relaxation memory, oscillation-gated "
+            "readout, step-0 background tracking, and optional spike guard. "
+            "When false (default), HybridMuon uses its standard single-EMA "
+            "momentum bit-for-bit and parameter routing is unchanged. Setting "
+            "physmuon=true activates the general interatomic-potential preset "
+            "(fast/slow EMAs 0.90/0.995, gated readout w_max=0.3, switch at "
+            "30.77% of training).",
+        ),
+        Argument(
+            "physmuon_start_ratio",
+            float,
+            optional=True,
+            default=0.3077,
+            doc=supported_backends("pt", "pt_expt")
+            + "Fraction of total training steps at which the PhysMuon two-mode "
+            "readout switches on (default 0.3077). Ignored when "
+            "physmuon_start_step is explicitly set.",
+        ),
+        Argument(
+            "physmuon_start_step",
+            [int, type(None)],
+            optional=True,
+            default=None,
+            doc=supported_backends("pt", "pt_expt")
+            + "Explicit zero-based optimizer step at which the PhysMuon "
+            "two-mode readout switches on. Overrides physmuon_start_ratio "
+            "when set.",
+        ),
+        Argument(
+            "physmuon_beta_fast",
+            float,
+            optional=True,
+            default=0.90,
+            doc=supported_backends("pt", "pt_expt")
+            + "EMA decay of the fast relaxation mode in PhysMuon "
+            "(default 0.90; mean memory length beta/(1-beta) = 9 steps).",
+        ),
+        Argument(
+            "physmuon_beta_slow",
+            float,
+            optional=True,
+            default=0.995,
+            doc=supported_backends("pt", "pt_expt")
+            + "EMA decay of the slow relaxation mode in PhysMuon "
+            "(default 0.995; mean memory length 199 steps). Tune per task "
+            "and batch size.",
+        ),
+        Argument(
+            "physmuon_w_fast",
+            float,
+            optional=True,
+            default=0.3,
+            doc=supported_backends("pt", "pt_expt")
+            + "Fixed fast-mode readout weight used when physmuon_gate is false "
+            "(default 0.3). Set physmuon_w_fast=0.0 with physmuon_gate=false "
+            "for a staged fast-to-slow schedule (useful to compare on "
+            "large-batch runs).",
+        ),
+        Argument(
+            "physmuon_gate",
+            bool,
+            optional=True,
+            default=True,
+            doc=supported_backends("pt", "pt_expt")
+            + "Enable oscillation-gated fast-mode readout per Muon parameter "
+            "tensor (default true).",
+        ),
+        Argument(
+            "physmuon_w_max",
+            float,
+            optional=True,
+            default=0.3,
+            doc=supported_backends("pt", "pt_expt")
+            + "Upper bound on the gated fast-mode readout weight when "
+            "physmuon_gate is true (default 0.3 for interatomic potentials).",
+        ),
+        Argument(
+            "physmuon_gate_beta",
+            float,
+            optional=True,
+            default=0.9,
+            doc=supported_backends("pt", "pt_expt")
+            + "EMA decay for PhysMuon gate oscillation and drift statistics "
+            "(default 0.9; performance is nearly flat over 0.80-0.95).",
+        ),
+        Argument(
+            "physmuon_shadow",
+            bool,
+            optional=True,
+            default=True,
+            doc=supported_backends("pt", "pt_expt")
+            + "Track the fast/slow modes and gate statistics from step 0 "
+            "(default true). Before the switch step, "
+            "updates match baseline HybridMuon while the modes warm up. "
+            "When false, both modes are seeded from the live momentum buffer "
+            "at the switch step.",
+        ),
+        Argument(
+            "physmuon_budget",
+            bool,
+            optional=True,
+            default=False,
+            doc=supported_backends("pt", "pt_expt")
+            + "Enable PhysMuon fluctuation-calibrated output budget (change 2). "
+            "Weights Newton-Schulz inputs and outputs by diagonal channel metrics "
+            "estimated from cross-rank gradient variance via a DDP communication "
+            "hook. Requires physmuon=True and multi-rank DDP (zero_stage 0 or 1 "
+            "with >= 2 ranks).",
+        ),
+        Argument(
+            "physmuon_budget_lam",
+            float,
+            optional=True,
+            default=0.5,
+            doc=supported_backends("pt", "pt_expt")
+            + "Exponent lambda >= 0 for the PhysMuon output-budget channel metric "
+            "(default 0.5).",
+        ),
+        Argument(
+            "physmuon_budget_clamp",
+            float,
+            optional=True,
+            default=2.0,
+            doc=supported_backends("pt", "pt_expt")
+            + "Symmetric clamp bound c >= 1 for the PhysMuon output-budget "
+            "channel metric entries in [1/c, c] (default 2.0).",
+        ),
+        Argument(
+            "physmuon_budget_beta",
+            float,
+            optional=True,
+            default=0.95,
+            doc=supported_backends("pt", "pt_expt")
+            + "EMA decay in [0, 1) for the PhysMuon output-budget row/column "
+            "gradient-fluctuation statistics (default 0.95).",
+        ),
+        Argument(
+            "physmuon_spike_guard",
+            float,
+            optional=True,
+            default=0.0,
+            doc=supported_backends("pt", "pt_expt")
+            + "Optional heavy-tailed gradient safeguard threshold K (0.0 "
+            "disables; negative values raise ValueError). Set to e.g. 10.0 on "
+            "large crystal datasets with heavy-tailed force gradients (such as "
+            "MPtrj): non-finite norms are flagged immediately, and after "
+            "min(100, physmuon_spike_window) finite steps with a positive "
+            "running median, steps whose pre-clip global gradient norm "
+            "exceeds K times the running median leave the slow mode unchanged.",
+        ),
+        Argument(
+            "physmuon_spike_window",
+            int,
+            optional=True,
+            default=1000,
+            doc=supported_backends("pt", "pt_expt")
+            + "Sliding window length (steps) for the PhysMuon spike-guard "
+            "running median (default 1000).",
+        ),
     ]
 
 
@@ -7795,6 +7971,80 @@ def _apply_density_env_protection_default(data: dict[str, Any]) -> None:
         _fix(model)
 
 
+def _restore_normalized_optimizer_config(
+    items: dict[str, Any],
+    explicit_keys: frozenset[str],
+) -> "_NormalizedOptimizerConfig":
+    return _NormalizedOptimizerConfig(items, explicit_keys=explicit_keys)
+
+
+class _NormalizedOptimizerConfig(dict[str, Any]):
+    """Normalized optimizer config retaining which keys were explicitly supplied."""
+
+    __slots__ = ("_explicit_keys",)
+
+    def __init__(
+        self,
+        mapping: Mapping[str, Any] = (),
+        *,
+        explicit_keys: Iterable[str] = (),
+    ) -> None:
+        super().__init__(mapping)
+        self._explicit_keys: frozenset[str] = frozenset(str(k) for k in explicit_keys)
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        super().__setitem__(key, value)
+        self._explicit_keys = self._explicit_keys | {str(key)}
+
+    def __delitem__(self, key: str) -> None:
+        super().__delitem__(key)
+        self._explicit_keys = self._explicit_keys - {str(key)}
+
+    def pop(self, key: str, *default: Any) -> Any:
+        value = super().pop(key, *default)
+        self._explicit_keys = self._explicit_keys - {str(key)}
+        return value
+
+    def popitem(self) -> tuple[str, Any]:
+        key, value = super().popitem()
+        self._explicit_keys = self._explicit_keys - {str(key)}
+        return key, value
+
+    def clear(self) -> None:
+        super().clear()
+        self._explicit_keys = frozenset()
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        added = dict(*args, **kwargs)
+        super().update(added)
+        if added:
+            self._explicit_keys = self._explicit_keys | {str(k) for k in added}
+
+    def __ior__(self, other: Any) -> "_NormalizedOptimizerConfig":  # noqa: PYI034
+        self.update(other)
+        return self
+
+    def copy(self) -> "_NormalizedOptimizerConfig":
+        return _NormalizedOptimizerConfig(self, explicit_keys=self._explicit_keys)
+
+    def __copy__(self) -> "_NormalizedOptimizerConfig":
+        return self.copy()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_NormalizedOptimizerConfig":
+        dup = _NormalizedOptimizerConfig(
+            {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in self.items()},
+            explicit_keys=self._explicit_keys,
+        )
+        memo[id(self)] = dup
+        return dup
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (
+            _restore_normalized_optimizer_config,
+            (dict(self), self._explicit_keys),
+        )
+
+
 def normalize(
     data: dict[str, Any],
     multi_task: bool = False,
@@ -7803,6 +8053,14 @@ def normalize(
     backend: str | None = None,
 ) -> dict[str, Any]:
     """Normalize config values and optionally run strict schema checks."""
+    raw_opt = data.get("optimizer")
+    explicit_opt_keys: frozenset[str] | None = None
+    if isinstance(raw_opt, Mapping) and raw_opt.get("type") == "HybridMuon":
+        explicit_opt_keys = getattr(
+            raw_opt,
+            "_explicit_keys",
+            frozenset(str(k) for k in raw_opt if not str(k).startswith("_")),
+        )
     base = Argument("base", dict, gen_args(multi_task=multi_task))
     data = base.normalize_value(data, trim_pattern="_*")
     training = data.get("training", {})
@@ -7829,6 +8087,10 @@ def normalize(
     validate_moe_configuration(data)
     validate_no_multitask_lora(data, multi_task=multi_task, backend=backend)
     _apply_density_env_protection_default(data)
+    if explicit_opt_keys is not None and isinstance(data.get("optimizer"), dict):
+        data["optimizer"] = _NormalizedOptimizerConfig(
+            data["optimizer"], explicit_keys=explicit_opt_keys
+        )
 
     return data
 
