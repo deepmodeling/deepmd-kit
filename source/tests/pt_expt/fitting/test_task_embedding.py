@@ -62,6 +62,10 @@ def test_gradient_through_force_and_roundtrip(vacuum_ref):
     vacuum = torch.zeros(2, 4, dtype=x.dtype, device=DEVICE) if vacuum_ref else None
     energy = fit(x.square(), atype, vacuum_descriptor=vacuum)["energy"]
     force = -torch.autograd.grad(energy.sum(), x, create_graph=True)[0]
+    force_gradient = torch.autograd.grad(
+        force.square().sum(), fit.case_embd, retain_graph=True
+    )[0]
+    assert torch.isfinite(force_gradient).all() and force_gradient.abs().max() > 0
     (energy.square().sum() + force.square().sum()).backward()
     assert isinstance(fit.case_embd, torch.nn.Parameter)
     assert fit.case_embd.grad is not None and torch.isfinite(fit.case_embd.grad).all()
@@ -149,7 +153,7 @@ def test_fx_task_input_is_differentiable_and_selects_the_current_head():
     ya, fa = graph(x, a)
     yb, fb = graph(x, b)
     assert not torch.allclose(ya, yb)
-    (ya.square().sum() + fa.square().sum()).backward()
+    fa.square().sum().backward()
     assert a.grad is not None and a.grad.abs().max() > 0
     assert b.grad is None
     assert fit.case_embd is original
