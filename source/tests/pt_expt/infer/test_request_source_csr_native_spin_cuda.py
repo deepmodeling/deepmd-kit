@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Real frozen native-spin requests restore the source-attributed atom virial."""
+"""Real frozen single/Duo requests restore source-attributed atom virials."""
 
 import json
 import zipfile
@@ -23,6 +23,9 @@ from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
+from deepmd.pt_expt.utils import (
+    canonical_graph,
+)
 from deepmd.pt_expt.utils.canonical_graph import (
     CANONICAL_LOWER_KIND,
     canonical_index_words,
@@ -44,14 +47,20 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope="module")
-def native_spin_archive(tmp_path_factory):
-    """Export one small, nontrivial native-spin model, not a mock runner."""
+@pytest.fixture(
+    scope="module",
+    params=[(1, False), (1, True), (2, False), (2, True)],
+    ids=["single", "single-spin", "duo", "duo-spin"],
+)
+def native_spin_archive(tmp_path_factory, request):
+    """Export nontrivial ordinary/native-spin models, not mock runners."""
     pytest.importorskip("vesin_torch")
+    n_blocks, native_spin = request.param
     config = {
         "type_map": ["Ni", "O"],
         "descriptor": {
             "type": "dpa4c",
+            "n_blocks": n_blocks,
             "rcut": 4.0,
             "channels": 8,
             "lmax": 2,
@@ -65,8 +74,9 @@ def native_spin_archive(tmp_path_factory):
             "resnet_dt": False,
             "seed": 7,
         },
-        "spin": {"use_spin": [True, False], "scheme": "native"},
     }
+    if native_spin:
+        config["spin"] = {"use_spin": [True, False], "scheme": "native"}
     model = get_model(config).cuda().eval()
     generator = torch.Generator(device="cpu").manual_seed(29)
     with torch.no_grad():
@@ -83,9 +93,13 @@ def native_spin_archive(tmp_path_factory):
         metadata = json.loads(package.read(name))
     assert metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
     assert metadata["canonical_evaluator"] == "dpa4c"
-    assert metadata["spin_scheme"] == "native"
+    if native_spin:
+        assert metadata["spin_scheme"] == "native"
+    assert metadata["has_message_passing"] is (n_blocks == 2)
+    if n_blocks == 2:
+        assert metadata["canonical_requires_reciprocal"] is True
     assert metadata["canonical_requires_source_csr"] is False
-    return archive
+    return archive, native_spin
 
 
 @pytest.mark.parametrize("capability", [False, True, None])
@@ -98,11 +112,10 @@ def test_native_spin_request_sequence(
     tf32_disabled,
 ) -> None:
     """Inspect the actual GPU ABI and compare to the same runner with full CSR."""
-    dp = DeepPot(
-        str(native_spin_archive), auto_batch_size=False, neighbor_graph_method="vesin"
-    )
+    archive, native_spin = native_spin_archive
+    dp = DeepPot(str(archive), auto_batch_size=False, neighbor_graph_method="vesin")
     evaluator = dp.deep_eval
-    assert evaluator._is_spin and evaluator._is_pt2
+    assert evaluator._is_spin is native_spin and evaluator._is_pt2
     # Reuse the search storage; CUDA searches can still permute edge order.
     evaluator._vesin_search = VesinNeighborSearch(skin=1.0, sorted=True)
     if capability is None:
@@ -114,6 +127,16 @@ def test_native_spin_request_sequence(
 
     packed = []
     references = []
+    reciprocal_checks = []
+    validate_reciprocal = canonical_graph.validate_reciprocal_canonical_graph
+
+    def inspect_reciprocal(graph):
+        reciprocal_checks.append(graph.source_order.numel())
+        return validate_reciprocal(graph)
+
+    monkeypatch.setattr(
+        canonical_graph, "validate_reciprocal_canonical_graph", inspect_reciprocal
+    )
     runner = evaluator._pt2_runner
 
     def inspect_inputs(*inputs):
@@ -138,7 +161,13 @@ def test_native_spin_request_sequence(
         activities=[torch.profiler.ProfilerActivity.CPU]
     ) as profile:
         results = [
-            dp.eval(coord, cell, atype, atomic=atomic, spin=spin)
+            dp.eval(
+                coord,
+                cell,
+                atype,
+                atomic=atomic,
+                **({"spin": spin} if native_spin else {}),
+            )
             for atomic in (False, True, False)
         ]
         torch.cuda.synchronize()
@@ -152,6 +181,8 @@ def test_native_spin_request_sequence(
     assert [inputs[6].numel() for inputs in packed] == (
         [2, 5, 2] if capability is False else [5, 5, 5]
     )
+    if evaluator.metadata["canonical_requires_reciprocal"]:
+        assert reciprocal_checks == [inputs[7].numel() for inputs in packed]
     for inputs in packed:
         assert all(value.is_cuda for value in inputs)
     keys = (
@@ -166,7 +197,11 @@ def test_native_spin_request_sequence(
     for result, atomic, reference in zip(
         results, (False, True, False), references, strict=True
     ):
-        indices = range(7) if atomic else (0, 1, 2, 5, 6)
+        indices = (
+            (range(7) if atomic else (0, 1, 2, 5, 6))
+            if native_spin
+            else (range(5) if atomic else (0, 1, 2))
+        )
         for value, index in zip(result, indices, strict=True):
             expected = (
                 reference[keys[index]].detach().cpu().numpy().reshape(value.shape)
@@ -174,6 +209,7 @@ def test_native_spin_request_sequence(
             np.testing.assert_array_equal(value, expected)
     # Both geometry and active magnetic response must be nontrivial.
     assert np.max(np.abs(results[1][1])) > 0
-    assert np.max(np.abs(results[1][5])) > 1e-8
     assert np.max(np.abs(results[1][4])) > 0
-    assert np.count_nonzero(results[1][5][0, atype[0] == 1]) == 0
+    if native_spin:
+        assert np.max(np.abs(results[1][5])) > 1e-8
+        assert np.count_nonzero(results[1][5][0, atype[0] == 1]) == 0

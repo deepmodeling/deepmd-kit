@@ -2,7 +2,7 @@
 """Request-aware source CSR omission for the compact DPA4C canonical graph.
 
 The source CSR of a compact canonical graph serves the source-attributed
-per-atom virial. A short-range single-block DPA4C deployment that requests no
+per-atom virial. An eligible short-range DPA4C deployment that requests no
 ``DERV_C`` output therefore needs only two-entry placeholders. These tests pin
 the graph-building contract and the request propagation of
 :class:`deepmd.pt_expt.infer.deep_eval.DeepEval` without a GPU, a compiled
@@ -27,6 +27,7 @@ from deepmd.pt_expt.utils.canonical_graph import (
     CANONICAL_LOWER_KIND,
     canonical_graph_from_pairs,
     validate_canonical_graph_shapes,
+    validate_reciprocal_canonical_graph,
 )
 from deepmd.pt_expt.utils.vesin_graph_builder import (
     build_canonical_graph_vesin,
@@ -259,27 +260,55 @@ def _make_evaluator(**metadata) -> PtExptDeepEval:
     [
         {"lower_input_kind": "dpa1_canonical"},
         {"lower_input_kind": CANONICAL_LOWER_KIND, "topologies": ("pme",)},
-        {"lower_input_kind": CANONICAL_LOWER_KIND, "has_message_passing": True},
         {"graph_edge_dtype": "float32"},
     ],
-    ids=["dpa1", "long-range-topology", "message-passing", "generic-graph"],
+    ids=["dpa1", "long-range-topology", "generic-graph"],
 )
 def test_ineligible_layouts_keep_source_csr(metadata: dict) -> None:
-    """DPA1, topologies, message passing, and generic graphs are untouched."""
+    """DPA1, long-range topologies, and generic graphs are untouched."""
     evaluator = _make_evaluator(canonical_requires_source_csr=False, **metadata)
     assert evaluator._wants_source_csr(False) is True
     assert evaluator._wants_source_csr(True) is True
 
 
+@pytest.mark.parametrize("spin", [False, True])
+@pytest.mark.parametrize("message_passing", [False, True])
+@pytest.mark.parametrize("reciprocal", [False, True])
 @pytest.mark.parametrize("capability", [False, True, None])
-def test_native_spin_follows_capability_and_request(capability) -> None:
-    """Native spin uses the same conservative capability gate as ordinary calls."""
-    evaluator = _make_evaluator(lower_input_kind=CANONICAL_LOWER_KIND)
-    evaluator._is_spin = True
+def test_capability_and_request_decide_source_csr(
+    capability, reciprocal, message_passing, spin
+) -> None:
+    """Reciprocal edges and message passing are independent of source CSR."""
+    evaluator = _make_evaluator(
+        lower_input_kind=CANONICAL_LOWER_KIND,
+        has_message_passing=message_passing,
+        canonical_requires_reciprocal=reciprocal,
+    )
+    evaluator._is_spin = spin
     if capability is not None:
         evaluator.metadata["canonical_requires_source_csr"] = capability
     assert evaluator._wants_source_csr(False) is (capability is not False)
     assert evaluator._wants_source_csr(True) is True
+
+
+@pytest.mark.parametrize("reciprocal", [False, True])
+def test_reciprocity_validation_without_source_csr(reciprocal) -> None:
+    """Dropping source CSR does not waive the reciprocal-edge contract."""
+    count = 2 if reciprocal else 1
+    graph = canonical_graph_from_pairs(
+        torch.tensor([0, 1])[:count],
+        torch.tensor([1, 0])[:count],
+        torch.tensor([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])[:count],
+        _nodes(2),
+        2,
+        with_source_csr=False,
+    )
+    assert graph.source_order.numel() == graph.source_row_ptr.numel() == 2
+    if reciprocal:
+        validate_reciprocal_canonical_graph(graph)
+    else:
+        with pytest.raises(ValueError, match="bidirectional"):
+            validate_reciprocal_canonical_graph(graph)
 
 
 @pytest.mark.parametrize(

@@ -2378,10 +2378,10 @@ class DeepEval(DeepEvalBackend):
         A missing field counts as required, so an artifact that predates the
         field always keeps the complete graph.
 
-        The remaining gates narrow this first version to the short-range
-        single-block case, including native spin: DPA1, generic graphs, long-range
-        topologies, and further message-passing blocks all keep the complete
-        graph.
+        The remaining gates restrict omission to short-range canonical exports,
+        including native spin. Message passing and reciprocal edges do not by
+        themselves require source CSR; the export's explicit capability does.
+        DPA1, generic graphs and long-range topologies keep the complete graph.
 
         Parameters
         ----------
@@ -2392,7 +2392,7 @@ class DeepEval(DeepEvalBackend):
         Returns
         -------
         bool
-            ``False`` only for a short-range single-block DPA4C
+            ``False`` only for a short-range canonical
             compact graph whose export declines the source CSR and whose
             request asks for no per-atom virial.
         """
@@ -2401,7 +2401,6 @@ class DeepEval(DeepEvalBackend):
             and self.metadata.get("canonical_requires_source_csr", True) is False
             and not do_atomic_virial
             and not self.metadata.get("topologies", ())
-            and not self.metadata.get("has_message_passing", False)
         )
 
     def _prepare_graph_inputs(
