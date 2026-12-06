@@ -181,6 +181,20 @@ Build CPU variant or GPU variant with CUDA or ROCM support.
 **Type**: Path; **Default**: Detected automatically
 
 The path to the CUDA toolkit directory. CUDA 9.0 or later is supported, and CUDA 11.8 or later for the PyTorch backend. NVCC is required.
+
+For a PyTorch-only CUDA source build on Linux, point both CMake and PyTorch at the toolkit used by your installed PyTorch wheel. From the source checkout:
+
+```sh
+export CUDA_HOME=/path/to/cuda
+export CUDAToolkit_ROOT="$CUDA_HOME"
+export PATH="$CUDA_HOME/bin:$PATH"
+export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
+nvcc --version
+python -c 'import torch; print(torch.version.cuda)'
+DP_VARIANT=cuda DP_ENABLE_PYTORCH=1 DP_ENABLE_TENSORFLOW=0 python -m pip install .
+```
+
+For a workflow that compiles CUDA code at runtime, set `CUDA_HOME` in the shell or batch job that launches DeePMD. Check what PyTorch discovers with `python -c 'from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)'`. A working GPU driver alone does not supply the toolkit compiler.
 :::
 
 :::{envvar} ROCM_ROOT
