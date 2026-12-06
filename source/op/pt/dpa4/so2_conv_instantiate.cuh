@@ -83,7 +83,8 @@ static void with_conv_tile(const ConvArgs& args, Launch launch) {
         using T = decltype(tile);
         const int bytes =
             ConvSmem<L, CF, T>::bytes(args.kc_len, args.n_head, Backward, true);
-        if (bytes > limit) {
+        const int static_bytes = sizeof(ConvEdgeIndices<T>);
+        if (bytes > limit - static_bytes) {
           return false;
         }
         launch(tile, bytes);
