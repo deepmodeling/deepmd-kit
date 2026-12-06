@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include "atom.h"
+#include "brick_neighbor_list.h"
 #include "citeme.h"
 #include "comm.h"
 #include "compute.h"
@@ -137,8 +138,6 @@ void PairDeepSpin::compute(int eflag, int vflag) {
                "centroid/stress/atom command for 9-element atomic virial.");
   }
   bool do_ghost = true;
-  // Ghost communicator used to assemble the send/recv swap metadata.
-  commdata_ = (CommBrickDeepSpin*)comm;
   double** x = atom->x;
   double** f = atom->f;
   int* type = atom->type;
@@ -228,11 +227,8 @@ void PairDeepSpin::compute(int eflag, int vflag) {
 
   int ago = neighbor->ago;
   if (do_ghost) {
-    deepmd_compat::InputNlist lmp_list(
-        list->inum, list->ilist, list->numneigh, list->firstneigh,
-        commdata_->nswap, commdata_->sendnum, commdata_->recvnum,
-        commdata_->firstrecv, commdata_->sendlist, commdata_->sendproc,
-        commdata_->recvproc, &world, comm->nprocs);
+    auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
+        comm, error, &world, list);
     lmp_list.set_mask(NEIGHMASK);
     if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
       lmp_list.set_mapping(mapping_vec.data());

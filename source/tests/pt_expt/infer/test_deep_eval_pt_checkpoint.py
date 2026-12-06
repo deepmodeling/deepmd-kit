@@ -890,6 +890,8 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
         # vice versa) actually shows up as an assertion failure.
         cls.model_a, params_a = _build_model_and_params(rcut=4.0, seed=42)
         cls.model_b, params_b = _build_model_and_params(rcut=4.0, seed=7)
+        params_a["model_branch_alias"] = ["MaterialAlias"]
+        params_b["model_branch_alias"] = ["MoleculeAlias"]
         cls.models = {"head_a": cls.model_a, "head_b": cls.model_b}
         cls.model_params = {"model_dict": {"head_a": params_a, "head_b": params_b}}
 
@@ -910,6 +912,47 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
         for p in (cls.pt_path, cls.pt_path_compiled):
             if os.path.exists(p):
                 os.unlink(p)
+
+    def test_integer_head_selects_first_branch(self) -> None:
+        """The integer sentinel used by show selects the first named task."""
+        for path in (self.pt_path, self.pt_path_compiled):
+            with self.subTest(path=path):
+                selected = DeepPot(path, head=0)
+                named = DeepPot(path, head="head_a")
+                self.assertEqual(selected.get_model_def_script(), self.model_params)
+                for key, value in selected.deep_eval._dpmodel.state_dict().items():
+                    torch.testing.assert_close(
+                        value,
+                        named.deep_eval._dpmodel.state_dict()[key],
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_named_head_preserves_all_branch_definitions(self) -> None:
+        """Selecting a task must not discard the other tasks' metadata."""
+        for path in (self.pt_path, self.pt_path_compiled):
+            for head in self.models:
+                with self.subTest(path=path, head=head):
+                    self.assertEqual(
+                        DeepPot(path, head=head).get_model_def_script(),
+                        self.model_params,
+                    )
+
+    def test_show_model_branch(self) -> None:
+        """Exercise the shared show entrypoint with real pt_expt checkpoints."""
+        from deepmd.entrypoints.show import (
+            show,
+        )
+
+        for path in (self.pt_path, self.pt_path_compiled):
+            with self.subTest(path=path):
+                with self.assertLogs("deepmd.entrypoints.show", level="INFO") as logs:
+                    show(INPUT=path, ATTRIBUTES=["model-branch"])
+                output = "\n".join(logs.output)
+                self.assertIn("This is a multitask model", output)
+                self.assertIn("head_a", output)
+                self.assertIn("head_b", output)
+                self.assertIn("RANDOM", output)
 
     def test_select_head_matches_single_task_forward(self) -> None:
         rng = np.random.default_rng(GLOBAL_SEED + 1)
@@ -967,6 +1010,66 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
             "head_a and head_b produced identical outputs — head selection "
             "may be loading the wrong weights",
         )
+
+    def test_alias_and_case_insensitive_selection(self) -> None:
+        """Aliases and task names follow the regular PT selection rules."""
+        coords = np.array([[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]])
+        cells = np.eye(3).reshape(1, 9) * 10.0
+        atom_types = [0, 1]
+        for path in (self.pt_path, self.pt_path_compiled):
+            for name, canonical in (
+                ("MaterialAlias", "head_a"),
+                ("materialalias", "head_a"),
+                ("HEAD_A", "head_a"),
+                ("MoleculeAlias", "head_b"),
+                ("MOLECULEALIAS", "head_b"),
+                ("HEAD_B", "head_b"),
+            ):
+                with self.subTest(path=path, name=name):
+                    with (
+                        DeepPot(path, head=name) as selected,
+                        DeepPot(path, head=canonical) as reference,
+                    ):
+                        for actual, expected in zip(
+                            selected.eval(coords, cells, atom_types),
+                            reference.eval(coords, cells, atom_types),
+                            strict=True,
+                        ):
+                            np.testing.assert_array_equal(actual, expected)
+
+    def test_default_alias_selects_branch(self) -> None:
+        params = copy.deepcopy(self.model_params)
+        params["model_dict"]["head_b"]["model_branch_alias"].append("Default")
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "default_alias.pt")
+            _save_multitask_checkpoint(self.models, params, path, compiled=False)
+            with DeepPot(path) as selected, DeepPot(path, head="head_b") as reference:
+                for key, value in selected.deep_eval._dpmodel.state_dict().items():
+                    torch.testing.assert_close(
+                        value,
+                        reference.deep_eval._dpmodel.state_dict()[key],
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_ase_alias_matches_named_branch(self) -> None:
+        ase = pytest.importorskip("ase")
+        from deepmd.calculator import (
+            DP,
+        )
+
+        for path in (self.pt_path, self.pt_path_compiled):
+            results = []
+            for head in ("head_a", "MaterialAlias", "materialalias"):
+                atoms = ase.Atoms(
+                    "HHe", positions=[[0, 0, 0], [1, 1, 1]], cell=[10, 10, 10], pbc=True
+                )
+                atoms.calc = DP(model=path, head=head, type_dict={"H": 0, "He": 1})
+                results.append((atoms.get_potential_energy(), atoms.get_forces()))
+                atoms.calc.dp.close()
+            for result in results[1:]:
+                for actual, expected in zip(result, results[0], strict=True):
+                    np.testing.assert_array_equal(actual, expected)
 
     def test_missing_task_raises(self) -> None:
         with self.assertRaisesRegex(ValueError, "Task 'no_such_head' not found"):
