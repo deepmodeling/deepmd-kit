@@ -2100,6 +2100,8 @@ def _worker_hybrid_muon_ddp_restart(
     rank, world_size, port, data_dir, shared_dir, backend, result_dict
 ):
     """Worker: verify omitted/false/true HybridMuon restart through normalized PT/PT-expt entry points."""
+    import json
+
     from deepmd.utils.model_preset import (
         expand_model_preset,
     )
@@ -2146,8 +2148,18 @@ def _worker_hybrid_muon_ddp_restart(
                 cfg["training"]["save_ckpt"] = os.path.join(shared_dir, save_name)
                 cfg["training"]["save_freq"] = 1
                 cfg["optimizer"] = {"type": "HybridMuon", **opt_opts}
-                return normalize(
+                normalized = normalize(
                     update_deepmd_input(cfg, warning=False), backend=backend
+                )
+                out_json = os.path.join(tmpdir, f"{save_name}_out.json")
+                with open(out_json, "w") as fp:
+                    json.dump(normalized, fp, indent=4)
+                with open(out_json) as fp:
+                    reloaded = json.load(fp)
+                for switch in ("physmuon", "physmuon_budget"):
+                    assert (switch in reloaded["optimizer"]) == (switch in opt_opts)
+                return normalize(
+                    update_deepmd_input(reloaded, warning=False), backend=backend
                 )
 
             def group_of(trainer):

@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import copy
 import json
 import logging
 import warnings
 from collections.abc import (
     Callable,
-    Iterable,
     Mapping,
 )
 from dataclasses import (
@@ -7971,80 +7969,6 @@ def _apply_density_env_protection_default(data: dict[str, Any]) -> None:
         _fix(model)
 
 
-def _restore_normalized_optimizer_config(
-    items: dict[str, Any],
-    explicit_keys: frozenset[str],
-) -> "_NormalizedOptimizerConfig":
-    return _NormalizedOptimizerConfig(items, explicit_keys=explicit_keys)
-
-
-class _NormalizedOptimizerConfig(dict[str, Any]):
-    """Normalized optimizer config retaining which keys were explicitly supplied."""
-
-    __slots__ = ("_explicit_keys",)
-
-    def __init__(
-        self,
-        mapping: Mapping[str, Any] = (),
-        *,
-        explicit_keys: Iterable[str] = (),
-    ) -> None:
-        super().__init__(mapping)
-        self._explicit_keys: frozenset[str] = frozenset(str(k) for k in explicit_keys)
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        super().__setitem__(key, value)
-        self._explicit_keys = self._explicit_keys | {str(key)}
-
-    def __delitem__(self, key: str) -> None:
-        super().__delitem__(key)
-        self._explicit_keys = self._explicit_keys - {str(key)}
-
-    def pop(self, key: str, *default: Any) -> Any:
-        value = super().pop(key, *default)
-        self._explicit_keys = self._explicit_keys - {str(key)}
-        return value
-
-    def popitem(self) -> tuple[str, Any]:
-        key, value = super().popitem()
-        self._explicit_keys = self._explicit_keys - {str(key)}
-        return key, value
-
-    def clear(self) -> None:
-        super().clear()
-        self._explicit_keys = frozenset()
-
-    def update(self, *args: Any, **kwargs: Any) -> None:
-        added = dict(*args, **kwargs)
-        super().update(added)
-        if added:
-            self._explicit_keys = self._explicit_keys | {str(k) for k in added}
-
-    def __ior__(self, other: Any) -> "_NormalizedOptimizerConfig":  # noqa: PYI034
-        self.update(other)
-        return self
-
-    def copy(self) -> "_NormalizedOptimizerConfig":
-        return _NormalizedOptimizerConfig(self, explicit_keys=self._explicit_keys)
-
-    def __copy__(self) -> "_NormalizedOptimizerConfig":
-        return self.copy()
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> "_NormalizedOptimizerConfig":
-        dup = _NormalizedOptimizerConfig(
-            {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in self.items()},
-            explicit_keys=self._explicit_keys,
-        )
-        memo[id(self)] = dup
-        return dup
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _restore_normalized_optimizer_config,
-            (dict(self), self._explicit_keys),
-        )
-
-
 def normalize(
     data: dict[str, Any],
     multi_task: bool = False,
@@ -8054,12 +7978,10 @@ def normalize(
 ) -> dict[str, Any]:
     """Normalize config values and optionally run strict schema checks."""
     raw_opt = data.get("optimizer")
-    explicit_opt_keys: frozenset[str] | None = None
+    omitted_opt_switches: tuple[str, ...] = ()
     if isinstance(raw_opt, Mapping) and raw_opt.get("type") == "HybridMuon":
-        explicit_opt_keys = getattr(
-            raw_opt,
-            "_explicit_keys",
-            frozenset(str(k) for k in raw_opt if not str(k).startswith("_")),
+        omitted_opt_switches = tuple(
+            key for key in ("physmuon", "physmuon_budget") if key not in raw_opt
         )
     base = Argument("base", dict, gen_args(multi_task=multi_task))
     data = base.normalize_value(data, trim_pattern="_*")
@@ -8087,10 +8009,9 @@ def normalize(
     validate_moe_configuration(data)
     validate_no_multitask_lora(data, multi_task=multi_task, backend=backend)
     _apply_density_env_protection_default(data)
-    if explicit_opt_keys is not None and isinstance(data.get("optimizer"), dict):
-        data["optimizer"] = _NormalizedOptimizerConfig(
-            data["optimizer"], explicit_keys=explicit_opt_keys
-        )
+    if omitted_opt_switches and isinstance(data.get("optimizer"), dict):
+        for key in omitted_opt_switches:
+            data["optimizer"].pop(key, None)
 
     return data
 

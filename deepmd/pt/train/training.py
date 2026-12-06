@@ -278,7 +278,7 @@ class Trainer:
             opt_type = params.get("type", "Adam")
             if opt_type not in ("Adam", "AdamW", "LKF", "AdaMuon", "HybridMuon"):
                 raise ValueError(f"Not supported optimizer type '{opt_type}'")
-            opt_param = params.copy()
+            opt_param = dict(params)
             opt_param.pop("type", None)
             return opt_type, opt_param
 

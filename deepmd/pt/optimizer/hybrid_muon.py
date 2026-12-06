@@ -1547,6 +1547,7 @@ class HybridMuonOptimizer(Optimizer):
         }
         self._explicit_disables: list[set[str]] = []
         self._explicit_enables: list[set[str]] = []
+        self._explicit_budget_hparams: list[set[str]] = []
         self._defer_physmuon_finalize = False
         super().__init__(params, defaults)
         for group in self.param_groups:
@@ -1630,9 +1631,19 @@ class HybridMuonOptimizer(Optimizer):
             for key, default in self._requested_flags.items()
             if param_group.get(key, default) is True
         }
+        budget_overrides = {
+            key
+            for key in (
+                "physmuon_budget_lam",
+                "physmuon_budget_clamp",
+                "physmuon_budget_beta",
+            )
+            if key in param_group
+        }
         super().add_param_group(param_group)
         self._explicit_disables.append(disabled)
         self._explicit_enables.append(enabled)
+        self._explicit_budget_hparams.append(budget_overrides)
 
     def _matches_adam_pattern(self, param_name: str | None) -> bool:
         """Return whether the full parameter name contains one of ``adam_patterns``."""
@@ -1832,7 +1843,7 @@ class HybridMuonOptimizer(Optimizer):
         wrapper_param_groups: list[dict[str, Any]] | None = None,
         resume_step: int | None = None,
         has_saved_state: bool = True,
-        resolved_policies: Sequence[tuple[bool, bool]] | None = None,
+        current_config: Mapping[str, Any] | None = None,
     ) -> None:
         """Re-apply newly enabled PhysMuon opt-in and invalidate runtime caches.
 
@@ -1845,6 +1856,12 @@ class HybridMuonOptimizer(Optimizer):
         synchronizes migrated keys to ``wrapper_param_groups`` so the first
         wrapper ``step()`` does not overwrite them.
         """
+        cfg_pm = current_config.get("physmuon") if current_config is not None else None
+        cfg_bgt = (
+            current_config.get("physmuon_budget")
+            if current_config is not None
+            else None
+        )
         for idx, (group, prior_cfg) in enumerate(
             zip(self.param_groups, prior_pm_configs, strict=True)
         ):
@@ -1857,31 +1874,46 @@ class HybridMuonOptimizer(Optimizer):
             saved_budget = (
                 bool(group.get("physmuon_budget", False)) if has_saved_state else False
             )
-            if resolved_policies is not None:
-                want_physmuon, want_budget = resolved_policies[idx]
+            disabled = self._explicit_disables[idx]
+            enabled = self._explicit_enables[idx]
+            if "physmuon" in disabled:
+                want_physmuon = False
+            elif cfg_pm is not None:
+                want_physmuon = bool(cfg_pm)
+            elif "physmuon" in enabled:
+                want_physmuon = True
             else:
-                disabled = self._explicit_disables[idx]
-                enabled = self._explicit_enables[idx]
-                if "physmuon" in disabled:
-                    want_physmuon = False
-                elif "physmuon" in enabled:
-                    want_physmuon = True
-                else:
-                    want_physmuon = saved_physmuon
-                if not want_physmuon or "physmuon_budget" in disabled:
-                    want_budget = False
-                elif "physmuon_budget" in enabled:
-                    want_budget = True
-                elif saved_physmuon:
-                    want_budget = saved_budget
-                else:
-                    want_budget = False
+                want_physmuon = saved_physmuon
+
+            if not want_physmuon or "physmuon_budget" in disabled:
+                want_budget = False
+            elif cfg_bgt is not None:
+                want_budget = bool(cfg_bgt)
+            elif "physmuon_budget" in enabled:
+                want_budget = True
+            elif saved_physmuon:
+                want_budget = saved_budget
+            else:
+                want_budget = False
+
+            effective_prior = dict(prior_cfg)
+            if current_config is not None:
+                for bkey in (
+                    "physmuon_budget_lam",
+                    "physmuon_budget_clamp",
+                    "physmuon_budget_beta",
+                ):
+                    if (
+                        bkey not in self._explicit_budget_hparams[idx]
+                        and current_config.get(bkey) is not None
+                    ):
+                        effective_prior[bkey] = float(current_config[bkey])
 
             if not saved_physmuon and want_physmuon:
                 # Resuming a non-PhysMuon (or previously opted-out) checkpoint
                 # with PhysMuon newly enabled: adopt the new configuration and
                 # clear any stale pm_* runtime keys from an earlier run.
-                group.update(prior_cfg)
+                group.update(effective_prior)
                 group["physmuon"] = True
                 for rkey in _PHYSMUON_GROUP_RUNTIME_KEYS:
                     group.pop(rkey, None)
@@ -1895,7 +1927,7 @@ class HybridMuonOptimizer(Optimizer):
             else:
                 for key in _PHYSMUON_CONFIG_KEYS:
                     if key not in group:
-                        group[key] = prior_cfg[key]
+                        group[key] = effective_prior[key]
                 group["physmuon"] = want_physmuon
 
             group["physmuon_budget"] = want_budget
@@ -1907,7 +1939,7 @@ class HybridMuonOptimizer(Optimizer):
                     "physmuon_budget_clamp",
                     "physmuon_budget_beta",
                 ):
-                    group[bkey] = prior_cfg[bkey]
+                    group[bkey] = effective_prior[bkey]
                 for p in group["params"]:
                     st = self.state.get(p)
                     if st:

@@ -3,7 +3,6 @@ import bisect
 import copy
 import json
 import math
-import pickle
 import socket
 import tempfile
 import unittest
@@ -3414,12 +3413,16 @@ class TestPhysMuonIntegration(unittest.TestCase):
         self.assertEqual(g3["physmuon_budget_clamp"], 4.0)
         self.assertEqual(g3["physmuon_budget_beta"], 0.9)
 
-    def test_normalized_optimizer_config_preserves_explicit_keys(self):
+    def test_restart_json_round_trip_preserves_omitted_vs_false(self):
+        from dargs.dargs import (
+            ArgumentTypeError,
+        )
+
         from deepmd.utils.argcheck import (
             normalize,
         )
 
-        def make_norm(backend: str, **opt_overrides):
+        def round_trip_out_json(backend: str, **opt_overrides):
             cfg = {
                 "model": {
                     "type_map": ["H"],
@@ -3432,71 +3435,131 @@ class TestPhysMuonIntegration(unittest.TestCase):
                 },
                 "optimizer": {"type": "HybridMuon", **opt_overrides},
             }
-            return normalize(cfg, backend=backend)["optimizer"]
+            norm1 = normalize(cfg, backend=backend)
+            # Simulate CLI writing out.json and user restarting from out.json.
+            dumped_text = json.dumps(norm1, indent=4)
+            on_disk = json.loads(dumped_text)
+            norm2 = normalize(copy.deepcopy(on_disk), backend=backend)
+            return on_disk["optimizer"], norm2["optimizer"]
+
+        p = torch.nn.Parameter(torch.eye(2))
+        ckpt_on = HybridMuonOptimizer(
+            [p], physmuon=True, physmuon_budget=True, physmuon_budget_lam=0.75
+        ).state_dict()
+        ckpt_off = HybridMuonOptimizer(
+            [p], physmuon=False, physmuon_budget=False
+        ).state_dict()
 
         for backend in ("pt", "pt_expt"):
             with self.subTest(backend=backend):
-                omitted = make_norm(backend)
-                self.assertIs(omitted["physmuon"], False)
-                self.assertIs(omitted["physmuon_budget"], False)
-                # JSON and **kwargs carry no private metadata keys.
-                dumped = json.loads(json.dumps(omitted))
-                self.assertEqual(set(dumped), set(omitted))
-                self.assertEqual(set({**omitted}), set(omitted))
-                for cloned in (
-                    omitted.copy(),
-                    copy.copy(omitted),
-                    copy.deepcopy(omitted),
-                    pickle.loads(pickle.dumps(omitted)),
-                ):
-                    self.assertEqual(cloned._explicit_keys, frozenset({"type"}))
+                # 1. Omitted switches stay genuinely absent in out.json and after re-normalization.
+                disk_omit, rt_omit = round_trip_out_json(backend)
+                self.assertNotIn("physmuon", disk_omit)
+                self.assertNotIn("physmuon_budget", disk_omit)
+                self.assertNotIn("physmuon", rt_omit)
+                self.assertNotIn("physmuon_budget", rt_omit)
 
-                mutated = omitted.copy()
-                mutated |= {"physmuon": True}
-                self.assertIn("physmuon", mutated._explicit_keys)
-                popped_key, _ = mutated.popitem()
-                self.assertNotIn(popped_key, mutated._explicit_keys)
-                mutated.clear()
-                self.assertEqual(mutated._explicit_keys, frozenset())
-
-                # Fresh kwargs omit non-explicit switches so HybridMuonOptimizer uses None defaults.
-                fresh_kw = hybrid_muon_kwargs(omitted, 10, [])
+                fresh_kw = hybrid_muon_kwargs(rt_omit, 10, [])
                 self.assertNotIn("physmuon", fresh_kw)
                 self.assertNotIn("physmuon_budget", fresh_kw)
+                fresh_opt = HybridMuonOptimizer([p], **fresh_kw)
+                self.assertFalse(fresh_opt.param_groups[0]["physmuon"])
+                self.assertFalse(fresh_opt.param_groups[0]["physmuon_budget"])
 
-                # Restarting an enabled checkpoint with omitted switches retains both True flags.
-                p = torch.nn.Parameter(torch.eye(2))
-                ckpt_on = HybridMuonOptimizer(
-                    [p], physmuon=True, physmuon_budget=True, physmuon_budget_lam=0.75
-                ).state_dict()
-                opt = HybridMuonOptimizer([p], **fresh_kw)
+                # Restoring ckpt_on from round-tripped out.json retains (True, True, lam=0.75).
+                opt_on = HybridMuonOptimizer([p], **fresh_kw)
                 load_hybrid_muon_state(
-                    opt,
+                    opt_on,
                     copy.deepcopy(ckpt_on),
-                    load_fn=opt.load_state_dict,
-                    current_config=omitted,
+                    load_fn=opt_on.load_state_dict,
+                    current_config=rt_omit,
                     resume_step=4,
                     restart_training=True,
                 )
-                self.assertTrue(opt.param_groups[0]["physmuon"])
-                self.assertTrue(opt.param_groups[0]["physmuon_budget"])
-                self.assertEqual(opt.param_groups[0]["physmuon_budget_lam"], 0.75)
+                self.assertTrue(opt_on.param_groups[0]["physmuon"])
+                self.assertTrue(opt_on.param_groups[0]["physmuon_budget"])
+                self.assertEqual(opt_on.param_groups[0]["physmuon_budget_lam"], 0.75)
 
-                # Explicit False disables while omitted sibling stays retained.
-                bgt_false = make_norm(backend, physmuon_budget=False)
-                opt_bf = HybridMuonOptimizer(
-                    [p], **hybrid_muon_kwargs(bgt_false, 10, [])
+                # Restoring ckpt_off from round-tripped out.json retains (False, False).
+                opt_off = HybridMuonOptimizer([p], **fresh_kw)
+                load_hybrid_muon_state(
+                    opt_off,
+                    copy.deepcopy(ckpt_off),
+                    load_fn=opt_off.load_state_dict,
+                    current_config=rt_omit,
+                    resume_step=4,
+                    restart_training=True,
                 )
+                self.assertFalse(opt_off.param_groups[0]["physmuon"])
+                self.assertFalse(opt_off.param_groups[0]["physmuon_budget"])
+
+                # 2. Otherwise identical input with explicit physmuon_budget=False disables budget.
+                disk_bf, rt_bf = round_trip_out_json(backend, physmuon_budget=False)
+                self.assertNotIn("physmuon", disk_bf)
+                self.assertIs(disk_bf["physmuon_budget"], False)
+                opt_bf = HybridMuonOptimizer([p], **hybrid_muon_kwargs(rt_bf, 10, []))
                 load_hybrid_muon_state(
                     opt_bf,
                     copy.deepcopy(ckpt_on),
                     load_fn=opt_bf.load_state_dict,
-                    current_config=bgt_false,
+                    current_config=rt_bf,
                     resume_step=4,
                     restart_training=True,
                 )
                 self.assertTrue(opt_bf.param_groups[0]["physmuon"])
                 self.assertFalse(opt_bf.param_groups[0]["physmuon_budget"])
+
+                # 3. Otherwise identical input with explicit physmuon=False disables both.
+                disk_pf, rt_pf = round_trip_out_json(backend, physmuon=False)
+                self.assertIs(disk_pf["physmuon"], False)
+                self.assertNotIn("physmuon_budget", disk_pf)
+                opt_pf = HybridMuonOptimizer([p], **hybrid_muon_kwargs(rt_pf, 10, []))
+                load_hybrid_muon_state(
+                    opt_pf,
+                    copy.deepcopy(ckpt_on),
+                    load_fn=opt_pf.load_state_dict,
+                    current_config=rt_pf,
+                    resume_step=4,
+                    restart_training=True,
+                )
+                self.assertFalse(opt_pf.param_groups[0]["physmuon"])
+                self.assertFalse(opt_pf.param_groups[0]["physmuon_budget"])
+
+                # 4. Off-to-on budget opt-in across out.json round trip, plus group hparam precedence.
+                _, rt_bt = round_trip_out_json(
+                    backend, physmuon_budget=True, physmuon_budget_lam=0.35
+                )
+                q = torch.nn.Parameter(torch.eye(2))
+                opt_grp = HybridMuonOptimizer(
+                    [
+                        {"params": [p]},
+                        {"params": [q], "physmuon_budget_lam": 0.25},
+                    ],
+                    **hybrid_muon_kwargs(rt_bt, 10, []),
+                )
+                ckpt_two = HybridMuonOptimizer(
+                    [{"params": [p]}, {"params": [q]}],
+                    physmuon=True,
+                    physmuon_budget=False,
+                ).state_dict()
+                load_hybrid_muon_state(
+                    opt_grp,
+                    ckpt_two,
+                    load_fn=opt_grp.load_state_dict,
+                    current_config=rt_bt,
+                    resume_step=4,
+                    restart_training=True,
+                )
+                self.assertTrue(opt_grp.param_groups[0]["physmuon"])
+                self.assertTrue(opt_grp.param_groups[0]["physmuon_budget"])
+                self.assertEqual(opt_grp.param_groups[0]["physmuon_budget_lam"], 0.35)
+                self.assertEqual(opt_grp.param_groups[1]["physmuon_budget_lam"], 0.25)
+
+                # 5. Explicit null in JSON is rejected rather than treated as omitted.
+                with self.assertRaises(ArgumentTypeError):
+                    round_trip_out_json(backend, physmuon=None)
+                with self.assertRaises(ArgumentTypeError):
+                    round_trip_out_json(backend, physmuon_budget=None)
 
 
 if __name__ == "__main__":

@@ -194,8 +194,8 @@ def _normalized_optimizer(**options: object) -> dict:
 @pytest.mark.parametrize("options", [{}, {"physmuon": False, "physmuon_budget": True}])
 def test_normalized_hybrid_muon_update(options: dict) -> None:
     config = _normalized_optimizer(**options)
-    assert config["physmuon"] is False
-    assert config["physmuon_budget"] == options.get("physmuon_budget", False)
+    assert config.get("physmuon") == options.get("physmuon")
+    assert config.get("physmuon_budget") == options.get("physmuon_budget")
     models = {"water": SimpleNamespace(adam_route_patterns=lambda: [])}
     transform = build_optimizer(models, config)
     params = {"w": jnp.eye(2)}
