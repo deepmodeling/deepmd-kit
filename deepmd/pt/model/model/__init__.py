@@ -108,14 +108,17 @@ from .spin_model import (
 )
 
 
-def _reject_dpa4c(model_params: dict) -> None:
-    if model_params.get("descriptor", {}).get("type") == "dpa4c":
+def _reject_dpa4c(model_params: dict, shared: dict | None = None) -> None:
+    descriptor = model_params.get("descriptor")
+    if isinstance(descriptor, str) and shared is not None:
+        descriptor = shared.get(descriptor)
+    if isinstance(descriptor, dict) and descriptor.get("type") == "dpa4c":
         raise NotImplementedError(
             "DPA4C requires the PyTorch Exportable backend. "
             "To freeze this checkpoint, use dp --pt-expt freeze."
         )
     for submodel in model_params.get("models", []):
-        _reject_dpa4c(submodel)
+        _reject_dpa4c(submodel, model_params.get("shared_dict", shared))
 
 
 def _reject_long_range(model_params: dict) -> None:

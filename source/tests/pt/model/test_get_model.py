@@ -53,6 +53,11 @@ class TestGetModel(unittest.TestCase):
             dict(params, spin={"scheme": "native"}),
             dict(params, bridging_method="zbl"),
             {"type": "linear_ener", "models": [params]},
+            {
+                "type": "linear_ener",
+                "shared_dict": {"desc": params["descriptor"]},
+                "models": [dict(params, descriptor="desc")],
+            },
         ):
             with self.subTest(config=config):
                 with self.assertRaisesRegex(NotImplementedError, "dp --pt-expt freeze"):
