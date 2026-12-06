@@ -1923,11 +1923,17 @@ class HybridMuonOptimizer(Optimizer):
         self._prepare_adam_clock(signature)
 
         # Host-driven scalars refresh outside every capture or replay.
-        device = self.param_groups[0]["params"][0].device
+        device = None
         for group in self.param_groups:
+            if not group["params"]:
+                continue
             group_device = group["params"][0].device
+            if device is None:
+                device = group_device
             self._ensure_group_tensors(group, group_device)
             group["lr_device"].fill_(float(group["lr"]))
+        if device is None:
+            return loss
 
         if not self._graph_supported(device):
             self._step_impl(None)
@@ -2041,6 +2047,8 @@ class HybridMuonOptimizer(Optimizer):
         else:
             self._per_parameter_adam_clock = False
             for group in self.param_groups:
+                if not group["params"]:
+                    continue
                 beta1_pow = group.get("beta1_pow_device")
                 beta2_pow = group.get("beta2_pow_device")
                 if (beta1_pow is None) != (beta2_pow is None):
@@ -2093,6 +2101,8 @@ class HybridMuonOptimizer(Optimizer):
         for group in self.param_groups:
             beta1_pow = group.pop("beta1_pow_device", None)
             beta2_pow = group.pop("beta2_pow_device", None)
+            if not group["params"]:
+                continue
             if beta1_pow is None or beta2_pow is None:
                 raise RuntimeError("HybridMuon group Adam clock is not initialized")
             correction1 = 1.0 - beta1_pow
@@ -2174,6 +2184,8 @@ class HybridMuonOptimizer(Optimizer):
         ``p.grad`` directly (warmup and the eager fallback).
         """
         for group_idx, group in enumerate(self.param_groups):
+            if not group["params"]:
+                continue
             route = self._routing[group_idx]
             momentum = group["momentum"]
             weight_decay = group["weight_decay"]
@@ -2220,6 +2232,21 @@ class HybridMuonOptimizer(Optimizer):
                             state["bias_correction2"] = torch.zeros(
                                 (), dtype=torch.float32, device=p.device
                             )
+                    else:
+                        # ``Optimizer.load_state_dict`` casts restored state to the
+                        # parameter's dtype, so a float64 parameter -- the latent
+                        # charge's per-type bias, for one -- comes back with float64
+                        # moments.  The Adam path is float32 throughout and the
+                        # fused ``_foreach_*`` kernels demand one dtype, so restore
+                        # the documented invariant instead of trusting the cast.
+                        # ``.float()`` returns the tensor itself when it already
+                        # holds float32.
+                        state["exp_avg"] = state["exp_avg"].float()
+                        state["exp_avg_sq"] = state["exp_avg_sq"].float()
+                        for clock_key in ("bias_correction1", "bias_correction2"):
+                            clock = state.get(clock_key)
+                            if isinstance(clock, torch.Tensor):
+                                state[clock_key] = clock.float()
 
                     adam_params.append(p)
                     adam_grads_fp32.append(grad.float())
