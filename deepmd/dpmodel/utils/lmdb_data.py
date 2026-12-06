@@ -4919,6 +4919,17 @@ def merge_lmdb(
     # Validate every source before replacing or creating the destination. A
     # type-map validation failure must not destroy an existing dataset or
     # leave a partial output.
+    destination = Path(dst_path).resolve()
+    for source in map(Path, src_paths):
+        path = source.resolve()
+        if (
+            destination == path
+            or destination in path.parents
+            or path in destination.parents
+        ):
+            raise ValueError(
+                f"LMDB source and destination overlap: {source} and {dst_path}"
+            )
     source_metadata: list[tuple[str, dict[str, Any]]] = []
     for src_path in src_paths:
         src_env = _open_lmdb(src_path)
