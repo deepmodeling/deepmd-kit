@@ -81,6 +81,12 @@ from deepmd.pt.optimizer import (
 from deepmd.pt.optimizer.hybrid_muon import (
     adam_route_patterns,
 )
+from deepmd.pt.optimizer.hybrid_muon_integration import (
+    HybridMuonStepController,
+    hybrid_muon_kwargs,
+    install_ddp_hooks,
+    load_hybrid_muon_state,
+)
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
@@ -972,7 +978,8 @@ class Trainer:
                     )
 
         if self.is_distributed:
-            torch.cuda.set_device(LOCAL_RANK)
+            if DEVICE.type == "cuda":
+                torch.cuda.set_device(LOCAL_RANK)
             if self.sharding.shards_parameters:
                 if fully_shard is None:
                     raise RuntimeError(
@@ -1007,9 +1014,8 @@ class Trainer:
                 # this assumption before it ships.
                 self.wrapper = DDP(
                     self.wrapper,
-                    device_ids=[LOCAL_RANK],
+                    device_ids=[LOCAL_RANK] if DEVICE.type == "cuda" else None,
                     find_unused_parameters=self.multi_task,
-                    output_device=LOCAL_RANK,
                 )
 
         # TODO add lr warmups for multitask
@@ -1017,52 +1023,46 @@ class Trainer:
         # TODO add optimizers for multitask
         # author: iProzd
         initial_lr = self.lr_schedule.value(self.start_step)
+        self._hybrid_muon_steps: HybridMuonStepController | None = None
         if self.opt_type == "LKF":
             self.optimizer = LKFOptimizer(
                 self.wrapper.parameters(), 0.98, 0.99870, self.opt_param["kf_blocksize"]
             )
         else:
             # === Common path for gradient-based optimizers ===
-            adam_betas = (
-                float(self.opt_param["adam_beta1"]),
-                float(self.opt_param["adam_beta2"]),
-            )
             weight_decay = float(self.opt_param["weight_decay"])
-            runtime_named_parameters = tuple(self.wrapper.named_parameters())
-
-            if self.opt_type in ("Adam", "AdamW"):
-                cls = torch.optim.Adam if self.opt_type == "Adam" else torch.optim.AdamW
-                extra = {"betas": adam_betas, "fused": DEVICE.type != "cpu"}
-            elif self.opt_type == "AdaMuon":
-                cls = AdaMuonOptimizer
-                extra = {
-                    "adam_betas": adam_betas,
-                    "momentum": float(self.opt_param["momentum"]),
-                    "lr_adjust": float(self.opt_param["lr_adjust"]),
-                    "lr_adjust_coeff": float(self.opt_param["lr_adjust_coeff"]),
-                }
-            elif self.opt_type == "HybridMuon":
+            if self.opt_type == "HybridMuon":
                 cls = HybridMuonOptimizer
-                extra = {
-                    "adam_betas": adam_betas,
-                    "momentum": float(self.opt_param["momentum"]),
-                    "lr_adjust": float(self.opt_param["lr_adjust"]),
-                    "lr_adjust_coeff": float(self.opt_param["lr_adjust_coeff"]),
-                    "muon_mode": str(self.opt_param.get("muon_mode", "slice")),
-                    "enable_gram": bool(self.opt_param.get("enable_gram")),
-                    "flash_muon": bool(self.opt_param.get("flash_muon")),
-                    "magma_muon": bool(self.opt_param.get("magma_muon")),
-                    "adam_patterns": adam_route_patterns(
-                        self._get_inner_module().model.values()
-                    ),
-                    # FSDP2 shards parameters as DTensor; several torch._foreach_*
-                    # ops lack DTensor sharding propagation on older PyTorch, so
-                    # fall back to the per-tensor path under zero_stage >= 2.
-                    # DDP / ZeRO-1 keep plain tensors and use the default.
-                    "use_foreach": False if self.sharding.shards_parameters else None,
-                }
+                extra = hybrid_muon_kwargs(
+                    self.opt_param,
+                    self.num_steps,
+                    adam_route_patterns(self._get_inner_module().model.values()),
+                )
+                extra["use_foreach"] = (
+                    False if self.sharding.shards_parameters else None
+                )
             else:
-                raise ValueError(f"Not supported optimizer type '{self.opt_type}'")
+                adam_betas = (
+                    float(self.opt_param["adam_beta1"]),
+                    float(self.opt_param["adam_beta2"]),
+                )
+                if self.opt_type in ("Adam", "AdamW"):
+                    cls = (
+                        torch.optim.Adam
+                        if self.opt_type == "Adam"
+                        else torch.optim.AdamW
+                    )
+                    extra = {"betas": adam_betas, "fused": DEVICE.type != "cpu"}
+                elif self.opt_type == "AdaMuon":
+                    cls = AdaMuonOptimizer
+                    extra = {
+                        "adam_betas": adam_betas,
+                        "momentum": float(self.opt_param["momentum"]),
+                        "lr_adjust": float(self.opt_param["lr_adjust"]),
+                        "lr_adjust_coeff": float(self.opt_param["lr_adjust_coeff"]),
+                    }
+                else:
+                    raise ValueError(f"Not supported optimizer type '{self.opt_type}'")
 
             self.optimizer = self._create_optimizer(
                 cls,
@@ -1070,12 +1070,28 @@ class Trainer:
                 weight_decay=weight_decay,
                 **extra,
             )
-            if self.opt_type == "HybridMuon":
-                target_optimizer = (
-                    self.optimizer.optim if self.sharding.stage == 1 else self.optimizer
+            if self.restart_training and optimizer_state_dict is None:
+                log.warning(
+                    "The restart checkpoint has no optimizer state; optimizer "
+                    "moments start at zero."
                 )
-                target_optimizer.set_param_names(runtime_named_parameters)
-            self._load_optimizer_state(optimizer_state_dict)
+            if self.opt_type == "HybridMuon":
+                target = getattr(self.optimizer, "optim", self.optimizer)
+                target.set_param_names(self.wrapper.named_parameters())
+                load_hybrid_muon_state(
+                    self.optimizer,
+                    optimizer_state_dict if self.restart_training else None,
+                    load_fn=self._load_optimizer_state,
+                    current_config=self.opt_param,
+                    resume_step=self.start_step,
+                    restart_training=self.restart_training,
+                )
+                hook = install_ddp_hooks(self.wrapper, self.optimizer)
+                self._hybrid_muon_steps = HybridMuonStepController(
+                    self.optimizer, hook, start_step=self.start_step
+                )
+            elif self.restart_training and optimizer_state_dict is not None:
+                self._load_optimizer_state(optimizer_state_dict)
             self.scheduler = self._create_lr_scheduler(
                 self.optimizer,
                 self.lr_schedule,
@@ -1262,18 +1278,8 @@ class Trainer:
             return self.wrapper.module
         return self.wrapper
 
-    def _load_optimizer_state(
-        self, optimizer_state_dict: dict[str, Any] | None
-    ) -> None:
-        """Load optimizer state for restart training when available."""
-        if not self.restart_training:
-            return
-        if optimizer_state_dict is None:
-            log.warning(
-                "The restart checkpoint has no optimizer state; optimizer "
-                "moments start at zero."
-            )
-            return
+    def _load_optimizer_state(self, optimizer_state_dict: dict[str, Any]) -> None:
+        """Restore the saved optimizer state on the current sharding topology."""
         if self.sharding.shards_parameters:
             set_optimizer_state_dict(
                 self.wrapper,
@@ -1424,6 +1430,8 @@ class Trainer:
                 model_pred, loss, more_loss = self.wrapper(
                     **input_dict, cur_lr=pref_lr, label=label_dict, task_key=task_key
                 )
+                if self._hybrid_muon_steps is not None:
+                    self._hybrid_muon_steps.begin_update(_step_id)
                 loss.backward()
                 # === Initialize gradient diagnostics variables ===
                 total_norm: torch.Tensor | None = None
@@ -1452,8 +1460,14 @@ class Trainer:
                         stable=not self.sharding.shards_parameters,
                     )
                     self.nonfinite_grad_guard.update(total_norm)
+                if self._hybrid_muon_steps is not None:
+                    self._hybrid_muon_steps.prepare_step(
+                        self.wrapper.parameters(), total_norm
+                    )
                 with torch.device(DEVICE):
                     self.optimizer.step()
+                if self._hybrid_muon_steps is not None:
+                    self._hybrid_muon_steps.finish_update()
                 self.scheduler.step()
             elif self.opt_type == "LKF":
                 if isinstance(self.loss, EnergyStdLoss):

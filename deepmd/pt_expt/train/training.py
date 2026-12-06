@@ -116,6 +116,12 @@ from deepmd.pt.optimizer import (
 from deepmd.pt.optimizer.hybrid_muon import (
     adam_route_patterns,
 )
+from deepmd.pt.optimizer.hybrid_muon_integration import (
+    HybridMuonStepController,
+    hybrid_muon_kwargs,
+    install_ddp_hooks,
+    load_hybrid_muon_state,
+)
 from deepmd.pt.utils.compile_compat import (
     apply_global_compile_patches,
     build_inductor_compile_options,
@@ -2324,7 +2330,7 @@ class Trainer(AbstractTrainer):
                     # neither.
                     continues_run = self.restart_training and finetune_model is None
                     optimizer_state_dict = (
-                        state_dict["optimizer"] if continues_run else None
+                        state_dict.get("optimizer") if continues_run else None
                     )
                     ema_state_dict = (
                         state_dict.get(EMA_CHECKPOINT_KEY) if continues_run else None
@@ -2617,50 +2623,64 @@ class Trainer(AbstractTrainer):
         # so use the nonzero schedule base as the denominator and let the
         # lambda initialize the optimizer to the requested warmup value.
         initial_lr = float(self.lr_schedule.start_lr)
-        adam_betas = (
-            float(optimizer_params["adam_beta1"]),
-            float(optimizer_params["adam_beta2"]),
-        )
         weight_decay = float(optimizer_params["weight_decay"])
-
+        if (
+            self.restart_training
+            and finetune_model is None
+            and optimizer_state_dict is None
+        ):
+            log.warning(
+                "The restart checkpoint has no optimizer state; optimizer "
+                "moments start at zero."
+            )
         if opt_type in ("Adam", "AdamW"):
             self.optimizer = self._create_optimizer(
                 torch.optim.Adam if opt_type == "Adam" else torch.optim.AdamW,
                 lr=initial_lr,
-                betas=adam_betas,
+                betas=(
+                    float(optimizer_params["adam_beta1"]),
+                    float(optimizer_params["adam_beta2"]),
+                ),
                 eps=float(optimizer_params["adam_eps"]),
                 weight_decay=weight_decay,
             )
+            if optimizer_state_dict is not None:
+                self._load_optimizer_state(optimizer_state_dict)
         else:
-            adam_patterns = adam_route_patterns(self.models.values())
             self.optimizer = self._create_optimizer(
                 HybridMuonOptimizer,
                 lr=initial_lr,
-                momentum=float(optimizer_params["momentum"]),
                 weight_decay=weight_decay,
-                adam_betas=adam_betas,
-                lr_adjust=float(optimizer_params["lr_adjust"]),
-                lr_adjust_coeff=float(optimizer_params["lr_adjust_coeff"]),
-                muon_mode=str(optimizer_params["muon_mode"]),
-                enable_gram=bool(optimizer_params["enable_gram"]),
-                flash_muon=bool(optimizer_params["flash_muon"]),
-                magma_muon=bool(optimizer_params["magma_muon"]),
-                adam_patterns=adam_patterns,
-                # Sharded parameters are DTensors, and several torch._foreach_*
-                # ops lack sharding propagation, so the per-tensor path applies.
                 use_foreach=False if self.sharding.shards_parameters else None,
+                **hybrid_muon_kwargs(
+                    optimizer_params,
+                    self.num_steps,
+                    adam_route_patterns(self.models.values()),
+                ),
             )
-            # The parameter names route each tensor to Muon or Adam. They are
-            # supplied after construction because a redundancy-sharded
-            # optimizer treats every constructor keyword as a param-group
-            # default, which would serialize the whole model into each
-            # checkpoint.
-            self._local_optimizer.set_param_names(
-                tuple(self.wrapper.named_parameters())
+            # Names are runtime routing data and must stay out of ZeRO's saved groups.
+            self._local_optimizer.set_param_names(self.wrapper.named_parameters())
+            load_hybrid_muon_state(
+                self.optimizer,
+                optimizer_state_dict,
+                load_fn=self._load_optimizer_state,
+                current_config=optimizer_params,
+                resume_step=self.start_step,
+                restart_training=self.restart_training,
             )
 
-        if optimizer_state_dict is not None:
-            self._load_optimizer_state(optimizer_state_dict)
+        hook = install_ddp_hooks(
+            self.wrapper,
+            self.optimizer,
+            base_hook=(
+                self._element_rows.hook if self._element_rows is not None else None
+            ),
+        )
+        self._hybrid_muon_steps: HybridMuonStepController | None = None
+        if opt_type == "HybridMuon":
+            self._hybrid_muon_steps = HybridMuonStepController(
+                self.optimizer, hook, start_step=self.start_step
+            )
         for param_group in self.optimizer.param_groups:
             param_group["initial_lr"] = initial_lr
 
@@ -3136,7 +3156,6 @@ class Trainer(AbstractTrainer):
             ]
             if components:
                 self._element_rows = ElementRowReduction(components, DEVICE)
-                self.wrapper.register_comm_hook(None, self._element_rows.hook)
             return
 
         if fully_shard is None:
@@ -3160,7 +3179,9 @@ class Trainer(AbstractTrainer):
         if self.sharding.enabled:
             log.info(self.sharding.describe())
 
-    def _load_optimizer_state(self, optimizer_state_dict: dict[str, Any]) -> None:
+    def _load_optimizer_state(
+        self, optimizer_state_dict: dict[str, Any] | None
+    ) -> None:
         """Restore optimizer state recorded as one whole.
 
         Unlike the weights, the optimizer is necessarily built after the model
@@ -3172,6 +3193,8 @@ class Trainer(AbstractTrainer):
         optimizer_state_dict : dict[str, Any]
             The optimizer state as recorded in a checkpoint.
         """
+        if optimizer_state_dict is None:
+            return
         if not self.sharding.shards_parameters:
             self.optimizer.load_state_dict(optimizer_state_dict)
             return
@@ -3751,21 +3774,26 @@ class Trainer(AbstractTrainer):
             label=label_dict,
             task_key=task_key,
         )
+        if self._hybrid_muon_steps is not None:
+            self._hybrid_muon_steps.begin_update(step)
         loss.backward()
 
+        total_norm: torch.Tensor | None = None
         if self.gradient_max_norm > 0.0:
-            self.nonfinite_grad_guard.update(
-                clip_grad_norm_(
-                    self.wrapper.parameters(),
-                    self.gradient_max_norm,
-                    # A sharded gradient is a DTensor: the overflow-safe
-                    # reduction would measure this rank's shard alone, so the
-                    # distributed-native norm applies instead.
-                    stable=not self.sharding.shards_parameters,
-                )
+            total_norm = clip_grad_norm_(
+                self.wrapper.parameters(),
+                self.gradient_max_norm,
+                # A sharded gradient is a DTensor: the overflow-safe
+                # reduction would measure this rank's shard alone, so the
+                # distributed-native norm applies instead.
+                stable=not self.sharding.shards_parameters,
             )
-
+            self.nonfinite_grad_guard.update(total_norm)
+        if self._hybrid_muon_steps is not None:
+            self._hybrid_muon_steps.prepare_step(self.wrapper.parameters(), total_norm)
         self._optimizer_step()
+        if self._hybrid_muon_steps is not None:
+            self._hybrid_muon_steps.finish_update()
         synchronize_contact_edges(self.wrapper)
         if self.model_ema is not None:
             self.model_ema.update()
