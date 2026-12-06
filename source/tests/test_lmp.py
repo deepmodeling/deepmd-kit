@@ -198,7 +198,8 @@ def test_preload_nvjitlink_before_cuda_consumers(monkeypatch):
         "nvidia.cusolver.lib": "/cuda/libcusolver.so.11",
         "nvidia.cusparse.lib": "/cuda/libcusparse.so.12",
     }
-    monkeypatch.delenv(lmp.preload_env, raising=False)
+    monkeypatch.setenv(lmp.lib_env, "")
+    monkeypatch.setenv(lmp.preload_env, "")
     monkeypatch.setattr(lmp, "_get_tensorflow_library_paths", lambda: ([], []))
     monkeypatch.setattr(lmp, "_get_pytorch_library_paths", lambda: [])
     monkeypatch.setattr(
