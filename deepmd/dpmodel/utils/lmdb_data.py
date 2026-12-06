@@ -992,6 +992,36 @@ def _resolve_derived_requirement(
     frame[f"find_{key}"] = np.float32(1.0)
 
 
+def _remap_lmdb_atype(
+    atype: np.ndarray,
+    original_key: int,
+    config: LmdbDecodeConfig,
+) -> np.ndarray:
+    """Validate and remap one LMDB frame's atom types into the model domain."""
+    atype = atype.reshape(-1).astype(np.int64, copy=False)
+    if config.type_remap is not None:
+        real_atom_mask = atype >= 0
+        real_types = atype[real_atom_mask]
+        # Negative input sentinels are not lookup indices. Positive indices
+        # retain NumPy's bounds checks for malformed source type indices.
+        mapped = config.type_remap[real_types]
+        unsupported = mapped < 0
+        if np.any(unsupported):
+            indices = np.unique(real_types[unsupported])
+            missing = (
+                [config.lmdb_type_map[index] for index in indices]
+                if config.lmdb_type_map is not None
+                else indices.tolist()
+            )
+            raise ValueError(
+                f"LMDB frame {original_key} in '{config.dataset}' uses atom "
+                f"types {missing} not found in model type_map {config.type_map}"
+            )
+        atype = atype.copy()
+        atype[real_atom_mask] = mapped
+    return atype
+
+
 def decode_lmdb_frame(
     raw: bytes,
     original_key: int,
@@ -1059,28 +1089,7 @@ def decode_lmdb_frame(
             .astype(_resolve_frame_dtype(config, "force"), copy=False)
         )
     if "atype" in frame and isinstance(frame["atype"], np.ndarray):
-        frame["atype"] = frame["atype"].reshape(-1).astype(np.int64, copy=False)
-        if config.type_remap is not None:
-            atype = frame["atype"]
-            real_atom_mask = atype >= 0
-            real_types = atype[real_atom_mask]
-            # Negative input sentinels are not lookup indices. Positive indices
-            # retain NumPy's bounds checks for malformed source type indices.
-            mapped = config.type_remap[real_types]
-            unsupported = mapped < 0
-            if np.any(unsupported):
-                indices = np.unique(real_types[unsupported])
-                missing = (
-                    [config.lmdb_type_map[index] for index in indices]
-                    if config.lmdb_type_map is not None
-                    else indices.tolist()
-                )
-                raise ValueError(
-                    f"LMDB frame {original_key} in '{config.dataset}' uses atom "
-                    f"types {missing} not found in model type_map {config.type_map}"
-                )
-            frame["atype"] = atype.copy()
-            frame["atype"][real_atom_mask] = mapped
+        frame["atype"] = _remap_lmdb_atype(frame["atype"], original_key, config)
     if "virial" in frame and isinstance(frame["virial"], np.ndarray):
         frame["virial"] = (
             frame["virial"]
@@ -2758,6 +2767,79 @@ class LmdbDataReader:
             self._decode_config,
             self.batch_layout(indices, ragged=ragged),
         )
+
+    def possible_types(self) -> np.ndarray | None:
+        """Return model type indices that can appear in this LMDB.
+
+        Returns ``None`` when a custom frame transform may rewrite atom types.
+        """
+        if self._decode_config.frame_transform is not None:
+            return None
+        if self._type_remap is not None:
+            valid = self._type_remap[
+                (self._type_remap >= 0) & (self._type_remap < self._ntypes)
+            ]
+            return np.unique(valid).astype(np.int64, copy=False)
+        return np.arange(self._ntypes, dtype=np.int64)
+
+    def scan_type_coverage(
+        self, indices: Sequence[int] | np.ndarray
+    ) -> tuple[np.ndarray, list[list[int]]]:
+        """Scan ``indices`` and return per-type counts and candidate dataset indices.
+
+        Uses the same validated type-remapping path as :func:`decode_lmdb_frame`
+        without decoding unrelated coordinate or label arrays when no custom
+        frame transform is installed.
+        """
+        ntypes = self._ntypes
+        counts = np.zeros(ntypes, dtype=np.int64)
+        candidate_frames: list[list[int]] = [[] for _ in range(ntypes)]
+        positions = np.asarray(indices, dtype=np.int64)
+        if positions.size == 0:
+            return counts, candidate_frames
+
+        if self._decode_config.frame_transform is not None:
+            for pos in positions.tolist():
+                atype_val = self[pos].get("atype")
+                if atype_val is None:
+                    continue
+                atype = np.asarray(atype_val, dtype=np.int64).reshape(-1)
+                valid = atype[(atype >= 0) & (atype < ntypes)]
+                if valid.size == 0:
+                    continue
+                frame_counts = np.bincount(valid, minlength=ntypes)
+                counts += frame_counts
+                for type_i in np.flatnonzero(frame_counts):
+                    candidate_frames[int(type_i)].append(pos)
+            return counts, candidate_frames
+
+        txn = self._transaction()
+        for pos in positions.tolist():
+            original_key = int(self._retained_keys[pos])
+            raw = txn.get(format(original_key, self._frame_fmt).encode())
+            if raw is None:
+                raise IndexError(
+                    f"Frame {format(original_key, self._frame_fmt)} not found in LMDB"
+                )
+            frame_raw = msgpack.unpackb(raw, raw=False)
+            atype_raw = frame_raw.get("atom_types")
+            if atype_raw is None:
+                atype_raw = frame_raw.get("atype")
+            if atype_raw is None:
+                continue
+            if _is_encoded_array(atype_raw):
+                atype = _decode_array(atype_raw, copy=False)
+            else:
+                atype = np.asarray(atype_raw)
+            atype = _remap_lmdb_atype(atype, original_key, self._decode_config)
+            valid = atype[(atype >= 0) & (atype < ntypes)]
+            if valid.size == 0:
+                continue
+            frame_counts = np.bincount(valid, minlength=ntypes)
+            counts += frame_counts
+            for type_i in np.flatnonzero(frame_counts):
+                candidate_frames[int(type_i)].append(pos)
+        return counts, candidate_frames
 
     @property
     def frame_format(self) -> str:

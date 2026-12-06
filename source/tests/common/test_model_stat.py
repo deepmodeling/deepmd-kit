@@ -1,0 +1,650 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Tests for backend-agnostic statistics sampling helpers."""
+
+import shutil
+import tempfile
+import unittest
+from pathlib import (
+    Path,
+)
+
+import lmdb
+import msgpack
+import numpy as np
+
+from deepmd.dpmodel.utils.lmdb_data_system import (
+    LmdbDataSystem,
+)
+from deepmd.dpmodel.utils.stat import (
+    collect_observed_types,
+    compute_output_stats,
+)
+from deepmd.utils.data import (
+    DataRequirementItem,
+    min_pair_dist_requirement,
+)
+from deepmd.utils.data_group import (
+    GroupedDataSystem,
+)
+from deepmd.utils.data_system import (
+    DeepmdDataSystem,
+)
+from deepmd.utils.model_stat import (
+    collect_batches,
+    make_stat_input,
+)
+
+
+def _write_mixed_npy_system(
+    root: Path,
+    sets: list[dict],
+    *,
+    type_map: list[str] | None = None,
+    type_raw: list[int] | None = None,
+) -> Path:
+    """Create a real mixed-type NumPy system directory on disk."""
+    root.mkdir(parents=True, exist_ok=True)
+    if type_map is not None:
+        (root / "type_map.raw").write_text("\n".join(type_map) + "\n")
+    first_types = np.asarray(sets[0]["real_atom_types"])
+    natoms = first_types.shape[1]
+    if type_raw is None:
+        type_raw = [0] * natoms
+    (root / "type.raw").write_text("\n".join(str(t) for t in type_raw) + "\n")
+    for idx, spec in enumerate(sets):
+        set_dir = root / f"set.{idx:03d}"
+        set_dir.mkdir(parents=True, exist_ok=True)
+        real_types = np.asarray(spec["real_atom_types"])
+        nframes = real_types.shape[0]
+        coords = np.asarray(spec["coord"], dtype=np.float64).reshape(nframes, -1)
+        boxes = np.asarray(
+            spec.get("box", np.tile((np.eye(3) * 10.0).reshape(-1), (nframes, 1))),
+            dtype=np.float64,
+        ).reshape(nframes, 9)
+        np.save(set_dir / "coord.npy", coords)
+        np.save(set_dir / "box.npy", boxes)
+        np.save(set_dir / "real_atom_types.npy", real_types)
+        if "energy" in spec and spec["energy"] is not None:
+            np.save(
+                set_dir / "energy.npy",
+                np.asarray(spec["energy"], dtype=np.float64).reshape(nframes, 1),
+            )
+    return root
+
+
+def _create_mixed_type_lmdb(
+    path: Path,
+    frames: list[dict],
+    *,
+    type_map: list[str],
+) -> Path:
+    """Create a real LMDB dataset on disk with specified per-frame types and energies."""
+    env = lmdb.open(str(path), map_size=10 * 1024 * 1024)
+    with env.begin(write=True) as txn:
+        meta = {
+            "nframes": len(frames),
+            "frame_idx_fmt": "012d",
+            "type_map": list(type_map),
+            "frame_nlocs": [len(frame["atom_types"]) for frame in frames],
+            "system_info": {
+                "natoms": [len(frames[0]["atom_types"])] + [0] * (len(type_map) - 1),
+                "formula": "test",
+            },
+        }
+        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+        for idx, spec in enumerate(frames):
+            atype = np.asarray(spec["atom_types"], dtype=np.int64)
+            coord = np.asarray(spec["coord"], dtype=np.float64).reshape(-1, 3)
+            box = np.asarray(
+                spec.get("box", np.eye(3) * 10.0), dtype=np.float64
+            ).reshape(3, 3)
+            record = {
+                "atom_types": {
+                    "type": "<i8",
+                    "shape": atype.shape,
+                    "data": atype.tobytes(),
+                },
+                "coords": {
+                    "type": "<f8",
+                    "shape": coord.shape,
+                    "data": coord.tobytes(),
+                },
+                "cells": {
+                    "type": "<f8",
+                    "shape": box.shape,
+                    "data": box.tobytes(),
+                },
+            }
+            if "energy" in spec and spec["energy"] is not None:
+                ener = np.asarray([spec["energy"]], dtype=np.float64)
+                record["energies"] = {
+                    "type": "<f8",
+                    "shape": ener.shape,
+                    "data": ener.tobytes(),
+                }
+            txn.put(
+                format(idx, "012d").encode(),
+                msgpack.packb(record, use_bin_type=True),
+            )
+    env.close()
+    return path
+
+
+def _pack_collected_batches(all_stat: dict) -> list[dict]:
+    """Pack ``collect_batches(..., merge_sys=False)`` output like TF EnerModel."""
+    from deepmd.dpmodel.utils.batch import (
+        normalize_batch,
+    )
+
+    first_key = next(iter(all_stat.keys()))
+    nsystems = len(all_stat[first_key])
+    sampled = []
+    for sys_idx in range(nsystems):
+        merged = {}
+        for key, values in all_stat.items():
+            sys_values = values[sys_idx]
+            if isinstance(sys_values[0], np.ndarray):
+                if sys_values[0].ndim >= 2:
+                    merged[key] = np.concatenate(sys_values, axis=0)
+                else:
+                    merged[key] = sys_values[0]
+            else:
+                merged[key] = sys_values[0]
+        sampled.append(normalize_batch(merged))
+    return sampled
+
+
+class _FakeMixedData:
+    """Minimal multi-system data wrapper exposing stat coverage hooks."""
+
+    def __init__(self, real_types: np.ndarray | None = None) -> None:
+        if real_types is None:
+            real_types = np.array([[0, -1], [1, -1]], dtype=np.int32)
+        self.real_types = real_types
+        self.read_frames: list[int] = []
+
+    def get_nsystems(self) -> int:
+        """Return the number of systems."""
+        return 1
+
+    def get_batch(self, sys_idx: int | None = None) -> dict:
+        """Return the initially sampled batch that misses one type."""
+        assert sys_idx == 0
+        return {
+            "coord": np.zeros((1, 6), dtype=np.float32),
+            "type": np.array([[0, -1]], dtype=np.int32),
+            "box": np.eye(3, dtype=np.float32).reshape(1, 9),
+            "real_natoms_vec": np.array([[2, 2, 1, 0]], dtype=np.int32),
+            "natoms_vec": np.array([2, 2, 1, 0], dtype=np.int32),
+            "default_mesh": np.array([], dtype=np.int32),
+            "find_energy": np.float32(1.0),
+            "energy": np.array([[0.0]], dtype=np.float64),
+        }
+
+    def get_stat_type_coverage(
+        self, sys_idx: int
+    ) -> tuple[np.ndarray, list[list[tuple[int, int]]]]:
+        """Return per-type counts and candidate tokens."""
+        assert sys_idx == 0
+        counts = np.array(
+            [int((self.real_types == 0).sum()), int((self.real_types == 1).sum())],
+            dtype=np.int64,
+        )
+        candidates = [
+            [(0, int(i)) for i in np.flatnonzero((self.real_types == t).any(axis=1))]
+            for t in range(2)
+        ]
+        return counts, candidates
+
+    def get_stat_frame_batch(self, sys_idx: int, token: tuple[int, int]) -> dict:
+        """Return one candidate frame in ordinary batch layout."""
+        assert sys_idx == 0
+        _, frame_idx = token
+        self.read_frames.append(frame_idx)
+        return {
+            "coord": np.zeros((1, 6), dtype=np.float32),
+            "type": np.array([[1, -1]], dtype=np.int32),
+            "box": np.eye(3, dtype=np.float32).reshape(1, 9),
+            "real_natoms_vec": np.array([[2, 2, 0, 1]], dtype=np.int32),
+            "natoms_vec": np.array([2, 2, 1, 0], dtype=np.int32),
+            "default_mesh": np.array([], dtype=np.int32),
+            "find_energy": np.float32(1.0),
+            "energy": np.array([[1.0]], dtype=np.float64),
+        }
+
+
+class _FilteredMixedData(_FakeMixedData):
+    """Keep the initial type-zero sample valid while filtering candidates."""
+
+    def __init__(self) -> None:
+        super().__init__(np.array([[0, -1], [1, -1], [1, -1]], dtype=np.int32))
+
+    def get_nbatches(self) -> list[int]:
+        return [3]
+
+    def get_batch(self, sys_idx: int | None = None) -> dict:
+        batch = super().get_batch(sys_idx)
+        batch["pair_margin"] = np.array([[2.0]])
+        batch["find_pair_margin"] = np.float32(1.0)
+        return batch
+
+    def get_stat_frame_batch(self, sys_idx: int, token: tuple[int, int]) -> dict:
+        _, frame_idx = token
+        batch = super().get_stat_frame_batch(sys_idx, token)
+        batch["pair_margin"] = np.array([[0.2 if frame_idx == 1 else 2.0]])
+        batch["find_pair_margin"] = np.float32(1.0)
+        return batch
+
+
+class _UnsupportedMixedData:
+    """Custom mixed-type data source without coverage hooks."""
+
+    def get_nsystems(self) -> int:
+        return 1
+
+    def get_batch(self, sys_idx: int | None = None) -> dict:
+        assert sys_idx == 0
+        return {
+            "coord": np.zeros((1, 6), dtype=np.float32),
+            "type": np.array([[0, -1]], dtype=np.int32),
+            "box": np.eye(3, dtype=np.float32).reshape(1, 9),
+            "real_natoms_vec": np.array([[2, 2, 1, 0]], dtype=np.int32),
+            "natoms_vec": np.array([2, 2, 1, 0], dtype=np.int32),
+            "default_mesh": np.array([], dtype=np.int32),
+            "find_energy": np.float32(1.0),
+            "energy": np.array([[0.0]], dtype=np.float64),
+        }
+
+
+class TestModelStatSamplingCoverage(unittest.TestCase):
+    """Mixed-type make_stat_input should cover types beyond initial batches."""
+
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp())
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir)
+
+    def test_make_stat_input_appends_missing_mixed_type_frame(self) -> None:
+        """Append a representative frame when the first batch misses a type."""
+        data = _FakeMixedData()
+        sampled = make_stat_input(data, nbatches=1)
+
+        self.assertEqual(len(sampled), 1)
+        counts = sampled[0]["real_natoms_vec"][:, 2:].sum(axis=0)
+        self.assertTrue(np.all(counts > 0))
+        self.assertEqual(sampled[0]["atype"].shape, (2, 2))
+        self.assertEqual(sampled[0]["energy"].shape[0], 2)
+        self.assertNotIn("fid", sampled[0])
+
+    def test_filtered_statistics_try_later_rare_type_frames(self) -> None:
+        """A rejected first representative must not hide a valid rare type."""
+        for threshold, expected_reads in [(0.0, [1]), (0.5, [1, 2])]:
+            with self.subTest(min_pair_dist=threshold):
+                data = _FilteredMixedData()
+                sampled = make_stat_input(data, nbatches=1, min_pair_dist=threshold)
+                counts = sampled[0]["real_natoms_vec"][:, 2:].sum(axis=0)
+                np.testing.assert_array_equal(counts, [1, 1])
+                self.assertEqual(data.read_frames, expected_reads)
+                if threshold:
+                    self.assertTrue(np.all(sampled[0]["pair_margin"] >= 1.0))
+
+    def test_real_npy_standard_and_mixed_batch_fit_bias(self) -> None:
+        """Real NPY batches match layout under standard and mixed:1 batching."""
+        sys_dir = _write_mixed_npy_system(
+            self.tmpdir / "npy_real",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        for batch_size in (1, "mixed:1"):
+            with self.subTest(batch_size=batch_size):
+                data = DeepmdDataSystem(
+                    [str(sys_dir)],
+                    batch_size=batch_size,
+                    test_size=1,
+                    type_map=["C", "O"],
+                )
+                data.add("energy", 1, atomic=False, must=False, high_prec=True)
+
+                sampled = make_stat_input(data, nbatches=1)
+                total_counts = sum(
+                    s["real_natoms_vec"][:, 2:].sum(axis=0) for s in sampled
+                )
+                self.assertTrue(np.all(total_counts > 0))
+                bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+                np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])
+
+                # Also exercise the TF collect_batches entry point on real NPY data.
+                data_tf = DeepmdDataSystem(
+                    [str(sys_dir)],
+                    batch_size=batch_size,
+                    test_size=1,
+                    type_map=["C", "O"],
+                )
+                data_tf.add("energy", 1, atomic=False, must=False, high_prec=True)
+                all_stat = collect_batches(data_tf, nbatches=1, merge_sys=False)
+                packed = _pack_collected_batches(all_stat)
+                tf_bias, _ = compute_output_stats(packed, ntypes=2, keys=["energy"])
+                np.testing.assert_allclose(tf_bias["energy"].ravel(), [3.5, 6.5])
+
+    def test_real_npy_label_availability_preserved(self) -> None:
+        """Never mix labeled and unlabeled frames or fabricate energy equations."""
+        # Case 1: C-C labeled (7.0), rare C-O unlabeled -> C bias stays 3.5, O observed.
+        sys_labeled_cc = _write_mixed_npy_system(
+            self.tmpdir / "npy_labeled_cc",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": None,
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        data = DeepmdDataSystem(
+            [str(sys_labeled_cc)], batch_size=1, test_size=1, type_map=["C", "O"]
+        )
+        data.add("energy", 1, atomic=False, must=False, high_prec=True)
+        sampled = make_stat_input(data, nbatches=1)
+        self.assertEqual(len(sampled), 2)
+        self.assertTrue(bool(sampled[0]["find_energy"]))
+        self.assertFalse(bool(sampled[1]["find_energy"]))
+        self.assertEqual(collect_observed_types(sampled, ["C", "O"]), ["C", "O"])
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 0.0])
+
+        # Case 2: C-C unlabeled, rare C-O labeled (7.0) -> C-C zero must not enter fit.
+        sys_labeled_co = _write_mixed_npy_system(
+            self.tmpdir / "npy_labeled_co",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": None,
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        data = DeepmdDataSystem(
+            [str(sys_labeled_co)], batch_size=1, test_size=1, type_map=["C", "O"]
+        )
+        data.add("energy", 1, atomic=False, must=False, high_prec=True)
+        sampled = make_stat_input(data, nbatches=1)
+        self.assertEqual(len(sampled), 2)
+        self.assertFalse(bool(sampled[0]["find_energy"]))
+        self.assertTrue(bool(sampled[1]["find_energy"]))
+        self.assertEqual(collect_observed_types(sampled, ["C", "O"]), ["C", "O"])
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 3.5])
+
+        # Case 3: unlabeled C-O followed by labeled C-O -> prefer the labeled frame.
+        sys_later_labeled = _write_mixed_npy_system(
+            self.tmpdir / "npy_later_labeled",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": None,
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        data = DeepmdDataSystem(
+            [str(sys_later_labeled)], batch_size=1, test_size=1, type_map=["C", "O"]
+        )
+        data.add("energy", 1, atomic=False, must=False, high_prec=True)
+        sampled = make_stat_input(data, nbatches=1)
+        self.assertEqual(len(sampled), 1)
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])
+
+    def test_real_npy_integral_float_atom_types_with_type_map_remap(self) -> None:
+        """Integral float real_atom_types.npy works with named type_map remapping."""
+        # System type_map is ["O", "C"]; model type_map is ["C", "O"].
+        # So raw 1.0 -> C (0), raw 0.0 -> O (1), raw -1.0 -> padding (-1).
+        sys_dir = _write_mixed_npy_system(
+            self.tmpdir / "npy_float_types",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[1.0, 1.0, -1.0]], dtype=np.float64),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 5.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[1.0, 0.0, -1.0]], dtype=np.float64),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["O", "C"],
+            type_raw=[0, 0, 0],
+        )
+        data = DeepmdDataSystem(
+            [str(sys_dir)], batch_size=1, test_size=1, type_map=["C", "O"]
+        )
+        data.add("energy", 1, atomic=False, must=False, high_prec=True)
+        sampled = make_stat_input(data, nbatches=1)
+        self.assertEqual(len(sampled), 1)
+        counts = sampled[0]["real_natoms_vec"][:, 2:].sum(axis=0)
+        np.testing.assert_array_equal(counts, [3, 1])
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])
+
+    def test_real_lmdb_and_grouped_data_systems_cover_rare_types(self) -> None:
+        """Real LMDB and grouped NPY+LMDB sources cover rare types and fit bias."""
+        lmdb_frames = [
+            {
+                "atom_types": [0, 0],
+                "coord": [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                "energy": 7.0,
+            }
+            for _ in range(10)
+        ] + [
+            # Too-close rare C-O frame (distance 0.2) followed by valid C-O frame.
+            {
+                "atom_types": [0, 1],
+                "coord": [[0.0, 0.0, 0.0], [0.2, 0.0, 0.0]],
+                "energy": 999.0,
+            },
+            {
+                "atom_types": [0, 1],
+                "coord": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+                "energy": 10.0,
+            },
+        ]
+        lmdb_path = _create_mixed_type_lmdb(
+            self.tmpdir / "rare.lmdb", lmdb_frames, type_map=["C", "O"]
+        )
+
+        # Standalone LMDB with both bounded (1-batch) and full (12-batch) budgets.
+        for nbatches in (1, 12):
+            with self.subTest(mode="lmdb_unfiltered", nbatches=nbatches):
+                lmdb_ds = LmdbDataSystem(
+                    str(lmdb_path), ["C", "O"], batch_size=1, num_workers=0
+                )
+                lmdb_ds.add_data_requirements(
+                    [
+                        DataRequirementItem(
+                            "energy", 1, atomic=False, must=False, high_prec=True
+                        )
+                    ]
+                )
+                try:
+                    sampled = make_stat_input(lmdb_ds, nbatches=nbatches)
+                    counts = sum(
+                        s["real_natoms_vec"][:, 2:].sum(axis=0) for s in sampled
+                    )
+                    self.assertTrue(np.all(counts > 0))
+                finally:
+                    lmdb_ds.close()
+
+        # Filtered LMDB skips the close-contact rare frame and picks the valid one.
+        lmdb_filtered = LmdbDataSystem(
+            str(lmdb_path), ["C", "O"], batch_size=1, num_workers=0
+        )
+        lmdb_filtered.add_data_requirements(
+            [
+                DataRequirementItem(
+                    "energy", 1, atomic=False, must=False, high_prec=True
+                ),
+                min_pair_dist_requirement(0.5),
+            ]
+        )
+        try:
+            sampled = make_stat_input(lmdb_filtered, nbatches=1, min_pair_dist=0.5)
+            self.assertTrue(np.all(sampled[0]["pair_margin"] >= 1.0))
+            bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+            np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])
+        finally:
+            lmdb_filtered.close()
+
+        # Grouped NPY + LMDB with source-specific filter policies (filtered NPY,
+        # unfiltered LMDB) must neither raise AttributeError nor lose coverage.
+        npy_dir = _write_mixed_npy_system(
+            self.tmpdir / "grouped_npy",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 0.2, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [500.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        lmdb_clean_path = _create_mixed_type_lmdb(
+            self.tmpdir / "grouped_clean.lmdb",
+            [
+                {
+                    "atom_types": [0, 0],
+                    "coord": [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                    "energy": 7.0,
+                },
+                {
+                    "atom_types": [0, 1],
+                    "coord": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+                    "energy": 10.0,
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        npy_child = DeepmdDataSystem(
+            [str(npy_dir)], batch_size=1, test_size=1, type_map=["C", "O"]
+        )
+        npy_child.add_data_requirements(
+            [
+                DataRequirementItem(
+                    "energy", 1, atomic=False, must=False, high_prec=True
+                ),
+                min_pair_dist_requirement(0.5),
+            ]
+        )
+        lmdb_child = LmdbDataSystem(
+            str(lmdb_clean_path), ["C", "O"], batch_size=1, num_workers=0
+        )
+        lmdb_child.add_data_requirements(
+            [DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True)]
+        )
+        grouped = GroupedDataSystem([npy_child, lmdb_child], [0.5, 0.5], seed=0)
+        grouped.set_filter_enabled([True, False])
+        try:
+            sampled = make_stat_input(grouped, nbatches=1, min_pair_dist=0.5)
+            self.assertEqual(len(sampled), 2)
+            for sys_sample in sampled:
+                counts = sys_sample["real_natoms_vec"][:, 2:].sum(axis=0)
+                self.assertTrue(np.all(counts > 0))
+            bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+            np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])
+        finally:
+            grouped.close()
+
+    def test_real_npy_mixed_systems_two_systems_same_and_different_sizes(self) -> None:
+        """Real batch_size='mixed:1' covers a rare second system of any atom count."""
+        sys_cc = _write_mixed_npy_system(
+            self.tmpdir / "mixed_sys_cc",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0, 0]], dtype=np.int32),
+                    "energy": [10.5],
+                },
+            ],
+            type_map=["C", "O"],
+            type_raw=[0, 0, 0],
+        )
+        sys_co_small = _write_mixed_npy_system(
+            self.tmpdir / "mixed_sys_co_small",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["C", "O"],
+            type_raw=[0, 0],
+        )
+        # Force random mixed sampling to draw only from sys_cc (sys_probs=[1, 0]).
+        data = DeepmdDataSystem(
+            [str(sys_cc), str(sys_co_small)],
+            batch_size="mixed:1",
+            test_size=1,
+            type_map=["C", "O"],
+            sys_probs=[1.0, 0.0],
+        )
+        data.add("energy", 1, atomic=False, must=False, high_prec=True)
+
+        sampled = make_stat_input(data, nbatches=1)
+        self.assertEqual(collect_observed_types(sampled, ["C", "O"]), ["C", "O"])
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])
+
+    def test_unsupported_mixed_source_logs_warning(self) -> None:
+        """Sources without coverage hooks warn instead of skipping silently."""
+        with self.assertLogs("deepmd.utils.model_stat", level="WARNING"):
+            sampled = make_stat_input(_UnsupportedMixedData(), nbatches=1)
+        self.assertEqual(len(sampled), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

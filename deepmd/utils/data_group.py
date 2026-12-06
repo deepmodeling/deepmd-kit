@@ -304,6 +304,32 @@ class GroupedDataSystem:
         )
         return self._batch_context(_get_stat_batch(self.children[child], local), child)
 
+    def get_stat_possible_types(self, sys_idx: int) -> np.ndarray | None:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        hook = getattr(self.children[child], "get_stat_possible_types", None)
+        return None if hook is None else hook(local)
+
+    def get_stat_type_coverage(
+        self, sys_idx: int
+    ) -> tuple[np.ndarray | None, list[list[Any]] | None]:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        hook = getattr(self.children[child], "get_stat_type_coverage", None)
+        if hook is None:
+            return None, None
+        return hook(local)
+
+    def get_stat_frame_batch(self, sys_idx: int, token: Any) -> dict[str, Any]:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        return self._batch_context(
+            self.children[child].get_stat_frame_batch(local, token), child
+        )
+
     def add_data_requirements(self, requirements: list[DataRequirementItem]) -> None:
         for child in self.children:
             child.add_data_requirements(requirements)
