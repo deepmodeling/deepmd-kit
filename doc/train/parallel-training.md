@@ -158,7 +158,7 @@ We utilize the PyTorch framework and have designed and implemented a multiproces
 
 First, we establish a DeepmdData class for each system, which is consistent with the TensorFlow version in this level. Then, we create a dataloader for each system, resulting in the same number of dataloaders as the number of systems. Next, we create a dataset for the dataloaders obtained in the previous step. This allows us to query the data for each system through this dataset, while the iteration pointers for each system are maintained by their respective dataloaders. Finally, a dataloader is created for the outermost dataset.
 
-We achieve custom sampling methods using a weighted sampler. The length of the sampler is set to total_batch_num * num_workers.The parameter "num_workers" defines the number of threads involved in multi-threaded loading, which can be modified by setting the environment variable NUM_WORKERS (default: min(8, ncpus)).
+The outer PyTorch DataLoader uses worker processes. Set {envvar}`NUM_WORKERS` to control their number (default: the smaller of 4 and the available CPU count). When diagnosing NPY training failures on an SSHFS mount, run the same input with `NUM_WORKERS=0 dp --pt train input.json` to load batches in the training process and see the original exception. Compare with a local copy of the same dataset to isolate filesystem-dependent failures.
 
 > [!NOTE]
 > The underlying dataloader will use a distributed sampler to ensure that each GPU receives batches with different content in parallel mode, which will use sequential sampler in serial mode. In the TensorFlow version, Horovod shuffles the dataset using different random seeds for the same purpose..
