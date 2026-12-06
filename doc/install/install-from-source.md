@@ -68,14 +68,25 @@ One can also [build the TensorFlow Python interface from source](https://www.ten
 
 :::{tab-item} PyTorch {{ pytorch_icon }}
 
-For `torch.compile`, install a supported PyTorch release before building DeePMD-kit. This version supports PyTorch 2.11.x, 2.12.x and 2.13.x:
+For an ordinary PyTorch build, install a release available for your platform:
+
+```sh
+pip install torch
+```
+
+For `torch.compile` on a supported platform, install PyTorch 2.11.x, 2.12.x or 2.13.x instead. These wheels are unavailable on Intel macOS:
 
 ```sh
 pip install 'torch>=2.11,<2.14'
+```
+
+For either installation, point the build to the selected PyTorch:
+
+```sh
 export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
 ```
 
-Set `PYTORCH_ROOT` in the shell where you build DeePMD-kit so the isolated build can find the same PyTorch installation. If discovery finds an existing installation (including one in the user site), the build uses it even when `PYTORCH_VERSION` is set. Only when discovery finds no installation does `PYTORCH_VERSION` pin the fallback build dependency. In that case, use a package index that provides the matching CPU or CUDA wheel. To build in the active environment, install the project’s build requirements there first and run `python -m pip install --no-build-isolation .` from the source directory.
+Set `PYTORCH_ROOT` in the shell where you build DeePMD-kit so the isolated build can find the same PyTorch installation. If discovery finds an existing installation (including the user site when enabled), the build uses it even when `PYTORCH_VERSION` is set. Only when discovery finds no installation does `PYTORCH_VERSION` pin the fallback build dependency. In that case, use a package index that provides the matching CPU or CUDA wheel. To build in the active environment, install the project’s build requirements there first and run `python -m pip install --no-build-isolation .` from the source directory.
 
 Follow [PyTorch documentation](https://pytorch.org/get-started/locally/) to install PyTorch built against different CUDA versions or without CUDA.
 
@@ -218,7 +229,7 @@ The path to the ROCM toolkit directory. If `ROCM_ROOT` is not set, it will look 
 
 **Type**: Path; **Default**: Detected automatically
 
-{{ pytorch_icon }} The path to PyTorch Python library. If not given, by default, the installer only finds PyTorch under the user site-package directory (`site.getusersitepackages()`) or the system site-package directory (`sysconfig.get_path("purelib")`) due to the limitation of [PEP-517](https://peps.python.org/pep-0517/). If not found, the latest PyTorch (or the environment variable `PYTORCH_VERSION` if given) from PyPI will be built against.
+{{ pytorch_icon }} The path to PyTorch Python library. If not given, by default, the installer searches the enabled user site-package directory (`site.getusersitepackages()`) or the system site-package directory (`sysconfig.get_path("purelib")`) due to the limitation of [PEP-517](https://peps.python.org/pep-0517/). If not found, the latest PyTorch (or the environment variable `PYTORCH_VERSION` if given) from PyPI will be built against.
 :::
 
 :::{envvar} DP_ENABLE_NATIVE_OPTIMIZATION
