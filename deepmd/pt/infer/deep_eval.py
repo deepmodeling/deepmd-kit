@@ -32,6 +32,7 @@ from deepmd.infer.deep_dos import (
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
+    _standardize_fparam_aparam,
 )
 from deepmd.infer.deep_polar import (
     DeepGlobalPolar,
@@ -50,6 +51,7 @@ from deepmd.infer.deep_wfc import (
     DeepWFC,
 )
 from deepmd.pt.model.model import (
+    SeZMNativeSpinModel,
     get_model,
 )
 from deepmd.pt.model.model.transform_output import (
@@ -91,6 +93,9 @@ from deepmd.utils.econf_embd import (
 from deepmd.utils.model_branch_dict import (
     get_model_dict,
 )
+from deepmd.utils.pt_checkpoint import (
+    select_checkpoint_head,
+)
 
 if TYPE_CHECKING:
     import ase.neighborlist
@@ -111,7 +116,7 @@ _EMBEDDING_DTYPE_TO_TORCH = {
 def _is_sezm_model_params(model_params: dict[str, Any]) -> bool:
     """Return whether the params describe a SeZM / DPA4 model."""
     model_type = str(model_params.get("type", "")).lower()
-    if model_type in {"sezm", "dpa4", "sezm_spin"}:
+    if model_type in {"sezm", "dpa4"}:
         return True
     # canonical bridged spelling: linear_ener over [dpa4, inner_potential],
     # realized by the pt backend as a SeZMModel
@@ -215,14 +220,8 @@ class DeepEval(DeepEvalBackend):
                 )
                 head = model_alias_dict[head]
 
-                self.input_param = self.input_param["model_dict"][head]
-                state_dict_head = {"_extra_state": state_dict["_extra_state"]}
-                for item in state_dict:
-                    if f"model.{head}." in item:
-                        state_dict_head[
-                            item.replace(f"model.{head}.", "model.Default.")
-                        ] = state_dict[item].clone()
-                state_dict = state_dict_head
+                state_dict = select_checkpoint_head(state_dict, head)
+                self.input_param = state_dict["_extra_state"]["model_params"]
             model = get_model(self.input_param).to(DEVICE)
             disable_jit = no_jit or _is_sezm_model_params(self.input_param)
             if not self.input_param.get("hessian_mode") and not disable_jit:
@@ -230,6 +229,16 @@ class DeepEval(DeepEvalBackend):
             self.dp = ModelWrapper(model)
             missing, unexpected = self.dp.load_state_dict(state_dict, strict=False)
             if missing:
+                if isinstance(model, SeZMNativeSpinModel):
+                    missing_weights = set(missing).intersection(
+                        name for name, _ in self.dp.named_parameters()
+                    )
+                    if missing_weights:
+                        raise ValueError(
+                            "Cannot evaluate a native-spin DPA4 checkpoint with missing "
+                            f"weights: {', '.join(sorted(missing_weights))}. Models trained "
+                            "with the previous native-spin architecture require retraining."
+                        )
                 log.warning(
                     "Checkpoint loaded with missing keys (likely from an older "
                     "version): %s",
@@ -573,6 +582,14 @@ class DeepEval(DeepEvalBackend):
         natoms, numb_test = self._get_natoms_and_nframes(
             coords, atom_types, len(atom_types.shape) > 1
         )
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            numb_test,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
+        )
         if "grid" in kwargs and kwargs["grid"] is not None:
             grid_input = np.array(kwargs["grid"])
             # the directional neighbor list is dense in ngrid x nall, so the
@@ -830,6 +847,9 @@ class DeepEval(DeepEvalBackend):
         output so the caller's extraction is unchanged.
         """
         inner = self.dp.model["Default"]
+        # Older scripted models predate this optional keyword. Omitting an
+        # absent value preserves their schema without discarding supplied data.
+        charge_spin_kwargs = {} if charge_spin is None else {"charge_spin": charge_spin}
         if self._uses_edge_schema:
             edge_schema = self._nlist_builder.build(
                 coord,
@@ -848,7 +868,7 @@ class DeepEval(DeepEvalBackend):
                 edge_schema.edge_mask,
                 fparam=fparam,
                 aparam=aparam,
-                charge_spin=charge_spin,
+                **charge_spin_kwargs,
                 input_prec=coord.dtype,
             )
         else:
@@ -867,7 +887,7 @@ class DeepEval(DeepEvalBackend):
                 fparam=fparam,
                 aparam=aparam,
                 do_atomic_virial=do_atomic_virial,
-                charge_spin=charge_spin,
+                **charge_spin_kwargs,
             )
             predict = communicate_extended_output(
                 model_lower,
@@ -1455,6 +1475,17 @@ class DeepEval(DeepEvalBackend):
             cells = np.array(cells)
         natoms, numb_test = self._get_natoms_and_nframes(
             coords, atom_types, len(atom_types.shape) > 1
+        )
+        # Normalize shared parameter shorthand before auto batching. Otherwise
+        # a one-dimensional fparam/aparam is passed unchanged to every split,
+        # and _eval_embedding cannot reshape it to the split frame count.
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            numb_test,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
         )
         return self._eval_func(self._eval_embedding, numb_test, natoms)(
             coords, cells, atom_types, fparam, aparam, charge_spin, dtype

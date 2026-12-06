@@ -670,6 +670,8 @@ void DeepPotBackend::compute_canonical_graph_gpu(
     const std::int64_t* d_source_order,
     const double* d_coord,
     void* world,
+    const DP_HaloExchange* halo,
+    const double* box,
     const std::int64_t nloc,
     const std::int64_t nall_nodes,
     const std::int64_t edge_storage,
@@ -686,6 +688,8 @@ void DeepPotBackend::compute_canonical_graph_gpu(
   (void)d_source_order;
   (void)d_coord;
   (void)world;
+  (void)halo;
+  (void)box;
   (void)nloc;
   (void)nall_nodes;
   (void)edge_storage;
@@ -700,6 +704,8 @@ bool DeepPotBackend::uses_fp32_edge_vectors() const { return false; }
 bool DeepPotBackend::canonical_graph_requires_source_csr() const {
   return false;
 }
+
+bool DeepPotBackend::canonical_graph_requires_halo() const { return false; }
 
 bool DeepPotBackend::supports_device_edge_inference() const { return false; }
 
@@ -774,6 +780,8 @@ void DeepPot::compute_canonical_graph_gpu(
     const std::int64_t* d_source_order,
     const double* d_coord,
     void* world,
+    const DP_HaloExchange* halo,
+    const double* box,
     const std::int64_t nloc,
     const std::int64_t nall_nodes,
     const std::int64_t edge_storage,
@@ -781,7 +789,8 @@ void DeepPot::compute_canonical_graph_gpu(
   dp->compute_canonical_graph_gpu(
       d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
       index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
-      d_source_order, d_coord, world, nloc, nall_nodes, edge_storage, stream);
+      d_source_order, d_coord, world, halo, box, nloc, nall_nodes, edge_storage,
+      stream);
 }
 
 bool DeepPot::uses_fp32_edge_vectors() const {
@@ -798,6 +807,10 @@ bool DeepPot::uses_canonical_graph_inference() const {
 
 bool DeepPot::canonical_graph_requires_source_csr() const {
   return dp->canonical_graph_requires_source_csr();
+}
+
+bool DeepPot::canonical_graph_requires_halo() const {
+  return dp->canonical_graph_requires_halo();
 }
 
 bool DeepPot::has_long_range() const { return dp->has_long_range(); }
@@ -947,6 +960,25 @@ template void DeepPotModelDevi::compute<float>(
     const std::vector<float>& aparam,
     const std::vector<double>& charge_spin);
 
+// LAMMPS hands a model with a long-range module no cell for a non-periodic
+// system, whereas the neighbor-list entries of other models, such as those of
+// the TensorFlow backend, read the cell of the region.
+template <typename VALUETYPE>
+void DeepPotModelDevi::check_ensemble_box(
+    const std::vector<VALUETYPE>& dbox) const {
+  if (!dbox.empty() || !has_long_range()) {
+    return;
+  }
+  for (const auto& model : dps) {
+    if (!model->has_long_range()) {
+      throw deepmd::deepmd_exception(
+          "an ensemble that holds a model with a long-range module evaluates "
+          "a non-periodic system only when every model carries one; use "
+          "models with long-range modules throughout, or a periodic system.");
+    }
+  }
+}
+
 template <typename VALUETYPE>
 void DeepPotModelDevi::compute(std::vector<ENERGYTYPE>& all_energy,
                                std::vector<std::vector<VALUETYPE>>& all_force,
@@ -963,6 +995,7 @@ void DeepPotModelDevi::compute(std::vector<ENERGYTYPE>& all_energy,
   if (numb_models == 0) {
     return;
   }
+  check_ensemble_box(dbox);
   all_energy.resize(numb_models);
   all_force.resize(numb_models);
   all_virial.resize(numb_models);
@@ -1025,6 +1058,7 @@ void DeepPotModelDevi::compute(
   all_virial.resize(numb_models);
   all_atom_energy.resize(numb_models);
   all_atom_virial.resize(numb_models);
+  check_ensemble_box(dbox);
   for (unsigned ii = 0; ii < numb_models; ++ii) {
     dps[ii]->compute(all_energy[ii], all_force[ii], all_virial[ii],
                      all_atom_energy[ii], all_atom_virial[ii], dcoord_, datype_,
