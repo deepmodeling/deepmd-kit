@@ -107,6 +107,17 @@ _VALID_LOSSES = ("mse", "smooth_mae")
 # ---------------------------------------------------------------------------
 
 
+def _count_record(label: str) -> re.Pattern:
+    return re.compile(
+        r"^[ \t]*(?:\[[^\]\n]+\][ \t]*)?"
+        r"(?:DEEPMD[ \t]+(?:rank:\d+[ \t]+)?INFO[ \t]+"
+        r"(?:(?:deepmd\.[\w.]+|\[rank=\d+\])[ \t]+)?)?"
+        + label
+        + r"[ \t]*[:=]?[ \t]*(\d+)[ \t]*$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+
+
 class DPATrainer:
     """
     Drive ``dp --pt train`` for Scratch / FT / LP downstream adaptation.
@@ -656,9 +667,7 @@ class DPATrainer:
 
         # Sanity check: extract the "# number of systems : N" line and verify
         # it matches our resolved list.
-        n_sys_match = re.search(
-            r"number of systems\s*[:=]?\s*(\d+)", combined, re.IGNORECASE
-        )
+        n_sys_match = self._N_SYSTEMS_RE.search(combined)
         if n_sys_match:
             n_found = int(n_sys_match.group(1))
             parsed["n_systems"] = n_found
@@ -698,15 +707,9 @@ class DPATrainer:
     _ENERGY_MAE_RE = re.compile(
         r"Energy\s+MAE\s+:\s*([0-9eE.+-]+)\s*\S+", re.IGNORECASE
     )
+    _N_SYSTEMS_RE = _count_record(r"(?:#[ \t]*)?number of systems")
     _N_FRAMES_PATTERNS: ClassVar[list] = [
-        re.compile(
-            r"^[ \t]*(?:\[[^\]\n]+\][ \t]*)?"
-            r"(?:DEEPMD[ \t]+(?:rank:\d+[ \t]+)?INFO[ \t]+"
-            r"(?:(?:deepmd\.[\w.]+|\[rank=\d+\])[ \t]+)?)?"
-            + label
-            + r"[ \t]*[:=]?[ \t]*(\d+)[ \t]*$",
-            re.IGNORECASE | re.MULTILINE,
-        )
+        _count_record(label)
         for label in (
             r"(?:#[ \t]*)?number of test data",
             r"#[ \t]*of test data",
