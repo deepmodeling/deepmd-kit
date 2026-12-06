@@ -386,6 +386,12 @@ def main_parser() -> argparse.ArgumentParser:
         "pair styles evaluate.",
     )
     parser_frz.add_argument(
+        "--no-comm-artifact",
+        action="store_true",
+        help="(PyTorch Exportable) Skip compiling the MPI communication artifact "
+        "when freezing a .pt2 model for single-rank inference.",
+    )
+    parser_frz.add_argument(
         "--compress",
         action="store_true",
         help="(Supported backend: PyTorch Exportable) Compress the model before "
@@ -1210,10 +1216,11 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     parsed_args = parser.parse_args(args=args)
     if (
         parsed_args.command == "freeze"
-        and parsed_args.compress
+        and (parsed_args.compress or parsed_args.no_comm_artifact)
         and BACKEND_TABLE[parsed_args.backend] != "pytorch-exportable"
     ):
-        parser.error("freeze --compress requires --pt-expt (PyTorch Exportable)")
+        option = "--compress" if parsed_args.compress else "--no-comm-artifact"
+        parser.error(f"freeze {option} requires --pt-expt (PyTorch Exportable)")
     if parsed_args.command is None:
         parser.print_help()
     elif parsed_args.command != "skills":
