@@ -215,9 +215,8 @@ class EnvMat(NativeOP):
         # so a virtual center -- whose neighbor row is empty by the neighbor-list
         # contract -- leaves this function at zero as long as normalization does
         # not shift it.  Neutralizing the offset and the scale is therefore the
-        # whole fix; masking em/diff/sw again afterwards would make the
-        # descriptor depend on ``atype_ext``, which the compiled pt_expt DPA2
-        # lower miscompiles into wrong forces.
+        # whole fix. A second mask on em/diff/sw adds a type-dependent branch
+        # to the force graph; see the compiled DPA2 regression for #5953.
         if davg is not None:
             center_avg = xp.reshape(
                 xp.take(davg, xp.reshape(safe_atype, (-1,)), axis=0), em.shape

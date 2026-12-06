@@ -44,6 +44,9 @@ from deepmd.pt_expt.utils import (
 from ...seed import (
     GLOBAL_SEED,
 )
+from ..compile_utils import (
+    REQUIRES_SUPPORTED_COMPILE,
+)
 
 # Trigger registration of the deepmd_export::border_op opaque wrapper
 # (importlib form: the module is imported purely for its side effect).
@@ -721,6 +724,49 @@ class TestDpa2GraphLower:
             eager["energy_derv_c_redu"].reshape(compiled_out["virial"].shape),
             **tol,
         )
+
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_compiled_dense_force_with_type_dependent_env_mat(
+        self, monkeypatch
+    ) -> None:
+        """Changing atom types after tracing must change the descriptor mask."""
+        from deepmd.dpmodel.utils.env_mat import (
+            EnvMat,
+        )
+        from deepmd.pt_expt.train.training import (
+            _CompiledModel,
+        )
+
+        model = self._make_model(repformer_nsel=8, repinit_nsel=12)
+        model.atomic_model.descriptor.disable_graph_lower()
+        coord, atype = self.coord.clone().requires_grad_(True), self.atype
+        box = self.cell.reshape(1, 9)
+        original_force = model(coord, atype, box)["force"].detach()
+        original_call = EnvMat.call
+
+        def masked_call(env_mat, coord_ext, atype_ext, nlist, *args, **kwargs):
+            outputs = original_call(
+                env_mat, coord_ext, atype_ext, nlist, *args, **kwargs
+            )
+            # Use a real species to make the extra type dependency observable.
+            mask = (atype_ext[:, : nlist.shape[1]] == 0)[:, :, None, None]
+            return tuple(torch.where(mask, x, torch.zeros_like(x)) for x in outputs)
+
+        monkeypatch.setattr(EnvMat, "call", masked_call)
+        compiled = _CompiledModel(model, structure_key=()).train()
+        changed_types = 1 - atype
+        changed_types[:, 1] = -1
+        for types in (atype, changed_types):
+            eager = model(coord, types, box)
+            actual = compiled(coord, types, box)
+            torch.testing.assert_close(
+                actual["force"], eager["force"], rtol=1e-10, atol=1e-10
+            )
+            torch.testing.assert_close(
+                actual["energy"], eager["energy"], rtol=1e-10, atol=1e-10
+            )
+            if types is atype:
+                assert (eager["force"] - original_force).abs().max().item() > 1e-8
 
     def test_graph_lower_hatch_state_dict_roundtrip_and_backcompat(self) -> None:
         """``disable_graph_lower()`` is persisted state: it round-trips a
