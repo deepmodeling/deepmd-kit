@@ -140,7 +140,11 @@ def test_native_spin_request_sequence(
     runner = evaluator._pt2_runner
 
     def inspect_inputs(*inputs):
-        packed.append(tuple(value.clone() for value in inputs[:9]))
+        # The core graph has eight CUDA tensors; native spin adds the ninth.
+        # A further ordinary-Duo argument can be a CPU communication plan.
+        packed.append(
+            tuple(value.clone() for value in inputs[: 9 if native_spin else 8])
+        )
         # Compare the actual packed graph, not a separate neighbor search.
         full = list(inputs)
         source = canonical_index_words(inputs[3]).to(torch.int64)
