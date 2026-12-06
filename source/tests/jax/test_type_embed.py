@@ -16,6 +16,23 @@ from deepmd.jax.utils.type_embed import (
 
 
 class TestJAXTypeEmbedNet(unittest.TestCase):
+    def test_change_type_map_while_tracing(self) -> None:
+        import jax
+
+        from deepmd.dpmodel.utils.type_embed import TypeEmbedNet as DPTypeEmbedNet
+
+        @jax.jit
+        def remap(weights):
+            model = DPTypeEmbedNet(ntypes=2, neuron=[5], type_map=["O", "H"], seed=1)
+            model.embedding_net.layers[0].w = weights
+            model.change_type_map(["H", "C", "O"])
+            return model.embedding_net.layers[0].w
+
+        weights = jnp.arange(10, dtype=jnp.float32).reshape(2, 5)
+        result = np.asarray(remap(weights))
+        self.assertEqual(result.shape, (3, 5))
+        np.testing.assert_array_equal(result[[0, 2]], np.asarray(weights)[[1, 0]])
+
     def test_call_supports_nnx_jit_and_grad_tracing(self) -> None:
         @nnx.jit
         def forward(model):
