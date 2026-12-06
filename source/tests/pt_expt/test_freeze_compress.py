@@ -54,17 +54,26 @@ def cpu_export(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.mark.parametrize("no_comm", [False, True])
 @pytest.mark.parametrize("compress", [False, True])
-def test_freeze_cli_compression_option(tmp_path: Path, compress: bool) -> None:
+def test_freeze_cli_compression_option(
+    tmp_path: Path, compress: bool, no_comm: bool
+) -> None:
     checkpoint = tmp_path / "model.pt"
     checkpoint.touch()
     args = ["--pt-expt", "freeze", "-c", str(checkpoint)]
     if compress:
         args.append("--compress")
+    if no_comm:
+        args.append("--no-comm-artifact")
     flags = parse_args(args)
-    with mock.patch.object(entrypoints, "freeze") as freeze:
+    with (
+        mock.patch("deepmd.loggers.loggers.set_log_handles"),
+        mock.patch.object(entrypoints, "freeze") as freeze,
+    ):
         entrypoints.main(flags)
     assert freeze.call_args.kwargs["compress"] is compress
+    assert freeze.call_args.kwargs["with_comm"] is not no_comm
 
 
 @pytest.mark.parametrize("backend", ["pt", "tf", "pd", "jax"])
