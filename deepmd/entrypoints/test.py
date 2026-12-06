@@ -32,6 +32,7 @@ from deepmd.utils.compat import (
     update_deepmd_input,
 )
 from deepmd.utils.data import (
+    DataRequirementItem,
     DeepmdData,
 )
 from deepmd.utils.data_config import (
@@ -121,6 +122,9 @@ def test(
                     group["systems"],
                     patterns=group.get("rglob_patterns"),
                     root_dir=Path(input_json).parent,
+                    fmt=group.get("format"),
+                    out_fmt=group.get("out_format", group.get("output_format")),
+                    labeled=group.get("labeled", True),
                 )
             )
     elif datafile is not None:
@@ -151,56 +155,77 @@ def test(
 
         # create data class
         tmap = dp.get_type_map()
-        if is_lmdb(system):
-            lmdb_data = LmdbTestData(
-                system,
-                type_map=tmap,
-                shuffle_test=shuffle_test,
-                max_frames=numb_test,
-            )
-            # For mixed-nloc LMDB, test each nloc group separately
-            nloc_keys = sorted(lmdb_data.nloc_groups.keys())
-            if len(nloc_keys) > 1:
-                group_summary = {
-                    k: len(v) for k, v in sorted(lmdb_data.nloc_groups.items())
-                }
-                log.info(
-                    f"# mixed-nloc LMDB: testing {len(nloc_keys)} groups: "
-                    f"{group_summary}"
+        lmdb_data: LmdbTestData | None = None
+        try:
+            if is_lmdb(system):
+                lmdb_data = LmdbTestData(
+                    system,
+                    type_map=tmap,
+                    shuffle_test=shuffle_test,
+                    max_frames=numb_test,
                 )
-            data_items: list[tuple[Any, str]] = []
-            for nloc_val in nloc_keys:
-                label = f"{system} [nloc={nloc_val}]" if len(nloc_keys) > 1 else system
-                # Create a thin wrapper that returns only this nloc group
-                data_items.append((LmdbTestDataNlocView(lmdb_data, nloc_val), label))
-        else:
-            data = DeepmdData(
-                system,
-                set_prefix="set",
-                shuffle_test=shuffle_test,
-                type_map=tmap,
-                sort_atoms=False,
-            )
-            data_items = [(data, system)]
+                # A single PBC flag controls each inference call. Equal atom
+                # counts do not imply equal boundary conditions in an LMDB.
+                lmdb_data.add_data_requirement(
+                    [DataRequirementItem("box", 9, atomic=False, must=False)]
+                )
+                # For mixed-nloc LMDB, test each nloc group separately
+                nloc_keys = sorted(lmdb_data.nloc_groups.keys())
+                if len(nloc_keys) > 1:
+                    group_summary = {
+                        k: len(v) for k, v in sorted(lmdb_data.nloc_groups.items())
+                    }
+                    log.info(
+                        f"# mixed-nloc LMDB: testing {len(nloc_keys)} groups: "
+                        f"{group_summary}"
+                    )
+                data_items: list[tuple[Any, str]] = []
+                for nloc_val in nloc_keys:
+                    label = (
+                        f"{system} [nloc={nloc_val}]" if len(nloc_keys) > 1 else system
+                    )
+                    groups = lmdb_data.availability_groups(
+                        lmdb_data.nloc_groups[nloc_val]
+                    )
+                    for indices in groups:
+                        view = LmdbTestDataNlocView(
+                            lmdb_data, nloc_val, frame_indices=indices
+                        )
+                        group_label = (
+                            f"{label} [pbc={view.pbc}]" if len(groups) > 1 else label
+                        )
+                        data_items.append((view, group_label))
+            else:
+                data = DeepmdData(
+                    system,
+                    set_prefix="set",
+                    shuffle_test=shuffle_test,
+                    type_map=tmap,
+                    sort_atoms=False,
+                )
+                data_items = [(data, system)]
 
-        for data, sys_label in data_items:
-            if sys_label != system:
-                log.info(f"# testing sub-group : {sys_label}")
-            # Only the very first tested group writes a fresh detail file; a
-            # system split into sub-groups extends it like any later system.
-            detail_group = len(err_coll)
-            append_detail = bool(detail_group)
+            for data, sys_label in data_items:
+                if sys_label != system:
+                    log.info(f"# testing sub-group : {sys_label}")
+                # Only the very first tested group writes a fresh detail file; a
+                # system split into sub-groups extends it like any later system.
+                detail_group = len(err_coll)
+                append_detail = bool(detail_group)
 
-            err = tester.run(
-                data,
-                sys_label,
-                numb_test,
-                detail_file,
-                append_detail=append_detail,
-                detail_group=detail_group,
-            )
-            log.info("# ----------------------------------------------- ")
-            err_coll.append(err)
+                err = tester.run(
+                    data,
+                    sys_label,
+                    numb_test,
+                    detail_file,
+                    append_detail=append_detail,
+                    detail_group=detail_group,
+                )
+                log.info("# ----------------------------------------------- ")
+                err_coll.append(err)
+        finally:
+            if lmdb_data is not None:
+                lmdb_data.close()
 
     # For mixed-nloc LMDB, err_coll may have more entries than all_sys
     # (one per nloc group per system). Only warn if fewer.
