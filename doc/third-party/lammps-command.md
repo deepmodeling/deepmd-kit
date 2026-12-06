@@ -133,6 +133,40 @@ If the training parameter {ref}`type_map <model/type_map>` is not set, atom name
 
 - The `deepmd` pair style is provided in the USER-DEEPMD package, which is compiled from the DeePMD-kit, visit the [DeePMD-kit website](https://github.com/deepmodeling/deepmd-kit) for more information.
 
+## Electronic thermodynamics with `deepmd`
+
+For PyTorch energy models configured with `model.electronic_temperature: true`,
+the single frame parameter is the electronic temperature in kelvin. The model
+energy is the electronic free energy, and its negative temperature derivative
+is the electronic entropy. Train with a frame-total `ele_entropy.npy` in eV/K
+and set `start_pref_ts` and `limit_pref_ts` to supervise the entropic-energy
+term. The optional positive `relative_ts` adds a floor in eV to the magnitude
+of the reference entropic energy in the relative loss denominator.
+
+Build the DeePMD LAMMPS interface with the C++ API (`DP_USING_C_API=OFF`) to
+access these outputs:
+
+```lammps
+pair_style deepmd model.pth fparam 700 out_internal_energy
+pair_coeff * *
+compute a all deepmd/thermo free_energy
+compute u all deepmd/thermo internal_energy
+compute se all deepmd/thermo ele_entropy
+thermo_style custom step pe c_a c_u c_se
+```
+
+Requesting `ele_entropy` or `internal_energy` raises an error if the
+interface was built with the C API or the model lacks electronic thermodynamic
+outputs. The `free_energy` compute remains available.
+The `deepmd/kk` pair style does not support `compute deepmd/thermo` or
+`out_internal_energy`.
+
+The computes sum the model contributions over MPI ranks in the active LAMMPS
+energy units (energy per K for `ele_entropy`). The `out_internal_energy` keyword
+uses the internal energy for the **global** pair energy reported by `pe`;
+otherwise the pair reports free energy. Forces, virial and atomic energy
+contributions are evaluated on the free-energy surface in both modes.
+
 ## pair_style `deepspin`
 
 The DeePMD-kit package provides the pair_style `deepspin`, which is specifically designed for simulations within systems that include spin.

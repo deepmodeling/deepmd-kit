@@ -38,6 +38,29 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         DPEnergyModel_.__init__(self, *args, **kwargs)
         self._hessian_enabled = False
 
+    def enable_electronic_temperature(self) -> None:
+        """Interpret the single frame parameter as electronic temperature in K."""
+        if self.get_dim_fparam() != 1 or not self.do_grad_r("energy"):
+            raise ValueError(
+                "Electronic temperature requires an energy model with one frame parameter."
+            )
+        self.electronic_temperature = True
+
+    def serialize(self) -> dict:
+        data = self.atomic_model.serialize()
+        if self.electronic_temperature:
+            data["electronic_temperature"] = True
+        return data
+
+    @classmethod
+    def deserialize(cls, data: dict) -> "EnergyModel":
+        data = data.copy()
+        enabled = data.pop("electronic_temperature", False)
+        model = cls(atomic_model_=DPEnergyAtomicModel.deserialize(data))
+        if enabled:
+            model.enable_electronic_temperature()
+        return model
+
     def enable_hessian(self) -> None:
         """Enable Hessian outputs without changing an already-enabled model."""
         if self._hessian_enabled:
@@ -65,6 +88,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             output_def["mask"] = out_def_data["mask"]
         if self._hessian_enabled:
             output_def["hessian"] = out_def_data["energy_derv_r_derv_r"]
+        if self.electronic_temperature:
+            output_def["ele_entropy"] = out_def_data["ele_entropy"]
+            output_def["internal_energy"] = out_def_data["internal_energy"]
         return output_def
 
     def forward(
@@ -101,6 +127,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             model_predict["mask"] = model_ret["mask"]
         if self._hessian_enabled:
             model_predict["hessian"] = model_ret["energy_derv_r_derv_r"].squeeze(-3)
+        if self.electronic_temperature:
+            model_predict["ele_entropy"] = model_ret["ele_entropy"]
+            model_predict["internal_energy"] = model_ret["internal_energy"]
         return model_predict
 
     @torch.jit.export
@@ -144,4 +173,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             model_predict["dforce"] = model_ret["dforce"]
         if "mask" in model_ret:
             model_predict["mask"] = model_ret["mask"]
+        if self.electronic_temperature:
+            model_predict["ele_entropy"] = model_ret["ele_entropy"]
+            model_predict["internal_energy"] = model_ret["internal_energy"]
         return model_predict

@@ -69,6 +69,7 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
 
   void compute(int, int) override;
   void init_style() override;
+  bool supports_thermo() const override { return false; }
   // Fold extended (ghost) node outputs onto their owners. The KOKKOS package
   // forces 'newton off' with a full neighbor list, disabling the integrator's
   // automatic reverse communication, so the extended multi-domain path drives
