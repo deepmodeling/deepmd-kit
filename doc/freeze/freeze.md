@@ -96,6 +96,29 @@ C++ inference interface.
 
 ::::
 
+## CPU `.pt2` threading policy {{ pytorch_icon }}
+
+AOTInductor bakes its CPU threading policy into the generated kernels at freeze
+time (training and CUDA `.pt2` artifacts are unaffected):
+
+- **PyTorch 2.12 and 2.14+:** generated CPU inference kernels force dynamic
+  multi-threaded loops (`cpp.min_chunk_size=1`, `cpp.dynamic_threads=True`),
+  scaling across the runtime thread count.
+- **PyTorch 2.11:** keeps PyTorch's default loop threshold and thread policy
+  and disables CPU SIMD (`cpp.simdlen=1`).
+- **PyTorch 2.13:** lowers generated CPU inference kernels single-threaded
+  (`cpp.threads=1`, `cpp.dynamic_threads=False`,
+  `cpp.max_horizontal_fusion_size=1`) while keeping SIMD enabled, to work
+  around an upstream vectorized atomic-add codegen defect on scalar
+  destination indices. Only external ATen/BLAS and neighbor-list calls still
+  use multiple threads. On a 48-core AMD EPYC 7K62 CPU (median of 5 steps),
+  a PyTorch 2.13 CPU `.pt2` matches or beats PyTorch 2.12 at 1 thread, but
+  plateaus at ~1.1–1.3× scaling under multi-threading — measuring 2.37–3.60×
+  slower at 8 threads and 2.96–4.68× slower at 16 threads across 375-atom
+  DPA2 (graph and with-comm) and 648/1536-atom DPA4C compared with PyTorch
+  2.12. For high-thread-count single-rank CPU `.pt2` deployment, freeze with
+  PyTorch 2.12 (or use MPI domain decomposition with 1 thread per rank).
+
 ## Freeze a JAX model with Hessian output {{ jax_icon }}
 
 Use `--hessian` to add coordinate-Hessian output to a frozen JAX energy model:
