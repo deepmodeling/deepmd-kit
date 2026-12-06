@@ -169,6 +169,37 @@ def _promote_trainable_tree(module: torch.nn.Module) -> torch.nn.Module:
 class DescrptDPA4(DescrptDPA4DP):
     _update_sel_cls = UpdateSel
 
+    def prepare_freeze(self) -> None:
+        """Prepare immutable grid projections and SO(2) convolution weights."""
+        from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
+            BaseGridNet,
+        )
+        from deepmd.pt_expt.descriptor.dpa4_nn.grid_net import (
+            prepare_sphere_grid,
+        )
+
+        if self.kmax != 0 or self.precision != "float32" or self.use_amp_infer:
+            return
+        if self._cuda_infer_level >= 2:
+            for block in self.blocks:
+                convolution = block.so2_conv._cuda_conv_fn
+                if convolution is not None:
+                    convolution.prepare_inference_weights()
+        for module in self.modules():
+            if isinstance(module, BaseGridNet):
+                prepare_sphere_grid(module)
+
+    def get_freeze_profile(self) -> tuple[int, int]:
+        """Trace single-frame sphere models with distinct node and channel extents."""
+        if self.kmax != 0 or self.precision != "float32" or self.use_amp_infer:
+            return super().get_freeze_profile()
+        # The local m=0,+1,-1 stream contains (3L+1) channels per focus
+        # feature. At 2048 or more floats per edge, early realization reduces
+        # overlapping buffer lifetimes in the coordinate adjoint.
+        focus_width = self.focus_dim or self.channels
+        edge_width = (3 * self.lmax + 1) * self.n_focus * focus_width
+        return 127, 0 if edge_width >= 2048 else 30
+
     def adam_route_patterns(self) -> list[str]:
         """
         Name patterns, relative to the descriptor, of the tensors that take the

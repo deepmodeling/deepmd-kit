@@ -30,6 +30,7 @@ import torch
 __all__ = [
     "SUPPORTED_PARITY_SLOTS",
     "SUPPORTED_SLOTS",
+    "bind_grid_pair",
     "ensure_registered",
     "grid_pair",
     "op_available",
@@ -38,26 +39,88 @@ __all__ = [
 # Coefficient-slot counts the operator is instantiated for, mirroring
 # ``DPA4_GRID_FOR_EACH_P`` in ``source/op/pt/dpa4/grid_pair.cu``. ``P`` is the
 # coefficient dimension times the frame count, so the SO(3) grids of degrees one
-# to six give ``3 * (l + 1)^2`` and 9 is the matching S2 grid.
-SUPPORTED_SLOTS = frozenset({9, 12, 27, 48, 75, 108, 147})
-
-SUPPORTED_PARITY_SLOTS = frozenset(
-    {
-        (9, 6),
-        (12, 3),
-        (27, 18),
-        (48, 18),
-        (75, 45),
-        (108, 45),
-        (147, 84),
-    }
+# to six give ``3 * (l + 1)^2`` and the single-frame grids give ``(l + 1)^2``.
+SUPPORTED_SLOTS = frozenset(
+    frames * (degree + 1) ** 2 for frames in (1, 3) for degree in range(1, 7)
 )
+# SO(3) layouts whose CUDA scalar readout uses quadrature when a grid is
+# underintegrated, with the number of even slots for a parity projection.
+_SCALAR_QUADRATURE_EVEN_SLOTS = {9: 6, 12: 3, 27: 18, 48: 18, 75: 45, 108: 45, 147: 84}
+SUPPORTED_PARITY_SLOTS = frozenset(_SCALAR_QUADRATURE_EVEN_SLOTS.items())
 
 
 def op_available() -> bool:
     """Whether the C++ ``deepmd::dpa4_grid_pair`` op is loaded."""
     op = getattr(torch.ops.deepmd, "dpa4_grid_pair", None)
     return isinstance(op, torch._ops.OpOverloadPacket)
+
+
+def bind_grid_pair(module: Any, even_count: int = 0) -> None:
+    """Select the CUDA implementation and preserve the scalar readout convention."""
+    if not op_available():
+        return
+    projector = module.projector
+    slots = int(projector.to_grid_mat.shape[1])
+    if even_count:
+        fused = (slots, even_count) in SUPPORTED_PARITY_SLOTS
+    else:
+        fused = slots in SUPPORTED_SLOTS
+    module._grid_pair_fn = _coefficient_grid_pair if fused else None
+    # Prefer the full projection for a scalar-only result when the grid's
+    # own channels fit. The full forward can also fuse widened branch operands.
+    full = fused and (not even_count or module.channels % 32 == 0)
+    if module._scalar_product_weight is None:
+        module._full_grid_scalar = full
+    elif projector.lebedev_precision < 2 * projector.lmax:
+        # Underintegration gives different quadrature and Haar products,
+        # including at channel widths that evaluate the quadrature unfused.
+        even_slots = _SCALAR_QUADRATURE_EVEN_SLOTS.get(slots)
+        module._full_grid_scalar = even_slots is not None and (
+            even_count == 0 or even_count == even_slots
+        )
+    else:
+        # The scalar formulas agree. A single frame needs only a dot product.
+        module._full_grid_scalar = full and projector.n_frames != 1
+
+
+def _coefficient_grid_pair(
+    left: torch.Tensor,
+    right: torch.Tensor,
+    to_grid: torch.Tensor,
+    from_grid_t: torch.Tensor,
+    n_frames: int,
+    parity_order: torch.Tensor | None = None,
+    even_count: int = 0,
+    *,
+    target_device: torch.device | None = None,
+) -> torch.Tensor | None:
+    """Project coefficient operands using the channel width after the grid maps."""
+    device = left.device if target_device is None else target_device
+    if (
+        device.type != "cuda"
+        or left.shape != right.shape
+        or left.dtype != torch.float32
+        or right.dtype != torch.float32
+    ):
+        return None
+    n_batch, coeff_dim, n_focus, frame_channels = left.shape
+    if n_frames != 1 and n_focus != 1:
+        return None
+    # A single frame has adjacent focus and channel axes with the same
+    # projector. Multiple frames have adjacent coefficient slots only at F=1.
+    channels = n_focus * (frame_channels // n_frames)
+    if parity_order is not None and channels % 32 != 0:
+        return None
+    shape = (n_batch, coeff_dim * n_frames, channels)
+    result = grid_pair(
+        left.reshape(shape),
+        right.reshape(shape),
+        to_grid,
+        from_grid_t,
+        parity_order,
+        even_count,
+    )
+    return result.reshape(left.shape)
 
 
 def _forward_fake(

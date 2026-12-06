@@ -381,19 +381,21 @@ struct ConvTile {
 /// finished weights through ``alpha`` and leaves the softmax cotangent to the
 /// caller.
 struct ConvArgs {
-  const float* x;           // (N, D, C_wide) node features
-  const int64_t* order;     // (E,) CSR permutation of the owning endpoint
-  const int64_t* row_ptr;   // (N + 1,)
-  const int64_t* peer;      // src[e] forward, dst[e] backward
-  const float* runs;        // (E, NW) packed block-diagonal Wigner runs
-  const float* kc;          // (E, kc_len) compact degree kernel
-  const float* cb;          // (rank, C_wide) channel basis, unused at rank 0
-  const float* w0;          // (n_layers, F, M0, M0), (in, out) convention
-  const float* w1;          // (n_layers, F, M1, M1)
-  const float* gw;          // (n_layers - 1, F, Cf, GATE)
-  const float* q;           // (N, C_wide) attention query, forward only
-  const float* k;           // (N, C_wide) attention key, forward only
-  const float* logit_w;     // (F, Cf, H) radial logit projection, forward only
+  const float* x;          // (N, D, C_wide) node features
+  const int64_t* order;    // (E,) CSR permutation of the owning endpoint
+  const int64_t* row_ptr;  // (N + 1,)
+  const int64_t* peer;     // src[e] forward, dst[e] backward
+  const float* runs;       // (E, NW) packed block-diagonal Wigner runs
+  const float* kc;         // (E, kc_len) compact degree kernel
+  const float* cb;         // (rank, C_wide) channel basis, unused at rank 0
+  // Forward weight planes pack each (input, output) matrix as (input/4, output,
+  // 4).
+  const float* w0;       // (n_layers, F) degree-zero matrices
+  const float* w1;       // (n_layers, F) order-one matrices, shared for parity
+  const float* gw;       // (n_layers - 1, F) gate projections
+  const float* q;        // (N, C_wide) attention query, forward only
+  const float* k;        // (N, C_wide) attention key, forward only
+  const float* logit_w;  // (F, Cf, H) radial logit projection, forward only
   const float* null_logit;  // (F, H) log null mass, forward only
   const float* env;         // (E,) cutoff envelope, forward only
   const float* kc0;         // (E, C_wide) radial scalar row, forward only

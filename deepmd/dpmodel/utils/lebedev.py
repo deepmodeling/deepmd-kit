@@ -85,3 +85,19 @@ def load_lebedev_rule(precision: int) -> tuple[np.ndarray, np.ndarray]:
         points = rules[point_key]
         weights = rules[weight_key]
     return points, weights
+
+
+def product_quadrature(lmax: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return an antipodal rule integrating degree `3 * lmax` to fp64 precision.
+
+    The packaged rows store one unit direction and its per-point weight for
+    each antipodal pair. A product of two degree-L fields projected back to
+    degree L integrates products of three harmonics. Odd moments vanish by
+    inversion and the weights integrate all even moments through degree 3L.
+    """
+    if 2 <= lmax <= 6:
+        with np.load(Path(__file__).with_name("sphere_product_rules.npz")) as archive:
+            pairs = archive[f"l{lmax}"]
+        return np.concatenate((pairs[:, :3], -pairs[:, :3])), np.tile(pairs[:, 3], 2)
+    precision = next(p for p in LEBEDEV_PRECISION_TO_NPOINTS if p >= 3 * lmax)
+    return load_lebedev_rule(precision)

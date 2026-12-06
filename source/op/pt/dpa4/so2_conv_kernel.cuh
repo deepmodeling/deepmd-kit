@@ -79,7 +79,14 @@ struct ConvShape {
   static_assert(CF % kWarp == 0, "focus width must be a multiple of the warp");
 };
 
-/// Shared-memory plan of one chunk.
+/// Statically allocated shared-memory indices of one edge chunk.
+template <typename T>
+struct ConvEdgeIndices {
+  int64_t edge[T::BE];
+  int64_t peer[T::BE];
+};
+
+/// Dynamic shared-memory plan of one chunk.
 ///
 /// Only the per-edge geometry lives here permanently. ``scratch`` is the weight
 /// panel of a block multiply, the per-warp staging tile of the two Wigner outer
@@ -640,8 +647,8 @@ __global__ __launch_bounds__(T::NT,
   extern __shared__ float smem[];
   ConvSmem<L, CF, T> sm;
   sm.bind(smem, a.kc_len, a.n_head, a.parity);
-  __shared__ int64_t edge_s[T::BE];
-  __shared__ int64_t peer_s[T::BE];
+  __shared__ ConvEdgeIndices<T> indices;
+  auto& [edge_s, peer_s] = indices;
   // Transaction barriers of the panel staging, one per buffer. They are armed
   // once and carry their phase across every multiply of the block; parts
   // without the bulk copy engine stage through the asynchronous copy pipeline
@@ -818,8 +825,8 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
   extern __shared__ float smem[];
   ConvSmem<L, CF, T> sm;
   sm.bind(smem, a.kc_len, a.n_head, a.parity);
-  __shared__ int64_t edge_s[T::BE];
-  __shared__ int64_t peer_s[T::BE];
+  __shared__ ConvEdgeIndices<T> indices;
+  auto& [edge_s, peer_s] = indices;
   // Transaction barriers of the panel staging, one per buffer. They are armed
   // once and carry their phase across every multiply of the block; parts
   // without the bulk copy engine stage through the asynchronous copy pipeline

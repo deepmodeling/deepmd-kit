@@ -15,6 +15,9 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.dpmodel.descriptor.make_base_descriptor import (
+    DEFAULT_FREEZE_PROFILE,
+)
 from deepmd.dpmodel.utils.neighbor_graph import (
     PME_MESH,
     flatten_topologies,
@@ -2291,6 +2294,8 @@ def _trace_and_export(
     with_comm_dict: bool = False,
     do_atomic_virial: bool = False,
     lower_kind: str = "nlist",
+    *,
+    aoti: bool = False,
 ) -> tuple:
     """Trace and export under the kernel levels of the deployment target."""
     import deepmd.pt_expt.utils.env as _env
@@ -2307,6 +2312,7 @@ def _trace_and_export(
             do_atomic_virial,
             lower_kind,
             target_device=target_device,
+            aoti=aoti,
         )
 
 
@@ -2374,6 +2380,24 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
                 os.environ[name] = value
 
 
+def _prepare_cuda_freeze(model: torch.nn.Module) -> tuple[tuple[int, int], bool]:
+    """Prepare the leaves and combine their trace, realization and tuning policies."""
+    # Hybrid containers contribute their leaves. modules() visits a shared
+    # descriptor only once, even across several atomic models.
+    leaves = [
+        module
+        for module in model.modules()
+        if hasattr(module, "get_freeze_profile") and not hasattr(module, "descrpt_list")
+    ]
+    if not leaves:
+        return DEFAULT_FREEZE_PROFILE, False
+    profiles = [leaf.get_freeze_profile() for leaf in leaves]
+    for leaf in leaves:
+        leaf.prepare_freeze()
+    profile = max(p[0] for p in profiles), min(p[1] for p in profiles)
+    return profile, all(p != DEFAULT_FREEZE_PROFILE for p in profiles)
+
+
 def _trace_and_export_impl(
     data: dict,
     model_json_override: dict | None = None,
@@ -2382,6 +2406,7 @@ def _trace_and_export_impl(
     lower_kind: str = "nlist",
     *,
     target_device: torch.device,
+    aoti: bool = False,
 ) -> tuple:
     """Common logic: build model, trace, export.
 
@@ -2413,6 +2438,8 @@ def _trace_and_export_impl(
         with a dynamic edge axis. Recorded as ``lower_input_kind`` in metadata.
     target_device
         Device for which the exported program is compiled after CPU tracing.
+    aoti
+        Apply descriptor deployment transforms for an AOTInductor package.
 
     Returns
     -------
@@ -2485,23 +2512,17 @@ def _trace_and_export_impl(
     with torch.no_grad(), _cpu_reference_descriptors(model):
         model.fold_vacuum_reference()
 
-    # Device-dependent Python branches resolve on the CPU tracing inputs, so
-    # pin them to the AOTI target. Non-CPU targets bake the block-diagonal SO(2)
-    # contraction, while CUDA targets also bake the fused GIE scatter.
-    from deepmd.pt_expt.descriptor.dpa4_nn.embedding import (
-        GeometricInitialEmbedding,
-    )
-    from deepmd.pt_expt.descriptor.dpa4_nn.so2 import (
-        SO2Linear,
+    freeze_profile, tuned = (
+        _prepare_cuda_freeze(model)
+        if aoti and target_device.type == "cuda"
+        else (DEFAULT_FREEZE_PROFILE, False)
     )
 
-    force_block_diag = target_device.type != "cpu"
-    force_fused_scatter = target_device.type == "cuda"
-    for module in model.modules():
-        if isinstance(module, SO2Linear):
-            module._force_block_diag_matmul = force_block_diag
-        if isinstance(module, GeometricInitialEmbedding):
-            module._force_fused_scatter = force_fused_scatter
+    from deepmd.pt_expt.kernels.utils import (
+        set_dpa4_export_device,
+    )
+
+    set_dpa4_export_device(model, target_device)
 
     if lower_kind == "graph" and not _supports_graph_export(model):
         raise NotImplementedError(
@@ -2529,6 +2550,13 @@ def _trace_and_export_impl(
         spin_scheme=spin_scheme,
         lower_kind=lower_kind,
     )
+
+    if aoti and target_device.type == "cuda":
+        metadata["freeze_profile"] = freeze_profile
+        metadata["autotune_gemm"] = tuned and lower_kind in (
+            "graph",
+            CANONICAL_LOWER_KIND,
+        )
 
     # Graph-form exports use a dynamic edge axis and an energy-model contract.
     canonical = lower_kind == CANONICAL_LOWER_KIND
@@ -2610,7 +2638,7 @@ def _trace_and_export_impl(
         if _dim_cs > 1:
             _forbidden.add(int(_dim_cs))
         nframes_sample = next_safe_prime(5, _forbidden)
-        nloc_sample = 7
+        nloc_sample = DEFAULT_FREEZE_PROFILE[0] if with_comm_dict else freeze_profile[0]
         while (nframes_sample * nloc_sample) in (_forbidden | {nframes_sample}):
             nloc_sample += 1
         n_sample = nframes_sample * nloc_sample
@@ -3374,6 +3402,37 @@ def _compile_charge_state_fold(
             return archive.read()
 
 
+def _compile_lower_package(program: Any, path: str, options: dict[str, Any]) -> None:
+    """Compile a lower, retrying failed epilogue code generation without fusion."""
+    from torch._inductor import (
+        aoti_compile_and_package,
+    )
+
+    try:
+        aoti_compile_and_package(program, package_path=path, inductor_configs=options)
+    except RuntimeError as error:
+        if not options.get("epilogue_fusion"):
+            raise
+        from torch._inductor import (
+            exc,
+        )
+
+        # Inductor wraps internal assertions on versions with InductorError.
+        # Packaging errors, missing compilers and allocation failures propagate.
+        wrapped = isinstance(error, getattr(exc, "InductorError", ()))
+        cause = error.inner_exception if wrapped else error
+        if not isinstance(
+            cause, (AssertionError, exc.CppCompileError, exc.CppWrapperCodegenError)
+        ):
+            raise
+        log.warning("Retrying AOTI compilation without GEMM epilogue fusion: %s", error)
+        aoti_compile_and_package(
+            program,
+            package_path=path,
+            inductor_configs={**options, "epilogue_fusion": False},
+        )
+
+
 def _deserialize_to_file_pt2(
     model_file: str,
     data: dict,
@@ -3414,16 +3473,13 @@ def _deserialize_to_file_pt2(
     import tempfile
     import zipfile
 
-    from torch._inductor import (
-        aoti_compile_and_package,
-    )
-
     # First artifact: regular (no comm). Always produced.
     exported, metadata, data_for_json, output_keys = _trace_and_export(
         data,
         model_json_override,
         do_atomic_virial=do_atomic_virial,
         lower_kind=lower_kind,
+        aoti=True,
     )
     metadata["output_keys"] = output_keys
     metadata["has_comm_artifact"] = with_comm and bool(
@@ -3443,10 +3499,9 @@ def _deserialize_to_file_pt2(
             "because each compiled lower owns independent constants"
         )
 
-    # On CUDA, aggressive kernel fusion (default realize_opcount_threshold=30)
-    # causes NaN in the backward pass (force/virial) of attention-based
-    # descriptors (DPA1, DPA2). Setting threshold=0 prevents fusion and
-    # avoids the NaN. Only applied on CUDA; CPU compilation is unaffected.
+    # The default CUDA profile materializes expressions early. It protects
+    # attention force and virial derivatives (DPA1, DPA2) from NaNs under
+    # aggressive fusion. Individual descriptors can relax this bound.
     #
     # ``assert_indirect_indexing`` (default True) makes inductor emit an
     # ``AOTI_TORCH_CHECK`` bounds assertion for every indirect (data-dependent)
@@ -3488,19 +3543,17 @@ def _deserialize_to_file_pt2(
     aoti_configs = build_inductor_compile_options(inference=True)
     aoti_configs["assert_indirect_indexing"] = False
     if is_cuda:
-        aoti_configs["realize_opcount_threshold"] = 0
-    # In the compact canonical lower of a compressed descriptor, expressions of
-    # the weights alone, such as the per-type energy bias that the program sums
-    # from two parameters ahead of the fused operator, are evaluated once, by
-    # the first call after the constants are loaded, instead of at every call.
-    # An update of the constants marks them for evaluation again at the next
-    # call, so a charge state applied at run time stays consistent. The setting
-    # applies to the compact canonical lower alone, the program whose constant
-    # updates the tests check; the other packages of the archive keep the
-    # shared options.
+        aoti_configs["realize_opcount_threshold"] = metadata["freeze_profile"][1]
+        # Wide edge streams can tune GEMMs even at a realization budget of zero.
+        if metadata["autotune_gemm"]:
+            aoti_configs.update(
+                max_autotune_gemm=True,
+                max_autotune_gemm_backends="ATEN,TRITON",
+                epilogue_fusion=True,
+            )
+            aoti_configs["aot_inductor.use_runtime_constant_folding"] = True
     lower_configs = dict(aoti_configs)
-    fused = metadata.get("canonical_evaluator") in ("dpa1", "dpa4c")
-    if fused:
+    if metadata.get("canonical_evaluator") in ("dpa1", "dpa4c"):
         lower_configs["aot_inductor.use_runtime_constant_folding"] = True
     log.info(
         "Compiling the AOTInductor package for %s (the slowest freeze stage; "
@@ -3508,9 +3561,7 @@ def _deserialize_to_file_pt2(
         _env.DEVICE,
     )
     with _graph_symbolic_shapes(lower_kind):
-        aoti_compile_and_package(
-            exported, package_path=model_file, inductor_configs=lower_configs
-        )
+        _compile_lower_package(exported, model_file, lower_configs)
 
     # Charge-state fold. Present only for a compressed charge-conditioned
     # descriptor, whose frozen tables the deployment rebuilds once when the
@@ -3536,6 +3587,7 @@ def _deserialize_to_file_pt2(
             data,
             model_json_override,
             with_comm_dict=True,
+            aoti=True,
             do_atomic_virial=do_atomic_virial,
             # the nested artifact must consume the SAME lower schema as the
             # regular one (graph freeze -> graph with-comm trace).
@@ -3543,9 +3595,7 @@ def _deserialize_to_file_pt2(
         )
         with tempfile.TemporaryDirectory() as td, _graph_symbolic_shapes(lower_kind):
             wc_path = os.path.join(td, "forward_lower_with_comm.pt2")
-            aoti_compile_and_package(
-                exported_wc, package_path=wc_path, inductor_configs=aoti_configs
-            )
+            _compile_lower_package(exported_wc, wc_path, aoti_configs)
             with open(wc_path, "rb") as f:
                 with_comm_bytes = f.read()
         # The output keys are identical between the two artifacts (same
