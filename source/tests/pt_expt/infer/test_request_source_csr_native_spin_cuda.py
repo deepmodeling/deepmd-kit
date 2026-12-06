@@ -104,10 +104,12 @@ def native_spin_archive(tmp_path_factory, request):
 
 @pytest.mark.parametrize("capability", [False, True, None])
 @pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("nframes", [1, 2])
 def test_native_spin_request_sequence(
     native_spin_archive,
     capability,
     periodic,
+    nframes,
     monkeypatch: pytest.MonkeyPatch,
     tf32_disabled,
 ) -> None:
@@ -123,7 +125,14 @@ def test_native_spin_request_sequence(
     else:
         evaluator.metadata["canonical_requires_source_csr"] = capability
     coord, atype, spin, _ = four_atom_spin_inputs()
-    cell = np.eye(3).reshape(1, 9) * 20.0 if periodic else None
+    coord = np.repeat(coord, nframes, axis=0)
+    spin = np.repeat(spin, nframes, axis=0)
+    if nframes == 2:
+        # Distinct frames exercise flattened global CSR offsets, not a repeated
+        # output that could hide accidental mixing of the two node sets.
+        coord[1, 0] += [0.03, -0.02, 0.01]
+        spin[1, 0] += [0.1, -0.05, 0.02]
+    cell = np.tile(np.eye(3).reshape(1, 9) * 20.0, (nframes, 1)) if periodic else None
 
     packed = []
     references = []
@@ -178,12 +187,14 @@ def test_native_spin_request_sequence(
     operators = {event.key: event.count for event in profile.key_averages()}
     assert operators["deepmd::dpa4c_canonical_compress_energy_force"] == 6
     assert not any("edge_force_virial" in name for name in operators)
-    assert [int(inputs[5][-1]) for inputs in packed] == [12, 12, 12]
+    edges = 12 * nframes
+    rows = 4 * nframes + 1
+    assert [int(inputs[5][-1]) for inputs in packed] == [edges] * 3
     assert [inputs[7].numel() for inputs in packed] == (
-        [2, 12, 2] if capability is False else [12, 12, 12]
+        [2, edges, 2] if capability is False else [edges] * 3
     )
     assert [inputs[6].numel() for inputs in packed] == (
-        [2, 5, 2] if capability is False else [5, 5, 5]
+        [2, rows, 2] if capability is False else [rows] * 3
     )
     if evaluator.metadata["canonical_requires_reciprocal"]:
         assert reciprocal_checks == [inputs[7].numel() for inputs in packed]
