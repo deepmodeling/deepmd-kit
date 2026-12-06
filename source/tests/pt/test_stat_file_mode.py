@@ -595,9 +595,20 @@ def test_intensive_delta_bias_excludes_masked_atoms() -> None:
     }
     frame["atype"] = frame["atype"].new_tensor([[0, 1]])
     frame["natoms"] = frame["natoms"].new_tensor([[2, 2, 1, 1]])
-    frame["atom_exclude_types"] = [1]
+    params = _energy_model_params()
+    params["atom_exclude_types"] = [1]
+    params["fitting_net"].update(type="property", property_name="foo", intensive=True)
+    model = get_model(params).to(DEVICE)
+    frame["foo"] = model(frame["coord"], frame["atype"])["foo"].detach() + 2.0
+    frame["find_foo"] = np.float32(1.0)
+    excluded = dict(
+        frame,
+        atype=torch.ones_like(frame["atype"]),
+        natoms=frame["natoms"].new_tensor([[2, 2, 0, 2]]),
+        foo=frame["foo"] + 100,
+    )
     loader = torch.utils.data.DataLoader(
-        [frame], batch_size=None, collate_fn=lambda item: item
+        [frame, excluded], batch_size=None, collate_fn=lambda item: item
     )
     sampled = Mock(return_value=[frame])
     sampled.redu_stat_scanner = ReduStatScanner(
@@ -606,10 +617,7 @@ def test_intensive_delta_bias_excludes_masked_atoms() -> None:
         )
     )
 
-    def forward(coord, atype, box, **kwargs):
-        return {"energy": coord.new_zeros((*atype.shape, 1)), "mask": atype == 0}
-
-    bias, _ = compute_output_stats(
-        sampled, 2, ["energy"], intensive=True, model_forward=forward
-    )
-    np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [2.0, 0.0])
+    old_bias = model.get_out_bias().detach().clone()
+    model.change_out_bias(sampled)
+    delta = (model.get_out_bias() - old_bias).detach().cpu().numpy().ravel()
+    np.testing.assert_allclose(delta, [2.0, 0.0])

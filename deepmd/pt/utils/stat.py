@@ -555,6 +555,7 @@ def compute_output_stats(
     model_forward: Callable[..., dict[str, torch.Tensor]] | None = None,
     stats_distinguish_types: bool = True,
     intensive: bool = False,
+    atom_exclude_types: list[int] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     """
     Compute the output statistics (e.g. energy bias) for the fitting net from packed data.
@@ -593,6 +594,8 @@ def compute_output_stats(
         Whether to distinguish different element types in the statistics.
     intensive : bool, optional
         Whether the fitting target is intensive.
+    atom_exclude_types : list[int], optional
+        Atom types excluded by the model when fitting output statistics.
 
     Returns
     -------
@@ -658,6 +661,11 @@ def compute_output_stats(
     if bias_atom_e is None:
         # only get data once, sampled is a list of dict[str, torch.Tensor]
         sampled = merged() if callable(merged) else merged
+        if atom_exclude_types:
+            sampled = [
+                dict(system, atom_exclude_types=atom_exclude_types)
+                for system in sampled
+            ]
         if not sampled:
             raise ValueError(
                 "Output statistics require at least one sampled system with a "
