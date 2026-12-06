@@ -108,6 +108,19 @@ from .spin_model import (
 )
 
 
+def _reject_dpa4c(model_params: dict, shared: dict | None = None) -> None:
+    descriptor = model_params.get("descriptor")
+    if isinstance(descriptor, str) and shared is not None:
+        descriptor = shared.get(descriptor)
+    if isinstance(descriptor, dict) and descriptor.get("type") == "dpa4c":
+        raise NotImplementedError(
+            "DPA4C requires the PyTorch Exportable backend. "
+            "To freeze this checkpoint, use dp --pt-expt freeze."
+        )
+    for submodel in model_params.get("models", []):
+        _reject_dpa4c(submodel, model_params.get("shared_dict", shared))
+
+
 def _reject_long_range(model_params: dict) -> None:
     """Reject a long-range module, which only the pt_expt backend serves."""
     if model_params.get("long_range") is not None:
@@ -122,6 +135,7 @@ def _get_standard_model_components(model_params: dict, ntypes: int) -> tuple:
         raise ValueError(
             "In the PyTorch backend, type_embedding is not at the model level, but within the descriptor. See type embedding documentation for details."
         )
+    _reject_dpa4c(model_params)
     # descriptor
     model_params["descriptor"]["ntypes"] = ntypes
     model_params["descriptor"]["type_map"] = copy.deepcopy(model_params["type_map"])
@@ -669,6 +683,7 @@ def get_sezm_spin_model(model_params: dict) -> BaseModel:
 
 
 def get_model(model_params: dict) -> Any:
+    _reject_dpa4c(model_params)
     model_params = expand_bridging_method(model_params)
     model_type = model_params.get("type", "standard")
     if model_type == "standard":
