@@ -35,6 +35,9 @@ if TYPE_CHECKING:
     )
 
 
+DEFAULT_FREEZE_PROFILE = (7, 0)
+
+
 def make_base_descriptor(
     t_tensor: type,
     fwd_method_name: str = "forward",
@@ -280,6 +283,19 @@ def make_base_descriptor(
             rows of the present types alone. Concrete default ``([], [])``.
             """
             return [], []
+
+        def get_freeze_profile(self) -> tuple[int, int]:
+            """Return sample atoms per frame and the CUDA AOTI realization threshold.
+
+            Attention derivatives require the conservative realization threshold.
+            The sample size applies to graph traces without MPI communication.
+            A graph package can tune its GEMMs and fold constant subgraphs when
+            every descriptor supplies a non-default profile.
+            """
+            return DEFAULT_FREEZE_PROFILE
+
+        def prepare_freeze(self) -> None:
+            """Prepare a private evaluation copy for CUDA AOTI tracing on the CPU."""
 
         def uses_graph_lower(self) -> bool:
             """Returns whether the descriptor supports the graph-native (NeighborGraph) lower.

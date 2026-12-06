@@ -132,6 +132,21 @@ class BaseGridProjector(NativeOP):
         from_grid_mat = xp.astype(from_grid_mat, grid.dtype)
         return xp_einsum("jg,ngc->njc", from_grid_mat, grid)
 
+    def sphere_projection_matrices(
+        self, points: np.ndarray, weights: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Build one-frame transforms from unit directions and normalized weights."""
+        if self.n_frames != 1:
+            raise ValueError("sphere quadrature requires a single frame")
+        return self._quadrature_matrices(
+            self._build_coefficient_index(), points, weights
+        )
+
+    def _quadrature_matrices(
+        self, coeff_index: np.ndarray, points: np.ndarray, weights: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        raise NotImplementedError
+
     def _build_coefficient_index(self) -> np.ndarray:
         """Build the coefficient subset consumed by the projector matrices."""
         if self.coefficient_layout == "m_major":
@@ -241,7 +256,9 @@ class S2GridProjector(BaseGridProjector):
         coeff_index: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
         if self.grid_method == "lebedev":
-            return self._build_lebedev_projection_mats(coeff_index)
+            return self._quadrature_matrices(
+                coeff_index, *load_lebedev_rule(self.lebedev_precision)
+            )
         to_grid, from_grid = self._build_e3nn_projection_mats(coeff_index)
         if (
             self.parity
@@ -333,11 +350,9 @@ class S2GridProjector(BaseGridProjector):
         ]
         return to_grid_mat, from_grid_mat
 
-    def _build_lebedev_projection_mats(
-        self,
-        coeff_index: np.ndarray,
+    def _quadrature_matrices(
+        self, coeff_index: np.ndarray, points: np.ndarray, weights: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        points, weights = load_lebedev_rule(self.lebedev_precision)
         points = np.asarray(points, dtype=np.float64)
         weights = np.asarray(weights, dtype=np.float64)
         # exact numpy replacement for e3nn spherical_harmonics(
@@ -438,7 +453,13 @@ class SO3GridProjector(BaseGridProjector):
         self,
         coeff_index: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        points, weights = load_lebedev_rule(self.lebedev_precision)
+        return self._quadrature_matrices(
+            coeff_index, *load_lebedev_rule(self.lebedev_precision)
+        )
+
+    def _quadrature_matrices(
+        self, coeff_index: np.ndarray, points: np.ndarray, weights: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         points = np.asarray(points, dtype=np.float64)
         weights = np.asarray(weights, dtype=np.float64)
         gamma = np.arange(self.n_gamma, dtype=np.float64) * (

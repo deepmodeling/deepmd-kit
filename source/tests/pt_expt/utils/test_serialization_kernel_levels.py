@@ -281,7 +281,12 @@ def test_communication_artifact_is_optional(
     def trace(*args: object, **kwargs: object) -> tuple:
         return (
             None,
-            {"has_comm_artifact": True, "has_chg_spin_ebd": False},
+            {
+                "has_comm_artifact": True,
+                "has_chg_spin_ebd": False,
+                "freeze_profile": serialization.DEFAULT_FREEZE_PROFILE,
+                "autotune_gemm": False,
+            },
             data,
             ["energy"],
         )
@@ -307,3 +312,75 @@ def test_communication_artifact_is_optional(
         assert ("model/extra/forward_lower_with_comm.pt2" in archive.namelist()) is (
             not single_process
         )
+
+
+def test_hybrid_freeze_profile() -> None:
+    """The widest trace and the most conservative fusion policy win independently."""
+
+    class Leaf(torch.nn.Module):
+        def __init__(self, profile: tuple[int, int]) -> None:
+            super().__init__()
+            self.profile = profile
+            self.preparations = 0
+
+        def get_freeze_profile(self) -> tuple[int, int]:
+            return self.profile
+
+        def prepare_freeze(self) -> None:
+            self.preparations += 1
+
+    sphere, attention = Leaf((127, 30)), Leaf((7, 0))
+    hybrid = Leaf((7, 0))
+    hybrid.descrpt_list = torch.nn.ModuleList([sphere, attention, sphere])
+    assert serialization._prepare_cuda_freeze(hybrid) == ((127, 0), False)
+    assert (hybrid.preparations, sphere.preparations, attention.preparations) == (
+        0,
+        1,
+        1,
+    )
+    assert serialization._prepare_cuda_freeze(Leaf((127, 0))) == ((127, 0), True)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_gemm_epilogue_retry(monkeypatch: pytest.MonkeyPatch, wrapped: bool) -> None:
+    """A failed epilogue retries once with the same GEMM candidates."""
+    from torch._inductor import (
+        exc,
+    )
+
+    if wrapped:
+        if not hasattr(exc, "InductorError"):
+            pytest.skip("this PyTorch version reports compiler errors directly")
+        failure = exc.InductorError(AssertionError("range"), None)
+    else:
+        monkeypatch.delattr(exc, "InductorError", raising=False)
+        failure = exc.CppWrapperCodegenError("epilogue")
+    compiler = mock.Mock(side_effect=[failure, None])
+    monkeypatch.setattr("torch._inductor.aoti_compile_and_package", compiler)
+    options = {
+        "epilogue_fusion": True,
+        "max_autotune_gemm": True,
+        "max_autotune_gemm_backends": "ATEN,TRITON",
+    }
+    serialization._compile_lower_package(None, "unused.pt2", options)
+    assert [call.kwargs["inductor_configs"] for call in compiler.call_args_list] == [
+        options,
+        {**options, "epilogue_fusion": False},
+    ]
+    assert options["epilogue_fusion"]
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("invalid package"), AssertionError("inputs")]
+)
+def test_gemm_epilogue_does_not_retry_packaging(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    compiler = mock.Mock(side_effect=failure)
+    monkeypatch.setattr("torch._inductor.aoti_compile_and_package", compiler)
+    with pytest.raises(type(failure)) as caught:
+        serialization._compile_lower_package(
+            None, "unused.pt2", {"epilogue_fusion": True}
+        )
+    assert caught.value is failure
+    compiler.assert_called_once()

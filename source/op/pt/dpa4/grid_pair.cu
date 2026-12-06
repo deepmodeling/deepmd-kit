@@ -195,10 +195,10 @@ __global__ __launch_bounds__(kThreads) void grid_pair_fwd_kernel(
   const int ci = lane - pg * CPW;
   // A warp covers ``CPW`` channels, so the channel blocks follow the lane
   // split.
-  const int chunks = c_wide / CPW;
-  const bool live = warp < n_node * chunks;
-  const int node = live ? warp / chunks : 0;
-  const int channel = live ? (warp - node * chunks) * CPW + ci : 0;
+  const int chunks = (c_wide + CPW - 1) / CPW;
+  const int node = warp / chunks;
+  const int channel = (warp % chunks) * CPW + ci;
+  const bool live = node < n_node && channel < c_wide;
   const long base = static_cast<long>(node) * P * c_wide + channel;
 
   // === Step 1. Load this lane's coefficient slice ===
@@ -271,10 +271,10 @@ __global__ __launch_bounds__(kThreads) void grid_pair_bwd_kernel(
   const int ci = lane - pg * CPW;
   // A warp covers ``CPW`` channels, so the channel blocks follow the lane
   // split.
-  const int chunks = c_wide / CPW;
-  const bool live = warp < n_node * chunks;
-  const int node = live ? warp / chunks : 0;
-  const int channel = live ? (warp - node * chunks) * CPW + ci : 0;
+  const int chunks = (c_wide + CPW - 1) / CPW;
+  const int node = warp / chunks;
+  const int channel = (warp % chunks) * CPW + ci;
+  const bool live = node < n_node && channel < c_wide;
   const long base = static_cast<long>(node) * P * c_wide + channel;
 
   // === Step 1. Load this lane's coefficient slice ===
@@ -612,10 +612,10 @@ constexpr int shared_bytes() {
 
 /// Coefficient-slot counts with an instantiation.
 ///
-/// ``P = coeff_dim * n_frames``, so the SO(3) grids of the zoo give
-/// ``3 * (l + 1)^2`` for degrees one to six, and 9 is the matching S2 grid.
-#define DPA4_GRID_FOR_EACH_P(macro) \
-  macro(9) macro(12) macro(27) macro(48) macro(75) macro(108) macro(147)
+/// Degrees one to six on one sphere frame or three rotation-group frames.
+#define DPA4_GRID_FOR_EACH_P(macro)                                   \
+  macro(4) macro(9) macro(12) macro(16) macro(25) macro(27) macro(36) \
+      macro(48) macro(49) macro(75) macro(108) macro(147)
 
 #define DPA4_GRID_FOR_EACH_PARITY(macro)                             \
   macro(9, 6) macro(12, 3) macro(27, 18) macro(48, 18) macro(75, 45) \
@@ -652,7 +652,8 @@ bool grid_p_supported(int p) {
 
 /// Blocks covering every ``(node, channel block)`` pair of one launch.
 dim3 warp_grid(int n_node, int c_wide, int channels) {
-  const long warps = static_cast<long>(n_node) * (c_wide / channels);
+  const long warps =
+      static_cast<long>(n_node) * ((c_wide + channels - 1) / channels);
   return dim3(static_cast<unsigned>((warps + kWarps - 1) / kWarps));
 }
 
@@ -666,8 +667,8 @@ void check_grid_inputs(const torch::Tensor& left,
               "dpa4_grid_pair: operands must be cuda fp32");
   TORCH_CHECK(left.dim() == 3 && right.sizes() == left.sizes(),
               "dpa4_grid_pair: operands must be (N, P, C) of equal shape");
-  TORCH_CHECK(left.size(2) % kWarp == 0,
-              "dpa4_grid_pair: channel width must be a multiple of 32");
+  TORCH_CHECK(!order.has_value() || left.size(2) % kWarp == 0,
+              "dpa4_grid_pair: parity channel width must be a multiple of 32");
   TORCH_CHECK(grid_p_supported(static_cast<int>(left.size(1))),
               "dpa4_grid_pair: unsupported coefficient-slot count");
   TORCH_CHECK(to_grid.dim() == 2 && from_grid.dim() == 2 &&

@@ -35,11 +35,9 @@ Usage and pitfalls
   plain tensor operations that the compile pipeline fuses.
 * ``alpha``, ``pre_gate`` and ``z_all`` are auxiliary outputs and never receive
   a real gradient; ``set_materialize_grads(False)`` skips their zero fill.
-* The stacked weights are assembled from the live parameters on every call and
-  must not be cached: the first call may run inside a ``make_fx`` fake-tensor
-  trace, and eager weights change when a checkpoint is loaded after
-  construction. The assembly is a short chain of parameter-only aten ops that
-  the compile pipeline constant-folds out of the hot path.
+* Eager calls pack the current parameters into forward and transpose planes.
+  CUDA freeze prepares the same planes once on the private evaluation copy
+  and traces them as constants.
 * The rotation contracts only the degree-block entries of the Wigner matrix.
   That is exact for the block-diagonal Wigner-D the model builds and is the same
   contract the Triton flash aggregation already uses for its inverse rotation;
@@ -70,6 +68,7 @@ __all__ = [
     "ensure_registered",
     "make_cuda_so2_conv",
     "op_available",
+    "pack_conv_weight",
 ]
 
 _RUN_TABLE_CACHE: dict[int, tuple[torch.Tensor, ...]] = {}
@@ -308,7 +307,7 @@ def _forward_fake(
         node,
         x.new_empty(runs.shape[0], n_focus, n_head),
         torch.empty_like(node),
-        x.new_empty(w0.shape[0], runs.shape[0], n_focus, row),
+        x.new_empty(w0.shape[1], runs.shape[0], n_focus, row),
     )
 
 
@@ -556,6 +555,19 @@ def ensure_registered() -> None:
         _register_ops()
 
 
+def pack_conv_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Pack forward and transpose matrices for four-wide CUDA reduction loads.
+
+    The input has shape (layers, focus, input, output). Each plane stores
+    four consecutive reduction coefficients for one output column.
+    """
+
+    def plane(matrix: torch.Tensor) -> torch.Tensor:
+        return matrix.unflatten(-2, (-1, 4)).transpose(-2, -1).flatten(2, 3)
+
+    return torch.stack((plane(weight), plane(weight.mT)))
+
+
 class SO2ConvCuda:
     """Per-convolution entry driving the fused CUDA value path.
 
@@ -646,14 +658,22 @@ class SO2ConvCuda:
         kc = torch.matmul(rad_feat.flatten(1), mixer.weight)
         return kc, mixer.channel_basis.reshape(self._rank, -1)
 
+    def prepare_inference_weights(self) -> None:
+        """Store both immutable reduction-vector layouts before CPU tracing."""
+        for name, weight in zip(
+            ("_cuda_w0", "_cuda_w1", "_cuda_gw"), self._pack_weights(), strict=True
+        ):
+            self._conv.register_buffer(name, weight, persistent=False)
+
     def _pack_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stack the SO(2) block weights and gate projections per layer.
 
-        Returns ``(w0, w1, gw)`` with shapes ``(n_layers, F, M0, M0)``,
-        ``(n_layers, F, M1, M1)`` and ``(n_gated, F, Cf, lmax * Cf)``, all in
-        the ``(in, out)`` convention the operator expects.
+        Each of the three tensors holds the forward and transpose planes
+        consumed by the same convolution and its coordinate adjoint.
         """
         conv = self._conv
+        if hasattr(conv, "_cuda_w0"):
+            return conv._cuda_w0, conv._cuda_w1, conv._cuda_gw
         m0 = (conv.lmax + 1) * conv.so2_focus_dim
         w0_list, w1_list, gw_list = [], [], []
         # A parity map has no W_v block, so its |m| = 1 block is
@@ -675,9 +695,9 @@ class SO2ConvCuda:
                     .permute(1, 0, 2)
                 )
         return (
-            torch.stack(w0_list).contiguous(),
-            torch.stack(w1_list).contiguous(),
-            torch.stack(gw_list).contiguous(),
+            pack_conv_weight(torch.stack(w0_list)),
+            pack_conv_weight(torch.stack(w1_list)),
+            pack_conv_weight(torch.stack(gw_list)),
         )
 
     def _focus_scale(

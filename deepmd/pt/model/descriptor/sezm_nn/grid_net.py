@@ -734,19 +734,16 @@ class BaseGridNet(nn.Module):
         # The operator is instantiated per coefficient-slot count, which this
         # projector fixes, so the choice is made once here rather than per call.
         self._grid_pair_fn = None
+        self._full_grid_scalar = False
         if (
             cuda_infer_level() >= 1
             and self.projector.to_grid_mat.dtype is torch.float32
         ):
             from deepmd.pt_expt.kernels.cuda.dpa4.grid_pair import (
-                SUPPORTED_SLOTS,
-                grid_pair,
-                op_available,
+                bind_grid_pair,
             )
 
-            slots = int(self.projector.to_grid_mat.shape[1])
-            if op_available() and slots in SUPPORTED_SLOTS:
-                self._grid_pair_fn = grid_pair
+            bind_grid_pair(self)
         # The training form differentiates the same expression inside the
         # force graph: a Triton tensor-core sandwich (grid-axis blocks, one
         # resident output tile) with analytic first and second order, one
@@ -854,11 +851,10 @@ class BaseGridNet(nn.Module):
         The final SeZM readout consumes only ``l=0``. SO(3) Haar orthogonality
         reduces its quadratic grid projection to a weighted coefficient inner
         product. Other projectors restrict the inverse grid projection to the
-        scalar row. Accelerated inference keeps the full fused pair projection
-        because materializing a scalar-only fallback grid would be slower than
-        that fused operator.
+        scalar row. An underintegrated SO(3) grid retains its checkpoint's
+        quadrature or analytic readout regardless of the available kernel.
         """
-        if self._grid_pair_fn is not None and not self.training:
+        if self._full_grid_scalar and not self.training:
             return self._slice_scalar_layout(self.forward(query, context))
         return self._forward(query, context, scalar_only=True)
 
@@ -1100,16 +1096,17 @@ class BaseGridNet(nn.Module):
         torch.Tensor or None
             Coefficient result with shape (N, D, F, n_frames * C).
         """
-        c_wide = left.shape[3] // self.n_frames
-        if c_wide % 32 != 0 or left.shape != right.shape:
-            return None
         if self.training:
             # Training form: frame-packed operands ride through unreshaped,
             # with analytic first and second order behind the call. The
             # operator carries an autocast rule, so under AMP it runs the
             # same bf16-with-fp32-accumulation regime as the dense einsum
             # composition it replaces.
-            if self._grid_pair_train_fn is None:
+            if (
+                self._grid_pair_train_fn is None
+                or left.shape != right.shape
+                or (left.shape[3] // self.n_frames) % 32 != 0
+            ):
                 return None
             return self._grid_pair_train_fn(
                 left,
@@ -1118,19 +1115,11 @@ class BaseGridNet(nn.Module):
                 self._from_grid_t,
                 self.n_frames,
             )
-        if self._grid_pair_fn is None or left.shape[2] != 1:
+        if self._grid_pair_fn is None:
             return None
-        if left.dtype != torch.float32 or right.dtype != torch.float32:
-            return None
-        n_batch, coeff_dim = left.shape[0], left.shape[1]
-        flat_p = coeff_dim * self.n_frames
-        out = self._grid_pair_fn(
-            left.reshape(n_batch, flat_p, c_wide),
-            right.reshape(n_batch, flat_p, c_wide),
-            self.projector.to_grid_mat,
-            self._from_grid_t,
+        return self._grid_pair_fn(
+            left, right, self.projector.to_grid_mat, self._from_grid_t, self.n_frames
         )
-        return out.reshape(n_batch, coeff_dim, 1, self.n_frames * c_wide)
 
     def _project_pair_in_one_transform(
         self,

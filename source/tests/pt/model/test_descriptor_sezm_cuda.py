@@ -40,6 +40,7 @@ try:
     from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv import (
         edge_csr,
         ensure_registered,
+        pack_conv_weight,
         wigner_run_tables,
     )
     from deepmd.pt_expt.kernels.cuda.dpa4.wigner_dense import (
@@ -365,9 +366,9 @@ class ConvCase:
             runs,
             self.kc,
             self.cb,
-            self.w0,
-            self.w1,
-            self.gw,
+            pack_conv_weight(self.w0),
+            pack_conv_weight(self.w1),
+            pack_conv_weight(self.gw),
             self.q,
             self.k,
             self.logit_w,
