@@ -255,10 +255,14 @@ def test_evaluate_parse(systems, tmp_path):
     open(fake_ckpt, "w").close()
 
     # Need an existing system path for the test glob to resolve.
-    test_glob = _make_systems(tmp_path, "test", 5)
+    test_glob = _make_systems(tmp_path, "test", 2)
 
     canned_stdout = (
-        "DEEPMD INFO    # number of test data : 42\n"
+        "DEEPMD INFO    # testing system : /tmp/number of test data 500/sample\n"
+        "DEEPMD INFO    # testing system : /tmp/number of systems 900/sample\n"
+        "DEEPMD INFO    # number of systems : 2\n"
+        "DEEPMD INFO    # number of test data : 12\n"
+        "[2026-12-06 10:00:00] DEEPMD INFO    # number of test data : 30 \n"
         "DEEPMD INFO    PROPERTY MAE            : 0.006789 units\n"
         "DEEPMD INFO    PROPERTY RMSE           : 0.012345 units\n"
     )
@@ -274,6 +278,7 @@ def test_evaluate_parse(systems, tmp_path):
     assert out["rmse"] == pytest.approx(0.012345)
     assert out["mae"] == pytest.approx(0.006789)
     assert out["n_frames"] == 42
+    assert out["n_systems"] == 2
     # evaluate() concatenates stdout + "\n" + stderr; canned_stdout must be in it.
     assert canned_stdout in out["_raw_stdout"]
     assert (
