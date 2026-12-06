@@ -283,12 +283,12 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic):
         DeepPot,
     )
 
-    model = _MODEL.with_name("deeppot_dpa4c_spin_graph.pt2")
+    model = _MODEL.with_name("deeppot_dpa4c_spin_lmp_params.pt2")
     lmp = shutil.which("lmp")
-    if not model.is_file():
-        pytest.skip("parameterized native-spin graph fixture is not installed")
-    if not lmp:
-        _unavailable("requires LAMMPS and the gen_dpa4c_spin.py graph fixture")
+    if not model.is_file() or not lmp:
+        _unavailable(
+            "requires LAMMPS and the parameterized gen_dpa4c_spin_lmp.py fixture"
+        )
     commands = [
         "units metal",
         "atom_style spin",

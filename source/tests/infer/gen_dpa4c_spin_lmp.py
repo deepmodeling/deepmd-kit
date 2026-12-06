@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate a minimal native-spin DPA4C graph ``.pt2`` for LAMMPS ``dpa4spin``.
-
-Unlike ``gen_dpa4c_spin.py``, this archive carries no fparam, aparam, or
-charge/spin condition so ``pair_style dpa4spin`` can load it without extra
-keywords. Used by ``source/lmp/tests/test_dpa4spin_magnetic_force.py``.
-"""
+"""Generate CPU native-spin LAMMPS fixtures with and without frame/atom parameters."""
 
 from __future__ import (
     annotations,
@@ -48,7 +43,7 @@ _JITTER_SEED = 20260817
 OUT = os.path.join(os.path.dirname(__file__), "deeppot_dpa4c_spin_lmp.pt2")
 
 
-def main() -> None:
+def export(cfg: dict, path: str) -> None:
     from torch._inductor import config as inductor_config
 
     from deepmd.dpmodel.model.model import (
@@ -60,23 +55,23 @@ def main() -> None:
 
     ensure_inductor_compiler()
     load_custom_ops()
-    model = get_model(copy.deepcopy(CFG))
+    model = get_model(copy.deepcopy(cfg))
     md = jitter_zero_arrays(model.serialize(), np.random.default_rng(_JITTER_SEED))
     data = {
         "model": md,
-        "model_def_script": CFG,
+        "model_def_script": cfg,
         "backend": "dpmodel",
         "software": "deepmd-kit",
         "version": "3.0.0",
     }
-    print(f"Exporting {OUT}")  # noqa: T201
+    print(f"Exporting {path}")  # noqa: T201
     # PyTorch 2.11's single-threaded CPU SIMD gather codegen can use an
     # index temporary before declaring it. This tiny fixture checks adapter
     # magnetic-force conventions, so scalar codegen avoids that compiler bug
     # without changing production exports or CUDA compilation.
     with inductor_config.patch({"cpp.simdlen": 1}):
-        deserialize_to_file(OUT, data, do_atomic_virial=True, lower_kind="graph")
-    with zipfile.ZipFile(OUT) as zf:
+        deserialize_to_file(path, data, do_atomic_virial=True, lower_kind="graph")
+    with zipfile.ZipFile(path) as zf:
         meta = json.loads(zf.read("model/extra/metadata.json").decode())
     print(  # noqa: T201
         json.dumps(
@@ -97,4 +92,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    export(CFG, OUT)
+    params = copy.deepcopy(CFG)
+    params["fitting_net"].update(numb_fparam=2, numb_aparam=1)
+    export(
+        params, os.path.join(os.path.dirname(OUT), "deeppot_dpa4c_spin_lmp_params.pt2")
+    )
