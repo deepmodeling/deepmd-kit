@@ -31,7 +31,10 @@ from deepmd.dpmodel.utils.neighbor_list import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.exclude_mask import PairExcludeMask
+    from deepmd.dpmodel.utils.exclude_mask import (
+        PairExcludeMask,
+    )
+
 from deepmd.pt_expt.utils.edge_schema import (
     edge_schema_from_ij_shifts,
     merge_frame_edge_schemas,
@@ -44,7 +47,9 @@ from deepmd.pt_expt.utils.vesin_search import (
 def is_vesin_torch_available() -> bool:
     """Whether the device-capable ``vesin_torch`` neighbor list is importable."""
     try:
-        from vesin_torch import NeighborList  # noqa: F401
+        from vesin_torch import (  # noqa: F401
+            NeighborList,
+        )
     except ImportError:
         return False
     return True
