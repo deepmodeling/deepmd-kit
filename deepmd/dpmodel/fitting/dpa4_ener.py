@@ -639,21 +639,18 @@ class SeZMEnergyFittingNet(InvarFitting):
         task_embedding: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        conditioning = resolve_task_embedding(
-            {"task_embedding": task_embedding, "dim_case_embd": dim_case_embd}
+        self.task_embedding = resolve_task_embedding(
+            {
+                "task_embedding": task_embedding,
+                "dim_case_embd": dim_case_embd,
+                "case_film_embd": case_film_embd,
+                "moe": kwargs.get("moe"),
+            }
         )
-        self.task_embedding = (
-            conditioning
-            if conditioning is not None and conditioning["type"] == "embedding"
-            else None
-        )
-        if conditioning is not None:
-            dim_case_embd = conditioning["dim"]
         if self.task_embedding is not None:
-            if case_film_embd or kwargs.get("moe") is not None:
-                raise ValueError(
-                    "task_embedding cannot be combined with case_film_embd or fitting MoE"
-                )
+            dim_case_embd = self.task_embedding["dim"]
+            if self.task_embedding["type"] == "one-hot":
+                self.task_embedding = None
         neuron = _resolve_auto_neuron(
             neuron,
             dim_descrpt=dim_descrpt,
@@ -716,12 +713,7 @@ class SeZMEnergyFittingNet(InvarFitting):
         return self.task_layer2(self.task_layer1(self.case_embd))
 
     def initialize_task_embedding(self, task_id: str) -> None:
-        """Initialize a branch-local vector without depending on task ordering.
-
-        The trainer supplies the canonical checkpoint branch key, or the
-        configured task name for a single-task model. Fine-tuning subsequently
-        loads a selected parent's vector into the new branch's own storage.
-        """
+        """Seed a private row by canonical task name, independently of task order."""
         if self.task_embedding is None:
             return
         if self.seed is None:
@@ -989,21 +981,18 @@ class SeZMEnergyFittingNet(InvarFitting):
 
     def serialize(self) -> dict:
         """Serialize the fitting to dict."""
-        return {
-            **super().serialize(),
-            "type": "sezm_ener",
-            "case_film_embd": self.case_film_embd,
-            **(
+        data = super().serialize()
+        data.update(type="sezm_ener", case_film_embd=self.case_film_embd)
+        if self.task_embedding is not None:
+            data.update(
                 {
                     "@version": _TASK_EMBEDDING_SERIALIZATION_VERSION,
                     "task_embedding": self.task_embedding,
                     "task_layers": [
-                        self.task_layer1.serialize(),
-                        self.task_layer2.serialize(),
+                        layer.serialize()
+                        for layer in (self.task_layer1, self.task_layer2)
                     ],
                     "dim_case_embd": 0,
                 }
-                if self.task_embedding is not None
-                else {}
-            ),
-        }
+            )
+        return data

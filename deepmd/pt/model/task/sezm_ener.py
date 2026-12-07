@@ -39,9 +39,6 @@ from deepmd.pt.utils.utils import (
     to_numpy_array,
     to_torch_tensor,
 )
-from deepmd.utils.task_embedding import (
-    resolve_task_embedding,
-)
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -574,18 +571,10 @@ class SeZMEnergyFittingNet(InvarFitting):
         seed: int | list[int] | None = None,
         type_map: list[str] | None = None,
         default_fparam: list | None = None,
-        task_embedding: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        conditioning = resolve_task_embedding(
-            {"task_embedding": task_embedding, "dim_case_embd": dim_case_embd}
-        )
-        if conditioning is not None:
-            if conditioning["type"] == "embedding":
-                raise ValueError(
-                    "Learned task_embedding is supported only by the pt_expt backend"
-                )
-            dim_case_embd = conditioning["dim"]
+        if kwargs.get("task_embedding") is not None:
+            raise ValueError("task_embedding is supported only by the pt_expt backend")
         neuron = _resolve_auto_neuron(
             neuron,
             dim_descrpt=dim_descrpt,
@@ -617,8 +606,6 @@ class SeZMEnergyFittingNet(InvarFitting):
         self.bias_out = bool(bias_out)
         self.case_film_embd = bool(case_film_embd and self.dim_case_embd > 0)
         self._build_glu_fitting_layers()
-        if task_embedding is not None:
-            GeneralFitting.set_case_embd(self, 0)
 
     def _build_glu_fitting_layers(self) -> None:
         # === Step 1. Derive input/output dimensions ===

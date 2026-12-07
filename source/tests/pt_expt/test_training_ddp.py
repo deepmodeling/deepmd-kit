@@ -2017,7 +2017,9 @@ def _worker_experts_train(
         dist.destroy_process_group()
 
 
-def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
+def _worker_experts_gradients(
+    rank, world_size, port, data_dir, result_dict, learned_tasks=False
+):
     """Worker: reduced gradients of one step against their average over the ranks."""
     from deepmd.utils.model_preset import (
         expand_model_preset,
@@ -2031,16 +2033,34 @@ def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
         old_cwd = os.getcwd()
         os.chdir(tmpdir)
         try:
-            config = _make_experts_config(
-                data_dir, multi_task=False, compiled=False, zero_stage=0
+            links = None
+            if learned_tasks:
+                config = _make_multitask_config(data_dir)
+                config["model"]["shared_dict"]["fitting"] = {
+                    "type": "dpa4_ener",
+                    "neuron": [16],
+                    "precision": "float64",
+                    "task_embedding": {"type": "embedding", "dim": 3},
+                    "seed": 43,
+                }
+                for branch in config["model"]["model_dict"].values():
+                    branch["fitting_net"] = "fitting"
+                config["training"]["task_sampling"] = "independent"
+                config["model"], links = preprocess_shared_params(config["model"])
+            else:
+                config = _make_experts_config(
+                    data_dir, multi_task=False, compiled=False, zero_stage=0
+                )
+                # No rank sees B or C.
+                config["model"]["type_map"] = ["O", "H", "B", "C"]
+                config["model"] = expand_model_preset(config["model"])
+            config = normalize(
+                update_deepmd_input(config, warning=False), multi_task=learned_tasks
             )
-            # No rank sees B or C.
-            config["model"]["type_map"] = ["O", "H", "B", "C"]
-            config["model"] = expand_model_preset(config["model"])
-            config = normalize(update_deepmd_input(config, warning=False))
-            trainer = get_trainer(config)
-            inputs, labels = trainer.get_data(is_train=True)
-            if rank == 1:
+            trainer = get_trainer(config, shared_links=links)
+            task_key = trainer.model_keys[rank] if learned_tasks else "Default"
+            inputs, labels = trainer.get_data(is_train=True, task_key=task_key)
+            if rank == 1 and not learned_tasks:
                 # Only the other rank sees H.
                 inputs["atype"] = torch.zeros_like(inputs["atype"])
             parameters = [p for p in trainer.wrapper.parameters() if p.requires_grad]
@@ -2048,7 +2068,7 @@ def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
             def loss(module):
                 torch.manual_seed(rank)
                 _, value, _ = module(
-                    **inputs, cur_lr=1e-3, label=labels, task_key="Default"
+                    **inputs, cur_lr=1e-3, label=labels, task_key=task_key
                 )
                 return value
 
@@ -2076,7 +2096,8 @@ def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
                 reduced += tensor.numel()
                 return all_reduce(tensor, *args, **kwargs)
 
-            trainer._element_rows.observe(inputs["atype"])
+            if trainer._element_rows is not None:
+                trainer._element_rows.observe(inputs["atype"])
             with patch.object(dist, "all_reduce", counting_all_reduce):
                 loss(trainer.wrapper).backward()
             errors = [
@@ -2084,112 +2105,31 @@ def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
                 for parameter, whole in zip(parameters, expected, strict=True)
                 if bool(whole.any())
             ]
-            result_dict[rank] = {
+            result = {
                 "error": max(errors),
                 "reduced": reduced,
-                "whole": sum(parameter.numel() for parameter in parameters),
+                "whole": sum(p.numel() for p in parameters),
             }
+            if learned_tasks:
+                vectors = {
+                    key: model.get_fitting_net().case_embd
+                    for key, model in trainer.models.items()
+                }
+                assert len({p.data_ptr() for p in vectors.values()}) == world_size
+                assert all(
+                    p.grad is not None and p.grad.abs().max() > 0
+                    for p in vectors.values()
+                )
+                trainer._optimizer_step()
+                result["vectors"] = {
+                    key: p.detach().cpu().clone() for key, p in vectors.items()
+                }
+            result_dict[rank] = result
         finally:
             os.chdir(old_cwd)
             shutil.rmtree(tmpdir, ignore_errors=True)
     finally:
         dist.destroy_process_group()
-
-
-def _worker_learned_task_gradients(rank, world_size, port, data_dir, result_dict):
-    """Different heads per rank must reduce both private task vectors."""
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=world_size)
-    old_cwd = os.getcwd()
-    try:
-        with tempfile.TemporaryDirectory(prefix=f"ddp_task_vector_{rank}_") as tmp:
-            os.chdir(tmp)
-            config = _make_multitask_config(data_dir)
-            config["optimizer"] = {"type": "Adam"}
-            config["model"]["shared_dict"]["fitting"] = {
-                "type": "dpa4_ener",
-                "neuron": [16],
-                "precision": "float64",
-                "task_embedding": {"type": "embedding", "dim": 3},
-                "seed": 43,
-            }
-            for model in config["model"]["model_dict"].values():
-                model["fitting_net"] = "fitting"
-            config["training"]["task_sampling"] = "independent"
-            config["model"], links = preprocess_shared_params(config["model"])
-            config = normalize(config, multi_task=True, backend="pt_expt")
-            trainer = get_trainer(config, shared_links=links)
-            task_key = trainer.model_keys[rank]
-            inputs, labels = trainer.get_data(is_train=True, task_key=task_key)
-            parameters = [p for p in trainer.wrapper.parameters() if p.requires_grad]
-
-            def loss(module):
-                _, value, _ = module(
-                    **inputs, cur_lr=1e-3, label=labels, task_key=task_key
-                )
-                return value
-
-            expected = []
-            for parameter, gradient in zip(
-                parameters,
-                torch.autograd.grad(
-                    loss(trainer._unwrapped), parameters, allow_unused=True
-                ),
-                strict=True,
-            ):
-                whole = torch.zeros_like(
-                    parameter, memory_format=torch.contiguous_format
-                )
-                if gradient is not None:
-                    whole.copy_(gradient)
-                dist.all_reduce(whole)
-                expected.append(whole / world_size)
-            loss(trainer.wrapper).backward()
-            for parameter, whole in zip(parameters, expected, strict=True):
-                actual = (
-                    parameter.grad
-                    if parameter.grad is not None
-                    else torch.zeros_like(parameter)
-                )
-                torch.testing.assert_close(actual, whole, rtol=1e-10, atol=1e-10)
-            vectors = {
-                key: model.get_fitting_net().case_embd
-                for key, model in trainer.models.items()
-            }
-            assert len({v.data_ptr() for v in vectors.values()}) == 2
-            for vector in vectors.values():
-                assert vector.grad is not None and vector.grad.abs().max() > 0
-            trainer._optimizer_step()
-            result_dict[rank] = {
-                key: vector.detach().cpu().clone() for key, vector in vectors.items()
-            }
-            trainer._close_data_systems()
-            os.chdir(old_cwd)
-    finally:
-        os.chdir(old_cwd)
-        dist.destroy_process_group()
-
-
-class TestDDPLearnedTaskVectors(unittest.TestCase):
-    def test_private_vector_gradients_match_explicit_average(self) -> None:
-        if not os.path.isdir(_PT_DATA):
-            self.skipTest(f"Test data not found: {_PT_DATA}")
-        result_dict = mp.Manager().dict()
-        mp.spawn(
-            launch_worker,
-            args=(
-                "_worker_learned_task_gradients",
-                2,
-                _find_free_port(),
-                _PT_DATA,
-                result_dict,
-            ),
-            nprocs=2,
-            join=True,
-        )
-        for key, vector in result_dict[0].items():
-            torch.testing.assert_close(vector, result_dict[1][key], rtol=0, atol=0)
 
 
 class TestDDPExperts(unittest.TestCase):
@@ -2242,20 +2182,37 @@ class TestDDPExperts(unittest.TestCase):
         self.assertEqual(any(name in trained for name in task), multi_task)
         self.assertFalse(results[0]["task_shared"])
 
-    def test_element_rows_reduce_to_the_whole_average(self) -> None:
-        """Reducing the rows of the present elements gives the full average."""
-        port = _find_free_port()
+    def _gradient_results(self, learned_tasks=False):
         result_dict = mp.Manager().dict()
         mp.spawn(
             launch_worker,
-            args=("_worker_experts_gradients", 2, port, self.data_dir, result_dict),
+            args=(
+                "_worker_experts_gradients",
+                2,
+                _find_free_port(),
+                self.data_dir,
+                result_dict,
+                learned_tasks,
+            ),
             nprocs=2,
             join=True,
         )
-        for result in dict(result_dict).values():
+        return dict(result_dict)
+
+    def test_element_rows_reduce_to_the_whole_average(self) -> None:
+        for result in self._gradient_results().values():
             self.assertLess(result["error"], 1e-4)
             self.assertGreater(result["reduced"], 0)
             self.assertLess(result["reduced"], result["whole"])
+
+    def test_learned_task_vectors_reduce_to_the_whole_average(self) -> None:
+        results = self._gradient_results(learned_tasks=True)
+        for result in results.values():
+            self.assertLess(result["error"], 1e-10)
+        for key, vector in results[0]["vectors"].items():
+            torch.testing.assert_close(
+                vector, results[1]["vectors"][key], rtol=0, atol=0
+            )
 
     def test_single_task(self) -> None:
         self._train(multi_task=False, compiled=False)

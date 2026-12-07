@@ -50,7 +50,7 @@ from deepmd.utils.plugin import (
     Plugin,
 )
 from deepmd.utils.task_embedding import (
-    iter_fitting_configs,
+    iter_task_embedding_configs,
     resolve_task_embedding,
 )
 
@@ -3360,7 +3360,7 @@ def fitting_sezm_ener() -> list[Argument]:
                         Argument(
                             "one-hot",
                             dict,
-                            doc=supported_backends("pt", "pt_expt")
+                            doc=supported_backends("pt_expt")
                             + "Use the task index to select a fixed one-hot vector; dim must cover the task indices.",
                         ),
                         Argument(
@@ -3373,7 +3373,7 @@ def fitting_sezm_ener() -> list[Argument]:
                     doc="Task conditioning representation.",
                 )
             ],
-            doc=supported_backends("pt", "pt_expt")
+            doc=supported_backends("pt_expt")
             + "Select one-hot or learned embedding conditioning through type. "
             "Set dim explicitly. Cannot be combined with dim_case_embd.",
         ),
@@ -7841,26 +7841,12 @@ def validate_task_embedding_configuration(
     data: dict[str, Any], backend: str | None = None
 ) -> None:
     """Reject unsupported task-conditioning modes before a backend builds data."""
-    for _, fitting in iter_fitting_configs(data.get("model", {})):
+    for _, fitting in iter_task_embedding_configs(data.get("model", {})):
         if fitting.get("task_embedding") is None:
             continue
-        config = resolve_task_embedding(fitting)
-        if config["type"] == "one-hot":
-            if backend not in (None, "pt", "pt_expt"):
-                raise ValueError(
-                    "one-hot task_embedding is supported only by the pt and pt_expt backends"
-                )
-            if fitting.get("moe") is not None:
-                raise ValueError(
-                    "one-hot task_embedding cannot be combined with fitting MoE"
-                )
-            continue
+        resolve_task_embedding(fitting)
         if backend not in (None, "pt_expt"):
             raise ValueError("task_embedding is supported only by the pt_expt backend")
-        if fitting.get("case_film_embd", False) or fitting.get("moe") is not None:
-            raise ValueError(
-                "task_embedding cannot be combined with case_film_embd or fitting MoE"
-            )
 
 
 def normalize(

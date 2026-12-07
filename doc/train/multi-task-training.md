@@ -125,65 +125,31 @@ users can refer to [this section](./finetuning.md#fine-tuning-from-a-multi-task-
 
 ## Task conditioning for DPA4 fitting
 
-For `dpa4_ener` / `sezm_ener`, select the representation through the shared
-`task_embedding` interface. `type: "one-hot"` selects a fixed one-hot vector
-on the PyTorch and PyTorch Exportable backends. `type: "embedding"` selects a
-learned row and shared two-layer MLP on PyTorch Exportable (`--pt-expt`).
-Both modes require an explicit positive `dim`; there is no default width.
-For example, a learned width of 16 is configured as:
+The PyTorch Exportable backend (`--pt-expt`) supports two representations for
+`dpa4_ener` / `sezm_ener`, configured in the shared fitting:
 
 ```json
-{
-  "type": "dpa4_ener",
-  "neuron": [
-    352
-  ],
-  "task_embedding": {
-    "type": "embedding",
-    "dim": 16
-  }
-}
+{"task_embedding": {"type": "embedding", "dim": 16}}
 ```
 
-The one-hot alternative for two tasks is
-`"task_embedding": {"type": "one-hot", "dim": 2}`. Its width must cover the
-task indices. The existing `dim_case_embd` spelling remains available for
-one-hot configurations; specify only one of these two fields.
+`type: "one-hot"` selects a fixed one-hot vector; its `dim` must cover the task
+indices. `type: "embedding"` selects a private trainable row and applies two
+shared `Linear(dim, dim) + tanh` layers before concatenating it with the
+descriptor. Both `type` and positive `dim` are required; 16 is only an example.
+The existing `dim_case_embd` spelling remains available for one-hot conditioning
+on its existing backends. Do not enable both fields.
 
-In learned mode, the existing task index selects a branch and its trainable
-embedding row. Two shared affine layers, each followed by `tanh`, encode it before
-concatenation with the descriptor. Both layers have input and output width
-`dim`, with no residual connection. The fitting weights and MLP are shared,
-while the embedding rows and atomic-energy biases are private. The
-width does not depend on the number or ordering of branches: four tasks can
-use three-dimensional task vectors. Single-task training also trains and saves
-a vector, so a new-format single-task checkpoint can initialize multiple tasks.
-Vectors use Adam's vector route under HybridMuon.
+The learned width is independent of task count, including single-task training.
+Initial rows use the fitting seed and canonical task name. For fine-tuning,
+set each branch's `finetune_head` to its parent: new rows copy the parent's
+value into private storage, and the shared network keeps its shape and weights.
+Use the same embedding width and architecture. Subsequent updates of shared
+weights can change old heads' predictions.
 
-Initial vectors are seeded by the fitting seed and canonical branch name (the
-configured `task` or `Default` for a single-task model), independently of branch
-ordering. During fine-tuning, explicitly set `finetune_head` in every new branch
-to select its parent. Each new vector copies that parent's value into independent
-storage. Continue using the same embedding width and fitting architecture;
-additional branches do not resize the shared network. A task must be registered
-in the next training configuration before use. Training does not add heads to a
-running optimizer or distributed wrapper.
-
-For a fair comparison with one-hot conditioning, specify the same resolved
-`neuron` widths rather than allowing a changed input width to change automatic
-hidden widths. Learned vectors cannot be combined with `dim_case_embd`,
-`case_film_embd`, or fitting MoE. Other training backends reject this option.
-Legacy one-hot checkpoints are not automatically converted to learned vectors.
-Initialization and restart reject a changed conditioning mode or embedding
-width, even if the checkpoint tensors have matching shapes. These checks and
-the backend restriction also apply to fittings nested in composed models.
-
-Training checkpoints retain the embedding rows and both MLP layers. Freezing a
-selected branch evaluates its MLP once and absorbs the resulting fixed code
-into the first fitting affine layer, preserving that branch's outputs
-within floating-point precision. Adding a head preserves existing weights;
-subsequent updates of shared parameters can change predictions of old heads.
-Freezing the shared fitting and MLP while training only new embedding rows is
-a separate policy.
+Learned conditioning cannot be combined with FiLM or fitting MoE. Checkpoint
+loading rejects implicit conversion from one-hot or a different learned width.
+Freezing a branch folds its encoded row into the first fitting affine layer.
+For fair comparisons, keep the resolved fitting `neuron` widths, data budget,
+optimizer and learning-rate schedule equal.
 
 [^1]: Duo Zhang, Xinzijian Liu, Xiangyu Zhang, Chengqian Zhang, Chun Cai, Hangrui Bi, Yiming Du, Xuejian Qin, Anyang Peng, Jiameng Huang, Bowen Li, Yifan Shan, Jinzhe Zeng, Yuzhi Zhang, Siyuan Liu, Yifan Li, Junhan Chang, Xinyan Wang, Shuo Zhou, Jianchuan Liu, Xiaoshan Luo, Zhenyu Wang, Wanrun Jiang, Jing Wu, Yudi Yang, Jiyuan Yang, Manyi Yang, Fu-Qiang Gong, Linshuang Zhang, Mengchao Shi, Fu-Zhi Dai, Darrin M. York, Shi Liu, Tong Zhu, Zhicheng Zhong, Jian Lv, Jun Cheng, Weile Jia, Mohan Chen, Guolin Ke, Weinan E, Linfeng Zhang, Han Wang, DPA-2: a large atomic model as a multi-task learner. npj Comput Mater 10, 293 (2024). [DOI: 10.1038/s41524-024-01493-2](https://doi.org/10.1038/s41524-024-01493-2) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).

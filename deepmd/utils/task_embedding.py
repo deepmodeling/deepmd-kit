@@ -28,32 +28,27 @@ def resolve_task_embedding(fitting: Mapping[str, Any]) -> dict[str, Any] | None:
         raise ValueError("task_embedding.dim must be an explicit positive integer")
     if legacy_dim:
         raise ValueError("task_embedding cannot be combined with dim_case_embd")
+    if fitting.get("moe") is not None or (
+        kind == "embedding" and fitting.get("case_film_embd", False)
+    ):
+        raise ValueError(
+            "task_embedding cannot be combined with fitting MoE or learned FiLM"
+        )
     return {"type": kind, "dim": dim}
 
 
-def iter_fitting_configs(
-    model: Mapping[str, Any],
+def iter_task_embedding_configs(
+    model: Any, path: tuple[str, ...] = ()
 ) -> Iterator[tuple[tuple[str, ...], Mapping[str, Any]]]:
-    """Visit fittings and shared references in single, multi and composed models."""
-
-    def walk(
-        node: Mapping[str, Any],
-        path: tuple[str, ...],
-        shared: Mapping[str, Any],
-    ) -> Iterator[tuple[tuple[str, ...], Mapping[str, Any]]]:
-        shared = {**shared, **node.get("shared_dict", {})}
-        fitting = node.get("fitting_net")
-        if isinstance(fitting, str):
-            fitting = shared.get(fitting.split(":", 1)[0])
-        if isinstance(fitting, Mapping):
-            yield (*path, "fitting_net"), fitting
-        for index, child in enumerate(node.get("models", ())):
-            if isinstance(child, Mapping):
-                yield from walk(child, (*path, "models", str(index)), shared)
-
-    branches = model.get("model_dict", {"Default": model})
-    for key, branch in branches.items():
-        yield from walk(branch, (key,), model.get("shared_dict", {}))
+    """Walk task options in models, compositions and shared definitions."""
+    if isinstance(model, Mapping):
+        if "task_embedding" in model:
+            yield path, model
+        for key, value in model.items():
+            yield from iter_task_embedding_configs(value, (*path, key))
+    elif isinstance(model, list):
+        for index, value in enumerate(model):
+            yield from iter_task_embedding_configs(value, (*path, str(index)))
 
 
 def validate_task_embedding_loading(
@@ -62,40 +57,22 @@ def validate_task_embedding_loading(
     *,
     adopt_source_config: bool = False,
 ) -> None:
-    """Reject implicit conditioning conversion, even when tensor shapes match.
-
-    Fine-tuning with the pretrained script may inherit an omitted mode from
-    that script. Normal initialization and restart must keep the same mode.
-    """
-    target_fittings = dict(iter_fitting_configs(target))
-    source_fittings = dict(iter_fitting_configs(source))
+    """Keep the pretrained representation, optionally inheriting an omitted one."""
+    target_fittings = dict(iter_task_embedding_configs(target))
+    source_fittings = dict(iter_task_embedding_configs(source))
     for path in sorted(target_fittings.keys() | source_fittings.keys()):
         target_fitting = target_fittings.get(path, {})
         target_task = resolve_task_embedding(target_fitting)
         source_task = resolve_task_embedding(source_fittings.get(path, {}))
-        target_task = (
-            target_task if target_task and target_task["type"] == "embedding" else None
-        )
-        source_task = (
-            source_task if source_task and source_task["type"] == "embedding" else None
-        )
-        if target_task is None and source_task is None:
-            continue
-        if (
-            source_task is not None
-            and target_task is None
-            and adopt_source_config
-            and target_fitting.get("task_embedding") is None
+        if not any(
+            config and config["type"] == "embedding"
+            for config in (target_task, source_task)
         ):
             continue
-        location = ".".join(path)
-        if target_task is None or source_task is None:
+        if adopt_source_config and target_fitting.get("task_embedding") is None:
+            continue
+        if target_task != source_task:
             raise ValueError(
-                f"Checkpoint task_embedding mode mismatch at {location!r}: "
-                "legacy one-hot checkpoints are not converted, and loading "
-                "must retain the pretrained task_embedding mode."
-            )
-        if target_task["dim"] != source_task["dim"]:
-            raise ValueError(
-                f"task_embedding.dim at {location!r} must match the pretrained fitting"
+                f"task_embedding must match pretrained mode and dim at {'.'.join(path)}; "
+                "legacy one-hot checkpoints are not converted"
             )

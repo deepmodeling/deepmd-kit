@@ -13,6 +13,7 @@ from dargs.dargs import (
 )
 
 from deepmd.utils.argcheck import (
+    fitting_sezm_ener,
     normalize,
     training_args,
 )
@@ -155,3 +156,28 @@ def test_legacy_training_dictionary_remains_a_dictionary() -> None:
 def test_invalid_training_groups_are_rejected(groups: list[dict[str, Any]]) -> None:
     with pytest.raises((ArgumentError, ValueError)):
         normalize(_training_input(groups))
+
+
+@pytest.mark.parametrize("kind", ["one-hot", "embedding"])
+def test_schema_requires_an_explicit_type_and_dimension(kind):
+    from dargs import (
+        Argument,
+    )
+
+    argument = Argument("fitting", dict, fitting_sezm_ener())
+    config = {"task_embedding": {"type": kind, "dim": 7}}
+    normalized = argument.normalize_value(config)
+    argument.check_value(normalized, strict=True)
+    assert normalized["task_embedding"] == config["task_embedding"]
+    for invalid in (
+        {"type": kind},
+        {"dim": 7},
+        {},
+        {"type": kind, "dim": 0},
+        {"type": kind, "dim": -1},
+        {"type": kind, "dim": True},
+        {"type": "unknown", "dim": 7},
+    ):
+        with pytest.raises(ArgumentError):
+            value = argument.normalize_value({"task_embedding": invalid})
+            argument.check_value(value, strict=True)

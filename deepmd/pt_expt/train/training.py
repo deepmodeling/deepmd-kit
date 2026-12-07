@@ -232,27 +232,12 @@ _ATOMIC_MODEL_TASK_BUFFER_NAMES: tuple[str, ...] = ("out_bias", "out_std")
 _AM_PREFIX = "am/"
 
 
-def _task_embedding_fitting(model: torch.nn.Module) -> Any:
-    """Return a fitting with learned task conditioning, if the model has one."""
-    try:
-        fitting = model.get_fitting_net()
-    except (AttributeError, NotImplementedError, ValueError):
-        # Analytical models have no fitting; a composition may have several
-        # owners and deliberately raise ValueError instead of choosing one.
-        return None
-    return fitting if getattr(fitting, "task_embedding", None) is not None else None
-
-
 def _task_embedding_fittings(model: torch.nn.Module) -> list[Any]:
-    """Find private vectors without requiring one fitting owner in a composition."""
-    fitting = _task_embedding_fitting(model)
-    if fitting is not None:
-        return [fitting]
+    """Find learned task vectors, including those inside a composed model."""
     return [
         module
         for module in model.modules()
         if getattr(module, "task_embedding", None) is not None
-        and isinstance(getattr(module, "case_embd", None), torch.nn.Parameter)
     ]
 
 
@@ -430,10 +415,9 @@ def _get_model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
         # Learned task vectors are lifted inputs instead of captured weights.
         # Parameters a branch of a multi-task model owns (the task of its MoE)
         # make the traced graph specific to the branch.
-        fitting = _task_embedding_fitting(model)
-        lifted_task = fitting.case_embd if fitting is not None else None
+        lifted_tasks = {id(f.case_embd) for f in _task_embedding_fittings(model)}
         branch_local = tuple(
-            id(p) for p in branch_local_parameters(model) if p is not lifted_task
+            id(p) for p in branch_local_parameters(model) if id(p) not in lifted_tasks
         )
         for _, p in desc.named_parameters():
             descriptor_id = id(p)

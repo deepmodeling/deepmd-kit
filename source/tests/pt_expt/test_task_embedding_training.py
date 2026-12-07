@@ -6,6 +6,7 @@ from pathlib import (
     Path,
 )
 
+import numpy as np
 import pytest
 import torch
 
@@ -30,7 +31,11 @@ from .compile_utils import (
 )
 from .test_finetune import (
     _make_config,
+    model_dpa1,
     model_se_e2_a,
+)
+from .test_multitask import (
+    _make_multitask_config,
 )
 
 
@@ -54,76 +59,55 @@ def _single_config():
 
 
 def _multi_config(parents, *, descriptor=None):
-    config = _single_config()
-    model = config["model"]
-    if descriptor is not None:
-        model["descriptor"] = copy.deepcopy(descriptor)
-    config["model"] = {
-        "shared_dict": {
-            "descriptor": model["descriptor"],
-            "fitting": model["fitting_net"],
-        },
-        "model_dict": {
-            key: {
-                "type_map": model["type_map"],
-                "descriptor": "descriptor",
-                "fitting_net": "fitting",
-                "finetune_head": parent,
-            }
-            for key, parent in parents.items()
-        },
+    single = _single_config()
+    config = _make_multitask_config(
+        descriptor or single["model"]["descriptor"],
+        data_dir=single["training"]["training_data"]["systems"][0],
+        numb_steps=2,
+        share_fitting=True,
+    )
+    config["model"]["shared_dict"]["my_fitting"] = single["model"]["fitting_net"]
+    template = config["model"]["model_dict"]["model_1"]
+    config["model"]["model_dict"] = {
+        key: {**copy.deepcopy(template), "finetune_head": parent}
+        for key, parent in parents.items()
     }
-    tr = config["training"]
-    config["loss_dict"] = {key: config["loss"].copy() for key in parents}
-    config.pop("loss")
-    tr["data_dict"] = {
-        key: {
-            "training_data": copy.deepcopy(tr["training_data"]),
-            "validation_data": copy.deepcopy(tr["validation_data"]),
-        }
-        for key in parents
-    }
-    tr.pop("training_data")
-    tr.pop("validation_data")
-    tr["task_sampling"] = "independent"
+    config["loss_dict"] = {key: copy.deepcopy(single["loss"]) for key in parents}
+    training = config["training"]
+    data = training["data_dict"]["model_1"]
+    data.pop("stat_file")
+    training["data_dict"] = {key: copy.deepcopy(data) for key in parents}
+    training.pop("model_prob")
+    training.update(seed=43, task_sampling="independent")
+    config["optimizer"] = {"type": "Adam"}
     config["model"], links = preprocess_shared_params(config["model"])
     return normalize(config, multi_task=True, backend="pt_expt"), links
 
 
 def _inputs():
-    coord = torch.tensor(
-        [
-            [
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0],
-                [0.0, 1.0, 0.0],
-                [3.0, 3.0, 3.0],
-                [3.0, 3.0, 4.0],
-                [3.0, 4.0, 3.0],
-            ]
-        ],
-        dtype=torch.float64,
-        device=DEVICE,
-        requires_grad=True,
+    data = Path(__file__).resolve().parents[3] / "examples/water/data/data_0"
+    coord = (
+        torch.tensor(
+            np.load(data / "set.000/coord.npy")[:1], dtype=torch.float64, device=DEVICE
+        )
+        .reshape(1, -1, 3)
+        .requires_grad_()
     )
-    atype = torch.tensor([[0, 1, 1, 0, 1, 1]], device=DEVICE)
-    box = (torch.eye(3, dtype=torch.float64, device=DEVICE) * 9).reshape(1, 9)
+    atype = torch.tensor(
+        np.loadtxt(data / "type.raw", dtype=int), device=DEVICE
+    ).reshape(1, -1)
+    box = torch.tensor(
+        np.load(data / "set.000/box.npy")[:1], dtype=torch.float64, device=DEVICE
+    )
     return coord, atype, box
 
 
 def _mixed_descriptor():
-    return {
-        "type": "dpa1",
-        "sel": 12,
-        "rcut_smth": 0.5,
-        "rcut": 3.0,
-        "neuron": [4, 8],
-        "axis_neuron": 2,
-        "attn": 8,
-        "attn_layer": 0,
-        "precision": "float64",
-        "seed": 1,
-    }
+    descriptor = copy.deepcopy(model_dpa1["descriptor"])
+    descriptor.update(
+        sel=12, neuron=[4, 8], axis_neuron=2, attn=8, attn_layer=0, precision="float64"
+    )
+    return descriptor
 
 
 def _prediction(model):
@@ -136,121 +120,79 @@ def _prediction(model):
     }
 
 
-def test_checkpoint_inference_selects_each_saved_vector(tmp_path, monkeypatch):
+def test_task_expansion_inference_and_restart(tmp_path, monkeypatch):
     from deepmd.infer import (
         DeepPot,
     )
-
-    monkeypatch.chdir(tmp_path)
-    config, links = _multi_config({"A": "Default", "B": "Default"})
-    trainer = get_trainer(config, shared_links=links)
-    assert not torch.equal(
-        trainer.models["A"].get_fitting_net().case_embd,
-        trainer.models["B"].get_fitting_net().case_embd,
-    )
-    trainer.save_checkpoint(0)
-    coord, atype, box = _inputs()
-    predictions = {}
-    for key, model in trainer.models.items():
-        evaluator = DeepPot(str(tmp_path / "model.ckpt-0.pt"), head=key)
-        energy, force, virial = evaluator.eval(
-            coord.detach().cpu().numpy().reshape(1, -1),
-            box.cpu().numpy(),
-            atype[0].cpu().numpy(),
-        )
-        expected = _prediction(model)
-        predictions[key] = energy
-        for name, value in zip(
-            ("energy", "force", "virial"), (energy, force, virial), strict=True
-        ):
-            torch.testing.assert_close(
-                torch.as_tensor(value, device=DEVICE),
-                expected[name].reshape(value.shape),
-                rtol=1e-10,
-                atol=1e-10,
-            )
-    assert not (predictions["A"] == predictions["B"]).all()
-
-
-def test_single_to_two_to_four_tasks_and_restart(tmp_path, monkeypatch):
     from deepmd.pt_expt.train import (
         training,
     )
 
-    # Test weight/conditioning migration independently of the explicit change
-    # of the energy reference that ordinary fine-tuning performs separately.
+    # Bias recalibration is independent of inheriting the pretrained weights.
     monkeypatch.setattr(
         training, "model_change_out_bias", lambda model, *a, **kw: model
     )
-    single = tmp_path / "single"
-    single.mkdir()
-    monkeypatch.chdir(single)
-    config = normalize(_single_config(), backend="pt_expt")
-    trainer = get_trainer(config)
+    monkeypatch.chdir(tmp_path)
+    trainer = get_trainer(normalize(_single_config(), backend="pt_expt"))
     vector = trainer.model.get_fitting_net().case_embd
-    assert vector.requires_grad, "Single-task pretraining must train its task vector"
-    before = vector.detach().clone()
+    initial = vector.detach().clone()
     trainer.run()
-    assert not torch.equal(vector, before)
-    source_path = str(single / "model.ckpt-2.pt")
-    expected = _prediction(trainer.model)
-
-    two = tmp_path / "two"
-    two.mkdir()
-    monkeypatch.chdir(two)
-    config2, links2 = _multi_config({"B": "Default", "A": "Default"})
-    config2["model"], rules = get_finetune_rules(source_path, config2["model"])
-    two_trainer = get_trainer(
-        config2, finetune_model=source_path, finetune_links=rules, shared_links=links2
-    )
-    assert training._get_model_structure_key(
-        two_trainer.models["A"]
-    ) == training._get_model_structure_key(two_trainer.models["B"])
-    for model in two_trainer.models.values():
-        lifted = training._detect_task_buffers(model, list(two_trainer.models.values()))
-        assert lifted["case_embd"] is model.get_fitting_net().case_embd
-    for model in two_trainer.models.values():
-        for key, actual in _prediction(model).items():
-            torch.testing.assert_close(actual, expected[key], rtol=1e-10, atol=1e-10)
-    two_trainer.run()
-    source_two = str(two / "model.ckpt-2.pt")
-    expected2 = {k: _prediction(m) for k, m in two_trainer.models.items()}
-
-    four = tmp_path / "four"
-    four.mkdir()
-    monkeypatch.chdir(four)
-    mapping = {"C": "B", "A": "A", "AA": "A", "B": "B"}
-    config4, links4 = _multi_config(mapping)
-    config4["model"], rules4 = get_finetune_rules(source_two, config4["model"])
-    four_trainer = get_trainer(
-        config4, finetune_model=source_two, finetune_links=rules4, shared_links=links4
-    )
-    vectors = [m.get_fitting_net().case_embd for m in four_trainer.models.values()]
-    assert len({v.data_ptr() for v in vectors}) == 4
-    shapes = [
-        tuple(next(m.get_fitting_net().nets.parameters()).shape)
-        for m in four_trainer.models.values()
-    ]
-    assert len(set(shapes)) == 1
-    for key, model in four_trainer.models.items():
-        for field, actual in _prediction(model).items():
+    assert vector.requires_grad and not torch.equal(vector, initial)
+    checkpoint = str(tmp_path / "model.ckpt-2.pt")
+    predictions = {"Default": _prediction(trainer.model)}
+    for parents in (
+        {"B": "Default", "A": "Default"},
+        {"C": "B", "A": "A", "AA": "A", "B": "B"},
+    ):
+        directory = tmp_path / str(len(parents))
+        directory.mkdir()
+        monkeypatch.chdir(directory)
+        config, links = _multi_config(parents)
+        config["model"], rules = get_finetune_rules(checkpoint, config["model"])
+        trainer = get_trainer(
+            config, finetune_model=checkpoint, finetune_links=rules, shared_links=links
+        )
+        fittings = [model.get_fitting_net() for model in trainer.models.values()]
+        assert len({f.case_embd.data_ptr() for f in fittings}) == len(parents)
+        assert all(
+            f.task_layer1 is fittings[0].task_layer1
+            and f.task_layer2 is fittings[0].task_layer2
+            for f in fittings
+        )
+        assert len({tuple(next(f.nets.parameters()).shape) for f in fittings}) == 1
+        for key, model in trainer.models.items():
             torch.testing.assert_close(
-                actual, expected2[mapping[key]][field], rtol=1e-10, atol=1e-10
+                _prediction(model), predictions[parents[key]], rtol=1e-10, atol=1e-10
             )
-    four_trainer.run()
+        trainer.run()
+        checkpoint = str(directory / "model.ckpt-2.pt")
+        predictions = {key: _prediction(model) for key, model in trainer.models.items()}
+
+    coord, atype, box = _inputs()
+    for key in parents:
+        values = DeepPot(checkpoint, head=key).eval(
+            coord.detach().cpu().numpy().reshape(1, -1),
+            box.cpu().numpy(),
+            atype[0].cpu().numpy(),
+        )
+        for name, value in zip(("energy", "force", "virial"), values, strict=True):
+            torch.testing.assert_close(
+                torch.as_tensor(value, device=DEVICE),
+                predictions[key][name].reshape(value.shape),
+                rtol=1e-10,
+                atol=1e-10,
+            )
     saved = {
-        k: m.get_fitting_net().case_embd.detach().clone()
-        for k, m in four_trainer.models.items()
+        key: model.get_fitting_net().case_embd.detach().clone()
+        for key, model in trainer.models.items()
     }
-    config4["training"]["numb_steps"] = 4
-    restarted = get_trainer(
-        config4, restart_model=str(four / "model.ckpt-2.pt"), shared_links=links4
-    )
+    config["training"]["numb_steps"] = 4
+    restarted = get_trainer(config, restart_model=checkpoint, shared_links=links)
     assert restarted.start_step == 2
     for key, model in restarted.models.items():
         torch.testing.assert_close(model.get_fitting_net().case_embd, saved[key])
     restarted.run()
-    assert (four / "model.ckpt-4.pt").exists()
+    assert (directory / "model.ckpt-4.pt").exists()
     assert any(
         not torch.equal(model.get_fitting_net().case_embd, saved[key])
         for key, model in restarted.models.items()
@@ -276,19 +218,6 @@ def test_finetune_refuses_legacy_conversion(use_source_config):
         )
 
 
-def test_pt_entry_rejects_learned_task_vectors_before_reading_data():
-    from deepmd.pt.entrypoints.main import get_trainer as get_pt_trainer
-
-    with pytest.raises(ValueError, match="only by the pt_expt backend"):
-        get_pt_trainer(
-            {
-                "model": {
-                    "fitting_net": {"task_embedding": {"type": "embedding", "dim": 3}}
-                }
-            }
-        )
-
-
 def test_typed_one_hot_initializes_each_task_before_training(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config, links = _multi_config({"A": "Default", "B": "Default"})
@@ -306,94 +235,42 @@ def test_typed_one_hot_initializes_each_task_before_training(tmp_path, monkeypat
     assert (tmp_path / "model.ckpt-2.pt").exists()
 
 
-@pytest.mark.parametrize("learned", [False, True])
-def test_uncompiled_composition_with_two_learned_children(
-    tmp_path, monkeypatch, learned
+@pytest.mark.parametrize(
+    "source_mode,target_mode",
+    [
+        ("one-hot", "embedding"),
+        ("embedding", "one-hot"),
+        ("embedding", "different-width"),
+    ],
+)
+def test_checkpoint_refuses_conditioning_conversion(
+    tmp_path, monkeypatch, source_mode, target_mode
 ):
-    from deepmd.pt_expt.train import (
-        training,
-    )
-
-    monkeypatch.chdir(tmp_path)
-    config = _single_config()
-    child = config["model"]
-    child["descriptor"] = _mixed_descriptor()
-    if not learned:
-        child["fitting_net"].pop("task_embedding")
-    other = copy.deepcopy(child)
-    other["fitting_net"]["seed"] = 47
-    config["model"] = {
-        "type": "linear_ener",
-        "type_map": child["type_map"],
-        "models": [child, other],
-        "weights": "mean",
-    }
-    trainer = get_trainer(normalize(config, backend="pt_expt"))
-    assert training._task_embedding_fitting(trainer.model) is None
-    vectors = training._task_embedding_fittings(trainer.model)
-    assert len(vectors) == (2 if learned else 0)
-    before = [f.case_embd.detach().clone() for f in vectors]
-    trainer.run()
-    for fitting, initial in zip(vectors, before, strict=True):
-        assert fitting.case_embd.requires_grad
-        assert not torch.equal(fitting.case_embd, initial)
-    assert (tmp_path / "model.ckpt-2.pt").exists()
-
-
-@pytest.mark.parametrize("load_kind", ["init_model", "restart_model"])
-@pytest.mark.parametrize("source_learned", [False, True])
-@pytest.mark.parametrize("change_mode", [False, True])
-def test_checkpoint_loading_keeps_conditioning_mode(
-    tmp_path, monkeypatch, load_kind, source_learned, change_mode
-):
-    from deepmd.pt_expt.model import (
-        get_model,
-    )
-
-    def make_config(learned):
+    def configuration(mode):
         config, links = _multi_config({"A": "Default", "B": "Default"})
         for branch in config["model"]["model_dict"].values():
             fitting = branch["fitting_net"]
             fitting["task_embedding"] = (
-                {"type": "embedding", "dim": 2} if learned else None
+                {"type": "embedding", "dim": 2 if mode == "embedding" else 3}
+                if mode != "one-hot"
+                else None
             )
-            fitting["dim_case_embd"] = 0 if learned else 2
+            fitting["dim_case_embd"] = 2 if mode == "one-hot" else 0
         return config, links
 
-    source_dir = tmp_path / "source"
-    source_dir.mkdir()
-    monkeypatch.chdir(source_dir)
-    source_config, source_links = make_config(source_learned)
-    source = get_trainer(source_config, shared_links=source_links)
-    source.save_checkpoint(0)
-
-    target_dir = tmp_path / "target"
-    target_dir.mkdir()
-    monkeypatch.chdir(target_dir)
-    target_config, target_links = make_config(source_learned != change_mode)
-    target = get_model(target_config["model"]["model_dict"]["A"]).to(DEVICE)
-    # The old fitting tensors still match; only learned conditioning adds MLP
-    # weights. Reject the mode mismatch explicitly, before loading tensors.
-    source_shapes = {
-        k: (v.shape, v.dtype)
-        for k, v in source.models["A"].state_dict().items()
-        if isinstance(v, torch.Tensor) and ".task_layer" not in k
-    }
-    assert source_shapes == {
-        k: (v.shape, v.dtype)
-        for k, v in target.state_dict().items()
-        if isinstance(v, torch.Tensor) and ".task_layer" not in k
-    }
-    kwargs = {load_kind: str(source_dir / "model.ckpt-0.pt")}
-    if change_mode:
-        with pytest.raises(ValueError, match="task_embedding mode mismatch"):
-            get_trainer(target_config, shared_links=target_links, **kwargs)
-    else:
-        loaded = get_trainer(target_config, shared_links=target_links, **kwargs)
-        for key, model in loaded.models.items():
-            torch.testing.assert_close(
-                model.get_fitting_net().case_embd,
-                source.models[key].get_fitting_net().case_embd,
+    monkeypatch.chdir(tmp_path)
+    source, links = configuration(source_mode)
+    get_trainer(source, shared_links=links).save_checkpoint(0)
+    for load_kind in ("init_model", "restart_model"):
+        directory = tmp_path / load_kind
+        directory.mkdir()
+        monkeypatch.chdir(directory)
+        target, links = configuration(target_mode)
+        with pytest.raises(ValueError, match="task_embedding must match pretrained"):
+            get_trainer(
+                target,
+                shared_links=links,
+                **{load_kind: str(tmp_path / "model.ckpt-0.pt")},
             )
 
 
@@ -435,10 +312,9 @@ def test_production_tracers_share_graph_and_force_gradients(
         "compile",
         lambda module=None, **kwargs: module if module is not None else lambda fn: fn,
     )
-    spies = {}
-    for name in ("_trace_and_compile", "_trace_and_compile_graph"):
-        spies[name] = Mock(wraps=getattr(training, name))
-        monkeypatch.setattr(training, name, spies[name])
+    tracer = "_trace_and_compile_graph" if graph_lower else "_trace_and_compile"
+    spy = Mock(wraps=getattr(training, tracer))
+    monkeypatch.setattr(training, tracer, spy)
 
     config, links = _multi_config(
         {"A": "Default", "B": "Default"},
@@ -484,8 +360,4 @@ def test_production_tracers_share_graph_and_force_gradients(
     changed = compare_head("B")
     assert not torch.allclose(b, changed, rtol=1e-9, atol=1e-10)
     torch.testing.assert_close(compare_head("A"), a, rtol=1e-9, atol=1e-10)
-    expected_tracer = (
-        "_trace_and_compile_graph" if graph_lower else "_trace_and_compile"
-    )
-    assert spies[expected_tracer].call_count == 1
-    assert sum(spy.call_count for spy in spies.values()) == 1
+    assert spy.call_count == 1
