@@ -41,8 +41,6 @@ class ExpertFittingParameters:
     def _promote_expert_parameters(self) -> None:
         """Register the expert state as parameters of the fitting."""
         trainable = all(self.trainable)
-        if getattr(self, "task_embedding", None) is not None:
-            promote_buffers(self, ("case_embd",), trainable)
         promote_buffers(self, ("adam_task_embedding",), trainable)
         for parameter in self.branch_local_parameters():
             parameter.requires_grad_(trainable)
@@ -75,7 +73,7 @@ class InvarFitting(ExpertFittingParameters, InvarFittingDP):
                 base_class, "task_embedding", None
             ):
                 raise ValueError(
-                    "Shared fittings must use the same task_embedding mode and dim"
+                    "Shared fittings must use the same task_embedding configuration"
                 )
             # --- weighted fparam stat merging ---
             if self.numb_fparam > 0:

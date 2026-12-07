@@ -125,36 +125,41 @@ users can refer to [this section](./finetuning.md#fine-tuning-from-a-multi-task-
 
 ## Task conditioning for DPA4 fitting
 
-The PyTorch Exportable backend (`--pt-expt`) supports two representations for
-`dpa4_ener` / `sezm_ener`, configured in the shared fitting:
+The PT-expt backend supports learned conditioning for `dpa4_ener` / `sezm_ener`:
 
 ```json
 {
   "task_embedding": {
     "type": "embedding",
-    "dim": 16
+    "dim": 16,
+    "num_datasets": 99
   }
 }
 ```
 
-`type: "one-hot"` selects a fixed one-hot vector; its `dim` must cover the task
-indices. `type: "embedding"` selects a private trainable row and applies two
-shared `Linear(dim, dim) + tanh` layers before concatenating it with the
-descriptor. Both `type` and positive `dim` are required; 16 is only an example.
-The existing `dim_case_embd` spelling remains available for one-hot conditioning
-on its existing backends. Do not enable both fields.
+This evaluates `nn.Embedding(num_datasets, dim)` at the task index, followed by
+`Linear(dim, dim) → tanh → Linear(dim, dim) → tanh`. The resulting vector is
+concatenated with the descriptor and passed to the existing fitting network.
+The table and MLP are shared with the fitting; each branch keeps an integer index.
+`dim` is required. The configurable table capacity defaults to 99, reserving
+rows for future tasks; it does not depend on how many datasets are active.
+Task indices are assigned in sorted branch order and saved in checkpoints.
+Indices outside the capacity raise an error. The table uses HybridMuon's existing AdamW route.
 
-The learned width is independent of task count, including single-task training.
-Initial rows use the fitting seed and canonical task name. For fine-tuning,
-set each branch's `finetune_head` to its parent: new rows copy the parent's
-value into private storage, and the shared network keeps its shape and weights.
-Use the same embedding width and architecture. Subsequent updates of shared
-weights can change old heads' predictions.
+`type: "one-hot"` with an explicit `dim` keeps the existing direct concatenation.
+The existing `dim_case_embd` spelling is unchanged; do not enable both interfaces.
+Learned conditioning cannot be combined with fitting MoE or FiLM.
 
-Learned conditioning cannot be combined with FiLM or fitting MoE. Checkpoint
-loading rejects implicit conversion from one-hot or a different learned width.
-Freezing a branch folds its encoded row into the first fitting affine layer.
-For fair comparisons, keep the resolved fitting `neuron` widths, data budget,
-optimizer and learning-rate schedule equal.
+Fine-tuning with `finetune_head` mappings copies each parent's selected row into
+the target branch's slot. Keep the capacity, embedding width and fitting
+architecture unchanged. Adding datasets within the capacity leaves all parameter
+shapes unchanged. The inherited heads' predictions are preserved before bias
+recalibration or further optimization; shared training can subsequently change them.
+Training checkpoints retain the full table and MLP. Portable serialization and
+freezing retain only the selected branch's encoded vector in the existing fitting
+format; use the training checkpoint for further learned-task fine-tuning.
+
+For fair comparisons, keep resolved fitting widths, data budgets, optimizer and
+learning-rate schedule equal.
 
 [^1]: Duo Zhang, Xinzijian Liu, Xiangyu Zhang, Chengqian Zhang, Chun Cai, Hangrui Bi, Yiming Du, Xuejian Qin, Anyang Peng, Jiameng Huang, Bowen Li, Yifan Shan, Jinzhe Zeng, Yuzhi Zhang, Siyuan Liu, Yifan Li, Junhan Chang, Xinyan Wang, Shuo Zhou, Jianchuan Liu, Xiaoshan Luo, Zhenyu Wang, Wanrun Jiang, Jing Wu, Yudi Yang, Jiyuan Yang, Manyi Yang, Fu-Qiang Gong, Linshuang Zhang, Mengchao Shi, Fu-Zhi Dai, Darrin M. York, Shi Liu, Tong Zhu, Zhicheng Zhong, Jian Lv, Jun Cheng, Weile Jia, Mohan Chen, Guolin Ke, Weinan E, Linfeng Zhang, Han Wang, DPA-2: a large atomic model as a multi-task learner. npj Comput Mater 10, 293 (2024). [DOI: 10.1038/s41524-024-01493-2](https://doi.org/10.1038/s41524-024-01493-2) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).

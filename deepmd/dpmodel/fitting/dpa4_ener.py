@@ -5,8 +5,6 @@ Mirrors ``deepmd.pt.model.task.sezm_ener`` with the array-API ``call``
 convention and the pt-state_dict-key serialization contract.
 """
 
-import hashlib
-import json
 import math
 from collections.abc import (
     Sequence,
@@ -44,9 +42,6 @@ from deepmd.dpmodel.utils.network import (
 from deepmd.dpmodel.utils.seed import (
     child_seed,
 )
-from deepmd.utils.task_embedding import (
-    resolve_task_embedding,
-)
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -54,9 +49,6 @@ from deepmd.utils.version import (
 from .invar_fitting import (
     InvarFitting,
 )
-
-# One new format for the learned row and its MLP, shared by this feature's API.
-_TASK_EMBEDDING_SERIALIZATION_VERSION = 6
 
 
 class CaseFiLMConditioner(NativeOP):
@@ -636,21 +628,8 @@ class SeZMEnergyFittingNet(InvarFitting):
         seed: int | list[int] | None = None,
         type_map: list[str] | None = None,
         default_fparam: list | None = None,
-        task_embedding: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        self.task_embedding = resolve_task_embedding(
-            {
-                "task_embedding": task_embedding,
-                "dim_case_embd": dim_case_embd,
-                "case_film_embd": case_film_embd,
-                "moe": kwargs.get("moe"),
-            }
-        )
-        if self.task_embedding is not None:
-            dim_case_embd = self.task_embedding["dim"]
-            if self.task_embedding["type"] == "one-hot":
-                self.task_embedding = None
         neuron = _resolve_auto_neuron(
             neuron,
             dim_descrpt=dim_descrpt,
@@ -682,58 +661,7 @@ class SeZMEnergyFittingNet(InvarFitting):
         self.seed = seed
         self.bias_out = bool(bias_out)
         self.case_film_embd = bool(case_film_embd and self.dim_case_embd > 0)
-        self.task_layer1 = None
-        self.task_layer2 = None
-        if self.task_embedding is not None:
-            # Build native state without dispatching into a partially built
-            # backend wrapper. The wrapper promotes it after construction.
-            SeZMEnergyFittingNet.initialize_task_embedding(self, "Default")
-            for index, name in enumerate(("task_layer1", "task_layer2")):
-                setattr(
-                    self,
-                    name,
-                    NativeLayer(
-                        dim_case_embd,
-                        dim_case_embd,
-                        activation_function="tanh",
-                        resnet=False,
-                        precision=self.precision,
-                        seed=child_seed(seed, 100 + index),
-                        trainable=all(self.trainable),
-                    ),
-                )
         self._build_glu_fitting_layers()
-        if task_embedding is not None and self.task_embedding is None:
-            InvarFitting.set_case_embd(self, 0)
-
-    def get_case_embedding(self) -> Array | None:
-        """Encode the selected task's embedding row with the shared two-layer MLP."""
-        if self.task_embedding is None:
-            return self.case_embd
-        return self.task_layer2(self.task_layer1(self.case_embd))
-
-    def initialize_task_embedding(self, task_id: str) -> None:
-        """Seed a private row by canonical task name, independently of task order."""
-        if self.task_embedding is None:
-            return
-        if self.seed is None:
-            seed = None
-        else:
-            identity = json.dumps([self.seed, task_id], separators=(",", ":"))
-            seed = int.from_bytes(
-                hashlib.sha256(identity.encode()).digest()[:16], byteorder="big"
-            )
-        rng = np.random.default_rng(seed)
-        self.case_embd = rng.normal(
-            0.0, 1.0 / math.sqrt(self.dim_case_embd), self.dim_case_embd
-        ).astype(PRECISION_DICT[self.precision])
-
-    def branch_local_parameters(self) -> list[Any]:
-        """Keep each learned task vector private when fitting weights are shared."""
-        parameters = super().branch_local_parameters()
-        if self.task_embedding is not None:
-            parameters.append(self.case_embd)
-        return parameters
 
     def _build_glu_fitting_layers(self) -> None:
         # === Step 1. Derive input/output dimensions ===
@@ -941,58 +869,30 @@ class SeZMEnergyFittingNet(InvarFitting):
         self.case_film_embd = False
         self.dim_case_embd = 0
         self.case_embd = None
-        self.task_embedding = None
-        self.task_layer1 = self.task_layer2 = None
 
     @classmethod
     def deserialize(cls, data: dict) -> "SeZMEnergyFittingNet":
         data = data.copy()
         variables = data.pop("@variables")
         nets = data.pop("nets")
-        task_layers = data.pop("task_layers", None)
-        check_version_compatibility(
-            data.pop("@version", 1), _TASK_EMBEDDING_SERIALIZATION_VERSION
-        )
-        if data.get("task_embedding") is not None and task_layers is None:
-            raise ValueError("task_embedding requires the two-layer task MLP weights")
+        check_version_compatibility(data.pop("@version", 1), 5, 1)
         data.pop("@class", None)
         data.pop("type", None)
         data.pop("var_name")
         data.pop("dim_out")
         obj = cls(**data)
-        if task_layers is not None:
-            obj.task_layer1, obj.task_layer2 = (
-                NativeLayer.deserialize(layer) for layer in task_layers
-            )
         obj.nets = SeZMNetworkCollection.deserialize(
             _with_default_trainable(nets, obj.trainable)
         )
         variables = obj._load_task_and_router(variables)
         for kk in variables.keys():
-            # A serialized CPU tensor may expose its original storage through
-            # NumPy. A child task must own its vector, even when its value is
-            # initialized from another head in memory.
-            obj[kk] = (
-                np.array(variables[kk], copy=True)
-                if obj.task_embedding is not None and kk == "case_embd"
-                else variables[kk]
-            )
+            obj[kk] = variables[kk]
         return obj
 
     def serialize(self) -> dict:
         """Serialize the fitting to dict."""
-        data = super().serialize()
-        data.update(type="sezm_ener", case_film_embd=self.case_film_embd)
-        if self.task_embedding is not None:
-            data.update(
-                {
-                    "@version": _TASK_EMBEDDING_SERIALIZATION_VERSION,
-                    "task_embedding": self.task_embedding,
-                    "task_layers": [
-                        layer.serialize()
-                        for layer in (self.task_layer1, self.task_layer2)
-                    ],
-                    "dim_case_embd": 0,
-                }
-            )
-        return data
+        return {
+            **super().serialize(),
+            "type": "sezm_ener",
+            "case_film_embd": self.case_film_embd,
+        }

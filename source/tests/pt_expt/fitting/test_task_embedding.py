@@ -14,7 +14,7 @@ from deepmd.pt_expt.utils.env import (
 )
 
 
-def fitting(task="A", **kwargs):
+def fitting(index=0, **kwargs):
     obj = SeZMEnergyFittingNet(
         2,
         4,
@@ -24,7 +24,7 @@ def fitting(task="A", **kwargs):
         precision="float64",
         **kwargs,
     ).to(DEVICE)
-    obj.initialize_task_embedding(task)
+    obj.set_case_embd(index)
     return obj
 
 
@@ -43,9 +43,8 @@ def test_gradient_through_force_and_roundtrip(vacuum_ref):
     energy = fit(x.square(), atype, vacuum_descriptor=vacuum)["energy"]
     force = -torch.autograd.grad(energy.sum(), x, create_graph=True)[0]
     task_parameters = [
-        fit.case_embd,
-        *fit.task_layer1.parameters(),
-        *fit.task_layer2.parameters(),
+        fit.task_table.weight,
+        *fit.task_mlp.parameters(),
     ]
     force_gradients = torch.autograd.grad(
         force.square().sum(), task_parameters, retain_graph=True
@@ -53,18 +52,15 @@ def test_gradient_through_force_and_roundtrip(vacuum_ref):
     for gradient in force_gradients:
         assert torch.isfinite(gradient).all() and gradient.abs().max() > 0
     (energy.square().sum() + force.square().sum()).backward()
-    assert isinstance(fit.case_embd, torch.nn.Parameter)
-    assert fit.case_embd.grad is not None and torch.isfinite(fit.case_embd.grad).all()
-    assert fit.case_embd.grad.abs().max() > 0
+    assert isinstance(fit.task_table, torch.nn.Embedding)
+    assert fit.task_table.num_embeddings == 99
+    assert "task_table.weight" in fit.adam_route_patterns()
+    assert fit.task_table.weight.grad[0].abs().max() > 0
+    assert not fit.task_table.weight.grad[1:].any()
+    # Portable records store the selected encoded row in the existing format.
     record = fit.serialize()
-    assert record["@version"] == 6
-    assert record["dim_case_embd"] == 0 and record["task_embedding"] == {
-        "type": "embedding",
-        "dim": 3,
-    }
+    assert record["@version"] == 5
     restored = SeZMEnergyFittingNet.deserialize(record).to(DEVICE)
-    assert isinstance(restored.case_embd, torch.nn.Parameter)
-    torch.testing.assert_close(restored.case_embd, fit.case_embd)
     torch.testing.assert_close(
         restored(x.square(), atype, vacuum_descriptor=vacuum)["energy"], energy
     )
@@ -115,3 +111,19 @@ def test_one_hot_keeps_the_existing_computation():
         typed(x, atype)["energy"], legacy(x, atype)["energy"], rtol=0, atol=0
     )
     assert typed.serialize()["@version"] == 5
+
+
+def test_task_capacity_and_selected_row():
+    fit = fitting(98)
+    x, atype = inputs()
+    expected = fit(x, atype)["energy"].detach()
+    fit.set_case_embd(0)
+    assert not torch.equal(fit(x, atype)["energy"], expected)
+    with pytest.raises(ValueError, match="num_datasets"):
+        fit.set_case_embd(99)
+
+
+def test_encoder_initialization_preserves_the_process_rng():
+    before = torch.random.get_rng_state()
+    fitting()
+    torch.testing.assert_close(torch.random.get_rng_state(), before, rtol=0, atol=0)

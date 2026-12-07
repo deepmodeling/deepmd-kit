@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Configuration-level traversal and compatibility of learned task vectors."""
+"""Task-conditioning options shared by the schema and PT-expt fitting."""
 
 from collections.abc import (
     Iterator,
@@ -16,11 +16,9 @@ def resolve_task_embedding(fitting: Mapping[str, Any]) -> dict[str, Any] | None:
     legacy_dim = fitting.get("dim_case_embd", 0)
     if config is None:
         return {"type": "one-hot", "dim": legacy_dim} if legacy_dim else None
-    if not isinstance(config, Mapping) or set(config) - {"type", "dim"}:
-        raise ValueError("task_embedding accepts only type and dim")
-    # Earlier experimental checkpoint metadata had a dimension without a tag.
-    # User input goes through the schema, where the type tag is required.
-    kind = config.get("type", "embedding")
+    if not isinstance(config, Mapping) or set(config) - {"type", "dim", "num_datasets"}:
+        raise ValueError("task_embedding accepts only type, dim and num_datasets")
+    kind = config.get("type")
     if kind not in ("one-hot", "embedding"):
         raise ValueError("task_embedding.type must be one-hot or embedding")
     dim = config.get("dim")
@@ -34,45 +32,22 @@ def resolve_task_embedding(fitting: Mapping[str, Any]) -> dict[str, Any] | None:
         raise ValueError(
             "task_embedding cannot be combined with fitting MoE or learned FiLM"
         )
-    return {"type": kind, "dim": dim}
+    resolved = {"type": kind, "dim": dim}
+    if kind == "embedding":
+        capacity = config.get("num_datasets", 99)
+        if type(capacity) is not int or capacity <= 0:
+            raise ValueError("task_embedding.num_datasets must be a positive integer")
+        resolved["num_datasets"] = capacity
+    return resolved
 
 
-def iter_task_embedding_configs(
-    model: Any, path: tuple[str, ...] = ()
-) -> Iterator[tuple[tuple[str, ...], Mapping[str, Any]]]:
-    """Walk task options in models, compositions and shared definitions."""
+def iter_task_embedding_configs(model: Any) -> Iterator[Mapping[str, Any]]:
+    """Visit declared task options, including composed and shared fittings."""
     if isinstance(model, Mapping):
         if "task_embedding" in model:
-            yield path, model
-        for key, value in model.items():
-            yield from iter_task_embedding_configs(value, (*path, key))
+            yield model
+        for value in model.values():
+            yield from iter_task_embedding_configs(value)
     elif isinstance(model, list):
-        for index, value in enumerate(model):
-            yield from iter_task_embedding_configs(value, (*path, str(index)))
-
-
-def validate_task_embedding_loading(
-    target: Mapping[str, Any],
-    source: Mapping[str, Any],
-    *,
-    adopt_source_config: bool = False,
-) -> None:
-    """Keep the pretrained representation, optionally inheriting an omitted one."""
-    target_fittings = dict(iter_task_embedding_configs(target))
-    source_fittings = dict(iter_task_embedding_configs(source))
-    for path in sorted(target_fittings.keys() | source_fittings.keys()):
-        target_fitting = target_fittings.get(path, {})
-        target_task = resolve_task_embedding(target_fitting)
-        source_task = resolve_task_embedding(source_fittings.get(path, {}))
-        if not any(
-            config and config["type"] == "embedding"
-            for config in (target_task, source_task)
-        ):
-            continue
-        if adopt_source_config and target_fitting.get("task_embedding") is None:
-            continue
-        if target_task != source_task:
-            raise ValueError(
-                f"task_embedding must match pretrained mode and dim at {'.'.join(path)}; "
-                "legacy one-hot checkpoints are not converted"
-            )
+        for value in model:
+            yield from iter_task_embedding_configs(value)

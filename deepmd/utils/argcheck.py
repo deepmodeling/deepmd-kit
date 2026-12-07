@@ -3366,8 +3366,21 @@ def fitting_sezm_ener() -> list[Argument]:
                         Argument(
                             "embedding",
                             dict,
+                            sub_fields=[
+                                Argument(
+                                    "num_datasets",
+                                    int,
+                                    optional=True,
+                                    default=99,
+                                    extra_check=lambda value: (
+                                        type(value) is int and value > 0
+                                    ),
+                                    extra_check_errmsg="num_datasets must be a positive integer",
+                                    doc="Embedding table capacity, including reserved task rows.",
+                                )
+                            ],
                             doc=supported_backends("pt_expt")
-                            + "Select a private embedding row, then encode it with two shared tanh layers.",
+                            + "Look up a shared nn.Embedding table, then apply a two-layer tanh MLP.",
                         ),
                     ],
                     doc="Task conditioning representation.",
@@ -7841,7 +7854,7 @@ def validate_task_embedding_configuration(
     data: dict[str, Any], backend: str | None = None
 ) -> None:
     """Reject unsupported task-conditioning modes before a backend builds data."""
-    for _, fitting in iter_task_embedding_configs(data.get("model", {})):
+    for fitting in iter_task_embedding_configs(data.get("model", {})):
         if fitting.get("task_embedding") is None:
             continue
         resolve_task_embedding(fitting)

@@ -168,7 +168,10 @@ def test_schema_requires_an_explicit_type_and_dimension(kind):
     config = {"task_embedding": {"type": kind, "dim": 7}}
     normalized = argument.normalize_value(config)
     argument.check_value(normalized, strict=True)
-    assert normalized["task_embedding"] == config["task_embedding"]
+    expected = {**config["task_embedding"]}
+    if kind == "embedding":
+        expected["num_datasets"] = 99
+    assert normalized["task_embedding"] == expected
     for invalid in (
         {"type": kind},
         {"dim": 7},
@@ -181,3 +184,23 @@ def test_schema_requires_an_explicit_type_and_dimension(kind):
         with pytest.raises(ArgumentError):
             value = argument.normalize_value({"task_embedding": invalid})
             argument.check_value(value, strict=True)
+
+
+@pytest.mark.parametrize("capacity", [0, -1, True])
+def test_task_embedding_capacity_must_be_positive(capacity):
+    from dargs import (
+        Argument,
+    )
+
+    argument = Argument("fitting", dict, fitting_sezm_ener())
+    with pytest.raises(ArgumentError):
+        value = argument.normalize_value(
+            {
+                "task_embedding": {
+                    "type": "embedding",
+                    "dim": 3,
+                    "num_datasets": capacity,
+                }
+            }
+        )
+        argument.check_value(value, strict=True)

@@ -214,9 +214,6 @@ from deepmd.utils.stat_file import (
     run_stat_on_chief,
     stat_file_specs_by_task,
 )
-from deepmd.utils.task_embedding import (
-    validate_task_embedding_loading,
-)
 
 log = logging.getLogger(__name__)
 
@@ -232,20 +229,11 @@ _ATOMIC_MODEL_TASK_BUFFER_NAMES: tuple[str, ...] = ("out_bias", "out_std")
 _AM_PREFIX = "am/"
 
 
-def _task_embedding_fittings(model: torch.nn.Module) -> list[Any]:
-    """Find learned task vectors, including those inside a composed model."""
-    return [
-        module
-        for module in model.modules()
-        if getattr(module, "task_embedding", None) is not None
-    ]
-
-
 def _detect_task_buffers(
     model: torch.nn.Module,
     group_models: list["torch.nn.Module"],
 ) -> dict[str, torch.Tensor]:
-    """Collect per-task buffers and learned vectors as FX input placeholders.
+    """Collect per-task buffers to promote to FX placeholders.
 
     Fitting-net buffers are auto-detected by identity diff across
     *group_models* (all tasks that share this model's structure key after
@@ -261,10 +249,6 @@ def _detect_task_buffers(
     # Auto-detect fitting-net task buffers by identity diff across the group.
     try:
         fitting = model.get_fitting_net()
-        # A learned task vector is an explicit differentiable graph input,
-        # including for a single task. Do not detach it like constant buffers.
-        if getattr(fitting, "task_embedding", None) is not None:
-            result["case_embd"] = fitting.case_embd
         for name, val in fitting._buffers.items():
             if val is None or not torch.is_tensor(val):
                 continue
@@ -411,14 +395,9 @@ def _get_model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
             for module in desc.modules()
             if isinstance(module, ContactClampDP)
         )
-        # Captured branch-local parameters make a graph specific to its head.
-        # Learned task vectors are lifted inputs instead of captured weights.
         # Parameters a branch of a multi-task model owns (the task of its MoE)
         # make the traced graph specific to the branch.
-        lifted_tasks = {id(f.case_embd) for f in _task_embedding_fittings(model)}
-        branch_local = tuple(
-            id(p) for p in branch_local_parameters(model) if id(p) not in lifted_tasks
-        )
+        branch_local = tuple(id(p) for p in branch_local_parameters(model))
         for _, p in desc.named_parameters():
             descriptor_id = id(p)
             break
@@ -725,13 +704,8 @@ def _trace_and_compile(
                         _atomic_model._buffers[actual] = val
                 else:
                     if _fitting is not None:
-                        slots = (
-                            _fitting._parameters
-                            if name in _fitting._parameters
-                            else _fitting._buffers
-                        )
-                        originals[name] = slots.get(name)
-                        slots[name] = val
+                        originals[name] = _fitting._buffers.get(name)
+                        _fitting._buffers[name] = val
         try:
             if extended_spin is not None:
                 return model.forward_lower(
@@ -761,12 +735,7 @@ def _trace_and_compile(
                         _atomic_model._buffers[actual] = orig
                 else:
                     if _fitting is not None:
-                        slots = (
-                            _fitting._parameters
-                            if name in _fitting._parameters
-                            else _fitting._buffers
-                        )
-                        slots[name] = orig
+                        _fitting._buffers[name] = orig
 
     # Pad nf to a safe prime; keep real nloc and nall from the data.
     #
@@ -1100,13 +1069,8 @@ def _trace_and_compile_graph(
                         _atomic_model._buffers[actual] = val
                 else:
                     if _fitting is not None:
-                        slots = (
-                            _fitting._parameters
-                            if name in _fitting._parameters
-                            else _fitting._buffers
-                        )
-                        originals[name] = slots.get(name)
-                        slots[name] = val
+                        originals[name] = _fitting._buffers.get(name)
+                        _fitting._buffers[name] = val
         try:
             # forward_common_lower_graph makes edge_vec and, when present,
             # spin the autograd leaves internally.
@@ -1149,12 +1113,7 @@ def _trace_and_compile_graph(
                         _atomic_model._buffers[actual] = orig
                 else:
                     if _fitting is not None:
-                        slots = (
-                            _fitting._parameters
-                            if name in _fitting._parameters
-                            else _fitting._buffers
-                        )
-                        slots[name] = orig
+                        _fitting._buffers[name] = orig
 
     decomp_table = build_make_fx_decompositions()
 
@@ -2098,11 +2057,7 @@ class Trainer(AbstractTrainer):
                 self.models[model_key] = get_model(
                     deepcopy(self.model_params_by_task[model_key])
                 ).to(DEVICE)
-                for fitting in _task_embedding_fittings(self.models[model_key]):
-                    fitting.initialize_task_embedding(
-                        self.model_params_by_task[model_key].get("task") or model_key
-                    )
-                if do_case_embd and not resuming:
+                if do_case_embd and (not resuming or finetune_model is not None):
                     self.models[model_key].set_case_embd(case_embd_index[model_key])
         self.model = self.models if self.multi_task else self.models[DEFAULT_TASK_KEY]
 
@@ -2387,11 +2342,6 @@ class Trainer(AbstractTrainer):
                     if self.restart_training
                     else 0
                 )
-                if finetune_model is None:
-                    validate_task_embedding_loading(
-                        model_params,
-                        state_dict.get("_extra_state", {}).get("model_params", {}),
-                    )
 
             if finetune_model is not None and finetune_links is not None:
                 # --- Finetune: selective weight loading -----------------------
@@ -2478,6 +2428,8 @@ class Trainer(AbstractTrainer):
                 # The atomic models, by module path, whose long-range module
                 # takes its initialization rather than pretrained weights.
                 fresh_long_range: dict[str, str] = {}
+                task_tables = {}
+                task_state = {}
                 for model_key in self.model_keys:
                     finetune_rule = finetune_links[model_key]
                     source_key = finetune_rule.get_model_branch()
@@ -2497,6 +2449,37 @@ class Trainer(AbstractTrainer):
                         else set()
                     )
                     fresh_fitting = new_task and not fitting_has_experts(model)
+                    # Fixed-capacity tables keep their shapes. Remap selected
+                    # rows when fine-tuning changes the branch/index mapping.
+                    encoders = {
+                        name: module
+                        for name, module in model.named_modules()
+                        if getattr(module, "task_embedding", None) is not None
+                    }
+                    source_encoders = {
+                        name: module
+                        for name, module in source_model.named_modules()
+                        if getattr(module, "task_embedding", None) is not None
+                    }
+                    if not fresh_fitting and encoders.keys() != source_encoders.keys():
+                        raise ValueError(
+                            "Fine-tuning must retain the task_embedding configuration"
+                        )
+                    for name, fitting in encoders.items():
+                        source = fitting if fresh_fitting else source_encoders[name]
+                        if fitting.task_embedding != source.task_embedding:
+                            raise ValueError(
+                                "Fine-tuning must retain task_embedding dimensions"
+                            )
+                        table = task_tables.setdefault(
+                            id(fitting.task_table),
+                            source.task_table.weight.detach().clone(),
+                        )
+                        table[fitting.case_embd] = source.task_table.weight[
+                            source.case_embd
+                        ].detach()
+                        task_state[prefix + name + ".case_embd"] = fitting.case_embd
+                        task_state[prefix + name + ".task_table.weight"] = table
                     if finetune_rule.convert_to_native_spin:
                         log.info(
                             "Initialize native-spin branch '%s' from spin-free branch '%s'.",
@@ -2553,6 +2536,7 @@ class Trainer(AbstractTrainer):
                                     "model"
                                 )
                             new_state[key] = source_value
+                new_state.update(task_state)
                 self._unwrapped.load_state_dict(new_state)
 
                 # A long-range module added to the pretrained model takes the
@@ -2641,13 +2625,8 @@ class Trainer(AbstractTrainer):
         # increments of its MoE would repeat the gradient of the shared
         # weights, so they keep their values.
         if not self.multi_task:
-            learned_tasks = {
-                id(fitting.case_embd)
-                for fitting in _task_embedding_fittings(self.models[DEFAULT_TASK_KEY])
-            }
             for parameter in branch_local_parameters(self.models[DEFAULT_TASK_KEY]):
-                if id(parameter) not in learned_tasks:
-                    parameter.requires_grad_(False)
+                parameter.requires_grad_(False)
         # An MoE map sums its shared weight and its task increment in one
         # table, whose backward hands slices of one buffer to both.
         separate_gradient_storage(

@@ -17,9 +17,6 @@ from deepmd.utils.spin import (
     normalize_spin_use_spin,
     parse_spin_scheme,
 )
-from deepmd.utils.task_embedding import (
-    validate_task_embedding_loading,
-)
 
 log = logging.getLogger(__name__)
 
@@ -587,13 +584,6 @@ class FinetuneRuleBuilder:
         convert_to_native_spin = _validate_native_spin_finetune(
             single_config, single_config_chosen
         )
-
-        if not new_fitting:
-            validate_task_embedding_loading(
-                single_config,
-                single_config_chosen,
-                adopt_source_config=self.change_model_params,
-            )
 
         old_type_map = single_config_chosen["type_map"]
         new_type_map = single_config["type_map"]

@@ -4,8 +4,12 @@ from typing import (
     ClassVar,
 )
 
+import numpy as np
 import torch
 
+from deepmd.dpmodel.common import (
+    to_numpy_array,
+)
 from deepmd.dpmodel.fitting.dpa4_ener import (
     CaseFiLMConditioner as CaseFiLMConditionerDP,
 )
@@ -20,6 +24,9 @@ from deepmd.pt_expt.common import (
     promote_buffers,
     register_dpmodel_mapping,
     torch_module,
+)
+from deepmd.utils.task_embedding import (
+    resolve_task_embedding,
 )
 
 from .base_fitting import (
@@ -96,20 +103,65 @@ register_dpmodel_mapping(
 class SeZMEnergyFittingNet(
     SharesInvarParams, ExpertFittingParameters, SeZMEnergyFittingNetDP
 ):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, task_embedding: dict | None = None, **kwargs: Any
+    ) -> None:
+        config = resolve_task_embedding({**kwargs, "task_embedding": task_embedding})
+        if config is not None:
+            kwargs["dim_case_embd"] = config["dim"]
         super().__init__(*args, **kwargs)
-        self._promote_expert_parameters()
-
-    def initialize_task_embedding(self, task_id: str) -> None:
-        super().initialize_task_embedding(task_id)
+        self.task_embedding = (
+            config if config and config["type"] == "embedding" else None
+        )
+        self.task_table = None
+        self.task_mlp = None
         if self.task_embedding is not None:
-            promote_buffers(self, ("case_embd",), all(self.trainable))
+            dim = self.task_embedding["dim"]
+            # Use the fitting seed without consuming the process-wide RNG.
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(
+                    int(np.random.SeedSequence(self.seed).generate_state(1)[0])
+                )
+                self.task_table = torch.nn.Embedding(config["num_datasets"], dim).to(
+                    self.case_embd
+                )
+                self.task_mlp = torch.nn.Sequential(
+                    torch.nn.Linear(dim, dim),
+                    torch.nn.Tanh(),
+                    torch.nn.Linear(dim, dim),
+                    torch.nn.Tanh(),
+                ).to(self.case_embd)
+            self.task_table.requires_grad_(all(self.trainable))
+            self.task_mlp.requires_grad_(all(self.trainable))
+        if task_embedding is not None:
+            self.set_case_embd(0)
 
-    @classmethod
-    def deserialize(cls, data: dict) -> "SeZMEnergyFittingNet":
-        obj = super().deserialize(data)
-        obj._promote_expert_parameters()
-        return obj
+    def set_case_embd(self, case_idx: int) -> None:
+        if self.task_embedding is None:
+            super().set_case_embd(case_idx)
+        else:
+            if not 0 <= case_idx < self.task_table.num_embeddings:
+                raise ValueError("Task index exceeds task_embedding.num_datasets")
+            self.case_embd = np.array([case_idx], dtype=np.int64)
+
+    def get_case_embedding(self) -> torch.Tensor | None:
+        if self.task_embedding is None:
+            return self.case_embd
+        return self.task_mlp(self.task_table(self.case_embd)).reshape(-1)
+
+    def adam_route_patterns(self) -> list[str]:
+        return ["task_table.weight"] if self.task_embedding is not None else []
+
+    def serialize(self) -> dict:
+        # Portable models need only the selected, constant task code. Training
+        # checkpoints retain the full nn.Embedding/MLP in the torch state_dict.
+        data = super().serialize()
+        data["@variables"]["case_embd"] = to_numpy_array(self.get_case_embedding())
+        return data
+
+    def fold_case_embedding(self) -> None:
+        super().fold_case_embedding()
+        self.task_embedding = self.task_table = self.task_mlp = None
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         return self.call(*args, **kwargs)

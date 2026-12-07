@@ -134,12 +134,13 @@ def test_task_expansion_inference_and_restart(tmp_path, monkeypatch):
     )
     monkeypatch.chdir(tmp_path)
     trainer = get_trainer(normalize(_single_config(), backend="pt_expt"))
-    vector = trainer.model.get_fitting_net().case_embd
+    vector = trainer.model.get_fitting_net().task_table.weight
     initial = vector.detach().clone()
     trainer.run()
     assert vector.requires_grad and not torch.equal(vector, initial)
     checkpoint = str(tmp_path / "model.ckpt-2.pt")
     predictions = {"Default": _prediction(trainer.model)}
+    source_rows = vector.detach().clone()
     for parents in (
         {"B": "Default", "A": "Default"},
         {"C": "B", "A": "A", "AA": "A", "B": "B"},
@@ -153,10 +154,11 @@ def test_task_expansion_inference_and_restart(tmp_path, monkeypatch):
             config, finetune_model=checkpoint, finetune_links=rules, shared_links=links
         )
         fittings = [model.get_fitting_net() for model in trainer.models.values()]
-        assert len({f.case_embd.data_ptr() for f in fittings}) == len(parents)
+        assert len({int(f.case_embd.item()) for f in fittings}) == len(parents)
+        torch.testing.assert_close(fittings[0].task_table.weight[98], source_rows[98])
         assert all(
-            f.task_layer1 is fittings[0].task_layer1
-            and f.task_layer2 is fittings[0].task_layer2
+            f.task_table is fittings[0].task_table
+            and f.task_mlp is fittings[0].task_mlp
             for f in fittings
         )
         assert len({tuple(next(f.nets.parameters()).shape) for f in fittings}) == 1
@@ -167,6 +169,7 @@ def test_task_expansion_inference_and_restart(tmp_path, monkeypatch):
         trainer.run()
         checkpoint = str(directory / "model.ckpt-2.pt")
         predictions = {key: _prediction(model) for key, model in trainer.models.items()}
+        source_rows = fittings[0].task_table.weight.detach().clone()
 
     coord, atype, box = _inputs()
     for key in parents:
@@ -183,39 +186,22 @@ def test_task_expansion_inference_and_restart(tmp_path, monkeypatch):
                 atol=1e-10,
             )
     saved = {
-        key: model.get_fitting_net().case_embd.detach().clone()
+        key: model.get_fitting_net().task_table.weight.detach().clone()
         for key, model in trainer.models.items()
     }
     config["training"]["numb_steps"] = 4
     restarted = get_trainer(config, restart_model=checkpoint, shared_links=links)
     assert restarted.start_step == 2
     for key, model in restarted.models.items():
-        torch.testing.assert_close(model.get_fitting_net().case_embd, saved[key])
+        torch.testing.assert_close(
+            model.get_fitting_net().task_table.weight, saved[key]
+        )
     restarted.run()
     assert (directory / "model.ckpt-4.pt").exists()
     assert any(
-        not torch.equal(model.get_fitting_net().case_embd, saved[key])
+        not torch.equal(model.get_fitting_net().task_table.weight, saved[key])
         for key, model in restarted.models.items()
     )
-
-
-@pytest.mark.parametrize("use_source_config", [False, True])
-def test_finetune_refuses_legacy_conversion(use_source_config):
-    from deepmd.utils.finetune import (
-        get_finetune_rules_from_model_params,
-    )
-
-    new = _single_config()["model"]
-    legacy = copy.deepcopy(new)
-    legacy["fitting_net"].pop("task_embedding")
-    legacy["fitting_net"]["dim_case_embd"] = 2
-    target = {"model_dict": {"new": {**copy.deepcopy(new), "finetune_head": "Default"}}}
-    with pytest.raises(
-        ValueError, match="legacy one-hot checkpoints are not converted"
-    ):
-        get_finetune_rules_from_model_params(
-            legacy, target, change_model_params=use_source_config
-        )
 
 
 def test_typed_one_hot_initializes_each_task_before_training(tmp_path, monkeypatch):
@@ -266,7 +252,9 @@ def test_checkpoint_refuses_conditioning_conversion(
         directory.mkdir()
         monkeypatch.chdir(directory)
         target, links = configuration(target_mode)
-        with pytest.raises(ValueError, match="task_embedding must match pretrained"):
+        with pytest.raises(
+            (ValueError, RuntimeError), match=r"(parameter|shape|size mismatch)"
+        ):
             get_trainer(
                 target,
                 shared_links=links,
@@ -329,7 +317,7 @@ def test_production_tracers_share_graph_and_force_gradients(
         model = trainer.models[key]
         model.train()
         lowered[key].train()
-        vector = model.get_fitting_net().case_embd
+        vector = model.get_fitting_net().task_table.weight
         coord, atype, box = _inputs()
         expected = model(coord, atype, box=box)
         expected_gradient = torch.autograd.grad(
@@ -337,7 +325,7 @@ def test_production_tracers_share_graph_and_force_gradients(
         )[0]
         actual = lowered[key](coord, atype, box=box)
         actual_gradient = torch.autograd.grad(actual["force"].square().sum(), vector)[0]
-        assert model.get_fitting_net().case_embd is vector
+        assert model.get_fitting_net().task_table.weight is vector
         assert expected_gradient.abs().max() > 0
         torch.testing.assert_close(
             actual_gradient, expected_gradient, rtol=1e-9, atol=1e-10
@@ -356,7 +344,7 @@ def test_production_tracers_share_graph_and_force_gradients(
         is lowered["B"]._compiled_lower_by_mode[True]
     )
     with torch.no_grad():
-        trainer.models["B"].get_fitting_net().case_embd.add_(0.2)
+        trainer.models["B"].get_fitting_net().task_table.weight[1].add_(0.2)
     changed = compare_head("B")
     assert not torch.allclose(b, changed, rtol=1e-9, atol=1e-10)
     torch.testing.assert_close(compare_head("A"), a, rtol=1e-9, atol=1e-10)

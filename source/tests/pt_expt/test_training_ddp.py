@@ -2112,10 +2112,10 @@ def _worker_experts_gradients(
             }
             if learned_tasks:
                 vectors = {
-                    key: model.get_fitting_net().case_embd
+                    key: model.get_fitting_net().task_table.weight
                     for key, model in trainer.models.items()
                 }
-                assert len({p.data_ptr() for p in vectors.values()}) == world_size
+                assert len({p.data_ptr() for p in vectors.values()}) == 1
                 assert all(
                     p.grad is not None and p.grad.abs().max() > 0
                     for p in vectors.values()
