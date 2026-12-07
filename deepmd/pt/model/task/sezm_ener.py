@@ -617,6 +617,8 @@ class SeZMEnergyFittingNet(InvarFitting):
         self.bias_out = bool(bias_out)
         self.case_film_embd = bool(case_film_embd and self.dim_case_embd > 0)
         self._build_glu_fitting_layers()
+        if task_embedding is not None:
+            GeneralFitting.set_case_embd(self, 0)
 
     def _build_glu_fitting_layers(self) -> None:
         # === Step 1. Derive input/output dimensions ===

@@ -74,6 +74,12 @@ def test_typed_one_hot_matches_existing_interface(cls):
     }
     typed = cls(**kwargs, task_embedding={"type": "one-hot", "dim": 2})
     legacy = cls(**kwargs, dim_case_embd=2)
+    np.testing.assert_array_equal(
+        typed.case_embd
+        if cls is NativeFitting
+        else typed.case_embd.detach().cpu().numpy(),
+        [1, 0],
+    )
     typed.set_case_embd(1)
     legacy.set_case_embd(1)
     x, atype = inputs()

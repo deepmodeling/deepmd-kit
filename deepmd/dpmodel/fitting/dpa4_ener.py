@@ -706,6 +706,8 @@ class SeZMEnergyFittingNet(InvarFitting):
                     ),
                 )
         self._build_glu_fitting_layers()
+        if task_embedding is not None and self.task_embedding is None:
+            InvarFitting.set_case_embd(self, 0)
 
     def get_case_embedding(self) -> Array | None:
         """Encode the selected task's embedding row with the shared two-layer MLP."""
