@@ -10,7 +10,7 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.dpmodel.fitting.dpa4_ener import SeZMEnergyFittingNet as NumpyFitting
+from deepmd.dpmodel.fitting.dpa4_ener import SeZMEnergyFittingNet as NativeFitting
 from deepmd.pt_expt.fitting.dpa4_ener import (
     SeZMEnergyFittingNet,
 )
@@ -75,7 +75,7 @@ def test_gradient_through_force_and_roundtrip(vacuum_ref):
     restored = SeZMEnergyFittingNet.deserialize(record).to(DEVICE)
     assert isinstance(restored.case_embd, torch.nn.Parameter)
     torch.testing.assert_close(restored.case_embd, fit.case_embd)
-    numpy = NumpyFitting.deserialize(record)
+    numpy = NativeFitting.deserialize(record)
     expected = numpy.call(
         x.detach().cpu().numpy() ** 2,
         atype.cpu().numpy(),

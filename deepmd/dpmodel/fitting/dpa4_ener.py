@@ -696,7 +696,9 @@ class SeZMEnergyFittingNet(InvarFitting):
             seed = None
         else:
             identity = json.dumps([self.seed, task_id], separators=(",", ":"))
-            seed = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:16])
+            seed = int.from_bytes(
+                hashlib.sha256(identity.encode()).digest()[:16], byteorder="big"
+            )
         rng = np.random.default_rng(seed)
         self.case_embd = rng.normal(
             0.0, 1.0 / math.sqrt(self.dim_case_embd), self.dim_case_embd
