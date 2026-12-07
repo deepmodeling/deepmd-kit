@@ -5364,12 +5364,12 @@ class _TritonSO2ValuePath:
             raise RuntimeError("SO(2) inference weights require evaluation mode")
         with torch.no_grad():
             weights = self._assemble_weights(differentiable=False)
+            radial = self._pack_radial_weights()
         for name, weight in zip(_PACKED_WEIGHT_BUFFER_NAMES, weights, strict=True):
             if name in self._conv._buffers:
                 setattr(self._conv, name, weight)
             else:
                 self._conv.register_buffer(name, weight, persistent=False)
-        radial = self._pack_radial_weights()
         if radial is not None:
             for name, weight in zip(_RADIAL_PACKED_BUFFER_NAMES, radial, strict=True):
                 if name in self._conv._buffers:
