@@ -107,8 +107,6 @@ class SeZMEnergyFittingNet(
         self, *args: Any, task_embedding: dict | None = None, **kwargs: Any
     ) -> None:
         config = resolve_task_embedding({**kwargs, "task_embedding": task_embedding})
-        if config is not None:
-            kwargs["dim_case_embd"] = config["dim"]
         super().__init__(*args, **kwargs)
         self.task_embedding = (
             config if config and config["type"] == "embedding" else None
@@ -116,19 +114,19 @@ class SeZMEnergyFittingNet(
         self.task_table = None
         self.task_mlp = None
         if self.task_embedding is not None:
-            dim = self.task_embedding["dim"]
+            dim_case_embd = self.dim_case_embd
             # Use the fitting seed without consuming the process-wide RNG.
             with torch.random.fork_rng(devices=[]):
                 torch.random.default_generator.manual_seed(
                     int(np.random.SeedSequence(self.seed).generate_state(1)[0])
                 )
-                self.task_table = torch.nn.Embedding(config["num_datasets"], dim).to(
-                    self.case_embd
-                )
+                self.task_table = torch.nn.Embedding(
+                    config["num_datasets"], dim_case_embd
+                ).to(self.case_embd)
                 self.task_mlp = torch.nn.Sequential(
-                    torch.nn.Linear(dim, dim),
+                    torch.nn.Linear(dim_case_embd, dim_case_embd),
                     torch.nn.Tanh(),
-                    torch.nn.Linear(dim, dim),
+                    torch.nn.Linear(dim_case_embd, dim_case_embd),
                     torch.nn.Tanh(),
                 ).to(self.case_embd)
             self.task_table.requires_grad_(all(self.trainable))

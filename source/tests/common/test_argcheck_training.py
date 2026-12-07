@@ -159,31 +159,43 @@ def test_invalid_training_groups_are_rejected(groups: list[dict[str, Any]]) -> N
 
 
 @pytest.mark.parametrize("kind", ["one-hot", "embedding"])
-def test_schema_requires_an_explicit_type_and_dimension(kind):
+def test_task_embedding_reuses_dim_case_embd(kind):
     from dargs import (
         Argument,
     )
 
+    from deepmd.utils.argcheck import (
+        validate_task_embedding_configuration,
+    )
+
     argument = Argument("fitting", dict, fitting_sezm_ener())
-    config = {"task_embedding": {"type": kind, "dim": 7}}
-    normalized = argument.normalize_value(config)
-    argument.check_value(normalized, strict=True)
-    expected = {**config["task_embedding"]}
+
+    def checked(config):
+        value = argument.normalize_value(config)
+        argument.check_value(value, strict=True)
+        validate_task_embedding_configuration(
+            {"model": {"fitting_net": value}}, "pt_expt"
+        )
+        return value
+
+    config = {"dim_case_embd": 7, "task_embedding": {"type": kind}}
+    normalized = checked(config)
+    expected = {"type": kind}
     if kind == "embedding":
         expected["num_datasets"] = 99
+    assert normalized["dim_case_embd"] == 7
     assert normalized["task_embedding"] == expected
     for invalid in (
-        {"type": kind},
-        {"dim": 7},
-        {},
-        {"type": kind, "dim": 0},
-        {"type": kind, "dim": -1},
-        {"type": kind, "dim": True},
-        {"type": "unknown", "dim": 7},
+        {"task_embedding": {"type": kind}},
+        {"dim_case_embd": 7, "task_embedding": {}},
+        {"dim_case_embd": 7, "task_embedding": {"type": kind, "dim": 7}},
+        {"dim_case_embd": 0, "task_embedding": {"type": kind}},
+        {"dim_case_embd": -1, "task_embedding": {"type": kind}},
+        {"dim_case_embd": True, "task_embedding": {"type": kind}},
+        {"dim_case_embd": 7, "task_embedding": {"type": "unknown"}},
     ):
-        with pytest.raises(ArgumentError):
-            value = argument.normalize_value({"task_embedding": invalid})
-            argument.check_value(value, strict=True)
+        with pytest.raises((ArgumentError, ValueError)):
+            checked(invalid)
 
 
 @pytest.mark.parametrize("capacity", [0, -1, True])
@@ -196,11 +208,8 @@ def test_task_embedding_capacity_must_be_positive(capacity):
     with pytest.raises(ArgumentError):
         value = argument.normalize_value(
             {
-                "task_embedding": {
-                    "type": "embedding",
-                    "dim": 3,
-                    "num_datasets": capacity,
-                }
+                "dim_case_embd": 3,
+                "task_embedding": {"type": "embedding", "num_datasets": capacity},
             }
         )
         argument.check_value(value, strict=True)

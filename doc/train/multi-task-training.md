@@ -129,25 +129,30 @@ The PT-expt backend supports learned conditioning for `dpa4_ener` / `sezm_ener`:
 
 ```json
 {
+  "dim_case_embd": 16,
   "task_embedding": {
     "type": "embedding",
-    "dim": 16,
     "num_datasets": 99
   }
 }
 ```
 
-This evaluates `nn.Embedding(num_datasets, dim)` at the task index, followed by
-`Linear(dim, dim) → tanh → Linear(dim, dim) → tanh`. The resulting vector is
+The existing `dim_case_embd` parameter specifies the embedding width and both
+MLP layers' input/output widths. The model evaluates
+`nn.Embedding(num_datasets, dim_case_embd)` at the task index, followed by two
+linear layers with tanh activations. The resulting vector is
 concatenated with the descriptor and passed to the existing fitting network.
 The table and MLP are shared with the fitting; each branch keeps an integer index.
-`dim` is required. The configurable table capacity defaults to 99, reserving
+With learned conditioning, `dim_case_embd` must be positive. The configurable
+table capacity defaults to 99, reserving
 rows for future tasks; it does not depend on how many datasets are active.
 Task indices are assigned in sorted branch order and saved in checkpoints.
 Indices outside the capacity raise an error. The table uses HybridMuon's existing AdamW route.
 
-`type: "one-hot"` with an explicit `dim` keeps the existing direct concatenation.
-The existing `dim_case_embd` spelling is unchanged; do not enable both interfaces.
+`type: "one-hot"` keeps the existing direct concatenation; `dim_case_embd`
+then specifies the one-hot width and must cover the task indices. Omitting
+`task_embedding` keeps the existing one-hot behavior. Both modes use the same
+`dim_case_embd` field; `num_datasets` only controls the learned table capacity.
 Learned conditioning cannot be combined with fitting MoE or FiLM.
 
 Fine-tuning with `finetune_head` mappings copies each parent's selected row into

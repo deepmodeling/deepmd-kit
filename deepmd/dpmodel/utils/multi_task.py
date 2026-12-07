@@ -419,7 +419,7 @@ def get_case_embd_config(
         for key in sorted_model_keys
     ]
     numb_case_embd_list = [
-        config.get("num_datasets", config["dim"]) if config else 0
+        config.get("num_datasets", config["dim_case_embd"]) if config else 0
         for config in conditioning
     ]
     if not all(item == numb_case_embd_list[0] for item in numb_case_embd_list):

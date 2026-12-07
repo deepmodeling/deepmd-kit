@@ -2040,7 +2040,8 @@ def _worker_experts_gradients(
                     "type": "dpa4_ener",
                     "neuron": [16],
                     "precision": "float64",
-                    "task_embedding": {"type": "embedding", "dim": 3},
+                    "dim_case_embd": 3,
+                    "task_embedding": {"type": "embedding"},
                     "seed": 43,
                 }
                 for branch in config["model"]["model_dict"].values():

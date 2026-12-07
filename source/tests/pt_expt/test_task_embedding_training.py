@@ -48,7 +48,8 @@ def _single_config():
         "type": "dpa4_ener",
         "neuron": [8],
         "precision": "float64",
-        "task_embedding": {"type": "embedding", "dim": 3},
+        "dim_case_embd": 3,
+        "task_embedding": {"type": "embedding"},
         "seed": 43,
     }
     config = _make_config(str(data), model, numb_steps=2)
@@ -208,7 +209,8 @@ def test_typed_one_hot_initializes_each_task_before_training(tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
     config, links = _multi_config({"A": "Default", "B": "Default"})
     for branch in config["model"]["model_dict"].values():
-        branch["fitting_net"]["task_embedding"] = {"type": "one-hot", "dim": 2}
+        branch["fitting_net"]["task_embedding"] = {"type": "one-hot"}
+        branch["fitting_net"]["dim_case_embd"] = 2
     trainer = get_trainer(config, shared_links=links)
     for index, key in enumerate(("A", "B")):
         fitting = trainer.models[key].get_fitting_net()
@@ -237,11 +239,9 @@ def test_checkpoint_refuses_conditioning_conversion(
         for branch in config["model"]["model_dict"].values():
             fitting = branch["fitting_net"]
             fitting["task_embedding"] = (
-                {"type": "embedding", "dim": 2 if mode == "embedding" else 3}
-                if mode != "one-hot"
-                else None
+                {"type": "embedding"} if mode != "one-hot" else None
             )
-            fitting["dim_case_embd"] = 2 if mode == "one-hot" else 0
+            fitting["dim_case_embd"] = 3 if mode == "different-width" else 2
         return config, links
 
     monkeypatch.chdir(tmp_path)

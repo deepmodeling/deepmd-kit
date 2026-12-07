@@ -3314,7 +3314,7 @@ def fitting_sezm_ener() -> list[Argument]:
     doc_numb_fparam = "Dimension of frame parameters. If set to >0, each data system should provide `fparam.npy`."
     doc_numb_aparam = "Dimension of atomic parameters. If set to >0, each data system should provide `aparam.npy`."
     doc_default_fparam = "Default frame parameters used when a data system does not provide `fparam.npy`."
-    doc_dim_case_embd = "Dimension of the case embedding. For multitask training or fine-tuning with case embeddings, set this value to the number of model branches."
+    doc_dim_case_embd = "Width of the case (task) embedding. For one-hot conditioning, it must cover the task indices. With task_embedding.type=embedding, it is the learned embedding and MLP width, independent of the task count; set it to a positive integer."
     doc_neuron = "The number of neurons in each hidden layer of the fitting net. Use 0 as an auto-width placeholder resolved from the descriptor width."
     doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Note that "gelu" denotes the custom operator version, and "gelu_tf" denotes the TF standard version. If you set "None" or "none" here, no activation function will be used.'
     doc_precision = f"The precision of the fitting net parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."
@@ -3344,15 +3344,6 @@ def fitting_sezm_ener() -> list[Argument]:
             dict,
             optional=True,
             default=None,
-            sub_fields=[
-                Argument(
-                    "dim",
-                    int,
-                    extra_check=lambda value: type(value) is int and value > 0,
-                    extra_check_errmsg="dim must be a positive integer",
-                    doc="Explicit width of the one-hot vector or learned embedding and MLP.",
-                )
-            ],
             sub_variants=[
                 Variant(
                     "type",
@@ -3361,7 +3352,7 @@ def fitting_sezm_ener() -> list[Argument]:
                             "one-hot",
                             dict,
                             doc=supported_backends("pt_expt")
-                            + "Use the task index to select a fixed one-hot vector; dim must cover the task indices.",
+                            + "Use the task index to select a fixed one-hot vector; dim_case_embd must cover the task indices.",
                         ),
                         Argument(
                             "embedding",
@@ -3388,7 +3379,7 @@ def fitting_sezm_ener() -> list[Argument]:
             ],
             doc=supported_backends("pt_expt")
             + "Select one-hot or learned embedding conditioning through type. "
-            "Set dim explicitly. Cannot be combined with dim_case_embd.",
+            "Uses the existing dim_case_embd parameter for the conditioning width.",
         ),
         Argument("numb_fparam", int, optional=True, default=0, doc=doc_numb_fparam),
         Argument("numb_aparam", int, optional=True, default=0, doc=doc_numb_aparam),

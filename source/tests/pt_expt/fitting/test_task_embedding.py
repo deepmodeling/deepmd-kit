@@ -19,7 +19,8 @@ def fitting(index=0, **kwargs):
         2,
         4,
         neuron=[8],
-        task_embedding={"type": "embedding", "dim": 3},
+        dim_case_embd=3,
+        task_embedding={"type": "embedding"},
         seed=43,
         precision="float64",
         **kwargs,
@@ -89,11 +90,13 @@ def test_export_fold_preserves_predictions():
 @pytest.mark.parametrize("dim", [0, -1, True])
 def test_invalid_dim(dim):
     with pytest.raises(ValueError, match="positive integer"):
-        SeZMEnergyFittingNet(2, 4, task_embedding={"type": "embedding", "dim": dim})
+        SeZMEnergyFittingNet(
+            2, 4, dim_case_embd=dim, task_embedding={"type": "embedding"}
+        )
 
 
 def test_rejects_incompatible_modes():
-    for kwargs in [{"dim_case_embd": 2}, {"case_film_embd": True}, {"moe": {}}]:
+    for kwargs in [{"case_film_embd": True}, {"moe": {}}]:
         with pytest.raises(ValueError, match="cannot be combined"):
             fitting(**kwargs)
 
@@ -101,7 +104,7 @@ def test_rejects_incompatible_modes():
 def test_one_hot_keeps_the_existing_computation():
     kwargs = {"neuron": [8], "seed": 43, "precision": "float64"}
     typed = SeZMEnergyFittingNet(
-        2, 4, task_embedding={"type": "one-hot", "dim": 2}, **kwargs
+        2, 4, dim_case_embd=2, task_embedding={"type": "one-hot"}, **kwargs
     ).to(DEVICE)
     legacy = SeZMEnergyFittingNet(2, 4, dim_case_embd=2, **kwargs).to(DEVICE)
     for model in (typed, legacy):
