@@ -817,6 +817,10 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             self.numb_aparam == 0 or self.use_aparam_as_mask
         )
 
+    def get_case_embedding(self) -> Array | None:
+        """Return the conditioning vector appended to the descriptor."""
+        return self.case_embd
+
     def conditioning_columns(
         self,
         descriptor: Array,
@@ -900,7 +904,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         if include_case_embedding and self.dim_case_embd > 0:
             assert self.case_embd is not None
             case_embd = xp_asarray_nodetach(
-                xp, self.case_embd, dtype=descriptor.dtype, device=device
+                xp, self.get_case_embedding(), dtype=descriptor.dtype, device=device
             )
             columns.append(
                 xp.broadcast_to(
@@ -997,7 +1001,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         assert self.case_embd is not None
         case_embd = xp_asarray_nodetach(
             xp,
-            self.case_embd,
+            self.get_case_embedding(),
             dtype=vacuum_descriptor.dtype,
             device=array_api_compat.device(vacuum_descriptor),
         )

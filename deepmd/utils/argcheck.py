@@ -3345,8 +3345,9 @@ def fitting_sezm_ener() -> list[Argument]:
             default=None,
             sub_fields=[Argument("dim", int, optional=True, default=16)],
             doc=supported_backends("pt_expt")
-            + "Learn a private fixed-width vector for each task, independent of the "
-            "number of branches. Single-task pretraining keeps the same structure. "
+            + "Select a private embedding row by task index, then encode it with "
+            "two shared tanh layers of width dim. The width is independent of "
+            "the number of branches, including single-task pretraining. "
             "Cannot be combined with one-hot case embeddings, FiLM, or fitting MoE.",
         ),
         Argument("numb_fparam", int, optional=True, default=0, doc=doc_numb_fparam),

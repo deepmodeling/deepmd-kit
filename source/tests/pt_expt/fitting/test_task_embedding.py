@@ -48,6 +48,18 @@ def test_constructor_registers_a_trainable_default_vector():
     torch.testing.assert_close(fit.case_embd, expected)
 
 
+def test_shared_mlp_has_exactly_two_nonlinear_layers():
+    fit = fitting()
+    first, second = fit.task_layer1, fit.task_layer2
+    assert not first.resnet and not second.resnet
+    assert first.activation_function == second.activation_function == "tanh"
+    expected = torch.tanh(
+        torch.tanh(fit.case_embd @ first.w + first.b) @ second.w + second.b
+    )
+    torch.testing.assert_close(fit.get_case_embedding(), expected)
+    assert not torch.allclose(expected, fit.case_embd)
+
+
 @pytest.mark.parametrize("vacuum_ref", [False, True])
 def test_gradient_through_force_and_roundtrip(vacuum_ref):
     fit = fitting(vacuum_ref=vacuum_ref)
@@ -56,10 +68,16 @@ def test_gradient_through_force_and_roundtrip(vacuum_ref):
     vacuum = torch.zeros(2, 4, dtype=x.dtype, device=DEVICE) if vacuum_ref else None
     energy = fit(x.square(), atype, vacuum_descriptor=vacuum)["energy"]
     force = -torch.autograd.grad(energy.sum(), x, create_graph=True)[0]
-    force_gradient = torch.autograd.grad(
-        force.square().sum(), fit.case_embd, retain_graph=True
-    )[0]
-    assert torch.isfinite(force_gradient).all() and force_gradient.abs().max() > 0
+    task_parameters = [
+        fit.case_embd,
+        *fit.task_layer1.parameters(),
+        *fit.task_layer2.parameters(),
+    ]
+    force_gradients = torch.autograd.grad(
+        force.square().sum(), task_parameters, retain_graph=True
+    )
+    for gradient in force_gradients:
+        assert torch.isfinite(gradient).all() and gradient.abs().max() > 0
     (energy.square().sum() + force.square().sum()).backward()
     assert isinstance(fit.case_embd, torch.nn.Parameter)
     assert fit.case_embd.grad is not None and torch.isfinite(fit.case_embd.grad).all()
@@ -69,6 +87,9 @@ def test_gradient_through_force_and_roundtrip(vacuum_ref):
     restored = SeZMEnergyFittingNet.deserialize(record).to(DEVICE)
     assert isinstance(restored.case_embd, torch.nn.Parameter)
     torch.testing.assert_close(restored.case_embd, fit.case_embd)
+    torch.testing.assert_close(
+        restored(x.square(), atype, vacuum_descriptor=vacuum)["energy"], energy
+    )
     numpy = NativeFitting.deserialize(record)
     expected = numpy.call(
         x.detach().cpu().numpy() ** 2,
@@ -83,6 +104,8 @@ def test_gradient_through_force_and_roundtrip(vacuum_ref):
 def test_extension_preserves_heads_and_sharing_without_a_capacity():
     heads = {key: fitting(key) for key in ["B", "A"]}
     heads["B"].share_params(heads["A"], shared_level=0, resume=True)
+    assert heads["B"].task_layer1 is heads["A"].task_layer1
+    assert heads["B"].task_layer2 is heads["A"].task_layer2
     x, atype = inputs()
     before = {k: m(x, atype)["energy"].detach().clone() for k, m in heads.items()}
     shape = next(heads["A"].nets.parameters()).shape
@@ -93,14 +116,17 @@ def test_extension_preserves_heads_and_sharing_without_a_capacity():
         heads[key].share_params(heads["A"], shared_level=0, resume=True)
     assert len({m.case_embd.data_ptr() for m in heads.values()}) == 4
     assert all(next(m.nets.parameters()).shape == shape for m in heads.values())
+    assert all(m.task_layer1 is heads["A"].task_layer1 for m in heads.values())
+    assert all(m.task_layer2 is heads["A"].task_layer2 for m in heads.values())
     for key in ["A", "B"]:
         torch.testing.assert_close(heads[key](x, atype)["energy"], before[key])
     torch.testing.assert_close(heads["AA"](x, atype)["energy"], before["A"])
     torch.testing.assert_close(heads["C"](x, atype)["energy"], before["B"])
     # Training new vectors alone must neither alias nor mutate old task state.
     for m in heads.values():
-        for p in m.nets.parameters():
-            p.requires_grad_(False)
+        for p in m.parameters():
+            if p is not m.case_embd:
+                p.requires_grad_(False)
     opt = torch.optim.Adam([heads["AA"].case_embd, heads["C"].case_embd], lr=1e-3)
     for _ in range(3):
         opt.zero_grad()

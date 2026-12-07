@@ -347,16 +347,17 @@ def test_checkpoint_loading_keeps_conditioning_mode(
     monkeypatch.chdir(target_dir)
     target_config, target_links = make_config(source_learned != change_mode)
     target = get_model(target_config["model"]["model_dict"]["A"]).to(DEVICE)
-    # Both modes intentionally have identical keys, shapes, and tensor dtypes.
+    # The old fitting tensors still match; only learned conditioning adds MLP
+    # weights. Reject the mode mismatch explicitly, before loading tensors.
     source_shapes = {
         k: (v.shape, v.dtype)
         for k, v in source.models["A"].state_dict().items()
-        if isinstance(v, torch.Tensor)
+        if isinstance(v, torch.Tensor) and ".task_layer" not in k
     }
     assert source_shapes == {
         k: (v.shape, v.dtype)
         for k, v in target.state_dict().items()
-        if isinstance(v, torch.Tensor)
+        if isinstance(v, torch.Tensor) and ".task_layer" not in k
     }
     kwargs = {load_kind: str(source_dir / "model.ckpt-0.pt")}
     if change_mode:

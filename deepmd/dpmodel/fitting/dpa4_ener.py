@@ -677,11 +677,33 @@ class SeZMEnergyFittingNet(InvarFitting):
         self.seed = seed
         self.bias_out = bool(bias_out)
         self.case_film_embd = bool(case_film_embd and self.dim_case_embd > 0)
+        self.task_layer1 = None
+        self.task_layer2 = None
         if self.task_embedding is not None:
             # Build native state without dispatching into a partially built
             # backend wrapper. The wrapper promotes it after construction.
             SeZMEnergyFittingNet.initialize_task_embedding(self, "Default")
+            for index, name in enumerate(("task_layer1", "task_layer2")):
+                setattr(
+                    self,
+                    name,
+                    NativeLayer(
+                        dim_case_embd,
+                        dim_case_embd,
+                        activation_function="tanh",
+                        resnet=False,
+                        precision=self.precision,
+                        seed=child_seed(seed, 100 + index),
+                        trainable=all(self.trainable),
+                    ),
+                )
         self._build_glu_fitting_layers()
+
+    def get_case_embedding(self) -> Array | None:
+        """Encode the selected task's embedding row with the shared two-layer MLP."""
+        if self.task_embedding is None:
+            return self.case_embd
+        return self.task_layer2(self.task_layer1(self.case_embd))
 
     def initialize_task_embedding(self, task_id: str) -> None:
         """Initialize a branch-local vector without depending on task ordering.
@@ -867,7 +889,7 @@ class SeZMEnergyFittingNet(InvarFitting):
             return
         if self.case_film_embd and self.eval_return_middle_output:
             return
-        case = to_numpy_array(self.case_embd)
+        case = to_numpy_array(self.get_case_embedding())
         n_networks = self.ntypes if not self.mixed_types else 1
         for index in range(n_networks):
             net = self.nets[index]
@@ -918,18 +940,26 @@ class SeZMEnergyFittingNet(InvarFitting):
         self.dim_case_embd = 0
         self.case_embd = None
         self.task_embedding = None
+        self.task_layer1 = self.task_layer2 = None
 
     @classmethod
     def deserialize(cls, data: dict) -> "SeZMEnergyFittingNet":
         data = data.copy()
         variables = data.pop("@variables")
         nets = data.pop("nets")
-        check_version_compatibility(data.pop("@version", 1), 6, 1)
+        task_layers = data.pop("task_layers", None)
+        check_version_compatibility(data.pop("@version", 1), 7, 1)
+        if data.get("task_embedding") is not None and task_layers is None:
+            raise ValueError("task_embedding requires the two-layer task MLP weights")
         data.pop("@class", None)
         data.pop("type", None)
         data.pop("var_name")
         data.pop("dim_out")
         obj = cls(**data)
+        if task_layers is not None:
+            obj.task_layer1, obj.task_layer2 = (
+                NativeLayer.deserialize(layer) for layer in task_layers
+            )
         obj.nets = SeZMNetworkCollection.deserialize(
             _with_default_trainable(nets, obj.trainable)
         )
@@ -953,8 +983,12 @@ class SeZMEnergyFittingNet(InvarFitting):
             "case_film_embd": self.case_film_embd,
             **(
                 {
-                    "@version": 6,
+                    "@version": 7,
                     "task_embedding": self.task_embedding,
+                    "task_layers": [
+                        self.task_layer1.serialize(),
+                        self.task_layer2.serialize(),
+                    ],
                     "dim_case_embd": 0,
                 }
                 if self.task_embedding is not None

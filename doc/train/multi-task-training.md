@@ -140,8 +140,11 @@ for `dpa4_ener` / `sezm_ener` fitting networks. Enable them in the shared fittin
 }
 ```
 
-Each branch owns one trainable vector of this fixed width. The fitting weights
-are shared, but the task vectors and atomic-energy biases are private. The
+The existing task index selects a branch and its trainable embedding row.
+Two shared affine layers, each followed by `tanh`, encode that row before
+concatenation with the descriptor. Both layers have input and output width
+`dim`, with no residual connection. The fitting weights and MLP are shared,
+while the embedding rows and atomic-energy biases are private. The
 width does not depend on the number or ordering of branches: four tasks can
 use three-dimensional task vectors. Single-task training also trains and saves
 a vector, so a new-format single-task checkpoint can initialize multiple tasks.
@@ -165,10 +168,12 @@ Initialization and restart reject a changed conditioning mode or embedding
 width, even if the checkpoint tensors have matching shapes. These checks and
 the backend restriction also apply to fittings nested in composed models.
 
-Training checkpoints retain the vectors. Freezing a selected branch can absorb
-its fixed vector into the first affine layer, preserving that branch's outputs
+Training checkpoints retain the embedding rows and both MLP layers. Freezing a
+selected branch evaluates its MLP once and absorbs the resulting fixed code
+into the first fitting affine layer, preserving that branch's outputs
 within floating-point precision. Adding a head preserves existing weights;
 subsequent updates of shared parameters can change predictions of old heads.
-Freezing shared weights and training only new vectors is a separate policy.
+Freezing the shared fitting and MLP while training only new embedding rows is
+a separate policy.
 
 [^1]: Duo Zhang, Xinzijian Liu, Xiangyu Zhang, Chengqian Zhang, Chun Cai, Hangrui Bi, Yiming Du, Xuejian Qin, Anyang Peng, Jiameng Huang, Bowen Li, Yifan Shan, Jinzhe Zeng, Yuzhi Zhang, Siyuan Liu, Yifan Li, Junhan Chang, Xinyan Wang, Shuo Zhou, Jianchuan Liu, Xiaoshan Luo, Zhenyu Wang, Wanrun Jiang, Jing Wu, Yudi Yang, Jiyuan Yang, Manyi Yang, Fu-Qiang Gong, Linshuang Zhang, Mengchao Shi, Fu-Zhi Dai, Darrin M. York, Shi Liu, Tong Zhu, Zhicheng Zhong, Jian Lv, Jun Cheng, Weile Jia, Mohan Chen, Guolin Ke, Weinan E, Linfeng Zhang, Han Wang, DPA-2: a large atomic model as a multi-task learner. npj Comput Mater 10, 293 (2024). [DOI: 10.1038/s41524-024-01493-2](https://doi.org/10.1038/s41524-024-01493-2) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).
