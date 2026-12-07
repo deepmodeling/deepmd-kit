@@ -5,6 +5,7 @@ from abc import (
 )
 from collections.abc import (
     Callable,
+    Iterator,
 )
 from typing import (
     TYPE_CHECKING,
@@ -33,9 +34,6 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.utils.expert_route import (
         ExpertScenario,
     )
-
-
-DEFAULT_FREEZE_PROFILE = (7, 0)
 
 
 def make_base_descriptor(
@@ -284,18 +282,9 @@ def make_base_descriptor(
             """
             return [], []
 
-        def get_freeze_profile(self) -> tuple[int, int]:
-            """Return sample atoms per frame and the CUDA AOTI realization threshold.
-
-            Attention derivatives require the conservative realization threshold.
-            The sample size applies to graph traces without MPI communication.
-            A graph package can tune its GEMMs and fold constant subgraphs when
-            every descriptor supplies a non-default profile.
-            """
-            return DEFAULT_FREEZE_PROFILE
-
-        def prepare_freeze(self) -> None:
-            """Prepare a private evaluation copy for CUDA AOTI tracing on the CPU."""
+        def iter_leaf_descriptors(self) -> Iterator["BD"]:
+            """Yield the constituent descriptors, or this descriptor if it is a leaf."""
+            yield self
 
         def uses_graph_lower(self) -> bool:
             """Returns whether the descriptor supports the graph-native (NeighborGraph) lower.

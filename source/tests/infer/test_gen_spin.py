@@ -278,9 +278,7 @@ def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
     pytest.importorskip("torch")
     from deepmd.dpmodel.utils.serialization import (
         load_dp_model,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        _numpy_to_json_serializable,
+        model_to_array_records,
     )
 
     directory = Path(__file__).parent
@@ -295,7 +293,7 @@ def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
         # executable is never loaded or compiled.
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr(
-                "model/extra/model.json", json.dumps(_numpy_to_json_serializable(data))
+                "model/extra/model.json", json.dumps(model_to_array_records(data))
             )
             archive.writestr(
                 "model/extra/metadata.json",

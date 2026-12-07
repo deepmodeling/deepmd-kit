@@ -267,13 +267,12 @@ class TestBridgedGraphWithCommExport:
         )
 
         data = {"model": self.model.serialize()}
-        exported, _meta, _dj, _keys = _trace_and_export(
+        lower = _trace_and_export(
             copy.deepcopy(data),
-            model_json_override=None,
             with_comm_dict=True,
             lower_kind="graph",
         )
-        loaded = exported.module()
+        loaded = lower.program.module()
         placeholders = loaded.graph.find_nodes(op="placeholder")
         assert len(placeholders) == 21, (
             f"graph with-comm program must accept 21 positional inputs "
