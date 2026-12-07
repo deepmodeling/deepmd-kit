@@ -29,7 +29,7 @@ from deepmd.dpmodel.utils.region import (
     normalize_coord,
 )
 from deepmd.dpmodel.utils.serialization import (
-    model_to_array_records,
+    array_to_record,
     record_to_array,
     traverse_model_dict,
 )
@@ -40,11 +40,6 @@ from deepmd.pt.utils.compile_compat import (
 from deepmd.pt_expt.model.graph_lower import (
     canonical_lower_evaluator,
     graph_edge_dtype,
-)
-from deepmd.pt_expt.utils.aoti import (
-    CUDAFreezeProfile,
-    compile_lower_package,
-    prepare_cuda_freeze,
 )
 from deepmd.pt_expt.utils.canonical_graph import (
     CANONICAL_LOWER_KIND,
@@ -234,6 +229,11 @@ def _canonical_requires_source_csr(model: Any, evaluator: str | None) -> bool:
     )
 
     return not fused_long_range_eligible(learned.long_range)
+
+
+def _numpy_to_json_serializable(model_obj: dict) -> dict:
+    """Convert numpy arrays in a model dict to JSON-serializable records."""
+    return traverse_model_dict(model_obj, array_to_record)
 
 
 def _json_to_numpy(model_obj: dict) -> dict:
@@ -2285,21 +2285,13 @@ def _graph_symbolic_shapes(lower_kind: str) -> contextlib.AbstractContextManager
     return symbolic_config.patch(backed_size_oblivious=True)
 
 
-@dataclasses.dataclass
-class _TracedLower:
-    program: torch.export.ExportedProgram
-    metadata: dict
-    cuda_profile: CUDAFreezeProfile | None
-
-
 def _trace_and_export(
     data: dict,
-    *,
+    model_json_override: dict | None = None,
     with_comm_dict: bool = False,
     do_atomic_virial: bool = False,
     lower_kind: str = "nlist",
-    aoti: bool = False,
-) -> _TracedLower:
+) -> tuple:
     """Trace and export under the kernel levels of the deployment target."""
     import deepmd.pt_expt.utils.env as _env
 
@@ -2310,11 +2302,11 @@ def _trace_and_export(
     ):
         return _trace_and_export_impl(
             data,
-            with_comm_dict=with_comm_dict,
-            do_atomic_virial=do_atomic_virial,
-            lower_kind=lower_kind,
+            model_json_override,
+            with_comm_dict,
+            do_atomic_virial,
+            lower_kind,
             target_device=target_device,
-            aoti=aoti,
         )
 
 
@@ -2384,13 +2376,13 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
 
 def _trace_and_export_impl(
     data: dict,
-    *,
+    model_json_override: dict | None = None,
     with_comm_dict: bool = False,
     do_atomic_virial: bool = False,
     lower_kind: str = "nlist",
+    *,
     target_device: torch.device,
-    aoti: bool = False,
-) -> _TracedLower:
+) -> tuple:
     """Common logic: build model, trace, export.
 
     Parameters
@@ -2398,6 +2390,10 @@ def _trace_and_export_impl(
     data
         Serialized model dict (with "model" and optionally
         "model_def_script" keys).
+    model_json_override
+        Optional alternate dict to embed as model.json (used by
+        ``dp compress`` to store the compressed model dict while
+        tracing the uncompressed one).
     with_comm_dict
         If True, trace ``forward_common_lower_exportable_with_comm``
         instead of the regular variant. The resulting exported program
@@ -2417,14 +2413,16 @@ def _trace_and_export_impl(
         with a dynamic edge axis. Recorded as ``lower_input_kind`` in metadata.
     target_device
         Device for which the exported program is compiled after CPU tracing.
-    aoti
-        Apply descriptor deployment transforms for an AOTInductor package.
 
     Returns
     -------
-    _TracedLower
-        The traced program, its deployment metadata and optional CUDA compiler policy.
+    tuple
+        ``(exported, metadata, data_for_json, output_keys)``.
     """
+    from copy import (
+        deepcopy,
+    )
+
     import deepmd.pt_expt.utils.env as _env
     from deepmd.pt_expt.model.model import (
         BaseModel,
@@ -2487,19 +2485,29 @@ def _trace_and_export_impl(
     with torch.no_grad(), _cpu_reference_descriptors(model):
         model.fold_vacuum_reference()
 
-    canonical = lower_kind == CANONICAL_LOWER_KIND
-    graph_lower = lower_kind == "graph" or canonical
-    cuda_profile = (
-        prepare_cuda_freeze(model, graph=graph_lower)
-        if aoti and target_device.type == "cuda"
-        else None
+    # Device-dependent Python branches resolve on the CPU tracing inputs, so
+    # pin them to the AOTI target. Non-CPU targets bake the block-diagonal SO(2)
+    # contraction, while CUDA targets also bake the fused GIE scatter.
+    from deepmd.pt_expt.descriptor.dpa4_nn.embedding import (
+        GeometricInitialEmbedding,
+    )
+    from deepmd.pt_expt.descriptor.dpa4_nn.so2 import (
+        SO2Convolution,
+        SO2Linear,
     )
 
-    from deepmd.pt_expt.kernels.utils import (
-        set_dpa4_export_device,
-    )
-
-    set_dpa4_export_device(model, target_device)
+    force_block_diag = target_device.type != "cpu"
+    force_fused_scatter = target_device.type == "cuda"
+    for module in model.modules():
+        if isinstance(module, SO2Linear):
+            module._force_block_diag_matmul = force_block_diag
+        if isinstance(module, GeometricInitialEmbedding):
+            module._force_fused_scatter = force_fused_scatter
+        if isinstance(module, SO2Convolution):
+            # The folded radial head resolves its device through the same
+            # pin: the CPU tracing inputs would otherwise keep the fold out
+            # of the CUDA-target artifact, exactly like the PT freeze seam.
+            module._force_radial_packed = force_fused_scatter
 
     if lower_kind == "graph" and not _supports_graph_export(model):
         raise NotImplementedError(
@@ -2529,7 +2537,8 @@ def _trace_and_export_impl(
     )
 
     # Graph-form exports use a dynamic edge axis and an energy-model contract.
-    if graph_lower:
+    canonical = lower_kind == CANONICAL_LOWER_KIND
+    if lower_kind == "graph" or canonical:
         import math
 
         check_graph_trace_torch_version(model)
@@ -2607,11 +2616,7 @@ def _trace_and_export_impl(
         if _dim_cs > 1:
             _forbidden.add(int(_dim_cs))
         nframes_sample = next_safe_prime(5, _forbidden)
-        nloc_sample = (
-            cuda_profile.sample_atoms
-            if cuda_profile is not None and not with_comm_dict
-            else CUDAFreezeProfile.sample_atoms
-        )
+        nloc_sample = 7
         while (nframes_sample * nloc_sample) in (_forbidden | {nframes_sample}):
             nloc_sample += 1
         n_sample = nframes_sample * nloc_sample
@@ -2824,7 +2829,7 @@ def _trace_and_export_impl(
                 topology_names=tuple(topologies),
             )
             sample_inputs = (*sample_inputs, *flatten_topologies(topologies))
-        metadata["output_keys"] = traced_output_keys(traced)
+        output_keys = traced_output_keys(traced)
         exported = torch.export.export(
             traced,
             sample_inputs,
@@ -2858,7 +2863,11 @@ def _trace_and_export_impl(
         # conversion hub builds the carry-all graph at its exact (tight) edge
         # count and feeds it straight through.
 
-        return _TracedLower(exported, metadata, cuda_profile)
+        json_source = model_json_override if model_json_override is not None else data
+        data_for_json = deepcopy(json_source)
+        data_for_json = _numpy_to_json_serializable(data_for_json)
+
+        return exported, metadata, data_for_json, output_keys
 
     # 3. Create sample inputs on CPU for tracing
     # torch.export's duck-sizing unifies dimensions with the same sample value,
@@ -3012,7 +3021,7 @@ def _trace_and_export_impl(
     # 5. Extract output keys from the static CPU-traced graph. CUDA-target
     # graphs may already contain CUDA-only custom operators, so executing the
     # graph on the tracing device is invalid.
-    metadata["output_keys"] = traced_output_keys(traced)
+    output_keys = traced_output_keys(traced)
 
     # 6. Export on CPU.
     # make_fx on CPU bakes device='cpu' into tensor-creation ops in the
@@ -3055,13 +3064,12 @@ def _trace_and_export_impl(
     # 8. Record export-time config in metadata
     metadata["do_atomic_virial"] = do_atomic_virial
 
-    return _TracedLower(exported, metadata, cuda_profile)
+    # 9. Prepare JSON-serializable model dict
+    json_source = model_json_override if model_json_override is not None else data
+    data_for_json = deepcopy(json_source)
+    data_for_json = _numpy_to_json_serializable(data_for_json)
 
-
-def _archive_model_json(data: dict, override: dict | None) -> str:
-    """Encode the portable model embedded alongside the traced program."""
-    model = model_to_array_records(data if override is None else override)
-    return json.dumps(model, separators=(",", ":"))
+    return exported, metadata, data_for_json, output_keys
 
 
 def _deserialize_to_file_pte(
@@ -3072,20 +3080,22 @@ def _deserialize_to_file_pte(
     lower_kind: str = "nlist",
 ) -> None:
     """Deserialize a dictionary to a .pte model file."""
-    lower = _trace_and_export(
+    exported, metadata, data_for_json, output_keys = _trace_and_export(
         data,
+        model_json_override,
         do_atomic_virial=do_atomic_virial,
         lower_kind=lower_kind,
     )
 
     model_def_script = data.get("model_def_script") or {}
+    metadata["output_keys"] = output_keys
     extra_files = {
-        "metadata.json": json.dumps(lower.metadata),
+        "metadata.json": json.dumps(metadata),
         "model_def_script.json": json.dumps(model_def_script),
-        "model.json": _archive_model_json(data, model_json_override),
+        "model.json": json.dumps(data_for_json, separators=(",", ":")),
     }
 
-    torch.export.save(lower.program, model_file, extra_files=extra_files)
+    torch.export.save(exported, model_file, extra_files=extra_files)
 
 
 def _charge_state_descriptor(data: dict, metadata: dict) -> Any | None:
@@ -3410,14 +3420,18 @@ def _deserialize_to_file_pt2(
     import tempfile
     import zipfile
 
+    from torch._inductor import (
+        aoti_compile_and_package,
+    )
+
     # First artifact: regular (no comm). Always produced.
-    lower = _trace_and_export(
+    exported, metadata, data_for_json, output_keys = _trace_and_export(
         data,
+        model_json_override,
         do_atomic_virial=do_atomic_virial,
         lower_kind=lower_kind,
-        aoti=True,
     )
-    metadata = lower.metadata
+    metadata["output_keys"] = output_keys
     metadata["has_comm_artifact"] = with_comm and bool(
         metadata.get("has_comm_artifact")
     )
@@ -3435,6 +3449,11 @@ def _deserialize_to_file_pt2(
             "because each compiled lower owns independent constants"
         )
 
+    # On CUDA, aggressive kernel fusion (default realize_opcount_threshold=30)
+    # causes NaN in the backward pass (force/virial) of attention-based
+    # descriptors (DPA1, DPA2). Setting threshold=0 prevents fusion and
+    # avoids the NaN. Only applied on CUDA; CPU compilation is unaffected.
+    #
     # ``assert_indirect_indexing`` (default True) makes inductor emit an
     # ``AOTI_TORCH_CHECK`` bounds assertion for every indirect (data-dependent)
     # index. In the CPU-vectorised codegen for DPA4/SeZM's per-node
@@ -3454,15 +3473,14 @@ def _deserialize_to_file_pt2(
     import deepmd.pt_expt.utils.env as _env
     from deepmd.pt.utils.compile_compat import (
         build_inductor_compile_options,
-        patch_aoti_int_array_cache,
         patch_inductor_force_int64_indexing,
         patch_inductor_stable_sort_fallback,
     )
 
+    is_cuda = _env.DEVICE.type == "cuda"
     # Force int64 tensor indexing so the flattened index of a large
     # data-dependent tensor never wraps past 2**31 into an illegal address,
     # and keep the compact edge counts of per-block cutoffs unbounded.
-    patch_aoti_int_array_cache()
     patch_inductor_force_int64_indexing()
     patch_inductor_stable_sort_fallback()
     # The AOTInductor freeze must use the same Inductor lockdown as the
@@ -3475,42 +3493,40 @@ def _deserialize_to_file_pt2(
     # 2**22 elements. The two deepmd-specific relaxations layer on top.
     aoti_configs = build_inductor_compile_options(inference=True)
     aoti_configs["assert_indirect_indexing"] = False
-    if (profile := lower.cuda_profile) is not None:
-        aoti_configs.update(profile.inductor_options())
-        metadata["freeze_profile"] = (
-            profile.sample_atoms,
-            profile.realize_opcount_threshold,
-        )
-        metadata["autotune_gemm"] = profile.autotune_gemm
+    if is_cuda:
+        aoti_configs["realize_opcount_threshold"] = 0
+    # In the compact canonical lower of a compressed descriptor, expressions of
+    # the weights alone, such as the per-type energy bias that the program sums
+    # from two parameters ahead of the fused operator, are evaluated once, by
+    # the first call after the constants are loaded, instead of at every call.
+    # An update of the constants marks them for evaluation again at the next
+    # call, so a charge state applied at run time stays consistent. The setting
+    # applies to the compact canonical lower alone, the program whose constant
+    # updates the tests check; the other packages of the archive keep the
+    # shared options.
     lower_configs = dict(aoti_configs)
-    # The PyTorch 2.10 CPU vectorized lower gives incorrect forces for
-    # compressed charge-conditioned exports. Keep the workaround local to them.
-    if (
-        _env.DEVICE.type == "cpu"
-        and _torch_release() == (2, 10)
-        and charge_state_descriptor is not None
-    ):
-        lower_configs["cpp.simdlen"] = 1
-    if metadata.get("canonical_evaluator") in ("dpa1", "dpa4c"):
+    fused = metadata.get("canonical_evaluator") in ("dpa1", "dpa4c")
+    if fused:
         lower_configs["aot_inductor.use_runtime_constant_folding"] = True
-    if charge_state_descriptor is not None:
-        long_range = _charge_state_long_range(data, metadata)
-        metadata["charge_state_constants"] = _match_charge_state_constants(
-            charge_state_descriptor, lower.program, long_range
-        )
     log.info(
         "Compiling the AOTInductor package for %s (the slowest freeze stage; "
         "typically several minutes)...",
         _env.DEVICE,
     )
     with _graph_symbolic_shapes(lower_kind):
-        compile_lower_package(lower.program, model_file, lower_configs)
+        aoti_compile_and_package(
+            exported, package_path=model_file, inductor_configs=lower_configs
+        )
 
     # Charge-state fold. Present only for a compressed charge-conditioned
     # descriptor, whose frozen tables the deployment rebuilds once when the
     # state becomes known.
     charge_state_bytes: bytes | None = None
     if charge_state_descriptor is not None:
+        long_range = _charge_state_long_range(data, metadata)
+        metadata["charge_state_constants"] = _match_charge_state_constants(
+            charge_state_descriptor, exported, long_range
+        )
         charge_state_bytes = _compile_charge_state_fold(
             charge_state_descriptor, aoti_configs, long_range
         )
@@ -3520,27 +3536,32 @@ def _deserialize_to_file_pt2(
     # from the model in ``_collect_metadata`` and is already in
     # ``metadata`` here.
     with_comm_bytes: bytes | None = None
+    with_comm_output_keys: list[str] | None = None
     if has_comm_artifact:
-        comm_lower = _trace_and_export(
+        exported_wc, _meta_wc, _data_wc, with_comm_output_keys = _trace_and_export(
             data,
+            model_json_override,
             with_comm_dict=True,
-            aoti=True,
             do_atomic_virial=do_atomic_virial,
             # the nested artifact must consume the SAME lower schema as the
             # regular one (graph freeze -> graph with-comm trace).
             lower_kind=lower_kind,
         )
-        # Both compiled lowers share the archive's single output schema.
-        if comm_lower.metadata["output_keys"] != metadata["output_keys"]:
-            raise RuntimeError(
-                "with-comm artifact output keys diverge from regular: "
-                f"regular={metadata['output_keys']} vs with_comm={comm_lower.metadata['output_keys']}"
-            )
         with tempfile.TemporaryDirectory() as td, _graph_symbolic_shapes(lower_kind):
             wc_path = os.path.join(td, "forward_lower_with_comm.pt2")
-            compile_lower_package(comm_lower.program, wc_path, aoti_configs)
+            aoti_compile_and_package(
+                exported_wc, package_path=wc_path, inductor_configs=aoti_configs
+            )
             with open(wc_path, "rb") as f:
                 with_comm_bytes = f.read()
+        # The output keys are identical between the two artifacts (same
+        # forward_lower output dict); record only one set in metadata.
+        # If they ever diverge we'll surface a hard error here.
+        if with_comm_output_keys != output_keys:
+            raise RuntimeError(
+                "with-comm artifact output keys diverge from regular: "
+                f"regular={output_keys} vs with_comm={with_comm_output_keys}"
+            )
 
     # Embed metadata + supplementary files into the .pt2 ZIP archive.
     # Entries are placed under ``model/extra/`` so the strict PyTorch
@@ -3560,7 +3581,7 @@ def _deserialize_to_file_pt2(
         )
         zf.writestr(
             PT2_EXTRA_PREFIX + "model.json",
-            _archive_model_json(data, model_json_override),
+            json.dumps(data_for_json, separators=(",", ":")),
         )
         if with_comm_bytes is not None:
             zf.writestr(
