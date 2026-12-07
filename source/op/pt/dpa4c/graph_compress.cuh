@@ -2,12 +2,16 @@
 //
 // Device templates for the compressed degree-wise DPA4C descriptor.
 //
-// One warp owns one destination node. The forward scan evaluates the
-// tabulated radial branch and its shared mode profiles, applies the ordered
-// PairFiLM amplitude, and reduces both envelope masses together with every
-// degree-wise moment in a single pass over the destination CSR row. The
-// analytical backward runs one node-readout VJP followed by one edge
-// recomputation scan that reproduces the amplitude instead of storing it.
+// A destination row is scanned by one warp, by several warps of one block in
+// a system too small to fill the device, or in bond-length windows by the
+// warps of a co-scheduled block (graph_compress_kernel.cuh). The forward scan
+// evaluates the tabulated radial branch and its shared mode profiles, applies
+// the ordered PairFiLM amplitude -- per edge, or once per node in the folded
+// scans of a single-type system -- and reduces both envelope masses together
+// with every degree-wise moment over the destination CSR row; the readout
+// follows as a launch of its own. The analytical backward runs one
+// node-readout VJP followed by one edge recomputation scan that reproduces
+// the amplitude instead of storing it.
 //
 // Degrees one and two carry the wide channel blocks and are contracted in
 // closed form. Degrees three and four carry a single channel each, so their
@@ -77,6 +81,42 @@ __device__ __forceinline__ float subwarp_sum(float value, unsigned mask) {
   return value;
 }
 
+/// Butterfly sum over one edge group, which leaves the total on every lane.
+/// The leading lane forms the same expression as `subwarp_sum`.
+template <int Width>
+__device__ __forceinline__ float subwarp_allsum(float value, unsigned mask) {
+#pragma unroll
+  for (int offset = Width / 2; offset > 0; offset >>= 1) {
+    value += __shfl_xor_sync(mask, value, offset, Width);
+  }
+  return value;
+}
+
+/// Fixed-point image of one force contribution, as the unsigned word that an
+/// integer atomic adds with two's-complement wraparound.
+__device__ __forceinline__ unsigned long long fixed_point(float value) {
+  return static_cast<unsigned long long>(
+      __float2ll_rn(value * kForceFixedScale));
+}
+
+/// Set the range word of the node whose fixed-point totals start at ``words``
+/// when ``value`` reaches kForceFixedLimit in magnitude; see kForceFixedLimit
+/// for the scope of the check.
+__device__ __forceinline__ void check_force_range(float value,
+                                                  unsigned long long* words) {
+  if (fabsf(value) >= kForceFixedLimit) {
+    atomicOr(words + kForceRangeWord, 1ull);
+  }
+}
+
+/// Component ``component`` of a Cartesian vector held in registers, chosen by
+/// selects rather than by a runtime index, which would move the vector to
+/// local memory.
+__device__ __forceinline__ float vector_component(const float (&vector)[3],
+                                                  int component) {
+  return component == 0 ? vector[0] : (component == 1 ? vector[1] : vector[2]);
+}
+
 template <bool Canonical, typename index_t>
 __device__ __forceinline__ long edge_at_position(
     long position, const index_t* destination_order) {
@@ -124,11 +164,23 @@ __device__ __forceinline__ TableRow table_row(const float* table,
           reinterpret_cast<const float2*>(row + 4 * width)};
 }
 
-__device__ __forceinline__ float evaluate_table(const TableRow& row,
-                                                int channel,
-                                                float x) {
-  const float4 low = __ldg(row.quartet + channel);
-  const float2 high = __ldg(row.pair + channel);
+/// The six spline coefficients of one channel of an interval row. A caller
+/// that evaluates several channels loads all of their coefficients before it
+/// evaluates the first, so that the loads overlap.
+struct TableCoefficients {
+  float4 low;
+  float2 high;
+};
+
+__device__ __forceinline__ TableCoefficients
+table_coefficients(const TableRow& row, int channel) {
+  return {__ldg(row.quartet + channel), __ldg(row.pair + channel)};
+}
+
+__device__ __forceinline__ float spline_value(const TableCoefficients& k,
+                                              float x) {
+  const float4 low = k.low;
+  const float2 high = k.high;
   return low.x +
          (low.y + (low.z + (low.w + (high.x + high.y * x) * x) * x) * x) * x;
 }
@@ -139,10 +191,10 @@ __device__ __forceinline__ float evaluate_table(const TableRow& row,
 /// fewer instructions but serializes them into one chain of ten dependent
 /// products; the two shorter chains below overlap and measure faster at the
 /// widest channel profile.
-__device__ __forceinline__ float2 evaluate_table_with_derivative(
-    const TableRow& row, int channel, float x, bool clamped) {
-  const float4 low = __ldg(row.quartet + channel);
-  const float2 high = __ldg(row.pair + channel);
+__device__ __forceinline__ float2 spline_value_with_derivative(
+    const TableCoefficients& k, float x, bool clamped) {
+  const float4 low = k.low;
+  const float2 high = k.high;
   const float value =
       low.x +
       (low.y + (low.z + (low.w + (high.x + high.y * x) * x) * x) * x) * x;
@@ -151,6 +203,18 @@ __device__ __forceinline__ float2 evaluate_table_with_derivative(
                (3.0f * low.w + (4.0f * high.x + 5.0f * high.y * x) * x) * x) *
                   x;
   return make_float2(value, clamped ? 0.0f : derivative);
+}
+
+__device__ __forceinline__ float evaluate_table(const TableRow& row,
+                                                int channel,
+                                                float x) {
+  return spline_value(table_coefficients(row, channel), x);
+}
+
+__device__ __forceinline__ float2 evaluate_table_with_derivative(
+    const TableRow& row, int channel, float x, bool clamped) {
+  return spline_value_with_derivative(table_coefficients(row, channel), x,
+                                      clamped);
 }
 
 /// Accumulate the pair-conditioned radial mode residual of one channel.
@@ -215,6 +279,62 @@ __device__ __forceinline__ void accumulate_modes_with_derivative(
   }
 }
 
+// === Contact clamp ===
+//
+// A bridged model reads every pair separation of the first block through the
+// contact clamp of its descriptor (deepmd/dpmodel/utils/contact_clamp.py): the
+// radial table and the cutoff envelope see the separation
+//
+//   r~ = r,                                r >= e,
+//   r~ = (1 + a) e / 2 + (1 - a) e S(t),   r < e,
+//   t  = clip((r - a e) / ((1 - a) e), 0, 1),
+//   S(t) = 7 t^5 - 14 t^6 + 10 t^7 - 2.5 t^8,
+//
+// where `e` is the data edge of the type pair, the shortest separation that the
+// configured number of training frames reach, and `a` in (0, 1) the inner
+// fraction of the clamp. `S` is the antiderivative of the septic smootherstep
+//
+//   h(t) = 35 t^4 - 84 t^5 + 70 t^6 - 20 t^7,   h(1) = 1,  S(1) = 1/2,
+//
+// so `dr~/dr = h(t)`: one at the edge, zero at and below `a e`, where `r~` is
+// frozen at `(1 + a) e / 2`. The bond direction and the analytical pair
+// potential read the true separation. The polynomials are evaluated in the
+// Horner forms of the portable descriptor, so that all three agree term by
+// term.
+//
+// A kernel reads the clamp of a pair from its data edge `e` and the inner
+// fraction `a` of the launch alone: the window is `[a e, e]`, of width
+// `(1 - a) e`, and only a bond inside it evaluates the polynomials. A bond at
+// or beyond the edge takes the plain path, which in a simulation is nearly
+// every bond: it costs one load of the edge and one comparison.
+
+/// Position of a bond of length `radius` inside the clamp window of a pair of
+/// data edge `edge`.
+__device__ __forceinline__ float clamp_parameter(float radius,
+                                                 float edge,
+                                                 float inner) {
+  return fminf(
+      fmaxf(__fdividef(radius - inner * edge, (1.0f - inner) * edge), 0.0f),
+      1.0f);
+}
+
+/// The separation a bond at window position `t` is read at.
+__device__ __forceinline__ float clamped_separation(float t,
+                                                    float edge,
+                                                    float inner) {
+  const float t2 = t * t;
+  const float rise =
+      t2 * t2 * t * (7.0f + t * (-14.0f + t * (10.0f - 2.5f * t)));
+  return fmaf((1.0f - inner) * edge, rise, 0.5f * (1.0f + inner) * edge);
+}
+
+/// The slope `dr~/dr` of the separation a bond at window position `t` is read
+/// at.
+__device__ __forceinline__ float clamp_slope(float t) {
+  const float t2 = t * t;
+  return t2 * t2 * (35.0f + t * (-84.0f + t * (70.0f - 20.0f * t)));
+}
+
 __device__ __forceinline__ float c3_envelope(float radius, float rcut) {
   const float u = fminf(fmaxf(__fdividef(rcut - radius, rcut), 0.0f), 1.0f);
   const float x = 1.0f - u;
@@ -246,36 +366,76 @@ struct EdgeGeometry {
   float ux;
   float uy;
   float uz;
+  float squared_distance;  // Unregularized, in Å².
+  // Descriptor-regularized length used for its direction.
   float radius;
   float inverse_radius;
+  // Length the radial table and the envelope read: the clamped length inside
+  // the contact clamp window of the pair, the true one everywhere else.
+  float seen;
+  // Slope of `seen` with respect to `radius`: the smootherstep inside the
+  // clamp window, one everywhere else.
+  float chain;
   float envelope;
   int source_type;
   // Retained for the native spin branch, which gathers the source moment.
   long source;
 };
 
-template <bool Canonical, typename index_t>
-__device__ __forceinline__ EdgeGeometry load_geometry(long edge,
-                                                      float rcut,
-                                                      float eps,
-                                                      const float* edge_vec,
-                                                      const index_t* edge_index,
-                                                      const long* atype) {
+/// Resolve the geometry of one edge from its vector: the true length and
+/// direction, the length that the radial table and the envelope read, and the
+/// slope of that length.
+template <bool Bridged>
+__device__ __forceinline__ EdgeGeometry load_geometry(const Arguments& args,
+                                                      long edge,
+                                                      long source,
+                                                      int source_type,
+                                                      int center_type) {
   EdgeGeometry geometry;
-  const long source = static_cast<long>(edge_index[edge]);
   geometry.source = source;
-  geometry.source_type = static_cast<int>(atype[source]);
-  const float x = edge_vec[edge * 3 + 0];
-  const float y = edge_vec[edge * 3 + 1];
-  const float z = edge_vec[edge * 3 + 2];
-  const float square = x * x + y * y + z * z + eps * eps;
+  geometry.source_type = source_type;
+  const float x = args.edge_vec[edge * 3 + 0];
+  const float y = args.edge_vec[edge * 3 + 1];
+  const float z = args.edge_vec[edge * 3 + 2];
+  geometry.squared_distance = x * x + y * y + z * z;
+  const float square = geometry.squared_distance + args.eps * args.eps;
   geometry.inverse_radius = rsqrtf(square);
   geometry.radius = square * geometry.inverse_radius;
   geometry.ux = x * geometry.inverse_radius;
   geometry.uy = y * geometry.inverse_radius;
   geometry.uz = z * geometry.inverse_radius;
-  geometry.envelope = c3_envelope(geometry.radius, rcut);
+  geometry.seen = geometry.radius;
+  geometry.chain = 1.0f;
+  if constexpr (Bridged) {
+    if (args.contact_edges != nullptr) {
+      const float edge_length =
+          __ldg(args.contact_edges +
+                static_cast<long>(center_type) * args.type_count + source_type);
+      if (geometry.radius < edge_length) {
+        const float t =
+            clamp_parameter(geometry.radius, edge_length, args.contact_inner);
+        geometry.seen = clamped_separation(t, edge_length, args.contact_inner);
+        geometry.chain = clamp_slope(t);
+      }
+    }
+  }
+  geometry.envelope = c3_envelope(geometry.seen, args.rcut);
   return geometry;
+}
+
+// Closes the radial chain rule at the tail of the backward scan. The table
+// cotangent differentiates the length the table reads and the envelope
+// cotangent the envelope, which is the cutoff factor of that same length, so
+// both become derivatives with respect to the true length through the slope
+// `chain` of the clamped length: one outside the clamp window of the pair, and
+// the smootherstep `h(t)` inside it.
+__device__ __forceinline__ float radial_chain(const EdgeGeometry& geometry,
+                                              float rcut,
+                                              float table_gradient,
+                                              float envelope_gradient) {
+  return geometry.chain * fmaf(envelope_gradient,
+                               c3_envelope_derivative(geometry.seen, rcut),
+                               table_gradient);
 }
 
 // The Cartesian harmonics are evaluated on the unit direction, so the squared
@@ -665,13 +825,77 @@ __device__ __forceinline__ float load_output_gradient(
          __ldg(inverse_stddev + coordinate);
 }
 
+/// Copy ``Count`` floats from global ``source`` to shared ``target``, dealing
+/// them to ``Width`` lanes from ``lane``. A lane issues all of its loads before
+/// its first store, so the latencies of the loads overlap instead of adding
+/// up along the copy.
+template <int Count, int Width>
+__device__ __forceinline__ void stage_shared(float* target,
+                                             const float* __restrict__ source,
+                                             int lane) {
+  constexpr int Rounds = (Count + Width - 1) / Width;
+  float value[Rounds];
+#pragma unroll
+  for (int round = 0; round < Rounds; ++round) {
+    const int index = lane + round * Width;
+    value[round] = index < Count ? __ldg(source + index) : 0.0f;
+  }
+#pragma unroll
+  for (int round = 0; round < Rounds; ++round) {
+    const int index = lane + round * Width;
+    if (index < Count) {
+      target[index] = value[round];
+    }
+  }
+}
+
+/// Cache level a prefetch request fills.
+enum class CacheLevel { L1, L2 };
+
+/// Request the 128-byte lines that hold ``count`` floats from ``base`` into
+/// `Level`, dealing the lines to the ``width`` lanes from ``lane``. An empty
+/// range requests nothing.
+template <CacheLevel Level>
+__device__ __forceinline__ void prefetch_lines(const float* base,
+                                               long count,
+                                               int lane,
+                                               int width) {
+  if (count <= 0) {
+    return;
+  }
+  const auto first =
+      reinterpret_cast<std::uintptr_t>(base) & ~std::uintptr_t{127};
+  const auto last = reinterpret_cast<std::uintptr_t>(base + count - 1);
+  const long lines = static_cast<long>((last - first) / 128) + 1;
+  for (long line = lane; line < lines; line += width) {
+    const std::uintptr_t address = first + line * 128ull;
+    if constexpr (Level == CacheLevel::L1) {
+      asm volatile("prefetch.global.L1 [%0];" ::"l"(address));
+    } else {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(address));
+    }
+  }
+}
+
+/// Request the bond vectors of the canonical destination row ``[begin, end)``
+/// into L2 when the launch streams them (see `Arguments::prefetch_bonds`).
+__device__ __forceinline__ void prefetch_row_bonds(const Arguments& args,
+                                                   long begin,
+                                                   long end,
+                                                   int lane) {
+  if (args.prefetch_bonds) {
+    prefetch_lines<CacheLevel::L2>(args.edge_vec + 3 * begin, 3 * (end - begin),
+                                   lane, kWarpSize);
+  }
+}
+
 template <int Channels, int Lmax>
 __device__ __forceinline__ float readout_weight(const float* matrices,
                                                 int matrix,
                                                 int row,
                                                 int column) {
   // Geometric widths only: the readout table has no spin block.
-  using P = Profile<Channels, Lmax, false>;
+  using P = Profile<Channels, Lmax, 0>;
   return __ldg(matrices + (static_cast<long>(matrix) * P::C1 + row) * P::C1 +
                column);
 }
@@ -686,7 +910,7 @@ __device__ __forceinline__ float probe_value(const float* probes,
                                              int component,
                                              int rank_index) {
   // Geometric widths only: the probe layout has no spin block.
-  using P = Profile<Channels, Lmax, false>;
+  using P = Profile<Channels, Lmax, 0>;
   if (degree == 1) {
     return probes[component * P::K1 + rank_index];
   }

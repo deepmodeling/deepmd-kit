@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Analytical pair potentials for Zone bridging (backend-agnostic port of
-``deepmd.pt``'s ``InnerPotential``). Lives in the atomic-model package:
-the atomic layer owns per-atom energy assembly, where the ZBL term is
-injected on the graph route.
+"""Analytical close-contact pair potentials, defined once for every backend.
+
+Lives in the atomic-model package: the atomic layer owns per-atom energy
+assembly, where the analytical term is injected on the graph route.
 """
 
+import functools
+import json
+import math
+from pathlib import (
+    Path,
+)
 from typing import (
     Any,
 )
@@ -17,11 +23,21 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
 from deepmd.dpmodel.common import (
+    PRECISION_DICT,
     NativeOP,
+)
+from deepmd.dpmodel.descriptor.dpa4_nn.utils import (
+    get_promoted_dtype,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
+)
+from deepmd.utils.bridging import (
+    DEFAULT_TRUNCATION,
+)
+from deepmd.utils.element_radii import (
+    covalent_radii_from_type_map,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -62,17 +78,205 @@ _ZBL_B_COEFF = (3.1998, 0.94229, 0.4029, 0.20162)
 _KE_EV_A = 14.3996  # Coulomb constant in eV·Å
 _A_BOHR = 0.5291772109  # Bohr radius in Å
 
+# Coefficients of the NLH screening function, one row per unordered element
+# pair, in the file beside this module.
+#
+# Provenance and attribution. The reference data is the open-data package
+# K. Nordlund, G. Hobler and S. Lehtola, "Data sets for the publication
+# 'Repulsive interatomic potentials calculated at three levels of theory'",
+# Zenodo version 1.0, 16 November 2024, doi 10.5281/zenodo.14172633,
+# distributed under the Creative Commons Attribution 4.0 International licence
+# (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/). The functional
+# form is that of K. Nordlund, S. Lehtola and G. Hobler, Phys. Rev. A 111,
+# 032818 (2025), doi 10.1103/PhysRevA.111.032818, with its erratum
+# Phys. Rev. A 112, 059901 (2025), doi 10.1103/cdrk-x7my, published under the
+# same licence.
+#
+# The shipped numbers are MODIFIED material: they are this project's own refit
+# of that open data and are not the coefficients published by Nordlund,
+# Lehtola and Hobler. The fit imposes three physical conditions suited to
+# cubic-Taylor truncated zone bridging: non-negative amplitudes (making the
+# series completely monotone so the truncated remainder is positive,
+# decreasing, convex and C^3 at the truncation radius), amplitudes summing to
+# one (exact nuclear Coulomb limit at r -> 0), and live decay rates bounded
+# between the universal ZBL outer screening rate and the united-atom 1s
+# electron-density decay rate (preventing flat long-range tails and unphysical
+# spikes). Three groups of rows use a source other than raw DMol energies:
+# B-Ne (Z1 = 5, Z2 = 10) is fitted to the package's Hartree-Fock MP2 screening
+# function; Sc-Dy (21, 66), Xe-Pr (54, 59) and Xe-Pb (54, 82), whose raw DMol
+# files in the archive are truncated or mislabeled, use the normalized rows of
+# ``nlh/nlh_coeffs.dat`` from the same archive; and every pair containing an
+# element with Z > 92 uses the normalized Ziegler-Biersack-Littmark universal
+# series. Neither the authors of the reference data nor the American Physical
+# Society endorse this project.
+#
+# The same record, machine-readable, is in the file's ``meta`` entry and is
+# returned by :func:`nlh_provenance`.
+NLH_COEFFICIENTS_FILE = Path(__file__).with_name("nlh_coefficients.npz")
+_SERIES_TERMS = 4
+_PAIR_ROW = 16
+_PAIR_EPS = 1e-10  # Å
+
+
+def _truncated_pair_energy(radius: Array, row: Array) -> Array:
+    r"""Evaluate the cubic Taylor remainder of a screened pair potential.
+
+    With h = R - r, B = A exp(-cR) and K = -V'''(R)/6, multiplication
+    by r gives r phi = K h^4 + sum B (exp(ch) - T3(ch)), where T3 is
+    the cubic Taylor polynomial of exp at zero. Both contributions are
+    positive for h > 0. For ch <= 1 the exponential remainder starts
+    explicitly at fourth order; for ch > 1 its first term is evaluated
+    as A exp(-cr), so no exponential with a positive argument is needed.
+
+    Parameters
+    ----------
+    radius : Array
+        Regularized separations with shape (E,) in Å.
+    row : Array
+        Pair constants with shape (E, 16), in the evaluation precision.
+
+    Returns
+    -------
+    Array
+        Pair energies with shape (E,) in eV.
+    """
+    xp = array_api_compat.array_namespace(radius)
+    h = xp.maximum(row[:, 8] - radius, xp.zeros_like(radius))
+    y = row[:, 4:8] * h[:, None]
+    # At y <= 1 the first omitted term relative to y^4/4! is at
+    # most 24/13! (single precision) or 24/19! (double precision).
+    z = xp.where(y <= 1.0, y, xp.ones_like(y))
+    order = 12 if radius.dtype == xp.float32 else 18
+    tail = 1.0 / math.factorial(order)
+    for k in range(order - 1, 3, -1):
+        tail = 1.0 / math.factorial(k) + z * tail
+    cubic = 1.0 + y * (1.0 + y * (0.5 + y / 6.0))
+    endpoint = row[:, 12:16]
+    remainder = xp.where(
+        y <= 1.0,
+        endpoint * (z * z) ** 2 * tail,
+        row[:, :4] * xp.exp(-row[:, 4:8] * radius[:, None]) - endpoint * cubic,
+    )
+    return (row[:, 9] * (h * h) ** 2 + xp.sum(remainder, axis=-1)) / radius
+
+
+def atomic_pair_energies(
+    edge_vec: Array,
+    edge_index: Array,
+    atype: Array,
+    edge_mask: Array,
+    pair_table: Array,
+    n_node: int,
+) -> Array:
+    """Evaluate directed pairs in table precision and sum their half-energies in FP64.
+
+    Each valid edge contributes to its destination. The result has shape
+    (n_node, 1) in eV. The fourth component of the regularized edge vector is
+    the pair regularizer in Å, independent of descriptor geometry.
+    """
+    from deepmd.dpmodel.utils.neighbor_graph import (
+        segment_sum,
+    )
+
+    xp = array_api_compat.array_namespace(edge_vec)
+    table = xp_asarray_nodetach(
+        xp, pair_table, device=array_api_compat.device(edge_vec)
+    )
+    vec = xp.astype(edge_vec, table.dtype, copy=False)
+    radius = xp.linalg.vector_norm(
+        xp.concat((vec, xp.full_like(vec[:, :1], _PAIR_EPS)), axis=-1), axis=-1
+    )
+    src = xp.astype(edge_index[0], xp.int64, copy=False)
+    dst = xp.astype(edge_index[1], xp.int64, copy=False)
+    types = xp.astype(atype, xp.int64, copy=False)
+    types = xp.maximum(types, xp.zeros_like(types))
+    stride = math.isqrt(table.shape[0])
+    pair = xp.take(types, dst, axis=0) * stride + xp.take(types, src, axis=0)
+    energy = _truncated_pair_energy(radius, xp.take(table, pair, axis=0))
+    half = xp.where(
+        xp.astype(edge_mask, xp.bool, copy=False), 0.5 * energy, xp.zeros_like(energy)
+    )
+    return xp.reshape(
+        segment_sum(xp.astype(half, xp.float64, copy=False), dst, n_node), (n_node, 1)
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _nlh_lookup() -> tuple[Array, Array]:
+    r"""Load the NLH screening coefficients into charge-indexed lookups.
+
+    Returns
+    -------
+    amplitude : Array
+        Amplitudes :math:`a_k` with shape ``(Z_max + 1, Z_max + 1, 4)``,
+        unitless and summing to one along the last axis; symmetric in the two
+        charge axes, with row and column zero unused.
+    rate : Array
+        Decay rates :math:`b_k` with the same shape, in Å⁻¹.
+    """
+    with np.load(NLH_COEFFICIENTS_FILE, allow_pickle=False) as data:
+        pairs, a, b = data["pairs"], data["a"], data["b"]
+    # The file stores every unordered pair once, so the largest charge it
+    # names is the highest index either axis has to address.
+    z_max = int(pairs.max())
+    amplitude = np.zeros((z_max + 1, z_max + 1, _SERIES_TERMS), dtype=np.float64)
+    rate = np.zeros_like(amplitude)
+    z1, z2 = pairs[:, 0].astype(np.int64), pairs[:, 1].astype(np.int64)
+    amplitude[z1, z2] = amplitude[z2, z1] = a
+    rate[z1, z2] = rate[z2, z1] = b
+    return amplitude, rate
+
+
+def nlh_provenance() -> dict[str, Any]:
+    """Read the provenance recorded inside the shipped coefficient file.
+
+    Returns
+    -------
+    dict
+        The reference data and article the coefficients derive from, the
+        conditions and objective of the fit, and which reference covers which
+        rows.
+    """
+    with np.load(NLH_COEFFICIENTS_FILE, allow_pickle=False) as data:
+        return json.loads(str(data["meta"]))
+
 
 class InnerPotential(NativeOP):
-    """Analytical pair potential for Zone bridging.
+    r"""Analytical close-contact pair potential.
 
-    Supports the Ziegler-Biersack-Littmark (ZBL) screened nuclear repulsion
-    potential, evaluated on the edge form so that its force and virial flow
-    through the same edge backward as the learned energy. Each pair (i, j)
-    contributes ``V_ZBL(r_ij) / 2`` to both atom i and atom j, avoiding
-    double-counting from the symmetric neighbor list. Backend-agnostic
-    (array-API) port of the reference implementation in
-    ``deepmd.pt.model.model.sezm_model.InnerPotential``.
+    Every supported potential is a screened Coulomb series in the pair
+    separation,
+
+    .. math::
+
+       V_{ab}(r)=\frac1r\sum_{k=1}^{4}A_{abk}\,e^{-c_{abk}r},
+
+    so one table of eight constants per ordered type pair describes all of
+    them. The series ends at :math:`R_{ab}=f\,s_{ab}`, the fraction :math:`f`
+    (``truncation``) of the pair's covalent bond length :math:`s_{ab}`, where
+    its cubic Taylor polynomial is subtracted:
+
+    .. math::
+
+       \phi_{ab}(r)=V_{ab}(r)-\sum_{k=0}^{3}\frac{V_{ab}^{(k)}(R_{ab})}{k!}
+       (r-R_{ab})^k\quad(r<R_{ab}),\qquad\phi_{ab}(r)=0\quad(r\ge R_{ab}).
+
+    Every term of the series is completely monotone, so :math:`V^{(4)}>0`, and
+    by Taylor's theorem :math:`\phi(r)=\int_r^R V^{(4)}(t)\,(t-r)^3/6\,dt` is
+    non-negative, decreasing and convex, with value and first three
+    derivatives zero at :math:`R` (C³). The subtracted polynomial is bounded at
+    the origin, so the nuclear asymptote of :math:`V` is kept. A pair term
+    that decreases and is convex in the separation adds a positive pressure and
+    bulk modulus along every uniform compression, whatever the learned model
+    does there, and it is exactly zero at long range.
+
+    The constants are built in double precision and stored in the descriptor's
+    compute precision. The term is evaluated on the edge form so its force
+    and virial flow through the same edge backward as the learned energy.
+    Each pair (i, j) contributes ``phi(r_ij) / 2`` to both
+    atom i and atom j, avoiding double-counting from the symmetric neighbor
+    list. The class is written against the array API, so every backend
+    evaluates the same definition on its own array type.
 
     Parameters
     ----------
@@ -80,41 +284,138 @@ class InnerPotential(NativeOP):
         Element symbols (e.g. ``["O", "H"]``). Index in this list
         corresponds to the ``atype`` integer values.
     mode : str
-        Potential formula. Currently only ``"zbl"`` is supported.
+        Potential formula: ``"zbl"`` for the Ziegler-Biersack-Littmark
+        universal potential, ``"nlh"`` for the bundled Nordlund-Lehtola-Hobler
+        coefficients. Case-insensitive.
+    truncation : float
+        Radius at which the potential ends, as a fraction of each pair's
+        covalent bond length.
+    precision : str
+        Descriptor precision. Half-precision descriptors evaluate geometry in FP32.
 
     Raises
     ------
     ValueError
-        If ``mode`` is not recognized, or if any element in ``type_map`` is
-        not found in the periodic table.
+        If ``mode`` is not recognized, if any element in ``type_map`` is
+        not found in the periodic table, or if ``truncation`` is not finite
+        and positive.
     """
 
-    def __init__(self, type_map: list[str], mode: str = "zbl") -> None:
+    # Rebuilt from ``type_map``, ``mode`` and ``truncation`` by ``__init__``
+    # and ``change_type_map``, so a wrapped backend keeps them out of its
+    # checkpoints.
+    CONFIG_DERIVED_ARRAYS = ("pair_table",)
+
+    SUPPORTED_MODES = ("ZBL", "NLH")
+
+    def __init__(
+        self,
+        type_map: list[str],
+        mode: str = "zbl",
+        truncation: float = DEFAULT_TRUNCATION,
+        precision: str = "float64",
+    ) -> None:
         super().__init__()
         mode = str(mode).upper()
-        if mode != "ZBL":
+        if mode not in self.SUPPORTED_MODES:
             raise ValueError(f"Unknown InnerPotential mode: {mode}")
+        truncation = float(truncation)
+        if not (math.isfinite(truncation) and truncation > 0.0):
+            raise ValueError(
+                f"`truncation` must be finite and positive, got {truncation}"
+            )
         self.mode = mode
-        self.type_map = list(type_map)
-        self.ntypes_real = len(type_map)
-        self.atomic_numbers = self._lookup_from_type_map(type_map)
+        self.truncation = truncation
+        self.precision = np.dtype(get_promoted_dtype(PRECISION_DICT[precision])).name
+        self.change_type_map(type_map)
+
+    def _build_table(self, type_map: list[str]) -> Array:
+        """Build the aligned rows [A, c, R, -V'''(R)/6, padding, A exp(-cR)]."""
+        series = self._series_constants(type_map)
+        table = np.zeros((series.shape[0], _PAIR_ROW), dtype=np.float64)
+        table[:, :8] = series
+        radii = covalent_radii_from_type_map(type_map)
+        ends = table[:, 8].reshape(len(type_map) + 1, len(type_map) + 1)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            ends[:-1, :-1] = self.truncation * (radii[:, None] + radii[None, :])
+            end = table[:, 8:9]
+            inverse = 1.0 / np.where(end > 0, end, 1.0)
+            z = series[:, 4:] * end
+            endpoint = series[:, :4] * np.exp(-z)
+            table[:, 12:16] = endpoint
+            cubic = 1 + z * (1 + z * (0.5 + z / 6))
+            table[:, 9] = (endpoint * cubic).sum(axis=1) * inverse[:, 0] ** 4
+            table = table.astype(self.precision)
+        if not np.isfinite(table).all():
+            raise ValueError(
+                f"Bridging truncation {self.truncation} produces non-finite pair "
+                f"coefficients in {self.precision} for type map {type_map}."
+            )
+        return self._in_namespace_of(table, getattr(self, "pair_table", None))
+
+    def _series_constants(self, type_map: list[str]) -> np.ndarray:
+        """Build the four amplitudes and inverse screening lengths per pair in FP64.
+
+        ZBL scales the universal screening rates by the inverse screening
+        length of each pair. NLH supplies the pair-specific rates directly.
+        Both series have amplitudes in eV Å and rates in inverse Å.
+        """
+        charge = self._lookup_from_type_map(type_map)
+        ntypes = charge.shape[0]
+        if self.mode == "NLH":
+            lut_a, lut_b = _nlh_lookup()
+            index = charge.astype(np.int64)
+            amplitude = lut_a[index[:, None], index[None, :]]
+            rate = lut_b[index[:, None], index[None, :]]
+        else:
+            screening = (
+                0.88534 * _A_BOHR / (charge[:, None] ** 0.23 + charge[None, :] ** 0.23)
+            )
+            amplitude = np.broadcast_to(
+                np.asarray(_ZBL_A_COEFF), (ntypes, ntypes, _SERIES_TERMS)
+            )
+            rate = np.asarray(_ZBL_B_COEFF) / screening[:, :, None]
+        table = np.zeros((ntypes + 1, ntypes + 1, 2 * _SERIES_TERMS), dtype=np.float64)
+        table[:ntypes, :ntypes, :_SERIES_TERMS] = (
+            _KE_EV_A * (charge[:, None] * charge[None, :])[:, :, None] * amplitude
+        )
+        table[:ntypes, :ntypes, _SERIES_TERMS:] = rate
+        return table.reshape(-1, 2 * _SERIES_TERMS)
 
     @staticmethod
-    def _lookup_from_type_map(type_map: list[str], like: Array | None = None) -> Array:
+    def _in_namespace_of(table: np.ndarray, like: Array | None) -> Array:
+        """Place a NumPy table in the namespace and device of another array.
+
+        Parameters
+        ----------
+        table : np.ndarray
+            The table to place.
+        like : Array, optional
+            The array whose namespace and device the result adopts. ``None``
+            returns the table unchanged.
+
+        Returns
+        -------
+        Array
+            The table, in ``like``'s namespace and on its device.
+        """
+        if like is None:
+            return table
+        xp = array_api_compat.array_namespace(like)
+        return xp.asarray(table, device=array_api_compat.device(like))
+
+    @staticmethod
+    def _lookup_from_type_map(type_map: list[str]) -> np.ndarray:
         """Build the per-type nuclear-charge lookup from element symbols.
 
         Parameters
         ----------
         type_map : list[str]
             Element symbols; index corresponds to ``atype`` values.
-        like : Array, optional
-            When given, the result is created in this array's namespace, dtype
-            and device instead of NumPy -- so an in-place rebuild on a wrapped
-            backend (pt_expt buffer, possibly on CUDA) stays where it was.
 
         Returns
         -------
-        Array
+        np.ndarray
             Nuclear charges, shape ``(len(type_map),)``.
 
         Raises
@@ -128,61 +429,26 @@ class InnerPotential(NativeOP):
             if z is None:
                 raise ValueError(f"Unknown element symbol: {elem}")
             atomic_numbers.append(z)
-        arr = np.asarray(atomic_numbers, dtype=np.float64)
-        if like is None:
-            return arr
-        xp = array_api_compat.array_namespace(like)
-        return xp.asarray(arr, dtype=like.dtype, device=array_api_compat.device(like))
+        return np.asarray(atomic_numbers, dtype=np.float64)
 
     def change_type_map(self, type_map: list[str]) -> None:
-        """Rebuild the element lookup for a new type map.
+        """Rebuild the coefficient tables for a new type map.
 
-        THIS OWNS the element lookup, so it owns every update of it: the
-        symbols, their count and the nuclear-charge table are one piece of
-        state and are replaced together.  Reordering, adding and dropping
-        elements are all covered -- the table is rebuilt from the symbols
-        rather than permuted, so no index bookkeeping can drift.  The rebuilt
-        array keeps the current one's namespace/dtype/device, so a wrapped
-        backend (pt_expt buffer on CPU or CUDA) is updated in place.
+        This class owns the coefficient tables, so it owns every update of
+        them: the symbols, their count and the tables are one piece of state
+        and are replaced together. Reordering, adding and dropping elements are
+        all covered, because a table is rebuilt from the symbols rather than
+        permuted, so no index bookkeeping can drift.
 
         Parameters
         ----------
         type_map : list[str]
             The new element symbols.
         """
-        self.atomic_numbers = self._lookup_from_type_map(
-            type_map, like=self.atomic_numbers
-        )
+        table = self._build_table(type_map)
         self.type_map = list(type_map)
-        self.ntypes_real = len(type_map)
-
-    @staticmethod
-    def _zbl_pair_energy(xp: Any, r: Array, zi: Array, zj: Array) -> Array:
-        """Compute ZBL pair energy for given distances and nuclear charges.
-
-        Parameters
-        ----------
-        xp
-            The array namespace of ``r``/``zi``/``zj``.
-        r : Array
-            Pair distances with shape (...) in Å.
-        zi : Array
-            Nuclear charge of atom i with shape (...).
-        zj : Array
-            Nuclear charge of atom j with shape (...).
-
-        Returns
-        -------
-        Array
-            Pair energies with shape (...) in eV.
-        """
-        a_screen = 0.88534 * _A_BOHR / (zi**0.23 + zj**0.23)
-        x = r / a_screen
-        phi = sum(
-            a_k * xp.exp(-b_k * x)
-            for a_k, b_k in zip(_ZBL_A_COEFF, _ZBL_B_COEFF, strict=True)
-        )
-        return _KE_EV_A * zi * zj / r * phi
+        self.ntypes = len(type_map)
+        self.pair_table = table
 
     def call(
         self,
@@ -191,16 +457,16 @@ class InnerPotential(NativeOP):
         atype_flat: Array,
         edge_mask: Array,
         n_node: int,
-        real_type_count: int | None = None,
     ) -> Array:
-        """Scatter per-edge ZBL half-energies into per-atom energies.
+        """Scatter per-edge analytical half-energies into per-atom energies.
 
         Parameters
         ----------
         edge_vec : Array
             (E, 3) edge vectors in Å (the autograd leaf on differentiable
             backends: differentiating the returned energy w.r.t. this input
-            yields the ZBL force/virial through the shared edge backward).
+            yields the analytical force/virial through the shared edge
+            backward).
         edge_index : Array
             (2, E) ``[src, dst]`` edge endpoints (flat node indices).
         atype_flat : Array
@@ -209,70 +475,58 @@ class InnerPotential(NativeOP):
             (E,) valid-edge mask.
         n_node : int
             Total flat node count ``N``.
-        real_type_count : int | None
-            Count of REAL atom types; types ``>= real_type_count``
-            (virtual/placeholder) are wrapped back to their real parent for
-            the Z lookup and masked out of the sum. Defaults to
-            ``len(type_map)``.
 
         Returns
         -------
         Array
-            Per-atom ZBL energies with shape ``(1, n_node, 1)`` in
+            Per-atom analytical energies with shape ``(1, n_node, 1)`` in
             ``edge_vec``'s dtype.
         """
         xp = array_api_compat.array_namespace(edge_vec)
-        device = array_api_compat.device(edge_vec)
-        if real_type_count is None:
-            real_type_count = self.ntypes_real
-        src = xp.astype(edge_index[0, :], xp.int64)
-        dst = xp.astype(edge_index[1, :], xp.int64)
-        r = xp.linalg.vector_norm(xp.astype(edge_vec, xp.float64), axis=-1)
-        r = xp.clip(r, min=1e-10)
-        # Virtual/placeholder types wrap back to the real parent purely so
-        # the Z lookup never indexes out of range; their edges are masked
-        # out below.
-        atype_i64 = xp.astype(atype_flat, xp.int64)
-        atype_for_z = xp.clip(atype_i64, min=0)
-        atype_for_z = xp.where(
-            atype_for_z >= real_type_count,
-            atype_for_z - real_type_count,
-            atype_for_z,
+        energy = atomic_pair_energies(
+            edge_vec, edge_index, atype_flat, edge_mask, self.pair_table, n_node
         )
-        z_all = xp.take(
-            xp_asarray_nodetach(
-                xp, self.atomic_numbers, dtype=xp.float64, device=device
-            ),
-            atype_for_z,
-            axis=0,
-        )
-        zi = xp.take(z_all, src, axis=0)
-        zj = xp.take(z_all, dst, axis=0)
-        pair_e = self._zbl_pair_energy(xp, r, zi, zj)
-        node_is_real = atype_i64 < real_type_count
-        valid = (
-            xp.astype(edge_mask, xp.bool)
-            & xp.take(node_is_real, src, axis=0)
-            & xp.take(node_is_real, dst, axis=0)
-        )
-        pair_e = pair_e * xp.astype(valid, pair_e.dtype)
-        # Symmetric neighbor list: both directed edges exist, each scatters
-        # half into its dst -- atoms i and j each receive V/2.
-        from deepmd.dpmodel.utils.neighbor_graph import (
-            segment_sum,
-        )
+        return xp.astype(xp.reshape(energy, (1, n_node, 1)), edge_vec.dtype, copy=False)
 
-        atom_energy = segment_sum(pair_e * 0.5, dst, n_node)
-        return xp.astype(xp.reshape(atom_energy, (1, n_node, 1)), edge_vec.dtype)
+
+def check_end_inside_cutoff(
+    type_map: list[str], truncation: float, rcut: float
+) -> None:
+    """Refuse an analytical potential that the neighbor graph would cut off.
+
+    A pair whose end radius lies at or beyond ``rcut`` leaves the graph while
+    its term is still nonzero, which would make the energy jump.
+
+    Parameters
+    ----------
+    type_map : list[str]
+        Element symbols of the types.
+    truncation : float
+        End radius as a multiple of each pair's covalent bond length.
+    rcut : float
+        Cutoff radius of the neighbor graph in Å.
+
+    Raises
+    ------
+    ValueError
+        If the end radius of the largest pair reaches ``rcut``.
+    """
+    end = truncation * 2.0 * float(np.max(covalent_radii_from_type_map(list(type_map))))
+    if end >= rcut:
+        raise ValueError(
+            f"The analytical potential of the largest pair ends at {end:.3f} Å, "
+            f"at or beyond the cutoff {rcut} Å; enlarge `rcut` or lower the "
+            "truncation (`bridging_truncation`)."
+        )
 
 
 @BaseAtomicModel.register("inner_potential")
 class InnerPotentialAtomicModel(BaseAtomicModel):
-    """Analytical bridging pair potential as an ATOMIC MODEL.
+    """Analytical close-contact pair potential as an ATOMIC MODEL.
 
     First-principles composition design: the analytical term maps local
     atomic environments to per-atom energies -- exactly the atomic-model
-    contract -- so a "bridging model" is a SUM of two atomic energy models
+    contract -- so a bridged model is a SUM of two atomic energy models
     (the learned one and this one) via
     :class:`~deepmd.dpmodel.atomic_model.linear_atomic_model.LinearEnergyAtomicModel`
     with ``weights="sum"``, not a flag on the learned model. Graph-route
@@ -284,43 +538,54 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
     ----------
     type_map : list[str]
         Element symbols; index corresponds to ``atype`` values.
-    mode : str
-        Potential formula (currently ``"zbl"``).
     rcut : float
         Cut-off radius this model declares (the composition uses the max
         over children; pass the learned model's).
+    mode : str
+        Potential formula, ``"zbl"`` or ``"nlh"``. Case-insensitive.
     sel : list[int] | int
         Neighbor selection this model declares (composition bookkeeping).
+    truncation : float
+        Radius at which the potential ends, as a fraction of each pair's
+        covalent bond length; see :class:`InnerPotential`.
+    precision : str
+        Precision of the learned descriptor sharing the neighbor graph.
+
+    Raises
+    ------
+    ValueError
+        If the potential ends at or beyond ``rcut`` for some pair.
     """
 
     def __init__(
         self,
         type_map: list[str],
+        rcut: float,
         mode: str = "zbl",
-        rcut: float = 0.0,
         sel: "list[int] | int" = 0,
+        truncation: float = DEFAULT_TRUNCATION,
+        precision: str = "float64",
         **kwargs: Any,
     ) -> None:
         super().__init__(type_map, **kwargs)
-        self.potential = InnerPotential(type_map=list(type_map), mode=mode)
+        self.potential = InnerPotential(
+            type_map=list(type_map),
+            mode=mode,
+            truncation=truncation,
+            precision=precision,
+        )
         self.mode = self.potential.mode
         self.rcut = float(rcut)
         self.sel = (
             [int(s) for s in sel] if isinstance(sel, (list, tuple)) else [int(sel)]
         )
+        check_end_inside_cutoff(self.type_map, self.potential.truncation, self.rcut)
         super().init_out_stat()
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
-        """Change the type related params to new ones, according to `type_map` and the original one in the model.
-        If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
-
-        The generic base handles the public map and the stat/exclusion state;
-        the element lookup belongs to :class:`InnerPotential`, so the update is
-        delegated there rather than reimplemented here (review 3649295675 --
-        without it the lookup keeps the ORIGINAL elements while ``atype``
-        values mean new ones, and a longer new map raises ``IndexError``).
+        """Remap the output statistics, exclusions and ordered-pair coefficient table.
 
         Parameters
         ----------
@@ -330,10 +595,11 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
             Model with statistics for the new types (unused: an analytical
             term has no fitted statistics).
         """
+        check_end_inside_cutoff(type_map, self.potential.truncation, self.rcut)
+        self.potential.change_type_map(type_map)
         super().change_type_map(
             type_map, model_with_new_type_stat=model_with_new_type_stat
         )
-        self.potential.change_type_map(type_map)
 
     def fitting_output_def(self) -> FittingOutputDef:
         """Per-atom analytical energy: reducible and fully differentiable."""
@@ -389,12 +655,44 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         """No atomic parameters."""
         return False
 
+    def requires_full_neighbor_list(self) -> bool:
+        """The graph-only pair potential retains every neighbor in range."""
+        return True
+
     def uses_graph_lower(self) -> bool:
         """Graph-only term: the NeighborGraph lower is its sole evaluation
         route, so it supports the graph route like any graph-capable atomic
         model.
         """
         return True
+
+    def graph_edge_dtype(self) -> str:
+        """The term accepts single-precision edges, so under the composition
+        rule the learned sibling decides the dtype of the shared edge tensor.
+        """
+        return "float32"
+
+    def fused_decomposition(self) -> tuple[None, InnerPotential]:
+        """The term is a pair potential with no learned part."""
+        return None, self.potential
+
+    def supports_canonical_graph(self) -> bool:
+        """The term sums over the edges of any graph, without pair exclusion."""
+        return self.pair_excl is None
+
+    def enable_compression(
+        self,
+        min_nbor_dist: float,
+        table_extrapolate: float = 5,
+        table_stride_1: float = 0.01,
+        table_stride_2: float = 0.1,
+        check_frequency: int = -1,
+    ) -> None:
+        """Analytical term: nothing to tabulate."""
+
+    def compression_needs_min_nbor_dist(self) -> bool:
+        """Analytical term: compression reads no neighbor statistics."""
+        return False
 
     def forward_atomic(
         self,
@@ -416,12 +714,15 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         charge_spin: Any = None,
         spin: Any = None,
         comm_dict: dict | None = None,
+        topologies: dict[str, Any] | None = None,
+        node_mask: Any = None,
     ) -> dict:
         """Evaluate the analytical per-atom energy on the flat node axis.
 
-        ``fparam``/``aparam``/``charge_spin``/``spin``/``comm_dict`` are
-        accepted for pipeline-signature compatibility and ignored (the
-        analytical term conditions on geometry and types only).
+        ``fparam``/``aparam``/``charge_spin``/``spin``/``comm_dict``/
+        ``topologies``/``node_mask`` are accepted for pipeline-signature
+        compatibility and ignored (the analytical term conditions on
+        geometry and types only; the caller masks its outputs).
 
         Parameters
         ----------
@@ -446,7 +747,6 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
             atype,
             graph.edge_mask,
             n_node=n_node,
-            real_type_count=len(self.type_map),
         )
         return {"energy": xp.reshape(energy, (n_node, 1))}
 
@@ -456,10 +756,12 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
             {
                 "@class": "Model",
                 "type": "inner_potential",
-                "@version": 1,
+                "@version": 2,
                 "mode": self.mode,
                 "rcut": self.rcut,
                 "sel": self.sel,
+                "truncation": self.potential.truncation,
+                "precision": self.potential.precision,
             }
         )
         return data
@@ -467,7 +769,7 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
     @classmethod
     def deserialize(cls, data: dict) -> "InnerPotentialAtomicModel":
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 1, 1)
+        check_version_compatibility(data.pop("@version", 1), 2, 2)
         data.pop("@class", None)
         data.pop("type", None)
         return super().deserialize(data)

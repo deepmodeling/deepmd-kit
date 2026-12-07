@@ -14,6 +14,14 @@ The recommended new-training path selects the `Nano` grade with the named preset
 `descriptor` and `fitting_net`; the explicit water `type_map` replaces the
 element list, while `use_amp` and `seed` supply run-specific settings.
 
+`input-zbl.json` is the same model with ZBL zone bridging: `bridging_method`
+adds a truncated ZBL repulsion to the learned energy, and the learned part
+reads a pair closer than the data edge of its element pair at a separation
+that moves smoothly to a bounded value at 0.75 times the edge, below which ZBL
+alone carries its repulsion. Both follow each element
+pair automatically, so they need no setting of their own. The model trains,
+compresses and deploys exactly like the plain one.
+
 DPA4C is built for extreme-speed molecular dynamics, so its arguments are best
 read as a budget split between two quantities: inference throughput and the
 largest system that fits in memory.

@@ -429,10 +429,11 @@ def test_supports_native_spin_capability_gate() -> None:
 
 
 def test_uses_graph_lower_feature_gates() -> None:
-    # Every conditioning input DPA4 supports now rides the graph lower: native
-    # spin, charge/spin FiLM, and SFPG bridging. Only the explicit escape
-    # hatch (disable_graph_lower / _graph_lower_disabled) gates it off.
-    for attr in ("charge_spin_embedding", "bridging_switch", "spin_embedding"):
+    # Every conditioning input DPA4 supports rides the graph lower: native
+    # spin, charge/spin FiLM, and the contact clamp of a bridged model. Only
+    # the explicit escape hatch (disable_graph_lower / _graph_lower_disabled)
+    # gates it off.
+    for attr in ("charge_spin_embedding", "contact_clamp", "spin_embedding"):
         dd = make_descriptor()
         assert dd.uses_graph_lower() is True
         setattr(dd, attr, object())  # any non-None sentinel
@@ -494,12 +495,11 @@ def test_output_stat_graph_wrapper_flattens_aparam() -> None:
 
 
 def make_bridging_descriptor(seed: int = 99) -> DescrptDPA4:
-    """A SFPG-bridging variant of ``make_message_sensitive_descriptor()``.
+    """A bridged variant of ``make_message_sensitive_descriptor()``.
 
-    ``inner_clamp_r_inner``/``inner_clamp_r_outer`` build ``InnerClamp`` (edge
-    distance freeze) and ``BridgingSwitch`` (per-source edge gate) -- see
-    ``test_message_passing_semantics`` in ``test_descrpt_dpa4.py`` for the
-    same construction. Jittered for the same message-sensitivity reason as
+    The contact clamp starts from the covalent bond length of every pair (Ni-O
+    1.87 Å here) and freezes the read separation below ``0.75`` of it. Jittered
+    for the same message-sensitivity reason as
     ``make_message_sensitive_descriptor``.
     """
     dd = DescrptDPA4(
@@ -514,45 +514,27 @@ def make_bridging_descriptor(seed: int = 99) -> DescrptDPA4:
         precision="float64",
         seed=7,
         random_gamma=False,
-        inner_clamp_r_inner=0.8,
-        inner_clamp_r_outer=1.2,
+        type_map=["Ni", "O"],
+        contact_clamp=0.75,
     )
     data = dd.serialize()
     data = jitter_zero_arrays(data, np.random.default_rng(seed))
     return DescrptDPA4.deserialize(data)
 
 
-def _sphere_points(n_points: int, radius: float) -> np.ndarray:
-    """Deterministic Fibonacci-like sphere sampling around the origin."""
-    idx = np.arange(n_points, dtype=np.float64)
-    phi = np.pi * (3.0 - np.sqrt(5.0))  # golden-angle step
-    z = 1.0 - 2.0 * (idx + 0.5) / float(n_points)
-    rho = np.sqrt(np.clip(1.0 - z * z, 0.0, None))
-    theta = phi * idx
-    return np.stack(
-        [radius * rho * np.cos(theta), radius * rho * np.sin(theta), radius * z],
-        axis=-1,
-    )  # (n_points, 3)
-
-
-def _frozen_sphere_descriptor_outputs(
-    dd: DescrptDPA4, near_distance: float, n_points: int = 12
+def _closing_pair_descriptor_outputs(
+    dd: DescrptDPA4, separations: np.ndarray
 ) -> np.ndarray:
-    """3-atom probe (A, B, C): A fixed at the origin, B rigidly slides on a
-    sphere of radius ``near_distance`` around A (inside the frozen zone), C
-    anchored well outside the bridging window as an ordinary GNN neighbor of
-    both. Returns the flat call_graph output reshaped to (n_points, 3, C).
+    """3-atom probe (A, B, C) with the A-B pair closing along a fixed axis.
 
-    Mirrors pt's ``TestSourceFreezePropagationGate._build_three_atom_box`` /
-    ``_evaluate_frozen_sphere_atom_energies``, at the descriptor level (no
-    fitting net needed: if the descriptor feature of A is invariant, any
-    downstream per-atom fitting net -- itself a function of A's fixed
-    descriptor and fixed type only -- is trivially invariant too).
+    A sits at the origin, B on the x axis at each separation, and C is an
+    ordinary neighbor of both. Returns the flat call_graph descriptor reshaped
+    to ``(len(separations), 3, channels)``.
     """
-    directions = _sphere_points(n_points, near_distance)
+    n_points = separations.shape[0]
     coord = np.zeros((n_points, 3, 3), dtype=np.float64)
-    coord[:, 1, :] = directions  # B rotates around A, radius fixed
-    coord[:, 2, :] = np.array([2.4, 0.0, 0.0])  # C: ordinary neighbor, static
+    coord[:, 1, 0] = separations
+    coord[:, 2, :] = np.array([0.3, 2.4, 0.2])
     atype = np.tile(np.array([[0, 1, 0]], dtype=np.int64), (n_points, 1))
     nlist = build_neighbor_list_np(coord, dd.get_rcut(), nnei=4)
     graph = make_graph_from_nlist(coord, nlist)
@@ -560,26 +542,56 @@ def _frozen_sphere_descriptor_outputs(
     return np.asarray(out).reshape(n_points, 3, -1)
 
 
-def test_call_graph_bridging_frozen_sphere_invariance() -> None:
-    """SFPG bridging on the graph route: A's descriptor must be invariant to
-    the rigid motion of its frozen partner B (inside r_inner=0.8).
+def test_call_graph_clamp_freezes_every_descriptor_below_the_freeze() -> None:
+    """Below the frozen read separation, no descriptor depends on the pair.
+
+    Only the two edges of the A-B pair are shortened, along their own
+    directions, while every other edge of the graph stays as it is. The clamp
+    freezes what every message reads of that separation, so the descriptors of
+    the pair and of the third atom, which hears of it only through messages,
+    stop changing with it; above the freeze they still follow it.
     """
     dd = make_bridging_descriptor()
-    out = _frozen_sphere_descriptor_outputs(dd, near_distance=0.5)
-    span_a = np.max(np.abs(out[:, 0, :] - out[0:1, 0, :]))
-    assert span_a < 1e-10, span_a
+    edge = float(np.asarray(dd.contact_clamp.edges)[0, 1])
+    coord = np.array([[[0.0, 0.0, 0.0], [edge, 0.0, 0.0], [0.3, 2.4, 0.2]]])
+    atype = np.array([0, 1, 0], dtype=np.int64)
+    nlist = build_neighbor_list_np(coord, dd.get_rcut(), nnei=4)
+    graph = make_graph_from_nlist(coord, nlist)
+    src, dst = np.asarray(graph.edge_index)
+    pair = ((src == 0) & (dst == 1)) | ((src == 1) & (dst == 0))
+    assert pair.sum() == 2
+
+    def descriptor_at(separation: float) -> np.ndarray:
+        edge_vec = np.asarray(graph.edge_vec).copy()
+        edge_vec[pair] *= separation / edge
+        out, _ = dd.call_graph(dataclasses.replace(graph, edge_vec=edge_vec), atype)
+        return np.asarray(out)
+
+    frozen = [descriptor_at(f * edge) for f in (0.2, 0.4, 0.6, 0.75)]
+    span = max(np.max(np.abs(out - frozen[0])) for out in frozen)
+    assert span < 1e-12, span
+    assert np.max(np.abs(descriptor_at(0.9 * edge) - frozen[0])) > 1e-8
 
 
-def test_call_graph_bridging_leak_reopens_when_gate_disabled() -> None:
-    """Ablation: clearing bridging_switch (InnerClamp stays active) must
-    reopen the direction/multi-hop leak on the graph route -- pins that SFPG,
-    not InnerClamp alone, owns the invariance above.
-    """
-    dd = make_bridging_descriptor()
-    dd.bridging_switch = None
-    out = _frozen_sphere_descriptor_outputs(dd, near_distance=0.5)
-    span_a = np.max(np.abs(out[:, 0, :] - out[0:1, 0, :]))
-    assert span_a > 1e-6, span_a
+def test_call_graph_clamp_is_the_identity_above_the_edge() -> None:
+    """At and above the data edge the bridged descriptor is the unbridged one."""
+    bridged = make_bridging_descriptor()
+    plain_data = bridged.serialize()
+    plain_data["config"]["contact_clamp"] = None
+    plain_data["@variables"].pop("contact_clamp.edges")
+    plain = DescrptDPA4.deserialize(plain_data)
+    edge = float(np.asarray(bridged.contact_clamp.edges)[0, 1])
+    separations = edge * np.array([1.0, 1.2, 1.6])
+    np.testing.assert_array_equal(
+        _closing_pair_descriptor_outputs(bridged, separations),
+        _closing_pair_descriptor_outputs(plain, separations),
+    )
+    # Inside the ramp the two differ.
+    inside = edge * np.array([0.85])
+    assert not np.allclose(
+        _closing_pair_descriptor_outputs(bridged, inside),
+        _closing_pair_descriptor_outputs(plain, inside),
+    )
 
 
 def test_charge_spin_model_routes_through_graph_lower() -> None:

@@ -19,6 +19,9 @@ from deepmd.utils.data_system import (
     DeepmdDataSystem,
 )
 from deepmd.utils.neighbor_stat import NeighborStat as BaseNeighborStat
+from deepmd.utils.neighbor_stat import (
+    iter_neighbor_stat_batches,
+)
 
 
 class NeighborStatOP(NativeOP):
@@ -49,6 +52,7 @@ class NeighborStatOP(NativeOP):
         coord: Array,
         atype: Array,
         cell: Array | None,
+        nbuff: Array | None = None,
     ) -> tuple[Array, Array]:
         """Calculate the neareest neighbor distance between atoms, maximum nbor size of
         atoms and the output data range of the environment matrix.
@@ -61,6 +65,9 @@ class NeighborStatOP(NativeOP):
             The atom types.
         cell
             The cell.
+        nbuff
+            Optional integer periodic-image bounds of shape [3]. Pass the
+            full-set bounds when calculating a subset of its frames.
 
         Returns
         -------
@@ -75,7 +82,7 @@ class NeighborStatOP(NativeOP):
         nloc = coord.shape[1]
         coord = xp.reshape(coord, (nframes, nloc * 3))
         extend_coord, extend_atype, _ = extend_coord_with_ghosts(
-            coord, atype, cell, self.rcut
+            coord, atype, cell, self.rcut, nbuff=nbuff
         )
 
         coord1 = xp.reshape(extend_coord, (nframes, -1))
@@ -86,23 +93,38 @@ class NeighborStatOP(NativeOP):
             - xp.reshape(coord0, (nframes, -1, 3))[:, :, None, :]
         )
         assert list(diff.shape) == [nframes, nloc, nall, 3]
-        # remove the diagonal elements
-        mask = xp.eye(nloc, nall, dtype=xp.bool, device=array_api_compat.device(diff))
-        mask = xp.tile(mask[None, :, :, None], (nframes, 1, 1, 3))
-        diff = xp.where(mask, xp.full_like(diff, xp.inf), diff)
+        # A valid statistics pair must contain two real atoms.  In particular,
+        # virtual centers must not contribute an artificially large neighbor row,
+        # and virtual neighbors must not drive the minimum distance to zero.
+        self_pair = xp.eye(
+            nloc, nall, dtype=xp.bool, device=array_api_compat.device(diff)
+        )
+        real_center = atype >= 0
+        real_neighbor = extend_atype >= 0
+        valid_pair = (
+            ~self_pair[None, :, :] & real_center[:, :, None] & real_neighbor[:, None, :]
+        )
         rr2 = xp.sum(xp.square(diff), axis=-1)
+        rr2 = xp.where(valid_pair, rr2, xp.full_like(rr2, xp.inf))
         min_rr2 = xp.min(rr2, axis=-1)
         # count the number of neighbors
+        within_rcut = valid_pair & (rr2 < self.rcut**2)
         if not self.mixed_types:
-            mask = rr2 < self.rcut**2
             nneis = []
             for ii in range(self.ntypes):
-                nneis.append(xp.sum(mask & (extend_atype == ii)[:, None, :], axis=-1))
+                nneis.append(
+                    xp.sum(
+                        xp.astype(
+                            within_rcut & (extend_atype == ii)[:, None, :],
+                            extend_atype.dtype,
+                        ),
+                        axis=-1,
+                    )
+                )
             nnei = xp.stack(nneis, axis=-1)
         else:
-            mask = rr2 < self.rcut**2
-            # virtual type (<0) are not counted
-            nnei = xp.sum(mask & (extend_atype >= 0)[:, None, :], axis=-1)
+            # Array API reductions accept numeric rather than boolean inputs.
+            nnei = xp.sum(xp.astype(within_rcut, extend_atype.dtype), axis=-1)
             nnei = xp.reshape(nnei, (nframes, nloc, 1))
         max_nnei = xp.max(nnei, axis=1)
         return min_rr2, max_nnei
@@ -144,13 +166,8 @@ class NeighborStat(BaseNeighborStat):
         str
             The directory of the data system
         """
-        for ii in range(len(data.system_dirs)):
-            for jj in data.data_systems[ii].dirs:
-                data_set = data.data_systems[ii]
-                data_set_data = data_set._load_set(jj)
-                minrr2, max_nnei = self.op(
-                    data_set_data["coord"],
-                    data_set_data["type"],
-                    data_set_data["box"] if data_set.pbc else None,
-                )
-                yield np.max(max_nnei, axis=0), np.min(minrr2), jj
+        for coord, atype, cell, set_path, nbuff in iter_neighbor_stat_batches(
+            data, self.rcut
+        ):
+            minrr2, max_nnei = self.op(coord, atype, cell, nbuff)
+            yield np.max(max_nnei, axis=0), np.min(minrr2), set_path

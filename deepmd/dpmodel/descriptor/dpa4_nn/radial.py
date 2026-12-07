@@ -2,8 +2,8 @@
 """
 Radial building blocks for the DPA4/SeZM descriptor.
 
-This module defines the cutoff envelope, inner-distance clamp, radial basis,
-and radial multilayer perceptron used by SeZM.
+This module defines the cutoff envelope, radial basis and radial multilayer
+perceptron used by SeZM.
 
 This module is the dpmodel (array-API) port of
 ``deepmd.pt.model.descriptor.sezm_nn.radial``.
@@ -252,11 +252,12 @@ class C3CutoffEnvelope(NativeOP):
             float(math.comb(k + 3, 3)) for k in range(self.p)
         )
 
-    def call(self, dst: Any) -> Any:
+    def call(self, dst: Any, rcut: float | None = None) -> Any:
         """Compute the envelope value for given distances."""
         xp = array_api_compat.array_namespace(dst)
         device = array_api_compat.device(dst)
-        u = xp.clip((self.rcut - dst) / self.rcut, min=0.0, max=1.0)
+        radius = self.rcut if rcut is None else rcut
+        u = xp.clip((radius - dst) / radius, min=0.0, max=1.0)
         x = 1.0 - u
         series = xp.full(
             x.shape,
@@ -267,161 +268,6 @@ class C3CutoffEnvelope(NativeOP):
         for coefficient in reversed(self._series_coefficients[:-1]):
             series = coefficient + x * series
         return u**4 * series
-
-
-class InnerClamp(NativeOP):
-    """
-    C3-continuous inner distance clamping for zone bridging.
-
-    Applies a septic Hermite polynomial transition that freezes distances
-    below ``r_inner`` to the constant ``r_inner``, then smoothly transitions
-    back to identity at ``r_outer``::
-
-        r̃(r) = r_inner                                    if r <= r_inner
-        r̃(r) = r_inner + (r_outer - r_inner) * h(t)       if r_inner < r < r_outer
-        r̃(r) = r                                          if r >= r_outer
-
-        h(t) = 20t^4 - 45t^5 + 36t^6 - 10t^7,  t = (r - r_inner) / (r_outer - r_inner)
-
-    Boundary conditions:
-    ``h(0)=0``, ``h(1)=1``, ``h'(0)=0``, ``h'(1)=1``,
-    ``h''(0)=0``, ``h''(1)=0``, ``h'''(0)=0``, ``h'''(1)=0``.
-    This ensures C3 continuity: ``dr̃/dr = 0`` at r_inner (frozen zone) and
-    ``dr̃/dr = 1`` at r_outer (identity zone), with matched second and third
-    derivatives at both boundaries.
-
-    Parameters
-    ----------
-    r_inner : float
-        Freeze radius in Å. Distances below this are clamped to ``r_inner``.
-    r_outer : float
-        Outer boundary of the transition zone in Å. Above this, ``r̃ = r``.
-
-    Raises
-    ------
-    ValueError
-        If ``r_inner >= r_outer`` or either is non-positive.
-    """
-
-    def __init__(self, r_inner: float, r_outer: float) -> None:
-        if r_inner <= 0 or r_outer <= 0:
-            raise ValueError("r_inner and r_outer must be positive")
-        if r_inner >= r_outer:
-            raise ValueError(f"r_inner ({r_inner}) must be < r_outer ({r_outer})")
-        self.r_inner = float(r_inner)
-        self.r_outer = float(r_outer)
-
-    def call(self, r: Any) -> Any:
-        """
-        Apply inner distance clamping.
-
-        Parameters
-        ----------
-        r : Array
-            Pair distances with shape (...) or (..., 1) in Å.
-
-        Returns
-        -------
-        Array
-            Clamped distances r̃ with the same shape as input.
-        """
-        xp = array_api_compat.array_namespace(r)
-        t = xp.clip(
-            (r - self.r_inner) / (self.r_outer - self.r_inner), min=0.0, max=1.0
-        )
-        t2 = t * t
-        t4 = t2 * t2
-        # h(t) = 20t^4 - 45t^5 + 36t^6 - 10t^7
-        # Satisfies:
-        #   h(0)=0, h(1)=1
-        #   h'(0)=0, h'(1)=1
-        #   h''(0)=0, h''(1)=0
-        #   h'''(0)=0, h'''(1)=0
-        h = t4 * (20.0 + t * (-45.0 + t * (36.0 - 10.0 * t)))
-        interpolated = self.r_inner + (self.r_outer - self.r_inner) * h
-        # Identity zone: r >= r_outer returns r directly.
-        # Both branches have matching first three derivatives at r_outer,
-        # so xp.where preserves C3 continuity here.
-        return xp.where(r >= self.r_outer, r, interpolated)
-
-
-class BridgingSwitch(NativeOP):
-    r"""
-    C3-continuous switching amplitude for the SeZM bridging zone.
-
-    ``BridgingSwitch`` returns a per-edge scalar amplitude in ``[0, 1]``
-    that measures how far an edge sits outside the frozen zone. It is
-    the elementary piece the Source Freeze Propagation Gate (SFPG)
-    aggregates into a per-node "non-frozen confidence" via a product
-    over each source node's outgoing edges::
-
-        w(r) = 0                                             if r <= r_inner  (frozen)
-        w(r) = h((r - r_inner) / (r_outer - r_inner))        if r_inner < r < r_outer  (transition)
-        w(r) = 1                                             if r >= r_outer  (normal)
-
-        h(t) = 35 t^4 - 84 t^5 + 70 t^6 - 20 t^7
-
-    Boundary conditions at ``t=0`` and ``t=1``::
-
-        h(0)   = h'(0)   = h''(0)   = h'''(0)   = 0
-        h(1)=1, h'(1)    = h''(1)   = h'''(1)   = 0
-
-    The vanishing first three derivatives at both endpoints give
-    ``w \in C^3(\mathbb{R}_{\ge 0})`` with zero slope/curvature at
-    ``r_inner`` and ``r_outer``, so forces (first derivatives) and the
-    force derivatives consumed by second-order training stay continuous
-    across both zone boundaries.
-
-    The surrounding infrastructure (``compute_edge_src_gate``) owns the
-    per-node product reduction and broadcast; this module only encodes
-    the scalar amplitude shape.
-
-    Parameters
-    ----------
-    r_inner : float
-        Inner radius in Å. At or below this distance ``w = 0``.
-    r_outer : float
-        Outer radius in Å. At or above this distance ``w = 1``.
-
-    Raises
-    ------
-    ValueError
-        If ``r_inner <= 0``, ``r_outer <= 0``, or ``r_inner >= r_outer``.
-    """
-
-    def __init__(self, r_inner: float, r_outer: float) -> None:
-        if r_inner <= 0 or r_outer <= 0:
-            raise ValueError("r_inner and r_outer must be positive")
-        if r_inner >= r_outer:
-            raise ValueError(f"r_inner ({r_inner}) must be < r_outer ({r_outer})")
-        self.r_inner = float(r_inner)
-        self.r_outer = float(r_outer)
-
-    def call(self, r: Any) -> Any:
-        """
-        Evaluate the C3 switching amplitude.
-
-        Parameters
-        ----------
-        r : Array
-            Pair distances with shape (...) or (..., 1) in Å.
-
-        Returns
-        -------
-        Array
-            Switching amplitudes in ``[0, 1]`` with the same shape as input.
-        """
-        xp = array_api_compat.array_namespace(r)
-        t = xp.clip(
-            (r - self.r_inner) / (self.r_outer - self.r_inner), min=0.0, max=1.0
-        )
-        t2 = t * t
-        t4 = t2 * t2
-        # h(t) = 35 t^4 - 84 t^5 + 70 t^6 - 20 t^7  (Horner form).
-        # Degree-7 smootherstep: the unique polynomial of this degree that
-        # hits ``w(r_inner)=0, w(r_outer)=1`` together with C3 flatness at
-        # both radii.
-        return t4 * (35.0 + t * (-84.0 + t * (70.0 - 20.0 * t)))
 
 
 def parse_basis_type(basis_type: str) -> tuple[str, bool]:
@@ -544,7 +390,7 @@ class RadialBasis(NativeOP):
             else None
         )
 
-    def call(self, r: Any) -> Any:
+    def call(self, r: Any, rcut: float | None = None) -> Any:
         """
         Compute radial basis functions.
 
@@ -552,6 +398,9 @@ class RadialBasis(NativeOP):
         ----------
         r : Array
             Pair distances with shape (N, 1) in Å, where N is the number of pairs.
+        rcut : float or None
+            Envelope cutoff in Å. None uses the configured cutoff. Basis
+            frequencies and Gaussian widths remain shared across cutoffs.
 
         Returns
         -------
@@ -584,7 +433,7 @@ class RadialBasis(NativeOP):
 
         # === Step 2. Apply the optional C³ envelope ===
         if self.envelope is not None:
-            return raw * self.envelope(r)
+            return raw * self.envelope(r, rcut=rcut)
         return raw
 
     def serialize(self) -> dict[str, Any]:

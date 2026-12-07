@@ -440,8 +440,7 @@ class TestSeZMEdgeParallelCapability(unittest.TestCase):
     """The with-comm export predicate admits the edge_vec contract.
 
     Plain energy, native spin, and analytical bridging all use the edge_vec
-    lower interface and are rank-decomposable; bridging participates since
-    the SFPG cross-rank completion (issue #5906).
+    lower interface and are rank-decomposable.
     """
 
     def test_plain_model_supports_edge_parallel(self) -> None:
@@ -461,16 +460,14 @@ class TestSeZMEdgeParallelCapability(unittest.TestCase):
         self.assertEqual(model.export_lower_input_kind(), "edge_vec")
 
     def test_bridging_model_supports_edge_parallel(self) -> None:
-        """Bridging is multi-rank since the SFPG exchange (issue #5906);
-        parity is pinned in test_sezm_parallel_bridging_parity.py.
+        """A bridged model runs multi-rank; parity is pinned in
+        test_sezm_parallel_bridging_parity.py.
         """
         # ZBL needs real element symbols for its analytical pair potential.
         model = _build_model(
             torch.device("cpu"),
             type_map=["O", "H"],
             bridging_method="ZBL",
-            bridging_r_inner=0.5,
-            bridging_r_outer=1.0,
         )
         self.assertTrue(model.supports_edge_parallel())
 

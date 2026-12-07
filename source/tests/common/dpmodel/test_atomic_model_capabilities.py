@@ -12,6 +12,9 @@ import pytest
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
+from deepmd.dpmodel.atomic_model.base_atomic_model import (
+    BaseAtomicModel,
+)
 from deepmd.dpmodel.atomic_model.inner_potential import (
     InnerPotentialAtomicModel,
 )
@@ -69,7 +72,7 @@ def _dpa4_descriptor(bridging: bool) -> DescrptDPA4:
         "random_gamma": False,
     }
     if bridging:
-        kwargs.update(inner_clamp_r_inner=0.8, inner_clamp_r_outer=1.2)
+        kwargs.update(type_map=TYPE_MAP, contact_clamp=0.75)
     return DescrptDPA4(**kwargs)
 
 
@@ -91,7 +94,19 @@ def test_base_defaults(cap, default) -> None:
 
 def test_base_graph_edge_dtype_default() -> None:
     """float64 is the model-agnostic edge-geometry ABI."""
-    assert _inner_potential().graph_edge_dtype() == "float64"
+    plain = _dp_atomic_model(_dpa4_descriptor(bridging=False))
+    assert BaseAtomicModel.graph_edge_dtype(plain) == "float64"
+
+
+def test_analytical_term_accepts_single_precision_edges() -> None:
+    """The learned sibling decides the dtype of a bridged composition.
+
+    The analytical term evaluates on edges of either precision, so under the
+    rule of the composition (float32 only if every child accepts it) it
+    answers float32 and never vetoes a compressed single-precision sibling.
+    """
+    assert _inner_potential().graph_edge_dtype() == "float32"
+    assert _inner_potential().fused_decomposition()[0] is None
 
 
 def test_dp_atomic_model_delegates_to_descriptor() -> None:
@@ -100,9 +115,9 @@ def test_dp_atomic_model_delegates_to_descriptor() -> None:
     plain = _dp_atomic_model(_dpa4_descriptor(bridging=False))
     local_only = _dp_atomic_model(DescrptSeA(rcut=4.0, rcut_smth=3.5, sel=[8, 8]))
     assert bridged.has_message_passing_across_ranks() is True
-    # bridged is True too since the SFPG cross-rank completion (issue
-    # #5906); the ALL-aggregation's False branch is pinned by the stub
-    # children in test_linear_aggregation_mixed_children.
+    # The contact clamp acts on each edge alone, so a bridged descriptor runs
+    # multi-rank as well; the ALL-aggregation's False branch is pinned by the
+    # stub children in test_linear_aggregation_mixed_children.
     assert bridged.supports_edge_parallel() is True
     assert plain.has_message_passing_across_ranks() is True
     assert plain.supports_edge_parallel() is True
@@ -135,6 +150,8 @@ def test_hybrid_descriptor_aggregates_dense_comm() -> None:
     assert dpa4.dense_lower_supports_comm() is False
     assert sea.dense_lower_supports_comm() is True
 
+    with pytest.raises(ValueError, match="cannot update the contact clamp"):
+        DescrptHybrid(list=[_dpa4_descriptor(bridging=True), sea])
     mixed = DescrptHybrid(list=[dpa4, sea])
     # the hybrid itself stays on the DENSE lower ...
     assert mixed.uses_graph_lower() is False
@@ -202,9 +219,8 @@ def _stub_linear(**child_kwargs_pair) -> LinearEnergyAtomicModel:
 
 
 def test_linear_aggregation_any_all() -> None:
-    """Real ZBL composition: the bridged DP child sets needs=True (any);
-    edge-parallel aggregates to True since the SFPG cross-rank completion
-    (issue #5906).
+    """Real ZBL composition: the bridged DP child sets needs=True (any), and
+    edge-parallel aggregates to True.
     """
     am = get_model(copy.deepcopy(ZBL_CONFIG)).atomic_model
     assert isinstance(am, LinearEnergyAtomicModel)

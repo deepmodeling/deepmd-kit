@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Device-resident O(N) neighbor-list strategy backed by ``vesin.torch``.
+"""Device-resident O(N) neighbor-list strategy backed by ``vesin_torch``.
 
 This provides a :class:`~deepmd.dpmodel.utils.neighbor_list.NeighborList`
 strategy that replaces the historical all-pairs ghost expansion (~27*N images +
-a dense ``[N, 27N]`` distance matrix) with a cell list.  ``vesin.torch`` returns
+a dense ``[N, 27N]`` distance matrix) with a cell list.  ``vesin_torch`` returns
 an ``(i, j, S)`` edge list (local neighbor index ``j`` plus integer periodic
 image ``S``); we materialize only the *real-neighbor* ghosts ``coord[j] + S@box``
 and hand back the standard extended quartet ``(extended_coord, extended_atype,
@@ -36,25 +36,31 @@ from deepmd.pt_expt.utils.edge_schema import (
     edge_schema_from_ij_shifts,
     merge_frame_edge_schemas,
 )
+from deepmd.pt_expt.utils.vesin_search import (
+    VesinNeighborSearch,
+)
 
 
 def is_vesin_torch_available() -> bool:
-    """Whether the device-capable ``vesin.torch`` neighbor list is importable."""
+    """Whether the device-capable ``vesin_torch`` neighbor list is importable."""
     try:
-        import vesin.torch  # noqa: F401
+        from vesin_torch import NeighborList  # noqa: F401
     except ImportError:
         return False
     return True
 
 
 class VesinNeighborList(NeighborList):
-    """O(N) neighbor-list strategy using the ``vesin.torch`` cell list.
+    """O(N) neighbor-list strategy using the ``vesin_torch`` cell list.
 
     Implements the :class:`~deepmd.dpmodel.utils.neighbor_list.NeighborList`
     interface.  Works on torch tensors (on their own device) and on numpy arrays
     (bridged through a CPU torch tensor); the returned quartet matches the
     namespace and device of the input coordinates.
     """
+
+    def __init__(self, skin: float = 0.0) -> None:
+        self._search = VesinNeighborSearch(skin=skin)
 
     def build(
         self,
@@ -119,6 +125,8 @@ class VesinNeighborList(NeighborList):
                     atype_t[ff],
                     rcut,
                     sel,
+                    self._search,
+                    ff,
                 )
                 for ff in range(nframes)
             ]
@@ -143,6 +151,8 @@ class VesinNeighborList(NeighborList):
                 atype_t[ff],
                 rcut,
                 sel,
+                self._search,
+                ff,
             )
             for ff in range(nframes)
         ]
@@ -193,6 +203,8 @@ def _build_single(
     atype: torch.Tensor,
     rcut: float,
     sel: list[int],
+    search: VesinNeighborSearch,
+    frame: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-frame ``(i,j,S)`` -> minimal-extended conversion.
 
@@ -220,17 +232,7 @@ def _build_single(
         cell if periodic else torch.zeros((3, 3), dtype=positions.dtype, device=device)
     )
 
-    # Delegate the raw search to the shared helper in vesin_graph_builder
-    # (function-level import: legacy module depends on graph module lazily to
-    # avoid a module-level cycle — vesin_graph_builder imports
-    # is_vesin_torch_available from this module).
-    from deepmd.pt_expt.utils.vesin_graph_builder import (
-        vesin_search_ijs,
-    )
-
-    ii, jj, ss = vesin_search_ijs(
-        positions.detach(), cell if periodic else None, periodic, rcut, device
-    )
+    ii, jj, ss = search.compute(positions, cell, rcut, frame=frame)
     # Phantom atoms (atype < 0) pad a mixed-nloc batch and have no physical
     # site; the geometric search above cannot know that. Their pairs are
     # dropped before the ``sum(sel)`` truncation below, so that a phantom can
@@ -309,6 +311,8 @@ def _build_single_edges(
     atype: torch.Tensor,
     rcut: float,
     sel: list[int],
+    search: VesinNeighborSearch,
+    frame: int,
 ) -> EdgeNeighborList:
     """Single-frame ``vesin`` output converted directly to edge vectors."""
     device = positions.device
@@ -325,14 +329,7 @@ def _build_single_edges(
             rcut,
         )
 
-    periodic = cell is not None
-    from deepmd.pt_expt.utils.vesin_graph_builder import (
-        vesin_search_ijs,
-    )
-
-    ii, jj, ss = vesin_search_ijs(
-        positions.detach(), cell if periodic else None, periodic, rcut, device
-    )
+    ii, jj, ss = search.compute(positions, cell, rcut, frame=frame)
     # ss is int64 from the helper; edge_schema_from_ij_shifts accepts int shifts.
     return edge_schema_from_ij_shifts(
         positions=positions,

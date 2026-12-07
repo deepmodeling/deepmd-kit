@@ -17,6 +17,9 @@ from typing_extensions import (
     Self,
 )
 
+from deepmd.dpmodel.utils.expert_route import (
+    reject_moe,
+)
 from deepmd.dpmodel.utils.seed import (
     child_seed,
 )
@@ -443,6 +446,7 @@ class GeneralFitting(Fitting):
         **kwargs: Any,
     ) -> None:
         super().__init__()
+        reject_moe(kwargs, "fitting network")
         self.var_name = var_name
         self.ntypes = ntypes
         self.dim_descrpt = dim_descrpt
@@ -481,7 +485,7 @@ class GeneralFitting(Fitting):
         if not self.mixed_types:
             assert self.ntypes == bias_atom_e.shape[0], "Element count mismatches!"
         self.register_buffer("bias_atom_e", bias_atom_e)
-        # A deployment constant; see :meth:`fold_vacuum_reference`.
+        # Deployment constants; see :meth:`fold_vacuum_reference`.
         self.register_buffer("vacuum_table", None, persistent=False)
 
         if self.numb_fparam > 0:
@@ -945,10 +949,10 @@ class GeneralFitting(Fitting):
         the same outputs as the referenced forward and the option is switched
         off. With frame or atomic parameters the reference output varies
         between atoms, so the vacuum descriptor is stored instead and the
-        forward evaluates the references from the stored table. The table is
-        a deployment constant: an exported model bakes it, checkpoints leave
-        it out, and a fitting loaded from a checkpoint takes the reference
-        from the descriptor again.
+        forward evaluates the references from the stored table. Both are deployment constants:
+        an exported model bakes them, checkpoints leave them out, and a
+        fitting loaded from a checkpoint takes the reference from the
+        descriptor again.
 
         Parameters
         ----------
@@ -960,10 +964,10 @@ class GeneralFitting(Fitting):
             return
         with torch.no_grad():
             if self.uniform_conditioning():
-                reference = self.vacuum_property(vacuum_descriptor)
-                self.bias_atom_e = self.bias_atom_e - reference.to(
+                reference = self.vacuum_property(vacuum_descriptor).to(
                     self.bias_atom_e.dtype
                 )
+                self.bias_atom_e = self.bias_atom_e - reference
                 self.vacuum_ref = False
             else:
                 self.vacuum_table = vacuum_descriptor.detach().to(self.prec).clone()

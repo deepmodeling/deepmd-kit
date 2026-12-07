@@ -63,11 +63,47 @@ Inference batch size, calculated by multiplying the number of frames with the nu
 Setting this variable disables automatic growth; out-of-memory errors can still
 reduce the batch size.
 
-With the native PyTorch CUDA allocator, automatic multi-frame evaluation starts
-with one calibration frame and limits growth using the observed workspace and
-available device memory, leaving a 10% margin. This policy applies to both
-`dp test` and full validation in the PyTorch and PyTorch Exportable backends.
-Other GPU allocators and backends grow batches until an out-of-memory error.
+On GPUs, automatic sizing grows successful full batches exponentially and reuses
+that atom budget across systems. An out-of-memory error halves the actual
+attempted batch size and retries the same input. Growth beyond the failed size
+is retried after two successful full batches; repeated recovery probes
+increase the interval to four, then eight batches. This short, bounded delay
+favors recovering larger batches when subsequent input needs less memory, at
+the cost of occasional OOM retries even on a steady workload. Short final
+batches neither shrink the learned budget nor trigger growth.
+
+This policy applies to both `dp test` and full validation, without profiling CUDA
+allocator state on successful inference. It does not search for an exact maximum
+or guarantee the throughput-optimal batch size. Explicitly setting a positive
+`DP_INFER_BATCH_SIZE` disables growth, including these recovery probes.
+Hook-based feature extraction that retries the whole input defers recovery
+probes until a complete evaluation succeeds, so a known OOM cannot cause an
+endless restart of that input.
+:::
+
+:::{envvar} DP_NEIGHBOR_STAT_BATCH_SIZE
+
+**Type**: positive integer; **Default**: `8`
+
+Maximum number of frames per neighbor-statistics calculation in the NumPy and
+PyTorch Exportable backends. This is independent of the training `batch_size`.
+All frames are included; per-batch minima and maxima are reduced over all sets.
+The PyTorch Exportable backend also retains `DP_INFER_BATCH_SIZE` and automatic
+out-of-memory recovery, which may reduce the actual batch below this frame cap.
+
+DPA4C energy-model training with `dp --pt-expt train` uses the PyTorch Exportable
+statistics implementation on the selected device. CUDA is used when available,
+unless `DEVICE=cpu` is set; the selected device is logged before statistics.
+
+The cap bounds pair-distance intermediates, not disk loading: each `set.*` is
+still loaded completely into host memory. A single frame must fit in memory.
+For periodic systems, image bounds are determined once from all cells in each
+`set.*` and reused by every frame batch, including out-of-memory retries. Each
+frame therefore uses the same image candidates as the original full-set
+calculation. This preserves its statistics independently of the frame cap or
+frame order within a set, apart from floating-point effects. Distances, cutoffs,
+and precision settings are unchanged; results across devices are not guaranteed
+to be bitwise equal.
 :::
 
 :::{envvar} DP_BACKEND

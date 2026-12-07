@@ -2,7 +2,7 @@
 """Expansion of the ``bridging_method`` sugar into its canonical config form.
 
 A bridged model IS a linear composition: the learned model plus an
-analytical inner potential, summed by ``linear_ener``. The canonical
+analytical close-contact potential, summed by ``linear_ener``. The canonical
 config spelling is therefore::
 
     "model": {
@@ -10,9 +10,18 @@ config spelling is therefore::
         "models": [
             {"type": "dpa4", "descriptor": {...}, "fitting_net": {...}},
             {"type": "inner_potential", "mode": "zbl",
-             "r_inner": 0.5, "r_outer": 0.8}
+             "truncation": 1.1, "clamp": 0.75, "support": 3}
         ]
     }
+
+The analytical potential ends at ``truncation`` times each pair's covalent
+bond length and is added to the learned energy without any switching
+function. ``clamp`` and ``support`` configure the learned sibling: its
+descriptor reads no pair separation below the data edge of that pair, the
+``support``-th smallest of the distinct per-frame shortest separations of
+that pair (see
+:mod:`deepmd.dpmodel.utils.contact_clamp`), with the read separation frozen
+below ``clamp`` times that data edge.
 
 The concise spelling -- a ``bridging_method`` flag on the ``dpa4`` (or
 ``standard``) model type -- is the recommended user interface; it is pure
@@ -23,11 +32,34 @@ handling can drift.
 """
 
 import copy
+from typing import (
+    Any,
+)
 
 __all__ = [
+    "DEFAULT_CLAMP",
+    "DEFAULT_SUPPORT",
+    "DEFAULT_TRUNCATION",
+    "concise_bridging_options",
+    "drop_retired_descriptor_options",
+    "drop_retired_window_options",
     "expand_bridging_method",
     "is_bridged_sezm_config",
+    "resolve_bridging_options",
+    "route_canonical_learned_options",
 ]
+
+DEFAULT_TRUNCATION = 1.1
+"""Radius at which the analytical potential ends, as a fraction of the pair's
+covalent bond length."""
+
+DEFAULT_CLAMP = 0.75
+"""Fraction of a pair's data edge at and below which the learned part reads a
+frozen separation."""
+
+DEFAULT_SUPPORT = 3
+"""Rank, counted from the smallest, of the distinct per-frame shortest
+separation of a pair that becomes its data edge."""
 
 _DPA4_FAMILY_TYPES = ("dpa4", "sezm")
 
@@ -84,8 +116,18 @@ _COMPOSITION_KEYS = (
 # composition nor the learned child.
 _CONSUMED_KEYS = (
     "bridging_method",
+    "bridging_truncation",
+    "bridging_clamp",
+    "bridging_support",
+)
+# Model-level options of the bridging window that the contact clamp replaced.
+# A bridged model section that sets one was fitted under another composition
+# and is rejected by the argument check, which no longer declares them.
+_RETIRED_WINDOW_KEYS = (
     "bridging_r_inner",
     "bridging_r_outer",
+    "bridging_fraction_inner",
+    "bridging_fraction_outer",
 )
 # Training-owned keys: the trainer reads them from the top level of the
 # model section, so they stay at the composition level and must never be
@@ -98,6 +140,9 @@ _TRAINER_KEYS = ("lora",)
 _LEARNED_CHILD_KEYS = (
     "descriptor",
     "fitting_net",
+    # A long-range module belongs to the learned energy; the composition then
+    # rejects it beside the bridging term.
+    "long_range",
     "model_branch_alias",
     "info",
     "use_compile",
@@ -116,6 +161,7 @@ _LEARNED_CHILD_KEYS = (
     "modifier",
     "compress",
     "finetune_head",
+    "task",
 )
 _NON_CHILD_KEYS = _COMPOSITION_KEYS + _CONSUMED_KEYS + _TRAINER_KEYS
 # The routing tables are pairwise disjoint: a key has exactly one owner.
@@ -238,6 +284,29 @@ def route_canonical_learned_options(composition: dict, learned: dict) -> None:
             learned[key] = copy.deepcopy(composition[key])
 
 
+def concise_bridging_options(data: dict) -> dict:
+    """Read the options the concise ``bridging_*`` keys of a model section spell.
+
+    Parameters
+    ----------
+    data : dict
+        A model section carrying the concise bridging keys.
+
+    Returns
+    -------
+    dict
+        The ``truncation``, ``clamp`` and ``support`` fields of an
+        ``inner_potential`` child, defaulted.
+    """
+    return resolve_bridging_options(
+        {
+            "truncation": data.get("bridging_truncation", DEFAULT_TRUNCATION),
+            "clamp": data.get("bridging_clamp", DEFAULT_CLAMP),
+            "support": data.get("bridging_support", DEFAULT_SUPPORT),
+        }
+    )
+
+
 def expand_bridging_method(data: dict) -> dict:
     """Expand the ``bridging_method`` sugar into a ``linear_ener`` config.
 
@@ -284,8 +353,7 @@ def expand_bridging_method(data: dict) -> dict:
             "and an `inner_potential` sub-model instead."
         )
     data = copy.deepcopy(data)
-    r_inner = float(data.get("bridging_r_inner", 0.5))
-    r_outer = float(data.get("bridging_r_outer", 0.8))
+    options = concise_bridging_options(data)
 
     # Legacy promotion (pt `type: "dpa4"` semantics): a descriptor-scoped
     # exclusion also governs the analytical term of a bridged model.
@@ -314,8 +382,7 @@ def expand_bridging_method(data: dict) -> dict:
             {
                 "type": "inner_potential",
                 "mode": method,
-                "r_inner": r_inner,
-                "r_outer": r_outer,
+                **options,
             },
         ],
         "atom_exclude_types": data.get("atom_exclude_types", []),
@@ -327,3 +394,114 @@ def expand_bridging_method(data: dict) -> dict:
         if key in data:
             canonical[key] = data[key]
     return canonical
+
+
+def resolve_bridging_options(inner_cfg: dict) -> dict:
+    """
+    Read the truncation, the clamp and its support of an ``inner_potential`` child.
+
+    Parameters
+    ----------
+    inner_cfg : dict
+        The ``inner_potential`` sub-model configuration.
+
+    Returns
+    -------
+    dict
+        ``truncation``, the radius at which the analytical potential ends as
+        a fraction of each pair's covalent bond length, and ``clamp``, the
+        fraction of a pair's data edge at and below which the learned part
+        reads a frozen separation, or ``None`` for a learned part that reads
+        every separation unchanged, and ``support``, the rank, counted from the
+        smallest, of the distinct per-frame shortest separation of a pair that
+        becomes its data edge.
+    """
+    clamp = inner_cfg.get("clamp", DEFAULT_CLAMP)
+    return {
+        "truncation": float(inner_cfg.get("truncation", DEFAULT_TRUNCATION)),
+        "clamp": None if clamp is None else float(clamp),
+        "support": int(inner_cfg.get("support", DEFAULT_SUPPORT)),
+    }
+
+
+#: Descriptor options of the bridging window that the contact clamp replaced,
+#: in the spellings records carry: radii in Å, pair-relative fractions and the
+#: scale they are read on.
+_RETIRED_CLAMP_RADII = (
+    "inner_clamp_r_inner",
+    "inner_clamp_r_outer",
+    "inner_clamp_f_inner",
+    "inner_clamp_f_outer",
+)
+
+
+def drop_retired_window_options(model: Any) -> Any:
+    """Drop the retired window options from the unbridged models of a section.
+
+    The bridging window was replaced by the contact clamp and the truncated
+    analytical potential, so the argument check no longer declares its
+    options. An unbridged model never read them, but the stored configuration
+    of an unbridged model from an earlier release still holds them with their
+    defaults, and such a model stays usable. A bridged model that sets one was
+    fitted under another composition and is left for the argument check to
+    reject. The children of a composition without an ``inner_potential`` child
+    are filtered in the same way.
+
+    Parameters
+    ----------
+    model : Any
+        The ``model`` section of an input file, single-task or multi-task; a
+        value that is not a mapping is returned unchanged.
+
+    Returns
+    -------
+    Any
+        The section without the options; ``model`` is not modified.
+    """
+    if not isinstance(model, dict):
+        return model
+    if str(model.get("bridging_method", "none")).lower() in ("none", ""):
+        model = {
+            key: value
+            for key, value in model.items()
+            if key not in _RETIRED_WINDOW_KEYS
+        }
+    if isinstance(model.get("model_dict"), dict):
+        model = {
+            **model,
+            "model_dict": {
+                key: drop_retired_window_options(branch)
+                for key, branch in model["model_dict"].items()
+            },
+        }
+    children = model.get("models")
+    if isinstance(children, list) and not any(
+        isinstance(child, dict) and child.get("type") == "inner_potential"
+        for child in children
+    ):
+        model = {
+            **model,
+            "models": [drop_retired_window_options(child) for child in children],
+        }
+    return model
+
+
+def drop_retired_descriptor_options(config: dict) -> None:
+    """Drop the retired bridging window options from a descriptor record.
+
+    A descriptor record of an earlier release spells the window in its
+    constructor options, empty for an unbridged descriptor, which never read
+    them. The options are removed in place so that the record loads through
+    the current constructor.
+
+    Parameters
+    ----------
+    config : dict
+        Constructor arguments read back from a serialized descriptor.
+    """
+    if any(config.get(key) is not None for key in _RETIRED_CLAMP_RADII):
+        raise ValueError(
+            "A descriptor trained with a bridging window requires retraining."
+        )
+    for key in (*_RETIRED_CLAMP_RADII, "inner_clamp_scale"):
+        config.pop(key, None)

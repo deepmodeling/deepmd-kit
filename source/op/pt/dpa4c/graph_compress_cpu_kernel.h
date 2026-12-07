@@ -37,6 +37,16 @@
 
 #include "graph_compress_cpu.h"
 
+// Every helper an edge scan calls per edge is inlined unconditionally. The
+// scans are instantiated per angular degree, mode residual and bridging
+// variant, and the unit-growth budget of the inliner would otherwise move
+// helpers out of line, behind a call on every edge.
+#if defined(_MSC_VER)
+#define DPA4C_CPU_INLINE __forceinline
+#else
+#define DPA4C_CPU_INLINE inline __attribute__((always_inline))
+#endif
+
 namespace deepmd_dpa4c_cpu {
 namespace DPA4C_CPU_ISA {
 
@@ -68,13 +78,24 @@ constexpr int angular_components(int lmax) {
 
 // === Cutoff envelope ===
 
-/// Evaluate the exponent-five C³ envelope and its derivative.
+/// Radial state of one edge: the envelope and the length the table reads,
+/// each with its derivative with respect to the true length.
+struct EdgeEnvelope {
+  float chi;        ///< Envelope value.
+  float chi_slope;  ///< d(chi)/d(radius) in 1/Å.
+  float seen;       ///< Length the radial table reads, in Å.
+  float chain;      ///< d(seen)/d(radius).
+};
+
+/// Evaluate the exponent-five C³ cutoff factor and its derivative.
 ///
-/// \param radius Regularized distance in Å.
+/// \param radius Length in Å.
 /// \param rcut Outer cutoff in Å.
-/// \param derivative Receives d(envelope)/d(radius).
-/// \return The envelope value, exactly zero at and beyond the cutoff.
-inline float envelope(float radius, float rcut, float* derivative) {
+/// \param derivative Receives d(cutoff)/d(radius) in 1/Å.
+/// \return The cutoff factor, exactly zero at and beyond the cutoff.
+DPA4C_CPU_INLINE float cutoff_factor(float radius,
+                                     float rcut,
+                                     float* derivative) {
   if (radius >= rcut) {
     *derivative = 0.0f;
     return 0.0f;
@@ -92,6 +113,53 @@ inline float envelope(float radius, float rcut, float* derivative) {
   return u4 * series;
 }
 
+/// Evaluate the radial state of one edge.
+///
+/// A plain specialization reads the table at the true length and takes the
+/// cutoff factor as the envelope. A bridged specialization reads the separation
+/// of the pair through its contact clamp, whose data edge \f$e\f$ and inner
+/// fraction \f$a\f$ freeze it at and below \f$a e\f$: with the window
+/// parameter \f$t=\mathrm{clamp}((r-a e)/((1-a)e),0,1)\f$, a bond shorter than
+/// the edge is read at
+/// \f$\tilde r=\tfrac{1+a}{2}e+(1-a)\,e\,S(t)\f$ with
+/// \f$S(t)=7t^5-14t^6+10t^7-2.5t^8\f$, the antiderivative of the septic
+/// smootherstep \f$h(t)=35t^4-84t^5+70t^6-20t^7\f$, and a longer one at its
+/// true length. Both are the polynomials of the portable descriptor in the
+/// same Horner forms. The radial table and the cutoff factor \f$c\f$ read
+/// \f$\tilde r\f$, so the envelope is \f$c(\tilde r)\f$ and both slopes pass
+/// through \f$d\tilde r/dr=h(t)\f$, which is one outside the window.
+///
+/// \param radius Regularized distance in Å.
+/// \param edge Data edge \f$e\f$ of the pair in Å.
+/// \param rcut Outer cutoff in Å.
+/// \param inner Inner fraction \f$a\f$ of the contact clamp.
+/// \return The radial state; the envelope is exactly zero when the cutoff
+///         factor of the separation that is read is.
+template <bool BRIDGED>
+DPA4C_CPU_INLINE EdgeEnvelope
+envelope(float radius, float edge, float rcut, float inner) {
+  EdgeEnvelope state;
+  if (!BRIDGED || radius >= edge) {
+    state.chi = cutoff_factor(radius, rcut, &state.chi_slope);
+    state.seen = radius;
+    state.chain = 1.0f;
+    return state;
+  }
+
+  const float width = (1.0f - inner) * edge;
+  const float t =
+      std::min(std::max((radius - inner * edge) / width, 0.0f), 1.0f);
+  const float t2 = t * t;
+  const float rise =
+      t2 * t2 * t * (7.0f + t * (-14.0f + t * (10.0f - 2.5f * t)));
+  state.seen = 0.5f * (1.0f + inner) * edge + width * rise;
+  state.chain = t2 * t2 * (35.0f + t * (-84.0f + t * (70.0f - 20.0f * t)));
+  float cutoff_slope = 0.0f;
+  state.chi = cutoff_factor(state.seen, rcut, &cutoff_slope);
+  state.chi_slope = cutoff_slope * state.chain;
+  return state;
+}
+
 // === Cartesian harmonics ===
 
 /// Evaluate the real Cartesian harmonics of degrees one through `LMAX`.
@@ -100,7 +168,7 @@ inline float envelope(float radius, float rcut, float* derivative) {
 /// enters an angular moment. Output component `l * l + m - 1` holds
 /// \f$B^{(l)}_m\f$.
 template <int LMAX>
-inline void harmonics(float x, float y, float z, float* basis) {
+DPA4C_CPU_INLINE void harmonics(float x, float y, float z, float* basis) {
   basis[0] = x;
   basis[1] = y;
   basis[2] = z;
@@ -144,7 +212,7 @@ inline void harmonics(float x, float y, float z, float* basis) {
 /// \param cotangent Harmonic cotangents in the layout of :func:`harmonics`.
 /// \param direction Receives \f$\sum_m \bar B_m \partial B_m/\partial u\f$.
 template <int LMAX>
-inline void harmonics_backward(
+DPA4C_CPU_INLINE void harmonics_backward(
     float x, float y, float z, const float* cotangent, float* direction) {
   float dx = cotangent[0];
   float dy = cotangent[1];
@@ -213,10 +281,10 @@ inline void harmonics_backward(
 ///
 /// The interval stores six coefficient vectors per block, so the evaluation
 /// is one Horner chain of contiguous fused multiply-adds.
-inline void spline_value(const float* __restrict interval,
-                         float dx,
-                         int blocks,
-                         float* __restrict value) {
+DPA4C_CPU_INLINE void spline_value(const float* __restrict interval,
+                                   float dx,
+                                   int blocks,
+                                   float* __restrict value) {
   for (int index = 0; index < blocks; ++index) {
     const float* __restrict coefficients = interval + index * 6 * kBlock;
     float* __restrict out = value + index * kBlock;
@@ -236,11 +304,12 @@ inline void spline_value(const float* __restrict interval,
 /// Value and slope are two independent Horner chains over the same six
 /// coefficient vectors, so the loads are shared and the two dependency
 /// chains interleave.
-inline void spline_value_and_derivative(const float* __restrict interval,
-                                        float dx,
-                                        int blocks,
-                                        float* __restrict value,
-                                        float* __restrict derivative) {
+DPA4C_CPU_INLINE void spline_value_and_derivative(
+    const float* __restrict interval,
+    float dx,
+    int blocks,
+    float* __restrict value,
+    float* __restrict derivative) {
   for (int index = 0; index < blocks; ++index) {
     const float* __restrict coefficients = interval + index * 6 * kBlock;
     float* __restrict out_value = value + index * kBlock;
@@ -268,10 +337,10 @@ inline void spline_value_and_derivative(const float* __restrict interval,
 }
 
 /// Evaluate the `R` shared mode profiles of one interval.
-inline void mode_value(const float* __restrict modes,
-                       float dx,
-                       int count,
-                       float* __restrict value) {
+DPA4C_CPU_INLINE void mode_value(const float* __restrict modes,
+                                 float dx,
+                                 int count,
+                                 float* __restrict value) {
   for (int mode = 0; mode < count; ++mode) {
     const float* __restrict coefficients = modes + mode * 6;
     float accumulator = coefficients[5];
@@ -283,11 +352,11 @@ inline void mode_value(const float* __restrict modes,
 }
 
 /// Evaluate the mode profiles and their distance derivatives.
-inline void mode_value_and_derivative(const float* __restrict modes,
-                                      float dx,
-                                      int count,
-                                      float* __restrict value,
-                                      float* __restrict derivative) {
+DPA4C_CPU_INLINE void mode_value_and_derivative(const float* __restrict modes,
+                                                float dx,
+                                                int count,
+                                                float* __restrict value,
+                                                float* __restrict derivative) {
   for (int mode = 0; mode < count; ++mode) {
     const float* __restrict coefficients = modes + mode * 6;
     float accumulator = coefficients[5];
@@ -306,20 +375,30 @@ inline void mode_value_and_derivative(const float* __restrict modes,
 /// Everything one edge contributes, resolved once per direction.
 struct EdgeGeometry {
   float direction[3];
+  float squared_distance;  ///< Unregularized, in Å².
+  /// Descriptor-regularized length in Å.
   float radius;
   float chi;
   float chi_slope;
+  /// Slope of the length the table reads with respect to the true length.
+  float chain;
   int64_t interval;
   float dx;
   int64_t pair;
 };
 
 /// Resolve one edge, returning false when it contributes nothing.
-inline bool resolve_edge(const Arguments& arguments,
-                         const Layout& layout,
-                         int64_t edge,
-                         int64_t center_type,
-                         EdgeGeometry* geometry) {
+///
+/// A padding neighbor never contributes. In a bridged specialization an edge
+/// whose envelope vanishes, beyond the cutoff, still resolves: it leaves the
+/// descriptor, which the scans read off `chi == 0`, but an analytical pair
+/// potential keeps acting on it.
+template <bool BRIDGED>
+DPA4C_CPU_INLINE bool resolve_edge(const Arguments& arguments,
+                                   const Layout& layout,
+                                   int64_t edge,
+                                   int64_t center_type,
+                                   EdgeGeometry* geometry) {
   const int64_t neighbor = arguments.source[edge];
   const int64_t neighbor_type = arguments.atype[neighbor];
   if (neighbor_type >= layout.type_count - 1) {
@@ -329,19 +408,26 @@ inline bool resolve_edge(const Arguments& arguments,
   const float squared =
       vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2];
   const float radius = std::sqrt(squared + arguments.eps * arguments.eps);
-  float slope = 0.0f;
-  const float chi = envelope(radius, arguments.rcut, &slope);
-  if (chi == 0.0f) {
+  const float contact_edge =
+      BRIDGED && arguments.contact_edges != nullptr
+          ? arguments
+                .contact_edges[center_type * layout.type_count + neighbor_type]
+          : 0.0f;
+  const EdgeEnvelope state = envelope<BRIDGED>(
+      radius, contact_edge, arguments.rcut, arguments.contact_inner);
+  if (!BRIDGED && state.chi == 0.0f) {
     return false;
   }
   const float inverse = 1.0f / radius;
   geometry->direction[0] = vector[0] * inverse;
   geometry->direction[1] = vector[1] * inverse;
   geometry->direction[2] = vector[2] * inverse;
+  geometry->squared_distance = squared;
   geometry->radius = radius;
-  geometry->chi = chi;
-  geometry->chi_slope = slope;
-  const float coordinate = std::min(radius, arguments.table_max);
+  geometry->chi = state.chi;
+  geometry->chi_slope = state.chi_slope;
+  geometry->chain = state.chain;
+  const float coordinate = std::min(state.seen, arguments.table_max);
   int64_t interval = static_cast<int64_t>(coordinate / arguments.table_stride);
   interval = std::min<int64_t>(interval, layout.spline_count - 1);
   geometry->interval = interval;
@@ -356,22 +442,39 @@ inline bool resolve_edge(const Arguments& arguments,
 #include "graph_compress_cpu_readout.inc"
 #include "graph_compress_cpu_scan.inc"
 
-/// Return the entry points of this instruction-set level.
-Kernels kernels(int lmax, bool has_modes) {
+namespace {
+
+template <int LMAX, bool BRIDGED>
+Kernels degree_kernels(bool has_modes) {
+  return has_modes ? Kernels{forward_scan<LMAX, true, BRIDGED>,
+                             backward_scan<LMAX, true, BRIDGED>}
+                   : Kernels{forward_scan<LMAX, false, BRIDGED>,
+                             backward_scan<LMAX, false, BRIDGED>};
+}
+
+template <bool BRIDGED>
+Kernels bridging_kernels(int lmax, bool has_modes) {
   switch (lmax) {
     case 2:
-      return has_modes
-                 ? Kernels{forward_scan<2, true>, backward_scan<2, true>}
-                 : Kernels{forward_scan<2, false>, backward_scan<2, false>};
+      return degree_kernels<2, BRIDGED>(has_modes);
     case 3:
-      return has_modes
-                 ? Kernels{forward_scan<3, true>, backward_scan<3, true>}
-                 : Kernels{forward_scan<3, false>, backward_scan<3, false>};
+      return degree_kernels<3, BRIDGED>(has_modes);
     default:
-      return has_modes
-                 ? Kernels{forward_scan<4, true>, backward_scan<4, true>}
-                 : Kernels{forward_scan<4, false>, backward_scan<4, false>};
+      return degree_kernels<4, BRIDGED>(has_modes);
   }
+}
+
+}  // namespace
+
+/// Return the entry points of this instruction-set level.
+///
+/// A bridged model is a compile-time specialization like the angular degree
+/// and the mode residual: a plain descriptor must not carry the contact clamp
+/// arithmetic of the edge envelope, nor the accumulator and the branch of the
+/// analytical pair potential, of a bridged one.
+Kernels kernels(int lmax, bool has_modes, bool bridged) {
+  return bridged ? bridging_kernels<true>(lmax, has_modes)
+                 : bridging_kernels<false>(lmax, has_modes);
 }
 
 }  // namespace DPA4C_CPU_ISA

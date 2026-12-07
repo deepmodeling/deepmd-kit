@@ -10,6 +10,9 @@ Both spellings must therefore build the same model.
 """
 
 import copy
+from pathlib import (
+    Path,
+)
 
 import pytest
 
@@ -24,10 +27,7 @@ def _descriptor() -> dict:
     return {
         "type": "dpa4",
         "rcut": 4.0,
-        "rcut_smth": 0.5,
         "sel": 20,
-        "n_dim": 8,
-        "e_dim": 8,
         "precision": "float64",
         "seed": 7,
     }
@@ -49,8 +49,8 @@ def _sugar_config() -> dict:
         "descriptor": _descriptor(),
         "fitting_net": _fitting(),
         "bridging_method": "ZBL",
-        "bridging_r_inner": 0.8,
-        "bridging_r_outer": 1.2,
+        "bridging_truncation": 1.05,
+        "bridging_clamp": 0.7,
     }
 
 
@@ -68,19 +68,72 @@ def _canonical_config() -> dict:
             {
                 "type": "inner_potential",
                 "mode": "ZBL",
-                "r_inner": 0.8,
-                "r_outer": 1.2,
+                "truncation": 1.05,
+                "clamp": 0.7,
             },
         ],
     }
 
 
-def test_canonical_builds_sezm_model() -> None:
-    model = get_model(_canonical_config())
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_canonical_builds_sezm_model(precision: str) -> None:
+    config = _canonical_config()
+    config["models"][0]["descriptor"]["precision"] = precision
+    model = get_model(config)
     assert isinstance(model, SeZMModel)
     assert model.bridging_method == "ZBL"
-    assert model.bridging_r_inner == 0.8
-    assert model.bridging_r_outer == 1.2
+    # The truncation belongs to the analytical term and the clamp to the
+    # descriptor, which is what the composition's options have to reach.
+    assert model.inter_potential.truncation == 1.05
+    assert (
+        model.inter_potential.pair_table.dtype
+        == model.atomic_model.descriptor.compute_dtype
+    )
+    assert model.atomic_model.descriptor.contact_clamp.inner == 0.7
+
+
+def test_contact_observations_use_the_evaluation_domain() -> None:
+    import torch
+
+    cfg = _sugar_config()
+    cfg["bridging_support"] = 1
+    model = get_model(cfg).to("cpu").train()
+    clamp = model.atomic_model.descriptor.contact_clamp
+    types = torch.tensor([[0, 0], [1, 1]], device="cpu")
+    indices = torch.tensor([[2, 3], [3, 2]], device="cpu")
+    kwargs = {
+        "coord": torch.zeros((2, 2, 3), dtype=torch.float64, device="cpu"),
+        "atype": types,
+        "edge_index": indices,
+        "edge_scatter_index": indices,
+        "edge_vec": torch.tensor(
+            [[0.4, 0, 0], [-0.4, 0, 0]], dtype=torch.float64, device="cpu"
+        ),
+        "edge_mask": torch.ones(2, dtype=torch.bool, device="cpu"),
+        "use_compile": False,
+    }
+    with pytest.raises(ValueError, match="extended_atype"):
+        model.forward_common_lower(**kwargs, comm_dict={})
+    assert torch.isinf(clamp.contacts).all()
+    extended = torch.tensor([[0, 0, 0], [1, 1, 1]], device="cpu")
+    model.forward_common_lower(**kwargs, extended_atype=extended)
+    assert clamp.contacts[1, 1, 0].item() == pytest.approx(0.4)
+    assert torch.isinf(clamp.contacts[0, 1]).all()
+
+
+def test_version_one_model_requires_retraining_only_with_bridging() -> None:
+    model = get_model(_canonical_config())
+    record = model.serialize()
+    record["@version"] = 1
+    record.pop("bridging_truncation")
+    with pytest.raises(ValueError, match="requires retraining"):
+        SeZMModel.deserialize(record)
+    plain = _sugar_config()
+    plain["bridging_method"] = "none"
+    plain_record = get_model(plain).serialize()
+    plain_record["@version"] = 1
+    plain_record.pop("bridging_truncation")
+    assert SeZMModel.deserialize(plain_record).inter_potential is None
 
 
 def test_canonical_matches_sugar_serialize() -> None:
@@ -252,6 +305,46 @@ def test_is_sezm_checkpoint_recognizes_canonical_params(tmp_path) -> None:
     assert is_sezm_checkpoint(ckpt2)
 
 
+@pytest.mark.parametrize("method", ["none", "ZBL"])  # bridging disabled / enabled
+def test_normalized_checkpoint_with_default_options_loads(
+    tmp_path: Path, method: str
+) -> None:
+    """A checkpoint of a normalized config with default bridging options loads."""
+    import numpy as np
+    import torch
+
+    from deepmd.infer import (
+        DeepPot,
+    )
+    from deepmd.pt.train.wrapper import (
+        ModelWrapper,
+    )
+    from deepmd.utils.argcheck import (
+        model_args,
+    )
+
+    config = _sugar_config()
+    config["bridging_method"] = method
+    config.pop("bridging_truncation")
+    config.pop("bridging_clamp")
+    config["descriptor"].update(channels=4, n_radial=3, lmax=1, mmax=1, n_blocks=1)
+    config["use_compile"] = False
+    params = model_args().normalize_value(config, trim_pattern="_*")
+    model_args().check_value(params, strict=True)
+    assert params["bridging_truncation"] == 1.1
+    assert params["bridging_clamp"] == 0.75
+    model = get_model(copy.deepcopy(params)).eval()
+    wrapper = ModelWrapper(model, model_params=params)
+    checkpoint = tmp_path / "model.pt"
+    torch.save({"model": wrapper.state_dict()}, checkpoint)
+
+    evaluator = DeepPot(str(checkpoint))
+    assert evaluator.get_type_map() == params["type_map"]
+    results = evaluator.eval([[0.0, 0.0, 0.0, 0.9, 0.0, 0.0]], None, [0, 1])
+    assert all(np.isfinite(value).all() for value in results)
+    evaluator.close()
+
+
 def test_sugar_with_top_level_lora_builds() -> None:
     """The concise dpa4+bridging form with trainer-owned top-level `lora`
     must keep building: the expansion routes `lora` to the composition
@@ -350,24 +443,14 @@ def test_canonical_conflicting_top_level_option_raises() -> None:
         get_model(cfg)
 
 
-@pytest.mark.parametrize(
-    "scheme",
-    [
-        "native",  # spin as an equivariant descriptor feature
-        "deepspin",  # classical virtual-atom representation
-    ],
-)
-def test_canonical_spin_rejects_mismatched_pair_exclusions(scheme: str) -> None:
-    """Both spin routes must fail fast on a pair-exclusion mismatch like
-    the no-spin route, not silently overwrite the descriptor's exclusions.
-    """
+def test_canonical_spin_rejects_mismatched_pair_exclusions() -> None:
+    """Spin models reject conflicting pair exclusions."""
     cfg = _canonical_config()
     cfg["pair_exclude_types"] = [[0, 0]]
     cfg["models"][0]["descriptor"]["exclude_types"] = [[0, 1]]
     cfg["spin"] = {
-        "scheme": scheme,
+        "scheme": "native",
         "use_spin": [True, False],
-        "virtual_scale": 0.3,
     }
     with pytest.raises(ValueError, match="must match"):
         get_model(cfg)
@@ -388,3 +471,15 @@ def test_normalized_canonical_top_level_option_survives_child_defaults() -> None
     assert cfg["models"][0]["data_stat_protect"] == 0.01  # injected default
     model = get_model(cfg)
     assert model.atomic_model.data_stat_protect == 0.123
+
+
+@pytest.mark.parametrize("canonical", [False, True])
+@pytest.mark.parametrize("scheme", [None, "invalid"])
+def test_spin_requires_native_scheme(canonical: bool, scheme: str | None) -> None:
+    """Both public model spellings require an explicit native spin scheme."""
+    cfg = _canonical_config() if canonical else _sugar_config()
+    cfg["spin"] = {"use_spin": [True, False]}
+    if scheme is not None:
+        cfg["spin"]["scheme"] = scheme
+    with pytest.raises(ValueError, match=r"require model\.spin\.scheme='native'"):
+        get_model(cfg)

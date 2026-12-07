@@ -152,26 +152,26 @@ def _build_edge_data(
         dst=t(dst[valid]),
         edge_type_feat=t(edge_type_feat_np[valid]),
         edge_vec=t(edge_vec[valid]),
+        edge_len=t(np.linalg.norm(edge_vec[valid], axis=-1, keepdims=True)),
         edge_rbf=t(edge_rbf[valid]),
         edge_env=t(edge_env[valid]),
         deg=t(deg),
         inv_sqrt_deg=t(inv_sqrt_deg),
         D_full=t(D_full[valid]),
         Dt_full=t(Dt_full[valid]),
-        edge_src_gate=None,
     )
     dp_cache = EdgeCache(
         src=src,
         dst=dst,
         edge_type_feat=edge_type_feat_np,
         edge_vec=edge_vec,
+        edge_len=np.linalg.norm(edge_vec, axis=-1, keepdims=True),
         edge_rbf=edge_rbf,
         edge_env=edge_env,
         deg=deg,
         inv_sqrt_deg=inv_sqrt_deg,
         D_full=D_full,
         Dt_full=Dt_full,
-        edge_src_gate=None,
         edge_mask=mask,
     )
     return pt_cache, dp_cache, radial, radial[valid], x

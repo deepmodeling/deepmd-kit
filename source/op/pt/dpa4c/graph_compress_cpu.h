@@ -12,8 +12,8 @@
 //     reduction accumulates in registers and the operator contains no atomic.
 //
 // The re-layout lives here rather than in the compression artifact because
-// one artifact has to serve both devices, and the transposed copy is built
-// once per model load.
+// one artifact has to serve both devices, and the transposed copy is built by
+// the first call that reads a set of tables and reused by every later one.
 
 #pragma once
 
@@ -27,7 +27,11 @@
 #include <malloc.h>
 #endif
 
+#include "pair_potential.h"
+
 namespace deepmd_dpa4c_cpu {
+
+using deepmd_dpa4c::kPairRow;
 
 /// Allocator placing a buffer on a cache-line boundary.
 ///
@@ -188,6 +192,10 @@ struct Arguments {
   const float* coupling_value;    ///< Gaunt values and probe scales.
   const float* output_mean;       ///< `(D,)` calibration shift.
   const float* output_inv_std;    ///< `(D,)` calibration scale.
+  /// Data edge in Å of every ordered type pair, row `center * type_count +
+  /// neighbor` of the type table including the padding row, or null without a
+  /// contact clamp.
+  const float* contact_edges;
 
   float* descriptor;  ///< `(N, D)` output.
   float* state;       ///< `(N, S + 2)` saved state.
@@ -204,6 +212,19 @@ struct Arguments {
   float rcut;
   float eps;
   float degree_floor;
+
+  /// Inner fraction \f$a\f$ of the contact clamp, in (0, 1): the separation a
+  /// pair is read at is frozen at and below \f$a\f$ times its data edge.
+  float contact_inner;
+
+  /// Analytical pair potential, present together or not at all and read by
+  /// the backward only. Each table row defines a truncated screened potential.
+  /// `pair_seed` is the energy cotangent of each node and
+  /// `pair_energy` the fp64 node energies onto which the scan adds
+  /// \f$\phi/2\f$ per edge.
+  const float* pair_table;  ///< `((T + 1)^2, kPairRow)` or null.
+  const double* pair_seed;  ///< `(N,)`.
+  double* pair_energy;      ///< `(N,)`.
 };
 
 /// Evaluate the descriptor over one contiguous node range.
@@ -219,15 +240,15 @@ struct Kernels {
 };
 
 namespace scalar {
-Kernels kernels(int lmax, bool has_modes);
+Kernels kernels(int lmax, bool has_modes, bool bridged);
 }  // namespace scalar
 
 namespace avx2 {
-Kernels kernels(int lmax, bool has_modes);
+Kernels kernels(int lmax, bool has_modes, bool bridged);
 }  // namespace avx2
 
 namespace avx512 {
-Kernels kernels(int lmax, bool has_modes);
+Kernels kernels(int lmax, bool has_modes, bool bridged);
 }  // namespace avx512
 
 }  // namespace deepmd_dpa4c_cpu

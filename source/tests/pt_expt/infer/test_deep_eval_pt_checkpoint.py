@@ -357,7 +357,7 @@ class TestPtExptLoadPt(unittest.TestCase):
             output_def,
             nlist_backend="native",
         )
-        with self.assertRaisesRegex(ValueError, "only applies to graph-routed"):
+        with self.assertRaisesRegex(ValueError, "only applies to graph or edge-vector"):
             PtExptDeepEval(
                 self.pt_path,
                 output_def,
@@ -422,19 +422,108 @@ class TestPtExptLoadPt(unittest.TestCase):
 class TestNeighborGraphMethodResolution(unittest.TestCase):
     """Auto graph-builder selection must cover each host policy explicitly."""
 
+    def test_auto_nlist_strategy_uses_frame_count(self) -> None:
+        from deepmd.pt_expt.utils import (
+            auto_neighbor_list,
+        )
+
+        cases = (
+            ("cuda", 1, True, True, "vesin"),
+            ("cuda", 4, True, True, "nv"),
+            ("cuda", 1, True, False, "nv"),
+            ("cuda", 4, False, True, "vesin"),
+            ("cpu", 1, True, True, "vesin"),
+            ("cpu", 4, True, True, "nv"),
+            ("cuda", 1, False, False, None),
+            ("cpu", 1, False, True, "vesin"),
+            ("cpu", 1, True, False, "nv"),
+            ("cpu", 1, False, False, None),
+        )
+        for device, nf, nv_available, vesin_available, expected in cases:
+            with self.subTest(device=device, nf=nf, expected=expected):
+                coord = mock.Mock(device=torch.device(device))
+                atype = np.zeros((nf, 2), dtype=np.int64)
+                with (
+                    mock.patch.object(
+                        auto_neighbor_list, "is_nv_available", return_value=nv_available
+                    ),
+                    mock.patch.object(
+                        auto_neighbor_list,
+                        "is_vesin_torch_available",
+                        return_value=vesin_available,
+                    ),
+                ):
+                    builder = auto_neighbor_list.make_neighbor_list(
+                        "auto", coord.device, skin=1.0
+                    )
+                    if expected is None:
+                        self.assertIsNone(builder)
+                        continue
+                    with (
+                        mock.patch.object(
+                            builder._vesin, "build", return_value="vesin"
+                        ),
+                        mock.patch.object(builder._nv, "build", return_value="nv"),
+                    ):
+                        actual = builder.build(coord, atype, None, 3.0, [4])
+                self.assertEqual(actual, expected)
+
+    def test_native_edge_strategy_uses_frame_count(self) -> None:
+        """Native edge inputs use the shared carry-all strategy on every host."""
+        from deepmd.pt_expt.utils import (
+            auto_neighbor_list,
+        )
+
+        for device, nf, expected in (
+            ("cpu", 1, "vesin"),
+            ("cpu", 4, "nv"),
+            ("cuda", 1, "nv"),
+            ("cuda", 4, "nv"),
+        ):
+            with (
+                self.subTest(device=device, nf=nf),
+                mock.patch.object(
+                    auto_neighbor_list, "is_nv_available", return_value=True
+                ),
+                mock.patch.object(
+                    auto_neighbor_list, "is_vesin_torch_available", return_value=True
+                ),
+                mock.patch.object(
+                    auto_neighbor_list.VesinNeighborList, "build", return_value="vesin"
+                ) as vesin_build,
+                mock.patch.object(
+                    auto_neighbor_list.NvNeighborList, "build", return_value="nv"
+                ) as nv_build,
+            ):
+                coord = mock.Mock(device=torch.device(device))
+                atype = np.zeros((nf, 2), dtype=np.int64)
+                builder = auto_neighbor_list.make_neighbor_list(
+                    "native", coord.device, return_mode="edges"
+                )
+                actual = builder.build(
+                    coord, atype, None, 3.0, [1], return_mode="edges"
+                )
+                selected = vesin_build if expected == "vesin" else nv_build
+                selected.assert_called_once_with(
+                    coord, atype, None, 3.0, [1], return_mode="edges", pair_excl=None
+                )
+                self.assertEqual(actual, expected)
+
     def test_explicit_resolution(self) -> None:
         """Every implemented graph builder is accepted without rewriting."""
         for method in ("dense", "ase", "cell", "vesin", "nv"):
             with self.subTest(method=method):
                 self.assertEqual(
-                    PtExptDeepEval._resolve_neighbor_graph_method(method),
+                    PtExptDeepEval._resolve_neighbor_graph_method(
+                        method, torch.device("cpu")
+                    ),
                     method,
                 )
 
     def test_auto_deferred_until_nf_known(self) -> None:
         """Construction-time resolve leaves ``auto`` unresolved without ``nf``."""
         self.assertEqual(
-            PtExptDeepEval._resolve_neighbor_graph_method("auto"),
+            PtExptDeepEval._resolve_neighbor_graph_method("auto", torch.device("cpu")),
             "auto",
         )
 
@@ -450,7 +539,8 @@ class TestNeighborGraphMethodResolution(unittest.TestCase):
             ("cpu", False, False, True, 1, "vesin", False),
             ("cpu", False, False, True, 4, "dense", False),
             ("cpu", False, False, False, 1, "dense", False),
-            ("cuda", True, True, True, 1, "nv", False),
+            ("cuda", True, True, True, 1, "vesin", False),
+            ("cuda", True, True, False, 1, "nv", False),
             ("cuda", True, True, True, 4, "nv", False),
             ("cuda", False, True, True, 1, "vesin", False),
             ("cuda", False, True, True, 4, "dense", True),
@@ -474,10 +564,6 @@ class TestNeighborGraphMethodResolution(unittest.TestCase):
             ):
                 with (
                     mock.patch(
-                        "deepmd.pt_expt.utils.env.DEVICE",
-                        torch.device(device_type),
-                    ),
-                    mock.patch(
                         "deepmd.pt.utils.nv_nlist.is_nv_available",
                         return_value=nv_available,
                     ),
@@ -500,11 +586,11 @@ class TestNeighborGraphMethodResolution(unittest.TestCase):
                             level="WARNING",
                         ):
                             actual = PtExptDeepEval._resolve_neighbor_graph_method(
-                                "auto", nf=nf
+                                "auto", torch.device(device_type), nf=nf
                             )
                     else:
                         actual = PtExptDeepEval._resolve_neighbor_graph_method(
-                            "auto", nf=nf
+                            "auto", torch.device(device_type), nf=nf
                         )
                 self.assertEqual(actual, expected)
 
@@ -634,6 +720,44 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
                         rtol=1e-10,
                         atol=1e-10,
                         err_msg=name,
+                    )
+
+    def test_dense_introspection_survives_graph_checkpoint(self) -> None:
+        """Graph evaluation must not discard capacities used by introspection."""
+        coords = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+        atom_types = np.array([0, 1], dtype=np.int32)
+        coord_t = torch.tensor(coords, dtype=torch.float64, device=DEVICE)
+        atype_t = torch.tensor(atom_types[None], dtype=torch.int64, device=DEVICE)
+        # Construct the two-atom dense list independently of the checkpoint
+        # loader: each center has one neighbor and the remaining slots pad.
+        nlist = torch.full(
+            (1, 2, sum(self.model.get_sel())), -1, dtype=torch.int64, device=DEVICE
+        )
+        nlist[0, :, 0] = torch.tensor([1, 0], device=DEVICE)
+        mapping = torch.arange(2, device=DEVICE).reshape(1, 2)
+        atomic_model = self.model.get_dp_atomic_model()
+        with torch.no_grad():
+            descriptor, rot_mat, g2, h2, _ = atomic_model.descriptor(
+                coord_t, atype_t, nlist, mapping=mapping
+            )
+            fitting = atomic_model.fitting_net
+            fitting.set_return_middle_output(True)
+            try:
+                middle = fitting(descriptor, atype_t, gr=rot_mat, g2=g2, h2=h2)[
+                    "middle_output"
+                ]
+            finally:
+                fitting.set_return_middle_output(False)
+
+        for layout, path in self.pt_paths.items():
+            with self.subTest(layout=layout):
+                dp = DeepPot(path, auto_batch_size=False)
+                for actual, expected in (
+                    (dp.eval_descriptor(coords, None, atom_types), descriptor),
+                    (dp.eval_fitting_last_layer(coords, None, atom_types), middle),
+                ):
+                    np.testing.assert_allclose(
+                        actual, expected.detach().cpu().numpy(), rtol=1e-10, atol=1e-10
                     )
 
     def test_nlist_controls_fail_without_changing_graph_semantics(self) -> None:
@@ -766,6 +890,8 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
         # vice versa) actually shows up as an assertion failure.
         cls.model_a, params_a = _build_model_and_params(rcut=4.0, seed=42)
         cls.model_b, params_b = _build_model_and_params(rcut=4.0, seed=7)
+        params_a["model_branch_alias"] = ["MaterialAlias"]
+        params_b["model_branch_alias"] = ["MoleculeAlias"]
         cls.models = {"head_a": cls.model_a, "head_b": cls.model_b}
         cls.model_params = {"model_dict": {"head_a": params_a, "head_b": params_b}}
 
@@ -786,6 +912,47 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
         for p in (cls.pt_path, cls.pt_path_compiled):
             if os.path.exists(p):
                 os.unlink(p)
+
+    def test_integer_head_selects_first_branch(self) -> None:
+        """The integer sentinel used by show selects the first named task."""
+        for path in (self.pt_path, self.pt_path_compiled):
+            with self.subTest(path=path):
+                selected = DeepPot(path, head=0)
+                named = DeepPot(path, head="head_a")
+                self.assertEqual(selected.get_model_def_script(), self.model_params)
+                for key, value in selected.deep_eval._dpmodel.state_dict().items():
+                    torch.testing.assert_close(
+                        value,
+                        named.deep_eval._dpmodel.state_dict()[key],
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_named_head_preserves_all_branch_definitions(self) -> None:
+        """Selecting a task must not discard the other tasks' metadata."""
+        for path in (self.pt_path, self.pt_path_compiled):
+            for head in self.models:
+                with self.subTest(path=path, head=head):
+                    self.assertEqual(
+                        DeepPot(path, head=head).get_model_def_script(),
+                        self.model_params,
+                    )
+
+    def test_show_model_branch(self) -> None:
+        """Exercise the shared show entrypoint with real pt_expt checkpoints."""
+        from deepmd.entrypoints.show import (
+            show,
+        )
+
+        for path in (self.pt_path, self.pt_path_compiled):
+            with self.subTest(path=path):
+                with self.assertLogs("deepmd.entrypoints.show", level="INFO") as logs:
+                    show(INPUT=path, ATTRIBUTES=["model-branch"])
+                output = "\n".join(logs.output)
+                self.assertIn("This is a multitask model", output)
+                self.assertIn("head_a", output)
+                self.assertIn("head_b", output)
+                self.assertIn("RANDOM", output)
 
     def test_select_head_matches_single_task_forward(self) -> None:
         rng = np.random.default_rng(GLOBAL_SEED + 1)
@@ -844,13 +1011,73 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
             "may be loading the wrong weights",
         )
 
-    def test_missing_head_raises(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Head 'no_such_head' not found"):
+    def test_alias_and_case_insensitive_selection(self) -> None:
+        """Aliases and task names follow the regular PT selection rules."""
+        coords = np.array([[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]])
+        cells = np.eye(3).reshape(1, 9) * 10.0
+        atom_types = [0, 1]
+        for path in (self.pt_path, self.pt_path_compiled):
+            for name, canonical in (
+                ("MaterialAlias", "head_a"),
+                ("materialalias", "head_a"),
+                ("HEAD_A", "head_a"),
+                ("MoleculeAlias", "head_b"),
+                ("MOLECULEALIAS", "head_b"),
+                ("HEAD_B", "head_b"),
+            ):
+                with self.subTest(path=path, name=name):
+                    with (
+                        DeepPot(path, head=name) as selected,
+                        DeepPot(path, head=canonical) as reference,
+                    ):
+                        for actual, expected in zip(
+                            selected.eval(coords, cells, atom_types),
+                            reference.eval(coords, cells, atom_types),
+                            strict=True,
+                        ):
+                            np.testing.assert_array_equal(actual, expected)
+
+    def test_default_alias_selects_branch(self) -> None:
+        params = copy.deepcopy(self.model_params)
+        params["model_dict"]["head_b"]["model_branch_alias"].append("Default")
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "default_alias.pt")
+            _save_multitask_checkpoint(self.models, params, path, compiled=False)
+            with DeepPot(path) as selected, DeepPot(path, head="head_b") as reference:
+                for key, value in selected.deep_eval._dpmodel.state_dict().items():
+                    torch.testing.assert_close(
+                        value,
+                        reference.deep_eval._dpmodel.state_dict()[key],
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_ase_alias_matches_named_branch(self) -> None:
+        ase = pytest.importorskip("ase")
+        from deepmd.calculator import (
+            DP,
+        )
+
+        for path in (self.pt_path, self.pt_path_compiled):
+            results = []
+            for head in ("head_a", "MaterialAlias", "materialalias"):
+                atoms = ase.Atoms(
+                    "HHe", positions=[[0, 0, 0], [1, 1, 1]], cell=[10, 10, 10], pbc=True
+                )
+                atoms.calc = DP(model=path, head=head, type_dict={"H": 0, "He": 1})
+                results.append((atoms.get_potential_energy(), atoms.get_forces()))
+                atoms.calc.dp.close()
+            for result in results[1:]:
+                for actual, expected in zip(result, results[0], strict=True):
+                    np.testing.assert_array_equal(actual, expected)
+
+    def test_missing_task_raises(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Task 'no_such_head' not found"):
             DeepPot(self.pt_path, head="no_such_head")
 
-    def test_no_head_when_no_default_raises(self) -> None:
-        # Neither head is named "Default", so omitting --head must raise.
-        with self.assertRaisesRegex(ValueError, "pass --head to select one"):
+    def test_no_task_when_no_default_raises(self) -> None:
+        # Neither branch is named "Default", so omitting --task must raise.
+        with self.assertRaisesRegex(ValueError, "pass --task to select one"):
             DeepPot(self.pt_path)
 
     def test_select_head_compiled_layout_matches(self) -> None:
@@ -1159,6 +1386,11 @@ class TestPtExptLoadPtSpinFparam(_SpinFilesMixin, unittest.TestCase):
         cfg["fitting_net"]["default_fparam"] = [0.5]
         cls.spin_config = cfg
         super().setUpClass()
+
+    def test_reports_the_default_fparam(self) -> None:
+        """The checkpoint and the archive both report the default fparam."""
+        for suffix in (".pt", ".pte"):
+            self.assertTrue(DeepPot(self.files[suffix]).has_default_fparam(), suffix)
 
     def test_default_fparam_matches_explicit_pt(self) -> None:
         dp = DeepPot(self.files[".pt"])

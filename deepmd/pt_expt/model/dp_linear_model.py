@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import types
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
 )
@@ -47,6 +50,23 @@ class LinearEnergyModel(DPModelCommon, DPLinearModel_):
     forward_lower_graph_exportable_with_comm = (
         EnergyModel.forward_lower_graph_exportable_with_comm
     )
+    # The compact canonical deployment resolves its descriptor, fitting net
+    # and analytical pair potential through the atomic model's fused
+    # decomposition, so a bridged compressed composition deploys through the
+    # same two methods as its learned part alone.
+    forward_lower_canonical_graph = EnergyModel.forward_lower_canonical_graph
+    forward_lower_canonical_graph_exportable = (
+        EnergyModel.forward_lower_canonical_graph_exportable
+    )
+    # Every child of a graph-capable composition evaluates on the one shared
+    # graph, so the composition reads a flat node axis exactly as a single
+    # graph model does and takes the ragged entry with its key translation.
+    # This entry lets ``mix:N`` training hand a composition the same shuffled,
+    # unpadded batches a standard model receives instead of padded batches of
+    # frames sorted by atom count.
+    forward_ragged = EnergyModel.forward_ragged
+    _translate_eager_call = EnergyModel._translate_eager_call
+    _to_public_keys = EnergyModel._to_public_keys
 
     def __init__(
         self,
@@ -55,6 +75,12 @@ class LinearEnergyModel(DPModelCommon, DPLinearModel_):
     ) -> None:
         DPModelCommon.__init__(self)
         DPLinearModel_.__init__(self, *args, **kwargs)
+
+    def compute_fitting_input_stats(
+        self, sampled_func: Callable[[], list[dict]]
+    ) -> None:
+        """Recompute the input statistics of every learned sub-model's fitting net."""
+        self.atomic_model.compute_fitting_input_stats(sampled_func)
 
     def forward(
         self,
