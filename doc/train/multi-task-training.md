@@ -123,10 +123,14 @@ users can refer to [this section](./finetuning.md#fine-tuning-from-a-multi-task-
    :func: gen_args_multi_task
 ```
 
-## Learned task vectors for DPA4 fitting
+## Task conditioning for DPA4 fitting
 
-The PyTorch Exportable backend (`--pt-expt`) also supports learned task vectors
-for `dpa4_ener` / `sezm_ener` fitting networks. Enable them in the shared fitting:
+For `dpa4_ener` / `sezm_ener`, select the representation through the shared
+`task_embedding` interface. `type: "one-hot"` selects a fixed one-hot vector
+on the PyTorch and PyTorch Exportable backends. `type: "embedding"` selects a
+learned row and shared two-layer MLP on PyTorch Exportable (`--pt-expt`).
+Both modes require an explicit positive `dim`; there is no default width.
+For example, a learned width of 16 is configured as:
 
 ```json
 {
@@ -135,13 +139,19 @@ for `dpa4_ener` / `sezm_ener` fitting networks. Enable them in the shared fittin
     352
   ],
   "task_embedding": {
+    "type": "embedding",
     "dim": 16
   }
 }
 ```
 
-The existing task index selects a branch and its trainable embedding row.
-Two shared affine layers, each followed by `tanh`, encode that row before
+The one-hot alternative for two tasks is
+`"task_embedding": {"type": "one-hot", "dim": 2}`. Its width must cover the
+task indices. The existing `dim_case_embd` spelling remains available for
+one-hot configurations; specify only one of these two fields.
+
+In learned mode, the existing task index selects a branch and its trainable
+embedding row. Two shared affine layers, each followed by `tanh`, encode it before
 concatenation with the descriptor. Both layers have input and output width
 `dim`, with no residual connection. The fitting weights and MLP are shared,
 while the embedding rows and atomic-energy biases are private. The

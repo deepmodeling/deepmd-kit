@@ -43,7 +43,7 @@ def _single_config():
         "type": "dpa4_ener",
         "neuron": [8],
         "precision": "float64",
-        "task_embedding": {"dim": 3},
+        "task_embedding": {"type": "embedding", "dim": 3},
         "seed": 43,
     }
     config = _make_config(str(data), model, numb_steps=2)
@@ -280,7 +280,30 @@ def test_pt_entry_rejects_learned_task_vectors_before_reading_data():
     from deepmd.pt.entrypoints.main import get_trainer as get_pt_trainer
 
     with pytest.raises(ValueError, match="only by the pt_expt backend"):
-        get_pt_trainer({"model": {"fitting_net": {"task_embedding": {"dim": 3}}}})
+        get_pt_trainer(
+            {
+                "model": {
+                    "fitting_net": {"task_embedding": {"type": "embedding", "dim": 3}}
+                }
+            }
+        )
+
+
+def test_typed_one_hot_initializes_each_task_before_training(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config, links = _multi_config({"A": "Default", "B": "Default"})
+    for branch in config["model"]["model_dict"].values():
+        branch["fitting_net"]["task_embedding"] = {"type": "one-hot", "dim": 2}
+    trainer = get_trainer(config, shared_links=links)
+    for index, key in enumerate(("A", "B")):
+        fitting = trainer.models[key].get_fitting_net()
+        assert not isinstance(fitting.case_embd, torch.nn.Parameter)
+        torch.testing.assert_close(
+            fitting.case_embd,
+            torch.eye(2, dtype=fitting.case_embd.dtype, device=DEVICE)[index],
+        )
+    trainer.run()
+    assert (tmp_path / "model.ckpt-2.pt").exists()
 
 
 @pytest.mark.parametrize("learned", [False, True])
@@ -331,7 +354,9 @@ def test_checkpoint_loading_keeps_conditioning_mode(
         config, links = _multi_config({"A": "Default", "B": "Default"})
         for branch in config["model"]["model_dict"].values():
             fitting = branch["fitting_net"]
-            fitting["task_embedding"] = {"dim": 2} if learned else None
+            fitting["task_embedding"] = (
+                {"type": "embedding", "dim": 2} if learned else None
+            )
             fitting["dim_case_embd"] = 0 if learned else 2
         return config, links
 

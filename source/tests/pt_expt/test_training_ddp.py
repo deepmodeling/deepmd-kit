@@ -2111,7 +2111,7 @@ def _worker_learned_task_gradients(rank, world_size, port, data_dir, result_dict
                 "type": "dpa4_ener",
                 "neuron": [16],
                 "precision": "float64",
-                "task_embedding": {"dim": 3},
+                "task_embedding": {"type": "embedding", "dim": 3},
                 "seed": 43,
             }
             for model in config["model"]["model_dict"].values():

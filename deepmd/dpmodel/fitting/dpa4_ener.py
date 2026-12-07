@@ -44,6 +44,9 @@ from deepmd.dpmodel.utils.network import (
 from deepmd.dpmodel.utils.seed import (
     child_seed,
 )
+from deepmd.utils.task_embedding import (
+    resolve_task_embedding,
+)
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -51,6 +54,9 @@ from deepmd.utils.version import (
 from .invar_fitting import (
     InvarFitting,
 )
+
+# One new format for the learned row and its MLP, shared by this feature's API.
+_TASK_EMBEDDING_SERIALIZATION_VERSION = 6
 
 
 class CaseFiLMConditioner(NativeOP):
@@ -633,19 +639,21 @@ class SeZMEnergyFittingNet(InvarFitting):
         task_embedding: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        self.task_embedding = None
-        if task_embedding is not None:
-            unknown = set(task_embedding) - {"dim"}
-            dim = task_embedding.get("dim", 16)
-            if unknown or type(dim) is not int or dim <= 0:
-                raise ValueError("task_embedding requires a positive integer dim")
-            if dim_case_embd or case_film_embd or kwargs.get("moe") is not None:
+        conditioning = resolve_task_embedding(
+            {"task_embedding": task_embedding, "dim_case_embd": dim_case_embd}
+        )
+        self.task_embedding = (
+            conditioning
+            if conditioning is not None and conditioning["type"] == "embedding"
+            else None
+        )
+        if conditioning is not None:
+            dim_case_embd = conditioning["dim"]
+        if self.task_embedding is not None:
+            if case_film_embd or kwargs.get("moe") is not None:
                 raise ValueError(
-                    "task_embedding cannot be combined with dim_case_embd, "
-                    "case_film_embd, or fitting MoE"
+                    "task_embedding cannot be combined with case_film_embd or fitting MoE"
                 )
-            self.task_embedding = {"dim": dim}
-            dim_case_embd = dim
         neuron = _resolve_auto_neuron(
             neuron,
             dim_descrpt=dim_descrpt,
@@ -948,7 +956,9 @@ class SeZMEnergyFittingNet(InvarFitting):
         variables = data.pop("@variables")
         nets = data.pop("nets")
         task_layers = data.pop("task_layers", None)
-        check_version_compatibility(data.pop("@version", 1), 7, 1)
+        check_version_compatibility(
+            data.pop("@version", 1), _TASK_EMBEDDING_SERIALIZATION_VERSION
+        )
         if data.get("task_embedding") is not None and task_layers is None:
             raise ValueError("task_embedding requires the two-layer task MLP weights")
         data.pop("@class", None)
@@ -983,7 +993,7 @@ class SeZMEnergyFittingNet(InvarFitting):
             "case_film_embd": self.case_film_embd,
             **(
                 {
-                    "@version": 7,
+                    "@version": _TASK_EMBEDDING_SERIALIZATION_VERSION,
                     "task_embedding": self.task_embedding,
                     "task_layers": [
                         self.task_layer1.serialize(),

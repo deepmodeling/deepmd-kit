@@ -12,6 +12,10 @@ from typing import (
     Any,
 )
 
+from deepmd.utils.task_embedding import (
+    resolve_task_embedding,
+)
+
 log = logging.getLogger(__name__)
 
 # Branch entries that a string replaces by an entry of ``shared_dict``. The
@@ -410,9 +414,13 @@ def get_case_embd_config(
     )
     model_keys = list(model_params["model_dict"])
     sorted_model_keys = sorted(model_keys)
+    conditioning = [
+        resolve_task_embedding(model_params["model_dict"][key].get("fitting_net", {}))
+        for key in sorted_model_keys
+    ]
     numb_case_embd_list = [
-        model_params["model_dict"][mk].get("fitting_net", {}).get("dim_case_embd", 0)
-        for mk in sorted_model_keys
+        config["dim"] if config and config["type"] == "one-hot" else 0
+        for config in conditioning
     ]
     if not all(item == numb_case_embd_list[0] for item in numb_case_embd_list):
         raise ValueError(

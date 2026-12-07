@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from deepmd.dpmodel.fitting.dpa4_ener import SeZMEnergyFittingNet as NativeFitting
+from deepmd.pt.model.task.sezm_ener import SeZMEnergyFittingNet as PTFitting
 from deepmd.pt_expt.fitting.dpa4_ener import (
     SeZMEnergyFittingNet,
 )
@@ -24,7 +25,7 @@ def fitting(task="A", **kwargs):
         2,
         4,
         neuron=[8],
-        task_embedding={"dim": 3},
+        task_embedding={"type": "embedding", "dim": 3},
         seed=43,
         precision="float64",
         **kwargs,
@@ -40,7 +41,9 @@ def inputs():
 
 
 def test_constructor_registers_a_trainable_default_vector():
-    fit = SeZMEnergyFittingNet(2, 4, task_embedding={"dim": 3}, seed=43)
+    fit = SeZMEnergyFittingNet(
+        2, 4, task_embedding={"type": "embedding", "dim": 3}, seed=43
+    )
     assert isinstance(fit.case_embd, torch.nn.Parameter)
     assert fit.case_embd.requires_grad
     expected = fit.case_embd.detach().clone()
@@ -58,6 +61,47 @@ def test_shared_mlp_has_exactly_two_nonlinear_layers():
     )
     torch.testing.assert_close(fit.get_case_embedding(), expected)
     assert not torch.allclose(expected, fit.case_embd)
+
+
+@pytest.mark.parametrize("cls", [NativeFitting, PTFitting, SeZMEnergyFittingNet])
+def test_typed_one_hot_matches_existing_interface(cls):
+    kwargs = {
+        "ntypes": 2,
+        "dim_descrpt": 4,
+        "neuron": [8],
+        "seed": 43,
+        "precision": "float64",
+    }
+    typed = cls(**kwargs, task_embedding={"type": "one-hot", "dim": 2})
+    legacy = cls(**kwargs, dim_case_embd=2)
+    typed.set_case_embd(1)
+    legacy.set_case_embd(1)
+    x, atype = inputs()
+    if cls is NativeFitting:
+        x, atype = x.cpu().numpy(), atype.cpu().numpy()
+        np.testing.assert_array_equal(
+            typed(x, atype)["energy"], legacy(x, atype)["energy"]
+        )
+    else:
+        typed, legacy = typed.to(DEVICE), legacy.to(DEVICE)
+        torch.testing.assert_close(
+            typed(x, atype)["energy"], legacy(x, atype)["energy"], rtol=0, atol=0
+        )
+    assert typed.serialize()["@version"] == legacy.serialize()["@version"] == 5
+
+
+def test_serialization_uses_one_feature_version_and_keeps_legacy_reader():
+    fit = fitting()
+    record = fit.serialize()
+    assert record["@version"] == 6
+    assert len(record["task_layers"]) == 2
+    with pytest.raises(ValueError, match="not compatible"):
+        NativeFitting.deserialize({**record, "@version": 7})
+    legacy = NativeFitting(2, 4, neuron=[8], seed=43)
+    record = legacy.serialize()
+    assert record["@version"] == 5
+    record.pop("@version")
+    NativeFitting.deserialize(record)
 
 
 @pytest.mark.parametrize("vacuum_ref", [False, True])
@@ -83,7 +127,10 @@ def test_gradient_through_force_and_roundtrip(vacuum_ref):
     assert fit.case_embd.grad is not None and torch.isfinite(fit.case_embd.grad).all()
     assert fit.case_embd.grad.abs().max() > 0
     record = fit.serialize()
-    assert record["dim_case_embd"] == 0 and record["task_embedding"] == {"dim": 3}
+    assert record["dim_case_embd"] == 0 and record["task_embedding"] == {
+        "type": "embedding",
+        "dim": 3,
+    }
     restored = SeZMEnergyFittingNet.deserialize(record).to(DEVICE)
     assert isinstance(restored.case_embd, torch.nn.Parameter)
     torch.testing.assert_close(restored.case_embd, fit.case_embd)
@@ -153,14 +200,16 @@ def test_export_fold_preserves_predictions():
 @pytest.mark.parametrize("dim", [0, -1, True])
 def test_invalid_dim(dim):
     with pytest.raises(ValueError, match="positive integer"):
-        SeZMEnergyFittingNet(2, 4, task_embedding={"dim": dim})
+        SeZMEnergyFittingNet(2, 4, task_embedding={"type": "embedding", "dim": dim})
 
 
 def test_rejects_incompatible_modes_and_backend():
     for kwargs in [{"dim_case_embd": 2}, {"case_film_embd": True}, {"moe": {}}]:
         with pytest.raises(ValueError, match="cannot be combined"):
             fitting(**kwargs)
-    config = {"model": {"fitting_net": {"task_embedding": {"dim": 3}}}}
+    config = {
+        "model": {"fitting_net": {"task_embedding": {"type": "embedding", "dim": 3}}}
+    }
     validate_task_embedding_configuration(copy.deepcopy(config), "pt_expt")
     with pytest.raises(ValueError, match="only by the pt_expt"):
         validate_task_embedding_configuration(config, "pt")

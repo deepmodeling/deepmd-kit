@@ -51,6 +51,7 @@ from deepmd.utils.plugin import (
 )
 from deepmd.utils.task_embedding import (
     iter_fitting_configs,
+    resolve_task_embedding,
 )
 
 log = logging.getLogger(__name__)
@@ -3343,12 +3344,38 @@ def fitting_sezm_ener() -> list[Argument]:
             dict,
             optional=True,
             default=None,
-            sub_fields=[Argument("dim", int, optional=True, default=16)],
-            doc=supported_backends("pt_expt")
-            + "Select a private embedding row by task index, then encode it with "
-            "two shared tanh layers of width dim. The width is independent of "
-            "the number of branches, including single-task pretraining. "
-            "Cannot be combined with one-hot case embeddings, FiLM, or fitting MoE.",
+            sub_fields=[
+                Argument(
+                    "dim",
+                    int,
+                    extra_check=lambda value: type(value) is int and value > 0,
+                    extra_check_errmsg="dim must be a positive integer",
+                    doc="Explicit width of the one-hot vector or learned embedding and MLP.",
+                )
+            ],
+            sub_variants=[
+                Variant(
+                    "type",
+                    [
+                        Argument(
+                            "one-hot",
+                            dict,
+                            doc=supported_backends("pt", "pt_expt")
+                            + "Use the task index to select a fixed one-hot vector; dim must cover the task indices.",
+                        ),
+                        Argument(
+                            "embedding",
+                            dict,
+                            doc=supported_backends("pt_expt")
+                            + "Select a private embedding row, then encode it with two shared tanh layers.",
+                        ),
+                    ],
+                    doc="Task conditioning representation.",
+                )
+            ],
+            doc=supported_backends("pt", "pt_expt")
+            + "Select one-hot or learned embedding conditioning through type. "
+            "Set dim explicitly. Cannot be combined with dim_case_embd.",
         ),
         Argument("numb_fparam", int, optional=True, default=0, doc=doc_numb_fparam),
         Argument("numb_aparam", int, optional=True, default=0, doc=doc_numb_aparam),
@@ -7814,25 +7841,25 @@ def validate_task_embedding_configuration(
     data: dict[str, Any], backend: str | None = None
 ) -> None:
     """Reject unsupported task-conditioning modes before a backend builds data."""
-    for path, fitting in iter_fitting_configs(data.get("model", {})):
+    for _, fitting in iter_fitting_configs(data.get("model", {})):
         if fitting.get("task_embedding") is None:
+            continue
+        config = resolve_task_embedding(fitting)
+        if config["type"] == "one-hot":
+            if backend not in (None, "pt", "pt_expt"):
+                raise ValueError(
+                    "one-hot task_embedding is supported only by the pt and pt_expt backends"
+                )
+            if fitting.get("moe") is not None:
+                raise ValueError(
+                    "one-hot task_embedding cannot be combined with fitting MoE"
+                )
             continue
         if backend not in (None, "pt_expt"):
             raise ValueError("task_embedding is supported only by the pt_expt backend")
-        cfg = fitting["task_embedding"]
-        dim = cfg.get("dim", 16)
-        if type(dim) is not int or dim <= 0:
+        if fitting.get("case_film_embd", False) or fitting.get("moe") is not None:
             raise ValueError(
-                f"task_embedding.dim of {'.'.join(path)!r} must be a positive integer"
-            )
-        if (
-            fitting.get("dim_case_embd", 0)
-            or fitting.get("case_film_embd", False)
-            or fitting.get("moe") is not None
-        ):
-            raise ValueError(
-                "task_embedding cannot be combined with dim_case_embd, "
-                "case_film_embd, or fitting MoE"
+                "task_embedding cannot be combined with case_film_embd or fitting MoE"
             )
 
 
