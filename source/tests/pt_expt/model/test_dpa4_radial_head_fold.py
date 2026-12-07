@@ -42,6 +42,9 @@ from deepmd.pt_expt.descriptor.dpa4 import (
 from deepmd.pt_expt.descriptor.dpa4_nn.so2 import (
     SO2Convolution,
 )
+from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
+    SO2_VALUE_PATH_TRITON_AVAILABLE,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
@@ -76,6 +79,16 @@ _MIXER_SHAPE = ((_LMAX + 1) * _HIDDEN, _KERNEL_COLS)
 _WH_SHAPE = (_CHANNELS, _HIDDEN)
 
 _TOLERANCE = 1e-5
+
+# The unit layer drives the value-path object directly, so it needs the
+# optional Triton dependency: without it the factory never binds the path
+# and these tests skip with a reason instead of failing.  The export layer
+# keeps its own coverage -- a CPU target never binds the path and the CUDA
+# target skips separately.
+_REQUIRES_TRITON_VALUE_PATH = pytest.mark.skipif(
+    not SO2_VALUE_PATH_TRITON_AVAILABLE,
+    reason="the Triton SO(2) value path is unavailable",
+)
 
 
 def _set_infer_env(monkeypatch: pytest.MonkeyPatch, triton_level: str) -> None:
@@ -224,11 +237,27 @@ def _graph_tensor_shapes(exported: Any) -> set[tuple[int, ...]]:
     return shapes
 
 
+def _exported_constants_with_shape(
+    exported: Any, shape: tuple[int, ...]
+) -> list[torch.Tensor]:
+    """Return every baked-in state-dict tensor with this shape.
+
+    The export lifts the folded buffers to placeholder inputs whose values
+    travel in the exported program's state dict, not as ``get_attr`` nodes.
+    """
+    return [
+        value
+        for value in exported.state_dict.values()
+        if isinstance(value, torch.Tensor) and tuple(value.shape) == shape
+    ]
+
+
 # ---------------------------------------------------------------------------
 # A. Unit layer: the folded head against the two-step math (CPU tensors).
 # ---------------------------------------------------------------------------
 
 
+@_REQUIRES_TRITON_VALUE_PATH
 def test_folded_values_match_the_two_step_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -252,6 +281,7 @@ def test_folded_values_match_the_two_step_head(
     assert _rel_err(feat_packed[:, 0, :], feat_ref[:, 0, :]) <= _TOLERANCE
 
 
+@_REQUIRES_TRITON_VALUE_PATH
 def test_input_gradient_matches_the_two_step_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -280,6 +310,7 @@ def test_input_gradient_matches_the_two_step_head(
     assert _rel_err(grad_packed, grad_ref) <= _TOLERANCE
 
 
+@_REQUIRES_TRITON_VALUE_PATH
 def test_training_mode_keeps_the_two_step_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -298,6 +329,7 @@ def test_training_mode_keeps_the_two_step_head(
         conv.eval()
 
 
+@_REQUIRES_TRITON_VALUE_PATH
 def test_guard_rejects_mismatched_operands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -329,6 +361,7 @@ def test_guard_rejects_mismatched_operands(
     assert fused._radial_packed_weights(radial) is None
 
 
+@_REQUIRES_TRITON_VALUE_PATH
 def test_lazy_repack_follows_new_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -381,6 +414,7 @@ def test_lazy_repack_follows_new_weights(
     assert _rel_err(out_folded, out_ref) <= _TOLERANCE
 
 
+@_REQUIRES_TRITON_VALUE_PATH
 def test_prepare_registers_nonpersistent_buffers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -451,6 +485,40 @@ def test_cuda_export_selects_the_fold(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _WEFF_SHAPE in shapes, "the folded effective weight must be a constant"
     assert _WH_SHAPE in shapes, "the l = 0 up-projection must stay a constant"
     assert _MIXER_SHAPE not in shapes, "the unfolded mixer must not reach the graph"
+
+    # Shape checks prove selection, not correctness: a stale or wrong
+    # constant would pass them silently.  Tie the baked weights back to the
+    # fold recomputed from a fresh copy of the same serialized model the
+    # exporter consumed (not the pre-jitter ``model`` object).
+    from deepmd.pt_expt.model.model import (
+        BaseModel,
+    )
+
+    traced_copy = BaseModel.deserialize(data["model"]).eval()
+    conv = next(
+        module
+        for module in traced_copy.modules()
+        if isinstance(module, SO2Convolution)
+        and module.radial_hidden_proj is not None
+        and module._triton_value_path is not None
+    )
+    packed = conv._triton_value_path._pack_radial_weights()
+    assert packed is not None, "the exported head must stay foldable"
+    weff, wh = packed
+    baked_weff = _exported_constants_with_shape(exported, _WEFF_SHAPE)
+    baked_wh = _exported_constants_with_shape(exported, _WH_SHAPE)
+    assert baked_weff and baked_wh, "the folded weights must be baked constants"
+    # The freeze-time pack runs on the default accelerator while this
+    # recomputation follows the test's tensors, so allow fp32 rounding
+    # noise; a stale or corrupted constant is orders of magnitude off.
+    assert any(
+        torch.allclose(constant.cpu(), weff.cpu(), rtol=_TOLERANCE, atol=_TOLERANCE)
+        for constant in baked_weff
+    ), "the baked effective weight must equal the fold of the live weights"
+    assert any(
+        torch.allclose(constant.cpu(), wh.cpu(), rtol=_TOLERANCE, atol=_TOLERANCE)
+        for constant in baked_wh
+    ), "the baked l = 0 up-projection must equal the live projection"
 
     sample = build_synthetic_graph_inputs(
         model,
