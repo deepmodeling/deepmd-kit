@@ -761,11 +761,10 @@ def test_charge_state_with_comm_is_rejected_before_compilation(
     monkeypatch.setattr(
         serialization,
         "_trace_and_export",
-        lambda *args, **kwargs: (
-            object(),
-            {"has_comm_artifact": True},
-            {},
-            [],
+        lambda *args, **kwargs: serialization._TracedLower(
+            program=object(),
+            metadata={"has_comm_artifact": True, "output_keys": []},
+            cuda_profile=None,
         ),
     )
     monkeypatch.setattr(
