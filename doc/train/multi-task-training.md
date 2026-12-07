@@ -129,7 +129,12 @@ The PyTorch Exportable backend (`--pt-expt`) supports two representations for
 `dpa4_ener` / `sezm_ener`, configured in the shared fitting:
 
 ```json
-{"task_embedding": {"type": "embedding", "dim": 16}}
+{
+  "task_embedding": {
+    "type": "embedding",
+    "dim": 16
+  }
+}
 ```
 
 `type: "one-hot"` selects a fixed one-hot vector; its `dim` must cover the task
