@@ -25,6 +25,9 @@ from deepmd.utils.argcheck import (
     normalize,
 )
 
+from .compile_utils import (
+    REQUIRES_SUPPORTED_COMPILE,
+)
 from .test_finetune import (
     _make_config,
     model_se_e2_a,
@@ -50,9 +53,11 @@ def _single_config():
     return config
 
 
-def _multi_config(parents):
+def _multi_config(parents, *, descriptor=None):
     config = _single_config()
     model = config["model"]
+    if descriptor is not None:
+        model["descriptor"] = copy.deepcopy(descriptor)
     config["model"] = {
         "shared_dict": {
             "descriptor": model["descriptor"],
@@ -104,6 +109,21 @@ def _inputs():
     atype = torch.tensor([[0, 1, 1, 0, 1, 1]], device=DEVICE)
     box = (torch.eye(3, dtype=torch.float64, device=DEVICE) * 9).reshape(1, 9)
     return coord, atype, box
+
+
+def _mixed_descriptor():
+    return {
+        "type": "dpa1",
+        "sel": 12,
+        "rcut_smth": 0.5,
+        "rcut": 3.0,
+        "neuron": [4, 8],
+        "axis_neuron": 2,
+        "attn": 8,
+        "attn_layer": 0,
+        "precision": "float64",
+        "seed": 1,
+    }
 
 
 def _prediction(model):
@@ -261,3 +281,185 @@ def test_pt_entry_rejects_learned_task_vectors_before_reading_data():
 
     with pytest.raises(ValueError, match="only by the pt_expt backend"):
         get_pt_trainer({"model": {"fitting_net": {"task_embedding": {"dim": 3}}}})
+
+
+@pytest.mark.parametrize("learned", [False, True])
+def test_uncompiled_composition_with_two_learned_children(
+    tmp_path, monkeypatch, learned
+):
+    from deepmd.pt_expt.train import (
+        training,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    config = _single_config()
+    child = config["model"]
+    child["descriptor"] = _mixed_descriptor()
+    if not learned:
+        child["fitting_net"].pop("task_embedding")
+    other = copy.deepcopy(child)
+    other["fitting_net"]["seed"] = 47
+    config["model"] = {
+        "type": "linear_ener",
+        "type_map": child["type_map"],
+        "models": [child, other],
+        "weights": "mean",
+    }
+    trainer = get_trainer(normalize(config, backend="pt_expt"))
+    assert training._task_embedding_fitting(trainer.model) is None
+    vectors = training._task_embedding_fittings(trainer.model)
+    assert len(vectors) == (2 if learned else 0)
+    before = [f.case_embd.detach().clone() for f in vectors]
+    trainer.run()
+    for fitting, initial in zip(vectors, before, strict=True):
+        assert fitting.case_embd.requires_grad
+        assert not torch.equal(fitting.case_embd, initial)
+    assert (tmp_path / "model.ckpt-2.pt").exists()
+
+
+@pytest.mark.parametrize("load_kind", ["init_model", "restart_model"])
+@pytest.mark.parametrize("source_learned", [False, True])
+@pytest.mark.parametrize("change_mode", [False, True])
+def test_checkpoint_loading_keeps_conditioning_mode(
+    tmp_path, monkeypatch, load_kind, source_learned, change_mode
+):
+    from deepmd.pt_expt.model import (
+        get_model,
+    )
+
+    def make_config(learned):
+        config, links = _multi_config({"A": "Default", "B": "Default"})
+        for branch in config["model"]["model_dict"].values():
+            fitting = branch["fitting_net"]
+            fitting["task_embedding"] = {"dim": 2} if learned else None
+            fitting["dim_case_embd"] = 0 if learned else 2
+        return config, links
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    monkeypatch.chdir(source_dir)
+    source_config, source_links = make_config(source_learned)
+    source = get_trainer(source_config, shared_links=source_links)
+    source.save_checkpoint(0)
+
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    monkeypatch.chdir(target_dir)
+    target_config, target_links = make_config(source_learned != change_mode)
+    target = get_model(target_config["model"]["model_dict"]["A"]).to(DEVICE)
+    # Both modes intentionally have identical keys, shapes, and tensor dtypes.
+    source_shapes = {
+        k: (v.shape, v.dtype)
+        for k, v in source.models["A"].state_dict().items()
+        if isinstance(v, torch.Tensor)
+    }
+    assert source_shapes == {
+        k: (v.shape, v.dtype)
+        for k, v in target.state_dict().items()
+        if isinstance(v, torch.Tensor)
+    }
+    kwargs = {load_kind: str(source_dir / "model.ckpt-0.pt")}
+    if change_mode:
+        with pytest.raises(ValueError, match="task_embedding mode mismatch"):
+            get_trainer(target_config, shared_links=target_links, **kwargs)
+    else:
+        loaded = get_trainer(target_config, shared_links=target_links, **kwargs)
+        for key, model in loaded.models.items():
+            torch.testing.assert_close(
+                model.get_fitting_net().case_embd,
+                source.models[key].get_fitting_net().case_embd,
+            )
+
+
+def test_nested_pt_entry_and_jax_normalization_reject_vectors():
+    from deepmd.pt.entrypoints.main import get_trainer as get_pt_trainer
+
+    config = _single_config()
+    config["model"] = {
+        "type": "linear_ener",
+        "type_map": config["model"]["type_map"],
+        "models": [config["model"]],
+        "weights": "sum",
+    }
+    with pytest.raises(ValueError, match="only by the pt_expt backend"):
+        get_pt_trainer(config)
+    with pytest.raises(ValueError, match="only by the pt_expt backend"):
+        normalize(config, backend="jax")
+
+
+@REQUIRES_SUPPORTED_COMPILE
+@pytest.mark.parametrize("graph_lower", [False, True], ids=["dense", "graph"])
+def test_production_tracers_share_graph_and_force_gradients(
+    tmp_path, monkeypatch, graph_lower
+):
+    from unittest.mock import (
+        Mock,
+    )
+
+    from deepmd.pt_expt.train import (
+        training,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    # Exercise make_fx, production parameter lifting, graph reuse, and the
+    # detach-removal tail. Only the final compiler handoff is replaced so this
+    # regression needs neither C++ code generation nor CUDA compilation.
+    monkeypatch.setattr(
+        torch,
+        "compile",
+        lambda module=None, **kwargs: module if module is not None else lambda fn: fn,
+    )
+    spies = {}
+    for name in ("_trace_and_compile", "_trace_and_compile_graph"):
+        spies[name] = Mock(wraps=getattr(training, name))
+        monkeypatch.setattr(training, name, spies[name])
+
+    config, links = _multi_config(
+        {"A": "Default", "B": "Default"},
+        descriptor=_mixed_descriptor() if graph_lower else None,
+    )
+    config["training"]["enable_compile"] = True
+    trainer = get_trainer(config, shared_links=links)
+    lowered = trainer._unwrapped.model
+    assert lowered["A"]._structure_key == lowered["B"]._structure_key
+
+    def compare_head(key):
+        model = trainer.models[key]
+        model.train()
+        lowered[key].train()
+        vector = model.get_fitting_net().case_embd
+        coord, atype, box = _inputs()
+        expected = model(coord, atype, box=box)
+        expected_gradient = torch.autograd.grad(
+            expected["force"].square().sum(), vector
+        )[0]
+        actual = lowered[key](coord, atype, box=box)
+        actual_gradient = torch.autograd.grad(actual["force"].square().sum(), vector)[0]
+        assert model.get_fitting_net().case_embd is vector
+        assert expected_gradient.abs().max() > 0
+        torch.testing.assert_close(
+            actual_gradient, expected_gradient, rtol=1e-9, atol=1e-10
+        )
+        for name in ("energy", "force", "virial"):
+            torch.testing.assert_close(
+                actual[name], expected[name], rtol=1e-9, atol=1e-10
+            )
+        return actual["energy"].detach().clone()
+
+    a = compare_head("A")
+    b = compare_head("B")
+    assert not torch.allclose(a, b, rtol=1e-9, atol=1e-10)
+    assert (
+        lowered["A"]._compiled_lower_by_mode[True]
+        is lowered["B"]._compiled_lower_by_mode[True]
+    )
+    with torch.no_grad():
+        trainer.models["B"].get_fitting_net().case_embd.add_(0.2)
+    changed = compare_head("B")
+    assert not torch.allclose(b, changed, rtol=1e-9, atol=1e-10)
+    torch.testing.assert_close(compare_head("A"), a, rtol=1e-9, atol=1e-10)
+    expected_tracer = (
+        "_trace_and_compile_graph" if graph_lower else "_trace_and_compile"
+    )
+    assert spies[expected_tracer].call_count == 1
+    assert sum(spy.call_count for spy in spies.values()) == 1

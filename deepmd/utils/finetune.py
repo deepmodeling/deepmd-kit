@@ -17,6 +17,9 @@ from deepmd.utils.spin import (
     normalize_spin_use_spin,
     parse_spin_scheme,
 )
+from deepmd.utils.task_embedding import (
+    validate_task_embedding_loading,
+)
 
 log = logging.getLogger(__name__)
 
@@ -585,27 +588,12 @@ class FinetuneRuleBuilder:
             single_config, single_config_chosen
         )
 
-        target_task = single_config.get("fitting_net", {}).get("task_embedding")
-        source_task = single_config_chosen.get("fitting_net", {}).get("task_embedding")
         if not new_fitting:
-            if target_task is not None and source_task is None:
-                raise ValueError(
-                    "task_embedding fine-tuning requires new-format task_embedding "
-                    "pretraining; legacy one-hot checkpoints are not converted"
-                )
-            if (
-                source_task is not None
-                and target_task is None
-                and not self.change_model_params
-            ):
-                raise ValueError(
-                    "Fine-tuning must retain the pretrained task_embedding mode"
-                )
-            if target_task is not None and source_task is not None:
-                if target_task.get("dim", 16) != source_task.get("dim", 16):
-                    raise ValueError(
-                        "task_embedding.dim must match the pretrained fitting"
-                    )
+            validate_task_embedding_loading(
+                single_config,
+                single_config_chosen,
+                adopt_source_config=self.change_model_params,
+            )
 
         old_type_map = single_config_chosen["type_map"]
         new_type_map = single_config["type_map"]

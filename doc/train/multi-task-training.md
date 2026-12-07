@@ -161,6 +161,9 @@ For a fair comparison with one-hot conditioning, specify the same resolved
 hidden widths. Learned vectors cannot be combined with `dim_case_embd`,
 `case_film_embd`, or fitting MoE. Other training backends reject this option.
 Legacy one-hot checkpoints are not automatically converted to learned vectors.
+Initialization and restart reject a changed conditioning mode or embedding
+width, even if the checkpoint tensors have matching shapes. These checks and
+the backend restriction also apply to fittings nested in composed models.
 
 Training checkpoints retain the vectors. Freezing a selected branch can absorb
 its fixed vector into the first affine layer, preserving that branch's outputs

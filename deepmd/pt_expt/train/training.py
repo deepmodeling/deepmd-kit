@@ -214,6 +214,9 @@ from deepmd.utils.stat_file import (
     run_stat_on_chief,
     stat_file_specs_by_task,
 )
+from deepmd.utils.task_embedding import (
+    validate_task_embedding_loading,
+)
 
 log = logging.getLogger(__name__)
 
@@ -233,9 +236,24 @@ def _task_embedding_fitting(model: torch.nn.Module) -> Any:
     """Return a fitting with learned task conditioning, if the model has one."""
     try:
         fitting = model.get_fitting_net()
-    except (AttributeError, NotImplementedError):
+    except (AttributeError, NotImplementedError, ValueError):
+        # Analytical models have no fitting; a composition may have several
+        # owners and deliberately raise ValueError instead of choosing one.
         return None
     return fitting if getattr(fitting, "task_embedding", None) is not None else None
+
+
+def _task_embedding_fittings(model: torch.nn.Module) -> list[Any]:
+    """Find private vectors without requiring one fitting owner in a composition."""
+    fitting = _task_embedding_fitting(model)
+    if fitting is not None:
+        return [fitting]
+    return [
+        module
+        for module in model.modules()
+        if getattr(module, "task_embedding", None) is not None
+        and isinstance(getattr(module, "case_embd", None), torch.nn.Parameter)
+    ]
 
 
 def _detect_task_buffers(
@@ -2096,8 +2114,7 @@ class Trainer(AbstractTrainer):
                 self.models[model_key] = get_model(
                     deepcopy(self.model_params_by_task[model_key])
                 ).to(DEVICE)
-                fitting = _task_embedding_fitting(self.models[model_key])
-                if fitting is not None:
+                for fitting in _task_embedding_fittings(self.models[model_key]):
                     fitting.initialize_task_embedding(
                         self.model_params_by_task[model_key].get("task") or model_key
                     )
@@ -2386,6 +2403,11 @@ class Trainer(AbstractTrainer):
                     if self.restart_training
                     else 0
                 )
+                if finetune_model is None:
+                    validate_task_embedding_loading(
+                        model_params,
+                        state_dict.get("_extra_state", {}).get("model_params", {}),
+                    )
 
             if finetune_model is not None and finetune_links is not None:
                 # --- Finetune: selective weight loading -----------------------
@@ -2635,10 +2657,12 @@ class Trainer(AbstractTrainer):
         # increments of its MoE would repeat the gradient of the shared
         # weights, so they keep their values.
         if not self.multi_task:
-            fitting = _task_embedding_fitting(self.models[DEFAULT_TASK_KEY])
-            learned_task = fitting.case_embd if fitting is not None else None
+            learned_tasks = {
+                id(fitting.case_embd)
+                for fitting in _task_embedding_fittings(self.models[DEFAULT_TASK_KEY])
+            }
             for parameter in branch_local_parameters(self.models[DEFAULT_TASK_KEY]):
-                if parameter is not learned_task:
+                if id(parameter) not in learned_tasks:
                     parameter.requires_grad_(False)
         # An MoE map sums its shared weight and its task increment in one
         # table, whose backward hands slices of one buffer to both.

@@ -49,6 +49,9 @@ from deepmd.utils.eval_metrics import (
 from deepmd.utils.plugin import (
     Plugin,
 )
+from deepmd.utils.task_embedding import (
+    iter_fitting_configs,
+)
 
 log = logging.getLogger(__name__)
 
@@ -7810,11 +7813,8 @@ def validate_task_embedding_configuration(
     data: dict[str, Any], backend: str | None = None
 ) -> None:
     """Reject unsupported task-conditioning modes before a backend builds data."""
-    model = data.get("model", {})
-    branches = model.get("model_dict", {"Default": model})
-    for key, branch in branches.items():
-        fitting = branch.get("fitting_net", {})
-        if not isinstance(fitting, dict) or fitting.get("task_embedding") is None:
+    for path, fitting in iter_fitting_configs(data.get("model", {})):
+        if fitting.get("task_embedding") is None:
             continue
         if backend not in (None, "pt_expt"):
             raise ValueError("task_embedding is supported only by the pt_expt backend")
@@ -7822,7 +7822,7 @@ def validate_task_embedding_configuration(
         dim = cfg.get("dim", 16)
         if type(dim) is not int or dim <= 0:
             raise ValueError(
-                f"task_embedding.dim of {key!r} must be a positive integer"
+                f"task_embedding.dim of {'.'.join(path)!r} must be a positive integer"
             )
         if (
             fitting.get("dim_case_embd", 0)

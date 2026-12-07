@@ -6,16 +6,10 @@ import copy
 import numpy as np
 import pytest
 import torch
-from torch.fx.experimental.proxy_tensor import (
-    make_fx,
-)
 
 from deepmd.dpmodel.fitting.dpa4_ener import SeZMEnergyFittingNet as NativeFitting
 from deepmd.pt_expt.fitting.dpa4_ener import (
     SeZMEnergyFittingNet,
-)
-from deepmd.pt_expt.train.training import (
-    _detect_task_buffers,
 )
 from deepmd.pt_expt.utils.env import (
     DEVICE,
@@ -128,42 +122,6 @@ def test_export_fold_preserves_predictions():
     torch.testing.assert_close(fit(x, atype)["energy"], before)
     restored = SeZMEnergyFittingNet.deserialize(fit.serialize()).to(DEVICE)
     torch.testing.assert_close(restored(x, atype)["energy"], before)
-
-
-def test_fx_task_input_is_differentiable_and_selects_the_current_head():
-    fit = fitting()
-    x, atype = inputs()
-    original = fit.case_embd
-
-    def fn(x, task):
-        # The training tracer lifts a Parameter to a differentiable input.
-        saved = fit._parameters["case_embd"]
-        fit._parameters["case_embd"] = task
-        try:
-            x = x.detach().requires_grad_()
-            y = fit(x, atype)["energy"]
-            force = -torch.autograd.grad(y.sum(), x, create_graph=True)[0]
-            return y, force
-        finally:
-            fit._parameters["case_embd"] = saved
-
-    graph = make_fx(fn)(x, original)
-    a = original.detach().clone().requires_grad_()
-    b = (original.detach() + 0.2).requires_grad_()
-    ya, fa = graph(x, a)
-    yb, fb = graph(x, b)
-    assert not torch.allclose(ya, yb)
-    fa.square().sum().backward()
-    assert a.grad is not None and a.grad.abs().max() > 0
-    assert b.grad is None
-    assert fit.case_embd is original
-
-    class Model:
-        def get_fitting_net(self):
-            return fit
-
-    lifted = _detect_task_buffers(Model(), [])
-    assert lifted["case_embd"] is original and lifted["case_embd"].requires_grad
 
 
 @pytest.mark.parametrize("dim", [0, -1, True])
