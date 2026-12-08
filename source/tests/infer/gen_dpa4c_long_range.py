@@ -297,7 +297,9 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
 def _export_graph(
     stem: str, config: dict, periodic: bool, *, message_passing: bool = False
 ) -> None:
-    from deepmd.pt_expt.utils.serialization import deserialize_to_file
+    from deepmd.pt_expt.utils.serialization import (
+        deserialize_to_file,
+    )
 
     data = {
         "model": _model_dict(config),

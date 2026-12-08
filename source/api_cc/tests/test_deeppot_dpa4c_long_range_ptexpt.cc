@@ -156,14 +156,15 @@ class TestInferDeepPotDpa4cLongRangePtExpt : public ::testing::Test {
                    std::vector<VALUETYPE>& force,
                    std::vector<VALUETYPE>& virial,
                    const std::vector<double>& charge_spin) {
-    std::vector<std::vector<int>> nlist_data = nopbc_nlist(coord, model.cutoff());
+    std::vector<std::vector<int>> nlist_data =
+        nopbc_nlist(coord, model.cutoff());
     const int nloc = static_cast<int>(atype.size());
     std::vector<int> ilist(nloc), numneigh(nloc);
     std::vector<int*> firstneigh(nloc);
     deepmd::InputNlist inlist(nloc, &ilist[0], &numneigh[0], &firstneigh[0]);
     convert_nlist(inlist, nlist_data);
-    model.compute(ener, force, virial, coord, atype, std::vector<VALUETYPE>(), 0,
-                  inlist, 0, {}, {}, charge_spin);
+    model.compute(ener, force, virial, coord, atype, std::vector<VALUETYPE>(),
+                  0, inlist, 0, {}, {}, charge_spin);
   }
 };
 
@@ -353,7 +354,8 @@ class TestInferDeepPotDpa4cLongRangePeriodicPtExpt : public ::testing::Test {
                             atype, box, static_cast<float>(dp.cutoff()));
     const int nloc = static_cast<int>(atype.size());
     const int nall = static_cast<int>(atype_cpy.size());
-    ASSERT_GT(nall, nloc) << "The periodic fixture must exercise ghost folding.";
+    ASSERT_GT(nall, nloc)
+        << "The periodic fixture must exercise ghost folding.";
     std::vector<int> ilist(nloc), numneigh(nloc);
     std::vector<int*> firstneigh(nloc);
     deepmd::InputNlist inlist(nloc, &ilist[0], &numneigh[0], &firstneigh[0]);
