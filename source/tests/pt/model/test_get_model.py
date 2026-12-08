@@ -56,7 +56,7 @@ class TestGetModel(unittest.TestCase):
             {
                 "type": "linear_ener",
                 "shared_dict": {"desc": params["descriptor"]},
-                "models": [dict(params, descriptor="desc")],
+                "models": [dict(params, descriptor="desc:0")],
             },
         ):
             with self.subTest(config=config):

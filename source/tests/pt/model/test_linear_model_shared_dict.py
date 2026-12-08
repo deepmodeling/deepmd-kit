@@ -62,7 +62,7 @@ class TestLinearEnergySharedDict(unittest.TestCase):
             "models": [
                 {
                     "type_map": "type_map_all",
-                    "descriptor": "dpa1_descriptor",
+                    "descriptor": "dpa1_descriptor:0",
                     "fitting_net": {
                         "neuron": [8, 8, 8],
                         "resnet_dt": True,
