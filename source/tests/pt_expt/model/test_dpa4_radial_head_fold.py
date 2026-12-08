@@ -48,9 +48,7 @@ from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
-from deepmd.pt_expt.utils import (
-    env as _env,
-)
+from deepmd.pt_expt.utils import env as _env
 from deepmd.pt_expt.utils.serialization import (
     _trace_and_export,
     build_synthetic_graph_inputs,
