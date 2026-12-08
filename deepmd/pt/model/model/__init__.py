@@ -112,7 +112,7 @@ def _reject_dpa4c(model_params: dict, shared: dict | None = None) -> None:
     descriptor = model_params.get("descriptor")
     if isinstance(descriptor, str) and shared is not None:
         descriptor = shared.get(descriptor.partition(":")[0])
-    if isinstance(descriptor, dict) and descriptor.get("type") == "dpa4c":
+    if isinstance(descriptor, dict) and descriptor.get("type") in ("dpa4c", "DPA4C"):
         raise NotImplementedError(
             "DPA4C requires the PyTorch Exportable backend. "
             "To freeze this checkpoint, use dp --pt-expt freeze."
