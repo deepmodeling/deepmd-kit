@@ -6,7 +6,6 @@ import pytest
 
 from deepmd.dpmodel.loss.reduction import (
     masked_atom_mean,
-    masked_atom_num,
     masked_global_rmse,
     per_frame_component_mean,
 )
@@ -116,24 +115,6 @@ class TestPerFrameComponentMean:
         out = per_frame_component_mean(err)
         out.sum().backward()
         assert err.grad is not None
-
-
-class TestMaskedAtomNum:
-    """Idiom 3 companion: display-only divisor for already-reduced globals."""
-
-    def test_none_returns_natoms(self) -> None:
-        assert masked_atom_num(None, 17, np.float64) == 17
-
-    def test_numpy_mean_real_atoms(self) -> None:
-        mask = np.array([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
-        got = masked_atom_num(mask, 3, np.float64)
-        np.testing.assert_allclose(got, np.mean(np.sum(mask, axis=-1)), rtol=0, atol=0)
-
-    def test_torch_bit_identical_float32(self) -> None:
-        mask_np = np.array([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
-        got = masked_atom_num(torch.tensor(mask_np, device="cpu"), 3, torch.float32)
-        ref = torch.tensor(mask_np, device="cpu").sum(-1).float().mean()
-        assert got.item() == ref.item()
 
 
 class TestMaskedGlobalRmse:

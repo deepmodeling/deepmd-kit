@@ -221,35 +221,6 @@ def per_frame_component_mean(err: Array) -> Array:
     return xp.mean(xp.reshape(err, (nf, -1)), axis=-1)
 
 
-def masked_atom_num(mask: Array | None, natoms: Any, dtype: Any) -> Any:
-    """Idiom 3 companion: the display-only divisor for already-reduced globals.
-
-    The global loss itself is a plain ``mean`` regardless of masking (global
-    quantities are padding-invariant); only the reported RMSE is divided by an
-    atom count. This returns that divisor.
-
-    Parameters
-    ----------
-    mask : Array or None
-        Per-atom mask of shape ``[nf, nloc]``, or ``None`` when not mixed_type.
-    natoms
-        Fallback atom count used when ``mask`` is ``None``.
-    dtype
-        Target dtype for the summed atom count (each backend passes the dtype
-        it currently uses: the diff's dtype for dpmodel, float32 for pt).
-
-    Returns
-    -------
-    Array or int
-        ``mean_over_frames(astype(sum(mask, axis=-1), dtype))`` when ``mask``
-        is given, else ``natoms``.
-    """
-    if mask is None:
-        return natoms
-    xp = array_api_compat.array_namespace(mask)
-    return xp.mean(xp.astype(xp.sum(mask, axis=-1), dtype))
-
-
 def masked_global_rmse(diff: Array, mask: Array | None, natoms: Any) -> Array:
     """Display-only per-atom RMSE for extensive global labels.
 
