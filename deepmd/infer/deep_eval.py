@@ -133,8 +133,9 @@ class DeepEvalBackend(ABC):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        Optional external ASE neighbor list for TensorFlow or a compatible PyTorch
+        Exportable neighbor-list model. Other backends use their native search
+        and reject an external list.
     **kwargs : dict
         Keyword arguments.
     """
@@ -648,8 +649,9 @@ class DeepEval(ABC):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        Optional external ASE neighbor list for TensorFlow or a compatible PyTorch
+        Exportable neighbor-list model. Other backends use their native search
+        and reject an external list.
     **kwargs : dict
         Keyword arguments.
     """
