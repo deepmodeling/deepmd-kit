@@ -6893,6 +6893,14 @@ def training_args(
                 + "Multitask selection across ranks: synchronized or independent. "
                 "Requires at least two tasks; omission uses synchronized sampling.",
             ),
+            Argument(
+                "model_prob_policy",
+                str,
+                optional=True,
+                extra_check=lambda x: x in ("native_size", "epoch_length"),
+                doc=supported_backends("pt", "pt_expt")
+                + "Default task weights for fixed-step multi-task training: native_size (default) or epoch_length, proportional to nominal batches per task. Explicit model_prob takes precedence.",
+            ),
             Argument("model_prob", dict, optional=True, default={}, doc=doc_model_prob),
             Argument(
                 "num_epoch_dict",

@@ -175,6 +175,14 @@ def resolve_step_schedule(
             "Either training.numb_steps (multi-task only) or "
             "training.num_epoch_dict must be set."
         )
+    policy = training_params.get("model_prob_policy", "native_size")
+    if policy == "epoch_length" and not training_params.get("model_prob"):
+        lengths = np.asarray(
+            _epoch_lengths(keys, epoch_length, broadcast), dtype=np.float64
+        )
+        return StepSchedule(
+            num_steps=int(num_steps), model_prob=lengths / lengths.sum()
+        )
     model_prob = resolve_model_prob(
         keys,
         training_params.get("model_prob"),
