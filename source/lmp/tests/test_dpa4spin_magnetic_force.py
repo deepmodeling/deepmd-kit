@@ -261,24 +261,40 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
 
 
 @pytest.mark.parametrize(
-    ("options", "setup", "frame", "atomic"),
+    ("options", "setup", "frame", "atomic", "steps"),
     [
-        ("fparam 0.3 -0.2 aparam 0.1", [], [0.3, -0.2], [0.1, 0.1]),
+        ("fparam 0.3 -0.2 aparam 0.1", [], [0.3, -0.2], [0.1, 0.1], 0),
         (
             "fparam_from_compute cm aparam_from_compute ids",
             ["compute cm all com", "compute ids all property/atom id"],
             [16.5, 6.0],
             [1.0, 2.0],
+            0,
         ),
         (
             "fparam_from_fix spring aparam_from_fix ids",
             ["fix spring all spring/self 1.0", "fix ids all store/state 0 id"],
             [0.0, 0.0],
             [1.0, 2.0],
+            0,
+        ),
+        (
+            "fparam_from_compute cm aparam_from_compute xpos",
+            ["compute cm all com", "compute xpos all property/atom x"],
+            [16.7, 6.0],
+            [16.2, 17.2],
+            2,
+        ),
+        (
+            "fparam_from_compute cm aparam_from_fix xpos",
+            ["compute cm all com", "fix xpos all store/state 1 x"],
+            [16.7, 6.0],
+            [16.1, 17.1],
+            2,
         ),
     ],
 )
-def test_host_parameter_sources(tmp_path, options, setup, frame, atomic):
+def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
     from deepmd.infer import (
         DeepPot,
     )
@@ -304,7 +320,9 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic):
         "pair_coeff * * Ni O",
         "thermo_style custom step pe",
         "thermo_modify format float %.16g",
-        "run 0",
+        "timestep 0.001",
+        "fix shift all move linear 100 0 0 units box",
+        f"run {steps}",
         "write_dump all custom forces id fx fy fz modify sort id format float %.16g",
     ]
     result = subprocess.run(
@@ -316,10 +334,12 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic):
         stderr=subprocess.STDOUT,
     )
     assert result.returncode == 0, result.stdout
-    energy = float(result.stdout.split("PotEng", 1)[1].split()[1])
+    energy = float(
+        result.stdout.split("PotEng", 1)[1].split("Loop time", 1)[0].split()[-1]
+    )
     forces = np.loadtxt(tmp_path / "forces", skiprows=9)[:, 1:]
     ref = DeepPot(str(model)).eval(
-        np.array([[16.0, 6.0, 6.0, 17.0, 6.0, 6.0]]),
+        np.array([[16.0 + 0.1 * steps, 6.0, 6.0, 17.0 + 0.1 * steps, 6.0, 6.0]]),
         np.diag([64.0, 13.0, 13.0]).reshape(1, 9),
         [0, 1],
         spin=np.array([[[0.0, 0.0, 1.2], [0.0, 0.0, 1.2]]]),

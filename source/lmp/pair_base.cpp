@@ -148,7 +148,8 @@ void LAMMPS_NS::make_fparam_from_compute(LAMMPS* lmp,
       lmp->error->all(FLERR, "compute " + compute_fparam_id +
                                  " does not provide a scalar for fparam");
     }
-    if (!(compute->invoked_flag & Compute::INVOKED_SCALAR)) {
+    if (compute->invoked_scalar != lmp->update->ntimestep ||
+        !(compute->invoked_flag & Compute::INVOKED_SCALAR)) {
       compute->compute_scalar();
       compute->invoked_flag |= Compute::INVOKED_SCALAR;
     }
@@ -158,7 +159,8 @@ void LAMMPS_NS::make_fparam_from_compute(LAMMPS* lmp,
       lmp->error->all(FLERR, "compute " + compute_fparam_id +
                                  " does not provide a vector for fparam");
     }
-    if (!(compute->invoked_flag & Compute::INVOKED_VECTOR)) {
+    if (compute->invoked_vector != lmp->update->ntimestep ||
+        !(compute->invoked_flag & Compute::INVOKED_VECTOR)) {
       compute->compute_vector();
       compute->invoked_flag |= Compute::INVOKED_VECTOR;
     }
@@ -315,8 +317,9 @@ void LAMMPS_NS::make_aparam_from_compute(LAMMPS* lmp,
   }
   copy_atomic_parameters(
       lmp, compute, "compute " + compute_aparam_id, dim_aparam, aparam,
-      [compute] {
-        if (!(compute->invoked_flag & Compute::INVOKED_PERATOM)) {
+      [compute, lmp] {
+        if (compute->invoked_peratom != lmp->update->ntimestep ||
+            !(compute->invoked_flag & Compute::INVOKED_PERATOM)) {
           compute->compute_peratom();
           compute->invoked_flag |= Compute::INVOKED_PERATOM;
         }
