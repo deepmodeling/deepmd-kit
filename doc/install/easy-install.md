@@ -57,7 +57,11 @@ Read [conda-forge FAQ](https://conda-forge.org/docs/user/tipsandtricks.html#inst
 
 ### Missing CUDA driver headers when freezing a Conda model
 
-If Triton fails to find `cuda.h` during GPU freezing, run `conda install -c conda-forge cuda-driver-dev` in the activated environment. Match its CUDA major version to the installed runtime, then retry the same freeze command.
+If Triton fails to find `cuda.h` during GPU freezing, install the matching conda-forge CUDA runtime development headers in the activated environment (for example, `conda install -c conda-forge 'cuda-cudart-dev=12.*'` for CUDA 12). If the compiler still cannot find the header, locate it with `find "$CONDA_PREFIX/targets" -name cuda.h` and add its containing directory to `CPATH` before retrying. For example, on Linux x86-64:
+
+```sh
+export CPATH="$CONDA_PREFIX/targets/x86_64-linux/include${CPATH:+:$CPATH}"
+```
 
 ### Official channel (deprecated)
 
