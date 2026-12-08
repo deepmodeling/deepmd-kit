@@ -155,20 +155,6 @@ inline SkinTopology buildSkinTopology(
   return topology;
 }
 
-/**
- * @brief Storage the assembly reuses across steps.
- *
- * The survivors of one chunk of nodes are staged here before they are copied
- * into the payload, so that the geometry is gathered once rather than once to
- * count and once to write. A chunk stages into the region its own skin edges
- * occupy, which is an upper bound on its survivors and needs no bookkeeping of
- * its own.
- */
-struct GraphAssemblyScratch {
-  /// Surviving edge count of each node, then its offsets.
-  std::vector<std::int64_t> row_ptr;
-};
-
 namespace detail {
 
 /// Return whether an edge survives the cutoff and the type exclusion.
@@ -242,7 +228,6 @@ inline bool pair_kept(const int* keep_table,
  * @param edge_vec_fp32 Whether the payload carries float32 displacements.
  * @param with_source_csr Whether the source-major permutation is needed.
  * @param device Target device for the returned tensors.
- * @param scratch Reused count and offset storage.
  *
  * @return The graph pack, with an identity destination permutation.
  */
@@ -255,8 +240,7 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
                                      const double rcut,
                                      const bool edge_vec_fp32,
                                      const bool with_source_csr,
-                                     const torch::Device& device,
-                                     GraphAssemblyScratch& scratch) {
+                                     const torch::Device& device) {
   const std::int64_t node_count = topology.node_count;
   const double rcut_squared = rcut * rcut;
   const std::int32_t* source_ext = topology.source_ext.data();
@@ -264,8 +248,9 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
   const std::int64_t* skin_row_ptr = topology.row_ptr.data();
 
   // === Step 1. Count the survivors of each node ===
-  scratch.row_ptr.resize(node_count + 1);
-  std::int64_t* row_ptr = scratch.row_ptr.data();
+  const auto index_options = torch::TensorOptions().dtype(torch::kInt64);
+  auto offsets = torch::empty({node_count + 1}, index_options);
+  auto* row_ptr = offsets.data_ptr<std::int64_t>();
   at::parallel_for(0, node_count, 1, [&](std::int64_t begin, std::int64_t end) {
     for (std::int64_t node = begin; node < end; ++node) {
       std::int64_t kept = 0;
@@ -292,7 +277,6 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
   const std::int64_t edge_count = real_edges + 2;
 
   // === Step 2. Allocate the payload and write it in place ===
-  const auto index_options = torch::TensorOptions().dtype(torch::kInt64);
   const auto vec_options = torch::TensorOptions().dtype(
       edge_vec_fp32 ? torch::kFloat32 : torch::kFloat64);
   at::Tensor edge_index = torch::empty({2, edge_count}, index_options);
@@ -355,11 +339,8 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
   // identity and is left empty: the consumers read the rows directly, and
   // materializing it would cost eight bytes per edge -- 157 MB on a
   // 125,000-atom system -- of pure redundancy, allocated and filled every step.
-  pack.destination_order = torch::empty({0}, index_options).to(device);
-  pack.destination_row_ptr =
-      torch::from_blob(row_ptr, {node_count + 1}, index_options)
-          .clone()
-          .to(device);
+  pack.destination_order = torch::empty({0}, index_options.device(device));
+  pack.destination_row_ptr = offsets.to(device);
   if (with_source_csr) {
     // The operator library owns the source view: its grouping is the same
     // threaded counting sort the Python graph builders use, and the payload
