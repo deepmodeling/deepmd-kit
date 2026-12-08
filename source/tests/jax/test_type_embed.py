@@ -33,6 +33,11 @@ class TestJAXTypeEmbedNet(unittest.TestCase):
         self.assertEqual(result.shape, (3, 5))
         np.testing.assert_array_equal(result[[0, 2]], np.asarray(weights)[[1, 0]])
 
+    def test_empty_type_map(self) -> None:
+        model = TypeEmbedNet(ntypes=2, neuron=[5], type_map=["O", "H"], seed=1)
+        model.change_type_map([])
+        self.assertEqual(model.embedding_net.layers[0].w.shape, (0, 5))
+
     def test_call_supports_nnx_jit_and_grad_tracing(self) -> None:
         @nnx.jit
         def forward(model):

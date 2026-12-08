@@ -317,7 +317,7 @@ class TypeEmbedNet(NativeOP):
                     [first_layer_matrix, extend_type_params], axis=0
                 )
 
-            indices = xp.asarray(remap_index, device=device)
+            indices = xp.asarray(remap_index, dtype=xp.int64, device=device)
             first_layer_matrix = first_layer_matrix[indices]
             new_ntypes = len(type_map)
             eye_vector = xp.eye(
