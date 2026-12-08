@@ -10,6 +10,9 @@ import copy
 import logging
 
 from deepmd.dpmodel.atomic_model.dp_atomic_model import DPAtomicModel as DPAtomicModelDP
+from deepmd.dpmodel.atomic_model.inner_potential import (
+    InnerPotentialAtomicModel,
+)
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel as LinearEnergyAtomicModelDP,
 )
@@ -79,6 +82,7 @@ _model_factory = BackendModelFactory(
     atomic_model=DPAtomicModel,
     pairtab_model=PairTabAtomicModel,
     zbl_model=DPZBLModel,
+    inner_potential_model=InnerPotentialAtomicModel,
     linear_atomic_model=LinearEnergyAtomicModel,
     long_range_base=BaseLongRange,
 )
