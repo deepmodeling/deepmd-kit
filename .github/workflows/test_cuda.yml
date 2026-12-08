@@ -38,7 +38,7 @@ jobs:
     # container:
     #   image: nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04
     #   options: --gpus all
-    if: github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+    if: &cuda-test-event github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -119,6 +119,33 @@ jobs:
           path: test-reports/python-*.xml
           if-no-files-found: ignore
           retention-days: 14
+
+  test_compile:
+    name: Compiled training on CUDA (PyTorch 2.11)
+    runs-on: [self-hosted, gpu, linux-x64]
+    if: *cuda-test-event
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -U uv
+      - run: source/install/uv_with_retry.sh pip install --system torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+      - *check-cuda-device
+      - run: source/install/uv_with_retry.sh pip install --system -e '.[torch,test]'
+        env:
+          DP_ENABLE_TENSORFLOW: "0"
+          DP_ENABLE_PYTORCH: "0"
+      - name: Compare compiled and eager training across batch shapes
+        env:
+          CUDA_VISIBLE_DEVICES: 0
+          DEVICE: cuda
+          NUM_WORKERS: 0
+        run: |
+          python -c 'from deepmd.pt_expt.utils.env import DEVICE; assert DEVICE.type == "cuda"'
+          python -m pytest -q source/tests/pt_expt/test_training.py::TestCompiledVaryingNatoms::test_compiled_matches_uncompiled_varying_natoms_se_e2_a --junitxml=compile.xml
+          python -c 'import xml.etree.ElementTree as ET; suite = ET.parse("compile.xml").find(".//testsuite"); assert int(suite.attrib["tests"]) == 1 and int(suite.attrib["skipped"]) == 0'
 
   test_cc:
     name: Test ${{ matrix.name }} on CUDA
@@ -279,7 +306,7 @@ jobs:
           retention-days: 14
   pass:
     name: Pass testing on CUDA
-    needs: [test_python, test_cc]
+    needs: [test_python, test_compile, test_cc]
     runs-on: ubuntu-slim
     if: always()
     steps:
@@ -288,4 +315,4 @@ jobs:
         with:
           jobs: ${{ toJSON(needs) }}
           # Require all Python, C++, and Kokkos matrix jobs on requested GPU runs.
-          allowed-skips: ${{ !(github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')) && 'test_python, test_cc' || '' }}
+          allowed-skips: ${{ !(github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')) && 'test_python, test_compile, test_cc' || '' }}
