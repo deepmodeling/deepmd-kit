@@ -1287,6 +1287,21 @@ class TestMergeLmdbSystemIds:
             merge_lmdb([str(src)], str(dst))
         assert LmdbDataReader(str(src), ["O", "H"]).nframes == 3
 
+    def test_merge_preserves_source_alias_inside_destination(self, tmp_path):
+        src = tmp_path / "input.lmdb"
+        _create_test_lmdb(str(src), nframes=3, natoms=6)
+        dst = tmp_path / "output.lmdb"
+        dst.mkdir()
+        sentinel = dst / "sentinel"
+        sentinel.write_text("original")
+        alias = dst / "source-link"
+        alias.symlink_to(src, target_is_directory=True)
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([str(alias)], str(dst))
+        assert alias.is_symlink()
+        assert sentinel.read_text() == "original"
+        assert LmdbDataReader(str(alias), ["O", "H"]).nframes == 3
+
     def test_merge_old_lmdb_no_system_ids(self, tmp_path):
         src1, src2 = str(tmp_path / "old1.lmdb"), str(tmp_path / "old2.lmdb")
         _create_test_lmdb(src1, nframes=5, natoms=6)

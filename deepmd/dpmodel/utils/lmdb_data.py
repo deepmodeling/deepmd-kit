@@ -4924,6 +4924,9 @@ def merge_lmdb(
         path = source.resolve()
         if (
             destination == path
+            or any(
+                parent.resolve() == destination for parent in source.absolute().parents
+            )
             or destination in path.parents
             or path in destination.parents
         ):
