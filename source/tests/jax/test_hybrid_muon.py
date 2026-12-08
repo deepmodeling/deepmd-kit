@@ -21,7 +21,6 @@ from deepmd.jax.env import (
 )
 from deepmd.jax.optimizer import (
     build_hybrid_muon,
-    build_optimizer,
     export_hybrid_muon_state,
     import_hybrid_muon_state,
     update_optimizer,
@@ -36,9 +35,6 @@ from deepmd.jax.optimizer.hybrid_muon import (
 )
 from deepmd.jax.utils.network import (
     NativeLayer,
-)
-from deepmd.utils.argcheck import (
-    normalize,
 )
 
 TEST_PT = find_spec("torch") is not None
@@ -176,47 +172,6 @@ def test_torch_trajectory(mode: str, gram: bool, magma: bool) -> None:
                     atol=2e-7,
                     rtol=1e-6,
                 )
-
-
-def _normalized_optimizer(**options: object) -> dict:
-    config = {
-        "model": {
-            "type_map": ["H"],
-            "descriptor": {"type": "se_e2_a", "sel": [2]},
-            "fitting_net": {},
-        },
-        "training": {"numb_steps": 1, "training_data": {"systems": ["water"]}},
-        "optimizer": {"type": "HybridMuon", **options},
-    }
-    return normalize(config, backend="jax")["optimizer"]
-
-
-@pytest.mark.parametrize("options", [{}, {"physmuon": False, "physmuon_budget": True}])
-def test_normalized_hybrid_muon_update(options: dict) -> None:
-    config = _normalized_optimizer(**options)
-    assert config.get("physmuon") == options.get("physmuon")
-    assert config.get("physmuon_budget") == options.get("physmuon_budget")
-    models = {"water": SimpleNamespace(adam_route_patterns=lambda: [])}
-    transform = build_optimizer(models, config)
-    params = {"w": jnp.eye(2)}
-    changes, _ = transform.update(
-        params, transform.init(params), params, learning_rate=0.01
-    )
-    assert np.all(np.isfinite(changes["w"]))
-    assert np.any(np.asarray(changes["w"]) != 0)
-
-
-def test_normalized_hybrid_muon_rejects_physmuon() -> None:
-    with pytest.raises(ValueError, match="PhysMuon"):
-        build_optimizer({}, _normalized_optimizer(physmuon=True))
-
-
-def test_hybrid_muon_rejects_unknown_physmuon_option() -> None:
-    # Strict normalization also checks keys. Exercise the builder's own API.
-    config = _normalized_optimizer()
-    config["physmuon_budegt"] = True
-    with pytest.raises(TypeError, match="physmuon_budegt"):
-        build_optimizer({}, config)
 
 
 class TestHybridMuonState(unittest.TestCase):

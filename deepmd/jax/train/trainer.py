@@ -129,6 +129,9 @@ from deepmd.jax.model.model import (
 from deepmd.jax.optimizer import (
     update_optimizer,
 )
+from deepmd.jax.optimizer.phys_muon import (
+    compute_muon_grad_fluctuations,
+)
 from deepmd.jax.train.distributed import (
     DistributedTraining,
 )
@@ -144,6 +147,7 @@ from deepmd.jax.utils.finetune import (
 )
 from deepmd.jax.utils.graph_batch import (
     prepare_graph_batches,
+    prepare_per_device_graph_batches,
 )
 from deepmd.jax.utils.multi_task import (
     preprocess_shared_params,
@@ -216,6 +220,7 @@ class DPTrainer(AbstractTrainer):
         self.restart_training = restart is not None
         self.training_param = jdata["training"]
         self.optimizer_params = deepcopy(jdata.get("optimizer", {"type": "Adam"}))
+        self._reset_physmuon_budget_state: bool = False
         self._portable_training: dict[str, Any] | None = None
         self.validating_param = jdata.get("validating", {}) or {}
         self.num_steps = int(self.training_param.get("numb_steps") or 0)
@@ -331,6 +336,19 @@ class DPTrainer(AbstractTrainer):
         self.distributed = DistributedTraining(
             self.training_param, devices=self._training_devices()
         )
+        self._uses_per_device_budget: bool = self.optimizer_params.get(
+            "type"
+        ) == "PhysMuon" and bool(self.optimizer_params.get("budget", False))
+        if self._uses_per_device_budget and (
+            not self.distributed.is_distributed
+            or not all(
+                model.uses_full_neighbor_list() for model in self.models.values()
+            )
+        ):
+            raise ValueError(
+                "PhysMuon budget=True in JAX requires >= 2 local devices with "
+                "sparse-graph models (such as DPA4)."
+            )
 
         learning_rate_param = jdata["learning_rate"]
         self.learning_rate_params = deepcopy(learning_rate_param)
@@ -515,9 +533,22 @@ class DPTrainer(AbstractTrainer):
         """Continue a restart with the optimizer settings of its checkpoint.
 
         The saved moments belong to that optimizer, as a PyTorch restart
-        restores its parameter groups with the state.
+        restores its parameter groups with the state. For ``PhysMuon``, the
+        topology-dependent ``budget`` switch follows the current input.
         """
         config = deepcopy(dict(config))
+        if (
+            config.get("type") == "PhysMuon"
+            and self.optimizer_params.get("type") == "PhysMuon"
+        ):
+            saved_budget = bool(config.get("budget", False))
+            want_budget = bool(self.optimizer_params.get("budget", False))
+            config["budget"] = want_budget
+            if not saved_budget and want_budget:
+                for key in ("budget_lam", "budget_clamp", "budget_beta"):
+                    if key in self.optimizer_params:
+                        config[key] = self.optimizer_params[key]
+                self._reset_physmuon_budget_state = True
         if config != self.optimizer_params:
             log.warning(
                 "The restart continues with the optimizer settings of the "
@@ -837,6 +868,7 @@ class DPTrainer(AbstractTrainer):
                 if self.distributed.is_distributed
                 else None
             ),
+            num_steps=self.num_steps,
         )
         self.optimizer = nnx.Optimizer(self.models, tx, wrt=nnx.Param)
         self.optimizer.nonfinite_gradient_seen = OptState(jnp.asarray(False))
@@ -908,7 +940,21 @@ class DPTrainer(AbstractTrainer):
                 training_path.absolute(),
                 args=ocp.args.StandardRestore(pack_checkpoint_state(target)),
             )
-        replace_by_pure_dict(state, restore_checkpoint_state(restored, target))
+        restored_pure = restore_checkpoint_state(restored, target)
+        if self._reset_physmuon_budget_state:
+
+            def _clear_budget(path: tuple[Any, ...], value: Any) -> Any:
+                names = [str(getattr(k, "key", getattr(k, "name", k))) for k in path]
+                if "budget_init" in names:
+                    return jnp.zeros_like(value)
+                if "budget_row" in names or "budget_col" in names:
+                    return jnp.ones_like(value)
+                return value
+
+            restored_pure = jax.tree_util.tree_map_with_path(
+                _clear_budget, restored_pure
+            )
+        replace_by_pure_dict(state, restored_pure)
         nnx.update(self.optimizer, state)
         return True
 
@@ -1238,6 +1284,21 @@ class DPTrainer(AbstractTrainer):
         precision = self.matmul_precision
         gradient_max_norm = self.training_param.get("gradient_max_norm", 0.0)
         distributed = self.distributed
+        uses_per_device_budget = self._uses_per_device_budget
+        muon_mode = str(self.optimizer_params.get("muon_mode", "slice"))
+        adam_patterns = (
+            tuple(
+                sorted(
+                    {
+                        pattern
+                        for model in self.models.values()
+                        for pattern in model.adam_route_patterns()
+                    }
+                )
+            )
+            if uses_per_device_budget
+            else ()
+        )
 
         def loss_fn(
             models: dict[str, BaseModel],
@@ -1260,14 +1321,18 @@ class DPTrainer(AbstractTrainer):
             lr: float,
             batch: PreparedBatch,
         ) -> dict[str, jnp.ndarray]:
+            labels, inputs = batch.labels, batch.inputs
+            if "edge_index" in inputs and inputs["atype"].ndim == 2:
+                labels = jax.tree.map(lambda x: x[0], labels)
+                inputs = jax.tree.map(lambda x: x[0], inputs)
             with precision.applied(training=False):
-                model_dict = _evaluate_inputs(model, batch.inputs)
+                model_dict = _evaluate_inputs(model, inputs)
             _, more_loss = distributed.evaluate_loss(
                 loss_obj,
                 learning_rate=lr,
-                natoms=_batch_atom_capacity(batch.inputs),
+                natoms=_batch_atom_capacity(inputs),
                 model_dict=model_dict,
-                label_dict=batch.labels,
+                label_dict=labels,
             )
             return more_loss
 
@@ -1286,14 +1351,86 @@ class DPTrainer(AbstractTrainer):
                 advance_random_state = getattr(module, "advance_random_state", None)
                 if advance_random_state is not None:
                     advance_random_state()
-            (_, metrics), grads = nnx.value_and_grad(loss_fn, has_aux=True)(
-                models, lr, batch
-            )
-            structural = parameter_activity(
-                lambda current: loss_fn(current, lr, batch)[0], models
-            )
-            active = jax.tree.map(jnp.logical_and, active, structural)
-            grads = distributed.constrain_gradients(grads)
+            grad_fluctuations = None
+            if uses_per_device_budget:
+                from jax.sharding import (
+                    PartitionSpec,
+                )
+
+                graphdef, param_state, rest_state = nnx.split(models, nnx.Param, ...)
+
+                def local_step(
+                    p_state: Any,
+                    r_state: Any,
+                    local_labels: dict[str, Any],
+                    local_inputs: dict[str, Any],
+                ) -> tuple[dict[str, jnp.ndarray], Any, Any, Any]:
+                    s_labels = jax.tree.map(lambda x: x[0], local_labels)
+                    s_inputs = jax.tree.map(lambda x: x[0], local_inputs)
+
+                    def local_loss(cur_params: Any) -> tuple[jnp.ndarray, Any]:
+                        cur_models = nnx.merge(graphdef, cur_params, r_state)
+                        with precision.applied(training=True):
+                            model_dict = _evaluate_inputs(
+                                cur_models[task_key], s_inputs
+                            )
+                        return loss_obj(
+                            lr,
+                            _batch_atom_capacity(s_inputs),
+                            model_dict,
+                            s_labels,
+                        )
+
+                    (_, metrics_d), local_grad = jax.value_and_grad(
+                        local_loss, has_aux=True
+                    )(p_state)
+                    local_models = nnx.merge(graphdef, p_state, r_state)
+                    local_structural = parameter_activity(
+                        lambda cur_models: local_loss(nnx.state(cur_models, nnx.Param))[
+                            0
+                        ],
+                        local_models,
+                    )
+                    mean_grad = jax.lax.pmean(local_grad, "data")
+                    # ``parameter_activity`` returns compile-time constants from the
+                    # shared SPMD jaxpr, so every device agrees without a collective.
+                    fluct = compute_muon_grad_fluctuations(
+                        local_grad,
+                        mean_grad,
+                        p_state,
+                        muon_mode=muon_mode,
+                        adam_patterns=adam_patterns,
+                        active=local_structural,
+                        axis_name="data",
+                    )
+                    return (
+                        jax.tree.map(lambda x: x[None], metrics_d),
+                        mean_grad,
+                        local_structural,
+                        fluct,
+                    )
+
+                replicated = PartitionSpec()
+                sharded = PartitionSpec("data")
+                metrics_all, grads, structural, grad_fluctuations = jax.shard_map(
+                    local_step,
+                    mesh=distributed.mesh,
+                    in_specs=(replicated, replicated, sharded, sharded),
+                    out_specs=(sharded, replicated, replicated, replicated),
+                    check_vma=False,
+                )(param_state, rest_state, batch.labels, batch.inputs)
+                metrics = jax.tree.map(lambda x: x[0], metrics_all)
+                active = jax.tree.map(jnp.logical_and, active, structural)
+            else:
+                (_, metrics), grads = nnx.value_and_grad(loss_fn, has_aux=True)(
+                    models, lr, batch
+                )
+                structural = parameter_activity(
+                    lambda current: loss_fn(current, lr, batch)[0], models
+                )
+                active = jax.tree.map(jnp.logical_and, active, structural)
+                grads = distributed.constrain_gradients(grads)
+            total_norm = None
             if gradient_max_norm > 0:
                 total_norm = _global_gradient_norm(grads)
                 set_variable_value(
@@ -1301,7 +1438,15 @@ class DPTrainer(AbstractTrainer):
                     optimizer.nonfinite_gradient_seen[...] | ~jnp.isfinite(total_norm),
                 )
                 grads = _clip_gradients(grads, gradient_max_norm, total_norm=total_norm)
-            update_optimizer(optimizer, models, grads, learning_rate=lr, active=active)
+            update_optimizer(
+                optimizer,
+                models,
+                grads,
+                learning_rate=lr,
+                active=active,
+                grad_norm=total_norm,
+                grad_fluctuations=grad_fluctuations,
+            )
             if ema_models is not None:
                 parameters = nnx.state(models, nnx.Param)
                 shadow = nnx.state(ema_models, nnx.Param)
@@ -1494,8 +1639,32 @@ class DPTrainer(AbstractTrainer):
             (batch_data,) if isinstance(batch_data, Mapping) else tuple(batch_data)
         )
         if model.uses_full_neighbor_list():
+            normalized = tuple(normalize_batch(batch) for batch in batches)
+            if self._uses_per_device_budget and len(normalized) > 1:
+                labels, inputs = prepare_per_device_graph_batches(
+                    normalized,
+                    rcut=model.get_rcut(),
+                    ntypes=model.get_ntypes(),
+                    data_requirements=self.data_requirements_by_task[task_key],
+                    pair_exclude_types=model.atomic_model.pair_exclude_types,
+                    bucket_subdivisions=bucket_subdivisions,
+                )
+                if observe_contacts:
+                    for dev_idx in range(len(normalized)):
+                        model.atomic_model.observe_contacts(
+                            NeighborGraph(
+                                n_node=inputs["n_node"][dev_idx],
+                                edge_index=inputs["edge_index"][dev_idx],
+                                edge_vec=inputs["edge_vec"][dev_idx],
+                                edge_mask=inputs["edge_mask"][dev_idx],
+                            ),
+                            inputs["atype"][dev_idx],
+                        )
+                return PreparedBatch(
+                    *self.distributed.prepare_per_device_batch(labels, inputs)
+                )
             labels, inputs = prepare_graph_batches(
-                tuple(normalize_batch(batch) for batch in batches),
+                normalized,
                 rcut=model.get_rcut(),
                 ntypes=model.get_ntypes(),
                 data_requirements=self.data_requirements_by_task[task_key],

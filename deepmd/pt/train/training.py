@@ -77,15 +77,10 @@ from deepmd.pt.optimizer import (
     HybridMuonOptimizer,
     KFOptimizerWrapper,
     LKFOptimizer,
+    PhysMuonOptimizer,
 )
 from deepmd.pt.optimizer.hybrid_muon import (
     adam_route_patterns,
-)
-from deepmd.pt.optimizer.hybrid_muon_integration import (
-    HybridMuonStepController,
-    hybrid_muon_kwargs,
-    install_ddp_hooks,
-    load_hybrid_muon_state,
 )
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
@@ -276,7 +271,14 @@ class Trainer:
             before this function is called.
             """
             opt_type = params.get("type", "Adam")
-            if opt_type not in ("Adam", "AdamW", "LKF", "AdaMuon", "HybridMuon"):
+            if opt_type not in (
+                "Adam",
+                "AdamW",
+                "LKF",
+                "AdaMuon",
+                "HybridMuon",
+                "PhysMuon",
+            ):
                 raise ValueError(f"Not supported optimizer type '{opt_type}'")
             opt_param = dict(params)
             opt_param.pop("type", None)
@@ -1023,7 +1025,6 @@ class Trainer:
         # TODO add optimizers for multitask
         # author: iProzd
         initial_lr = self.lr_schedule.value(self.start_step)
-        self._hybrid_muon_steps: HybridMuonStepController | None = None
         if self.opt_type == "LKF":
             self.optimizer = LKFOptimizer(
                 self.wrapper.parameters(), 0.98, 0.99870, self.opt_param["kf_blocksize"]
@@ -1031,16 +1032,26 @@ class Trainer:
         else:
             # === Common path for gradient-based optimizers ===
             weight_decay = float(self.opt_param["weight_decay"])
-            if self.opt_type == "HybridMuon":
-                cls = HybridMuonOptimizer
-                extra = hybrid_muon_kwargs(
-                    self.opt_param,
-                    self.num_steps,
-                    adam_route_patterns(self._get_inner_module().model.values()),
+            if self.opt_type in ("HybridMuon", "PhysMuon"):
+                adam_patterns = adam_route_patterns(
+                    self._get_inner_module().model.values()
                 )
-                extra["use_foreach"] = (
-                    False if self.sharding.shards_parameters else None
-                )
+                use_foreach = False if self.sharding.shards_parameters else None
+                if self.opt_type == "PhysMuon":
+                    cls = PhysMuonOptimizer
+                    extra = PhysMuonOptimizer.kwargs_from_config(
+                        self.opt_param,
+                        num_steps=self.num_steps,
+                        adam_patterns=adam_patterns,
+                        use_foreach=use_foreach,
+                    )
+                else:
+                    cls = HybridMuonOptimizer
+                    extra = HybridMuonOptimizer.kwargs_from_config(
+                        self.opt_param,
+                        adam_patterns=adam_patterns,
+                        use_foreach=use_foreach,
+                    )
             else:
                 adam_betas = (
                     float(self.opt_param["adam_beta1"]),
@@ -1075,20 +1086,15 @@ class Trainer:
                     "The restart checkpoint has no optimizer state; optimizer "
                     "moments start at zero."
                 )
-            if self.opt_type == "HybridMuon":
+            if self.opt_type in ("HybridMuon", "PhysMuon"):
                 target = getattr(self.optimizer, "optim", self.optimizer)
-                target.set_param_names(self.wrapper.named_parameters())
-                load_hybrid_muon_state(
-                    self.optimizer,
-                    optimizer_state_dict if self.restart_training else None,
+                target.attach_trainer(
+                    self.wrapper,
+                    outer_optimizer=self.optimizer,
+                    state_dict=optimizer_state_dict if self.restart_training else None,
                     load_fn=self._load_optimizer_state,
-                    current_config=self.opt_param,
                     resume_step=self.start_step,
                     restart_training=self.restart_training,
-                )
-                hook = install_ddp_hooks(self.wrapper, self.optimizer)
-                self._hybrid_muon_steps = HybridMuonStepController(
-                    self.optimizer, hook, start_step=self.start_step
                 )
             elif self.restart_training and optimizer_state_dict is not None:
                 self._load_optimizer_state(optimizer_state_dict)
@@ -1313,7 +1319,13 @@ class Trainer:
             return
         if not isinstance(self.wrapper, DDP):
             return
-        if self.opt_type not in ("Adam", "AdamW", "AdaMuon", "HybridMuon"):
+        if self.opt_type not in (
+            "Adam",
+            "AdamW",
+            "AdaMuon",
+            "HybridMuon",
+            "PhysMuon",
+        ):
             return
         inner = self._get_inner_module()
         if not any(getattr(module, "use_compile", False) for module in inner.modules()):
@@ -1424,14 +1436,12 @@ class Trainer:
                 print_str = f"Step {_step_id}: sample system{log_dict['sid']}  frame{log_dict['fid']}\n"
                 fout1.write(print_str)
                 fout1.flush()
-            if self.opt_type in ["Adam", "AdamW", "AdaMuon", "HybridMuon"]:
+            if self.opt_type in ["Adam", "AdamW", "AdaMuon", "HybridMuon", "PhysMuon"]:
                 cur_lr = self.scheduler.get_last_lr()[0]
                 pref_lr = cur_lr
                 model_pred, loss, more_loss = self.wrapper(
                     **input_dict, cur_lr=pref_lr, label=label_dict, task_key=task_key
                 )
-                if self._hybrid_muon_steps is not None:
-                    self._hybrid_muon_steps.begin_update(_step_id)
                 loss.backward()
                 # === Initialize gradient diagnostics variables ===
                 total_norm: torch.Tensor | None = None
@@ -1460,14 +1470,11 @@ class Trainer:
                         stable=not self.sharding.shards_parameters,
                     )
                     self.nonfinite_grad_guard.update(total_norm)
-                if self._hybrid_muon_steps is not None:
-                    self._hybrid_muon_steps.prepare_step(
-                        self.wrapper.parameters(), total_norm
-                    )
+                local_opt = getattr(self.optimizer, "optim", self.optimizer)
+                if total_norm is not None and isinstance(local_opt, PhysMuonOptimizer):
+                    local_opt.set_pre_clip_grad_norm(total_norm)
                 with torch.device(DEVICE):
                     self.optimizer.step()
-                if self._hybrid_muon_steps is not None:
-                    self._hybrid_muon_steps.finish_update()
                 self.scheduler.step()
             elif self.opt_type == "LKF":
                 if isinstance(self.loss, EnergyStdLoss):

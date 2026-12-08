@@ -36,6 +36,7 @@ from deepmd.dpmodel.utils.dist_check import (
 )
 from deepmd.pt.optimizer import (
     HybridMuonOptimizer,
+    PhysMuonOptimizer,
 )
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
@@ -421,6 +422,7 @@ class TestTraining(unittest.TestCase):
         for optimizer_type, optimizer_class in (
             ("AdamW", torch.optim.AdamW),
             ("HybridMuon", HybridMuonOptimizer),
+            ("PhysMuon", PhysMuonOptimizer),
         ):
             with self.subTest(optimizer_type=optimizer_type):
                 config = _make_config(self.data_dir)

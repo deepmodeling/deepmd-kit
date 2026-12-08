@@ -4,7 +4,6 @@ import logging
 import warnings
 from collections.abc import (
     Callable,
-    Mapping,
 )
 from dataclasses import (
     dataclass,
@@ -5419,6 +5418,108 @@ def optimizer_adamuon() -> list[Argument]:
     ]
 
 
+def _muon_common_args(*backends: str) -> list[Argument]:
+    """Return shared Muon/Adam arguments for HybridMuon and PhysMuon."""
+    label = supported_backends(*backends)
+    flash_label = supported_backends("pt", "pt_expt")
+    return [
+        Argument(
+            "momentum",
+            float,
+            optional=True,
+            default=0.95,
+            alias=["muon_momentum"],
+            doc=label + "Momentum coefficient for matrix parameters (>=2D). "
+            "Used in Nesterov momentum update: m_t = beta*m_{t-1} + (1-beta)*g_t.",
+        ),
+        Argument(
+            "adam_beta1",
+            float,
+            optional=True,
+            default=0.9,
+            doc=label + "Adam beta1 coefficient for 1D parameters (biases, norms).",
+        ),
+        Argument(
+            "adam_beta2",
+            float,
+            optional=True,
+            default=0.95,
+            doc=label + "Adam beta2 coefficient for 1D parameters (biases, norms).",
+        ),
+        Argument(
+            "weight_decay",
+            float,
+            optional=True,
+            default=0.001,
+            doc=label
+            + "Weight decay coefficient. Applied to Muon-routed parameters and "
+            + "the AdamW-style decay path for matrix parameters.",
+        ),
+        Argument(
+            "lr_adjust",
+            float,
+            optional=True,
+            default=0.0,
+            doc=label
+            + "Learning rate adjustment mode for Muon scaling and Adam learning rate. "
+            "If lr_adjust <= 0: use match-RMS scaling (scale = coeff*sqrt(max(m,n))), Adam uses lr directly. "
+            "If lr_adjust > 0: use rectangular correction (scale = sqrt(max(1, m/n))), Adam uses lr/lr_adjust. "
+            "Default is 0.0 (match-RMS scaling).",
+        ),
+        Argument(
+            "lr_adjust_coeff",
+            float,
+            optional=True,
+            default=0.18,
+            doc=label
+            + "Coefficient for match-RMS scaling. Only effective when lr_adjust <= 0. "
+            + "Default 0.18 follows DeepSeek-V4's calibration so Muon update RMS "
+            + "matches AdamW's typical RMS; Moonlight's original recipe uses 0.2.",
+        ),
+        Argument(
+            "muon_mode",
+            str,
+            optional=True,
+            default="slice",
+            doc=label
+            + "Muon routing mode. "
+            + "'2d': only effective-rank-2 params are eligible for Muon; effective rank >2 goes to AdamW-style decoupled decay path. "
+            + "'flat': effective-rank >=2 params are flattened to matrix-view (prod(shape[:-1]), shape[-1]) for Muon. "
+            + "'slice' (default): effective-rank >=3 params use per-slice Muon on the last two dimensions; no cross-slice mixing. "
+            + "Routing uses effective shape after removing singleton dimensions.",
+        ),
+        Argument(
+            "enable_gram",
+            bool,
+            optional=True,
+            default=True,
+            doc=label
+            + "Enable the compiled Gram Newton-Schulz path for rectangular Muon matrices. "
+            "Square matrices keep using the current standard Newton-Schulz path.",
+        ),
+        Argument(
+            "flash_muon",
+            bool,
+            optional=True,
+            default=True,
+            doc=flash_label
+            + "Enable triton-accelerated Newton-Schulz orthogonalization. "
+            "Requires triton and CUDA. Falls back to PyTorch implementation "
+            "when triton is unavailable or running on CPU. Ignored when enable_gram is true.",
+        ),
+        Argument(
+            "magma_muon",
+            bool,
+            optional=True,
+            default=True,
+            doc=label + "Enable Magma-lite damping on the Muon route only. "
+            "When enabled, computes momentum-gradient alignment "
+            "per Muon block, applies EMA smoothing, and rescales Muon updates "
+            "to improve stability. Adam/AdamW routes are unchanged.",
+        ),
+    ]
+
+
 @opt_args_plugin.register(
     "HybridMuon",
     doc=supported_backends("jax", "pt", "pt_expt")
@@ -5433,277 +5534,158 @@ def optimizer_adamuon() -> list[Argument]:
     + "This is DIFFERENT from PyTorch's torch.optim.Muon which ONLY supports 2D parameters.",
 )
 def optimizer_hybrid_muon() -> list[Argument]:
-    return [
-        Argument(
-            "momentum",
-            float,
-            optional=True,
-            default=0.95,
-            alias=["muon_momentum"],
-            doc=supported_backends("jax", "pt", "pt_expt")
-            + "Momentum coefficient for HybridMuon optimizer (>=2D params). "
-            "Used in Nesterov momentum update: m_t = beta*m_{t-1} + (1-beta)*g_t.",
-        ),
-        Argument(
-            "adam_beta1",
-            float,
-            optional=True,
-            default=0.9,
-            doc=supported_backends("jax", "pt", "pt_expt")
-            + "Adam beta1 coefficient for 1D parameters (biases, norms).",
-        ),
-        Argument(
-            "adam_beta2",
-            float,
-            optional=True,
-            default=0.95,
-            doc=supported_backends("jax", "pt", "pt_expt")
-            + "Adam beta2 coefficient for 1D parameters (biases, norms).",
-        ),
-        Argument(
-            "weight_decay",
-            float,
-            optional=True,
-            default=0.001,
-            doc=supported_backends("jax", "pt", "pt_expt")
-            + "Weight decay coefficient. Applied to Muon-routed parameters and "
-            + "the AdamW-style decay path for matrix parameters.",
-        ),
-        Argument(
-            "lr_adjust",
-            float,
-            optional=True,
-            default=0.0,
-            doc=supported_backends("jax", "pt", "pt_expt")
-            + "Learning rate adjustment mode for HybridMuon scaling and Adam learning rate. "
-            "If lr_adjust <= 0: use match-RMS scaling (scale = coeff*sqrt(max(m,n))), Adam uses lr directly. "
-            "If lr_adjust > 0: use rectangular correction (scale = sqrt(max(1, m/n))), Adam uses lr/lr_adjust. "
-            "Default is 0.0 (match-RMS scaling).",
-        ),
-        Argument(
-            "lr_adjust_coeff",
-            float,
-            optional=True,
-            default=0.18,
-            doc=supported_backends("jax", "pt", "pt_expt")
-            + "Coefficient for match-RMS scaling. Only effective when lr_adjust <= 0. "
-            + "Default 0.18 follows DeepSeek-V4's calibration so Muon update RMS "
-            + "matches AdamW's typical RMS; Moonlight's original recipe uses 0.2.",
-        ),
-        Argument(
-            "muon_mode",
-            str,
-            optional=True,
-            default="slice",
-            doc=supported_backends("jax", "pt", "pt_expt")
-            + "Muon routing mode. "
-            + "'2d': only effective-rank-2 params are eligible for Muon; effective rank >2 goes to AdamW-style decoupled decay path. "
-            + "'flat': effective-rank >=2 params are flattened to matrix-view (prod(shape[:-1]), shape[-1]) for Muon. "
-            + "'slice' (default): effective-rank >=3 params use per-slice Muon on the last two dimensions; no cross-slice mixing. "
-            + "Routing uses effective shape after removing singleton dimensions.",
-        ),
-        Argument(
-            "enable_gram",
-            bool,
-            optional=True,
-            default=True,
-            doc=supported_backends("jax", "pt", "pt_expt")
-            + "Enable the compiled Gram Newton-Schulz path for rectangular Muon matrices. "
-            + "Square matrices keep using the current standard Newton-Schulz path.",
-        ),
-        Argument(
-            "flash_muon",
-            bool,
-            optional=True,
-            default=True,
-            doc=supported_backends("pt", "pt_expt")
-            + "Enable triton-accelerated Newton-Schulz orthogonalization. "
-            "Requires triton and CUDA. Falls back to PyTorch implementation "
-            "when triton is unavailable or running on CPU. Ignored when enable_gram is true.",
-        ),
-        Argument(
-            "magma_muon",
-            bool,
-            optional=True,
-            default=True,
-            doc=supported_backends("jax", "pt", "pt_expt")
-            + "Enable Magma-lite damping on the Muon route only. "
-            "When enabled, HybridMuon computes momentum-gradient alignment "
-            "per Muon block, applies EMA smoothing, and rescales Muon updates "
-            "to improve stability. Adam/AdamW routes are unchanged.",
-        ),
-        *physmuon_args(),
-    ]
+    return _muon_common_args("jax", "pt", "pt_expt")
 
 
-def physmuon_args() -> list[Argument]:
-    """Return the PyTorch-only options in the shared HybridMuon input schema."""
+@opt_args_plugin.register(
+    "PhysMuon",
+    doc=supported_backends("jax", "pt", "pt_expt")
+    + "PhysMuon optimizer (arXiv:2608.22994) built on HybridMuon's parameter routing, "
+    + "Newton-Schulz orthogonalization, Magma-lite damping, and CUDA-graph engine. "
+    + "Replaces the Muon route's single-EMA momentum with two-timescale relaxation memory "
+    + "(default fast/slow EMAs 0.90/0.995, oscillation-gated readout w_max=0.3, switch at "
+    + "30.77% of training), optional multi-device fluctuation-calibrated output budget, "
+    + "and an optional running-median gradient spike guard.",
+)
+def optimizer_phys_muon() -> list[Argument]:
+    all_label = supported_backends("jax", "pt", "pt_expt")
     return [
+        *_muon_common_args("jax", "pt", "pt_expt"),
         Argument(
-            "physmuon",
-            bool,
-            optional=True,
-            default=False,
-            doc=supported_backends("pt", "pt_expt")
-            + "Enable the optimizer-side PhysMuon extensions (arXiv:2608.22994) "
-            "on the Muon route: two-mode relaxation memory, oscillation-gated "
-            "readout, step-0 background tracking, and optional spike guard. "
-            "When false (default), HybridMuon uses its standard single-EMA "
-            "momentum bit-for-bit and parameter routing is unchanged. Setting "
-            "physmuon=true activates the general interatomic-potential preset "
-            "(fast/slow EMAs 0.90/0.995, gated readout w_max=0.3, switch at "
-            "30.77% of training).",
-        ),
-        Argument(
-            "physmuon_start_ratio",
+            "start_ratio",
             float,
             optional=True,
             default=0.3077,
-            doc=supported_backends("pt", "pt_expt")
-            + "Fraction of total training steps at which the PhysMuon two-mode "
-            "readout switches on (default 0.3077). Ignored when "
-            "physmuon_start_step is explicitly set.",
+            doc=all_label
+            + "Fraction of total training steps at which the two-mode readout "
+            "switches on (default 0.3077). Ignored when start_step is explicitly set.",
         ),
         Argument(
-            "physmuon_start_step",
+            "start_step",
             [int, type(None)],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "pt_expt")
-            + "Explicit zero-based optimizer step at which the PhysMuon "
-            "two-mode readout switches on. Overrides physmuon_start_ratio "
-            "when set.",
+            doc=all_label
+            + "Explicit zero-based optimizer step at which the two-mode readout "
+            "switches on. Overrides start_ratio when set.",
         ),
         Argument(
-            "physmuon_beta_fast",
+            "beta_fast",
             float,
             optional=True,
             default=0.90,
-            doc=supported_backends("pt", "pt_expt")
-            + "EMA decay of the fast relaxation mode in PhysMuon "
-            "(default 0.90; mean memory length beta/(1-beta) = 9 steps).",
+            doc=all_label + "EMA decay of the fast relaxation mode (default 0.90; "
+            "mean memory length beta/(1-beta) = 9 steps).",
         ),
         Argument(
-            "physmuon_beta_slow",
+            "beta_slow",
             float,
             optional=True,
             default=0.995,
-            doc=supported_backends("pt", "pt_expt")
-            + "EMA decay of the slow relaxation mode in PhysMuon "
-            "(default 0.995; mean memory length 199 steps). Tune per task "
-            "and batch size.",
+            doc=all_label + "EMA decay of the slow relaxation mode (default 0.995; "
+            "mean memory length 199 steps). Tune per task and effective batch size.",
         ),
         Argument(
-            "physmuon_w_fast",
+            "w_fast",
             float,
             optional=True,
             default=0.3,
-            doc=supported_backends("pt", "pt_expt")
-            + "Fixed fast-mode readout weight used when physmuon_gate is false "
-            "(default 0.3). Set physmuon_w_fast=0.0 with physmuon_gate=false "
-            "for a staged fast-to-slow schedule (useful to compare on "
-            "large-batch runs).",
+            doc=all_label
+            + "Fixed fast-mode readout weight used when gate is false (default 0.3). "
+            "Set w_fast=0.0 with gate=false for a staged fast-to-slow schedule.",
         ),
         Argument(
-            "physmuon_gate",
+            "gate",
             bool,
             optional=True,
             default=True,
-            doc=supported_backends("pt", "pt_expt")
-            + "Enable oscillation-gated fast-mode readout per Muon parameter "
-            "tensor (default true).",
+            doc=all_label
+            + "Enable oscillation-gated fast-mode readout per Muon parameter tensor "
+            "(default true).",
         ),
         Argument(
-            "physmuon_w_max",
+            "w_max",
             float,
             optional=True,
             default=0.3,
-            doc=supported_backends("pt", "pt_expt")
-            + "Upper bound on the gated fast-mode readout weight when "
-            "physmuon_gate is true (default 0.3 for interatomic potentials).",
+            doc=all_label
+            + "Upper bound on the gated fast-mode readout weight when gate is true "
+            "(default 0.3 for interatomic potentials).",
         ),
         Argument(
-            "physmuon_gate_beta",
+            "gate_beta",
             float,
             optional=True,
             default=0.9,
-            doc=supported_backends("pt", "pt_expt")
-            + "EMA decay for PhysMuon gate oscillation and drift statistics "
-            "(default 0.9; performance is nearly flat over 0.80-0.95).",
+            doc=all_label
+            + "EMA decay for gate oscillation and drift statistics (default 0.9; "
+            "performance is nearly flat over 0.80-0.95).",
         ),
         Argument(
-            "physmuon_shadow",
+            "shadow",
             bool,
             optional=True,
             default=True,
-            doc=supported_backends("pt", "pt_expt")
-            + "Track the fast/slow modes and gate statistics from step 0 "
-            "(default true). Before the switch step, "
-            "updates match baseline HybridMuon while the modes warm up. "
-            "When false, both modes are seeded from the live momentum buffer "
-            "at the switch step.",
+            doc=all_label
+            + "Track fast/slow modes and gate statistics from step 0 (default true). "
+            "Before start_step, updates match HybridMuon while the modes warm up. "
+            "When false, both modes are seeded from the live momentum buffer at start_step.",
         ),
         Argument(
-            "physmuon_budget",
+            "budget",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "pt_expt")
-            + "Enable PhysMuon fluctuation-calibrated output budget (change 2). "
+            doc=all_label + "Enable fluctuation-calibrated output budget (change 2). "
             "Weights Newton-Schulz inputs and outputs by diagonal channel metrics "
-            "estimated from cross-rank gradient variance via a DDP communication "
-            "hook. Requires physmuon=True and multi-rank DDP (zero_stage 0 or 1 "
-            "with >= 2 ranks).",
+            "estimated from cross-device gradient variance. Requires multi-device "
+            "data-parallel training (zero_stage 0 or 1 with >= 2 devices).",
         ),
         Argument(
-            "physmuon_budget_lam",
+            "budget_lam",
             float,
             optional=True,
             default=0.5,
-            doc=supported_backends("pt", "pt_expt")
-            + "Exponent lambda >= 0 for the PhysMuon output-budget channel metric "
-            "(default 0.5).",
+            doc=all_label
+            + "Exponent lambda >= 0 for the output-budget channel metric (default 0.5).",
         ),
         Argument(
-            "physmuon_budget_clamp",
+            "budget_clamp",
             float,
             optional=True,
             default=2.0,
-            doc=supported_backends("pt", "pt_expt")
-            + "Symmetric clamp bound c >= 1 for the PhysMuon output-budget "
-            "channel metric entries in [1/c, c] (default 2.0).",
+            doc=all_label
+            + "Symmetric clamp bound c >= 1 for the output-budget channel metric "
+            "entries in [1/c, c] (default 2.0).",
         ),
         Argument(
-            "physmuon_budget_beta",
+            "budget_beta",
             float,
             optional=True,
             default=0.95,
-            doc=supported_backends("pt", "pt_expt")
-            + "EMA decay in [0, 1) for the PhysMuon output-budget row/column "
+            doc=all_label + "EMA decay in [0, 1) for the output-budget row/column "
             "gradient-fluctuation statistics (default 0.95).",
         ),
         Argument(
-            "physmuon_spike_guard",
+            "spike_guard",
             float,
             optional=True,
             default=0.0,
-            doc=supported_backends("pt", "pt_expt")
-            + "Optional heavy-tailed gradient safeguard threshold K (0.0 "
-            "disables; negative values raise ValueError). Set to e.g. 10.0 on "
-            "large crystal datasets with heavy-tailed force gradients (such as "
-            "MPtrj): non-finite norms are flagged immediately, and after "
-            "min(100, physmuon_spike_window) finite steps with a positive "
-            "running median, steps whose pre-clip global gradient norm "
-            "exceeds K times the running median leave the slow mode unchanged.",
+            doc=all_label
+            + "Optional heavy-tailed gradient safeguard threshold K (0.0 disables; "
+            "negative values raise ValueError). Non-finite norms are flagged "
+            "immediately, and after min(100, spike_window) finite steps with a "
+            "positive running median, steps whose pre-clip global gradient norm "
+            "exceeds K times the median freeze the slow mode and budget EMAs.",
         ),
         Argument(
-            "physmuon_spike_window",
+            "spike_window",
             int,
             optional=True,
             default=1000,
-            doc=supported_backends("pt", "pt_expt")
-            + "Sliding window length (steps) for the PhysMuon spike-guard "
-            "running median (default 1000).",
+            doc=all_label
+            + "Sliding window length (steps) for the spike-guard running median "
+            "(default 1000).",
         ),
     ]
 
@@ -7977,12 +7959,6 @@ def normalize(
     backend: str | None = None,
 ) -> dict[str, Any]:
     """Normalize config values and optionally run strict schema checks."""
-    raw_opt = data.get("optimizer")
-    omitted_opt_switches: tuple[str, ...] = ()
-    if isinstance(raw_opt, Mapping) and raw_opt.get("type") == "HybridMuon":
-        omitted_opt_switches = tuple(
-            key for key in ("physmuon", "physmuon_budget") if key not in raw_opt
-        )
     base = Argument("base", dict, gen_args(multi_task=multi_task))
     data = base.normalize_value(data, trim_pattern="_*")
     training = data.get("training", {})
@@ -8009,9 +7985,6 @@ def normalize(
     validate_moe_configuration(data)
     validate_no_multitask_lora(data, multi_task=multi_task, backend=backend)
     _apply_density_env_protection_default(data)
-    if omitted_opt_switches and isinstance(data.get("optimizer"), dict):
-        for key in omitted_opt_switches:
-            data["optimizer"].pop(key, None)
 
     return data
 
