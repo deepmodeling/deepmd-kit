@@ -117,17 +117,17 @@ class TestModelFactory(unittest.TestCase):
     """Verify common routing and backend extension points."""
 
     def test_composition_classes_are_required(self) -> None:
-        params = dict(
-            descriptor_base=_DescriptorBase,
-            fitting_base=_FittingBase,
-            model_base=_BaseModel,
-            backend_name="test",
-            atomic_model=_AtomicModel,
-            pairtab_model=_PairTabModel,
-            zbl_model=_ZBLModel,
-            linear_atomic_model=_AtomicModel,
-            inner_potential_model=_AtomicModel,
-        )
+        params = {
+            "descriptor_base": _DescriptorBase,
+            "fitting_base": _FittingBase,
+            "model_base": _BaseModel,
+            "backend_name": "test",
+            "atomic_model": _AtomicModel,
+            "pairtab_model": _PairTabModel,
+            "zbl_model": _ZBLModel,
+            "linear_atomic_model": _AtomicModel,
+            "inner_potential_model": _AtomicModel,
+        }
         for name in (
             "atomic_model",
             "pairtab_model",
