@@ -52,6 +52,33 @@ class TestAseCarryAll(unittest.TestCase):
             s[int(ei[1, k])].add((int(ei[0, k]), tuple(np.round(ev[k], 6))))
         return s
 
+    def test_packed_frames_keep_local_edge_offsets(self) -> None:
+        pytest.importorskip("ase")
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_neighbor_graph_ase,
+        )
+
+        coords = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.2, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.3, 0.0, 0.0],
+                [0.4, 0.0, 0.0],
+            ]
+        )
+        types = np.array([0, 0, 0, 0, -1])
+        graph = build_neighbor_graph_ase(
+            coords, types, None, 1.0, n_node=np.array([2, 0, 3]), canonicalize=True
+        )
+        np.testing.assert_array_equal(graph.n_node, [2, 0, 3])
+        edges = graph.edge_index[:, graph.edge_mask]
+        self.assertEqual(set(map(tuple, edges.T)), {(0, 1), (1, 0), (2, 3), (3, 2)})
+        np.testing.assert_allclose(
+            graph.edge_vec[graph.edge_mask], coords[edges[0]] - coords[edges[1]]
+        )
+        self.assertEqual(len(graph.destination_row_ptr), len(coords) + 1)
+
     def test_ase_matches_intree_carry_all(self) -> None:
         """ASE carry-all builder yields the SAME neighbor set as the in-tree
         carry-all build_neighbor_graph (both carry ALL neighbors in rcut).
