@@ -1025,6 +1025,49 @@ class TestLmdbDataReader(unittest.TestCase):
             [indices.tolist() for indices in second_groups],
         )
 
+    def test_stored_availability_projects_active_labels_without_probing(self):
+        path = _create_lmdb(f"{self._tmpdir.name}/indexed.lmdb", nframes=4, natoms=6)
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            meta = msgpack.unpackb(txn.get(b"__metadata__"), raw=False)
+            meta["label_availability"] = {
+                "version": 1,
+                "signatures": [["energy", "force"], ["energy"], ["force"]],
+                "frame_ids": [0, 1, 2, 0],
+            }
+            txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+            for index, field in [(1, "forces"), (2, "energies")]:
+                key = format(index, "012d").encode()
+                frame = msgpack.unpackb(txn.get(key), raw=False)
+                frame.pop(field, None)
+                txn.put(key, msgpack.packb(frame, use_bin_type=True))
+        for cls in [LmdbDataReader, LmdbTestData]:
+            reader = cls(path, type_map=self._type_map)
+            reader.add_data_requirement(
+                [DataRequirementItem("force", 3, atomic=True, must=False)]
+            )
+            with mock.patch.object(
+                lmdb_data_module,
+                "_probe_uniform_availability",
+                side_effect=AssertionError,
+            ):
+                groups = reader.availability_groups(np.arange(4))
+            self.assertEqual(sorted(sorted(g) for g in groups), [[0, 2, 3], [1]])
+            if isinstance(reader, LmdbDataReader):
+                reader.close()
+
+    def test_invalid_stored_availability_id(self):
+        with self.assertRaisesRegex(ValueError, "frame_ids"):
+            lmdb_data_module._StoredAvailability.from_metadata(
+                {
+                    "label_availability": {
+                        "version": 1,
+                        "signatures": [[], ["force"]],
+                        "frame_ids": [2],
+                    }
+                },
+                1,
+            )
+
     def test_failed_exact_scan_restores_random_read_environment(self):
         """A failed sequential scan leaves the reader usable for training I/O."""
         path = _create_lmdb(

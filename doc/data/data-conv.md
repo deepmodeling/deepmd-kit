@@ -80,3 +80,29 @@ box.raw  coord.raw  energy.raw  force.raw  set.000  set.001  set.002  type.raw  
 ```
 
 It generates three sets `set.000`, `set.001` and `set.002`, with each set containing 2000 frames in the NumPy format.
+
+### Optional LMDB label-availability index
+
+An LMDB producer may include `label_availability` in the MessagePack `__metadata__` record. Version 1 uses a table of distinct signatures (lists of normalized label names) and one zero-based signature index per committed frame:
+
+```json
+{
+  "version": 1,
+  "signatures": [
+    [
+      "energy",
+      "force"
+    ],
+    [
+      "energy"
+    ]
+  ],
+  "frame_ids": [
+    0,
+    1,
+    0
+  ]
+}
+```
+
+A label is available when its payload exists and an explicit `find_*` flag, if present, is true. Use the reader's canonical names, for example `force` for `forces`. A uniform dataset may store one signature and omit `frame_ids`. Writers must update the index with the successful frame transaction. Filtering must use original frame IDs or rebuild the index; merging must rebuild it or omit it completely. Older datasets and merged outputs without the index use the existing reader-side detection.

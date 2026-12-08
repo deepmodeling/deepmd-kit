@@ -517,6 +517,64 @@ class _AvailabilityIndex:
         return list(np.split(ordered_indices, cuts))
 
 
+@dataclass(frozen=True)
+class _StoredAvailability:
+    signatures: tuple[frozenset[str], ...]
+    frame_ids: np.ndarray | None
+
+    @classmethod
+    def from_metadata(cls, meta: dict, nframes: int) -> "_StoredAvailability | None":
+        if "label_availability" not in meta:
+            return None
+        index = meta["label_availability"]
+        if not isinstance(index, dict) or index.get("version") != 1:
+            raise ValueError("unsupported LMDB label_availability version")
+        rows = index.get("signatures")
+        if (
+            not isinstance(rows, list)
+            or not rows
+            or not all(
+                isinstance(row, list)
+                and all(isinstance(k, str) and _canonical_lmdb_key(k) == k for k in row)
+                and len(set(row)) == len(row)
+                for row in rows
+            )
+        ):
+            raise ValueError("invalid LMDB label_availability signatures")
+        signatures = tuple(frozenset(row) for row in rows)
+        if len(set(signatures)) != len(rows):
+            raise ValueError("duplicate LMDB label_availability signatures")
+        if len(rows) == 1 and "frame_ids" not in index:
+            return cls(signatures, None)
+        ids = np.asarray(index.get("frame_ids"))
+        if (
+            ids.shape != (nframes,)
+            or ids.dtype.kind not in "iu"
+            or np.any(ids < 0)
+            or np.any(ids >= len(rows))
+        ):
+            raise ValueError("invalid LMDB label_availability frame_ids")
+        return cls(
+            signatures, ids.astype(np.min_scalar_type(len(rows) - 1), copy=False)
+        )
+
+    def groups(
+        self, keys: Sequence[str], indices: np.ndarray, positions: np.ndarray
+    ) -> list[np.ndarray]:
+        if self.frame_ids is None:
+            return [indices]
+        masks = [tuple(k in row for k in keys) for row in self.signatures]
+        distinct = {mask: i for i, mask in enumerate(dict.fromkeys(masks))}
+        if len(distinct) == 1:
+            return [indices]
+        projection = np.asarray(
+            [distinct[mask] for mask in masks], dtype=self.frame_ids.dtype
+        )
+        return _AvailabilityIndex(
+            projection[self.frame_ids[positions]], len(distinct)
+        ).groups(indices)
+
+
 def _widen_signature_ids(ids: np.ndarray, written: int) -> np.ndarray:
     """Return the next wider unsigned ID buffer, preserving written entries."""
     widths = {
@@ -2318,6 +2376,9 @@ class LmdbDataReader:
         self._env = _open_lmdb(self.lmdb_path)
 
         self.nframes, self._frame_fmt, self._natoms_per_type = _parse_metadata(meta)
+        self._stored_availability = _StoredAvailability.from_metadata(
+            meta, self.nframes
+        )
         self._natoms = sum(self._natoms_per_type)
         self._ntypes = len(type_map)
 
@@ -2898,6 +2959,10 @@ class LmdbDataReader:
         if not availability_keys:
             self._uniform_availability = True
             return [indices]
+        if self._stored_availability is not None:
+            return self._stored_availability.groups(
+                availability_keys, indices, self._retained_keys[indices]
+            )
         if self._uniform_availability is None:
             self._uniform_availability = _probe_uniform_availability(
                 self._transaction(),
@@ -4250,6 +4315,9 @@ class LmdbTestData:
         self._env = _open_lmdb(self.lmdb_path, sequential=True)
 
         self.nframes, self._frame_fmt, self._natoms_per_type = _parse_metadata(meta)
+        self._stored_availability = _StoredAvailability.from_metadata(
+            meta, self.nframes
+        )
         self._natoms = sum(self._natoms_per_type)
         self._ntypes = (
             len(self._type_map) if self._type_map else len(self._natoms_per_type)
@@ -4420,6 +4488,10 @@ class LmdbTestData:
         if not availability_keys:
             self._uniform_availability = True
             return [frame_indices]
+        if self._stored_availability is not None:
+            return self._stored_availability.groups(
+                availability_keys, frame_indices, frame_indices
+            )
         if self._uniform_availability is None:
             groups = list(self._nloc_groups.values())
             per_group = max(1, _AVAILABILITY_PROBE_FRAMES // max(len(groups), 1))
