@@ -202,3 +202,5 @@ p_{bias} (MLP(D_i))= MLP(D_i) * std+ mean
 
 1. `std`: The standard deviation of the property label
 1. `mean`: The average value of the property label
+
+By default, `fitting_net.distinguish_types` is `true`: each element has its own output bias and scale. Set it to `false` to share output statistics across element types.
