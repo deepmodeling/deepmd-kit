@@ -324,18 +324,25 @@ class DPH5Path(DPPath):
 
     @classmethod
     def _load_h5py(cls, path: str, mode: str = "r") -> h5py.File:
-        """Open a fresh HDF5 read handle, or share live writable handles."""
+        """Open a fresh HDF5 handle for read/create/truncate modes, or share live append handles."""
         path = os.path.realpath(path)
-        if mode == "r":
-            # Never share read-only handles by stat metadata: coarse-timestamp
-            # (vfat/ext3) or constant-inode filesystems can report identical
-            # stat tuples after a same-size rewrite or replacement, which would
-            # serve stale data. Descendant paths created via `/` or `glob` stay
-            # pinned to this handle via `_with_name`, while libhdf5 refcounts
-            # the underlying OS descriptor internally.
+        if mode in {"r", "w", "w-", "x"}:
+            # Never share read-only handles by stat metadata (coarse-timestamp
+            # or constant-inode filesystems can report identical stat tuples
+            # after a same-size rewrite or replacement), and never bypass
+            # truncation ("w") or exclusivity ("w-", "x") via a cached handle.
+            # Descendant paths created via `/` or `glob` stay pinned to this
+            # handle via `_with_name`, while libhdf5 refcounts the underlying
+            # OS descriptor internally.
             return h5py.File(path, mode)
         with cls._open_lock:
-            info = os.stat(path)
+            try:
+                info = os.stat(path)
+            except FileNotFoundError:
+                file = h5py.File(path, mode)
+                info = os.stat(path)
+                cls._open_files[(path, mode, info.st_dev, info.st_ino)] = file
+                return file
             key = (path, mode, info.st_dev, info.st_ino)
             file = cls._open_files.get(key)
             if file is None or not file:

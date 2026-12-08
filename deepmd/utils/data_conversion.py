@@ -66,6 +66,7 @@ def _is_deepmd_data_format(fmt: str) -> bool:
         "deepmd/comp",
         "deepmd/npy/mixed",
         "deepmd/hdf5",
+        "deepmd/hdf5/mixed",
         "deepmd/lmdb",
         "lmdb",
     }
@@ -164,13 +165,19 @@ def _conversion_cache_path(
             f"labeled={labeled}"
         ).encode()
     ).hexdigest()[:16]
-    # The 16-hex digest hashes the full resolved path, so truncating the
-    # readable prefix preserves cache uniqueness while preventing ENAMETOOLONG.
-    raw_stem = source_resolved.stem or source_resolved.name or "dataset"
+    # The 16-hex digest hashes the full resolved path, so truncating and
+    # sanitizing the readable prefix preserves cache uniqueness while avoiding
+    # ENAMETOOLONG and HDF5 '#' path-separator ambiguity.
+    raw_stem = (
+        (source_resolved.stem or source_resolved.name or "dataset")
+        .replace("#", "_")
+        .replace("/", "_")
+        .replace("\\", "_")
+    )
     stem = _truncate_utf8(raw_stem, _DPDATA_CACHE_STEM_MAX_BYTES) or "dataset"
     safe_out_fmt = (
         _truncate_utf8(
-            out_fmt.replace("/", "-").replace("\\", "-"),
+            out_fmt.replace("/", "-").replace("\\", "-").replace("#", "-"),
             _DPDATA_CACHE_FMT_MAX_BYTES,
         )
         or "dpdata"
@@ -352,14 +359,65 @@ def _write_conversion_manifest(
             temporary.unlink(missing_ok=True)
 
 
-def _process_start_time(pid: int) -> str | None:
-    """Return Linux's stable process start token, if available."""
+# Lock tokens retired by this process after a guard timeout in release().
+# Enables immediate same-process recovery without waiting for deferred cleanup,
+# while cross-process waiters are unblocked by the deferred cleanup thread.
+_RETIRED_LOCK_TOKENS: set[str] = set()
+_RETIRED_LOCK_TOKENS_LOCK = threading.Lock()
+
+
+def _mark_retired_token(token: str) -> None:
+    with _RETIRED_LOCK_TOKENS_LOCK:
+        _RETIRED_LOCK_TOKENS.add(token)
+
+
+def _discard_retired_token(token: Any) -> None:
+    if isinstance(token, str):
+        with _RETIRED_LOCK_TOKENS_LOCK:
+            _RETIRED_LOCK_TOKENS.discard(token)
+
+
+def _is_retired_local_lock(payload: dict[str, Any]) -> bool:
+    """Whether *payload* names a lock token already retired by this process."""
+    if payload.get("hostname") != socket.gethostname():
+        return False
+    try:
+        pid = int(payload["pid"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if pid != os.getpid():
+        return False
+    token = payload.get("token")
+    if not isinstance(token, str):
+        return False
+    with _RETIRED_LOCK_TOKENS_LOCK:
+        return token in _RETIRED_LOCK_TOKENS
+
+
+def _read_proc_stat(pid: int) -> tuple[str, str] | None:
+    """Return Linux ``(state, start_time)`` from ``/proc/<pid>/stat``."""
     try:
         stat_text = Path(f"/proc/{pid}/stat").read_text()
     except OSError:
         return None
+    if ")" not in stat_text:
+        return None
     fields_after_name = stat_text.rsplit(")", 1)[1].split()
-    return fields_after_name[19] if len(fields_after_name) > 19 else None
+    if len(fields_after_name) <= 19:
+        return None
+    return fields_after_name[0], fields_after_name[19]
+
+
+def _process_start_time(pid: int) -> str | None:
+    """Return Linux's stable process start token, if available."""
+    proc = _read_proc_stat(pid)
+    return proc[1] if proc is not None else None
+
+
+def _process_is_zombie(pid: int) -> bool:
+    """Return whether Linux reports *pid* as an exited zombie or dead task."""
+    proc = _read_proc_stat(pid)
+    return proc is not None and proc[0] in {"Z", "X", "x"}
 
 
 def _same_lock_file(lock_path: Path, expected: os.stat_result) -> bool:
@@ -369,6 +427,46 @@ def _same_lock_file(lock_path: Path, expected: os.stat_result) -> bool:
     except FileNotFoundError:
         return False
     return (current.st_dev, current.st_ino) == (expected.st_dev, expected.st_ino)
+
+
+def _owns_lock_file(lock_path: Path, expected: os.stat_result, token: str) -> bool:
+    """Whether *lock_path* still names our exact lock inode and owner token.
+
+    Checking both the stat identity and per-acquisition token protects
+    successors even on filesystems that reuse or report constant/zero inodes.
+    """
+    if not _same_lock_file(lock_path, expected):
+        return False
+    try:
+        payload = json.loads(lock_path.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("token") == token
+
+
+def _lock_clearly_not_owned(
+    lock_path: Path, expected: os.stat_result, token: str
+) -> bool:
+    """Return True only when *lock_path* is definitively absent or replaced.
+
+    Transient read errors outside the guard return False so deferred cleanup
+    still acquires the guard and verifies ownership before giving up.
+    """
+    try:
+        current = lock_path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+        return True
+    try:
+        payload = json.loads(lock_path.read_text())
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("token") != token
 
 
 def _conversion_lock_guard(lock_path: Path, *, timeout: float = -1) -> FileLock:
@@ -386,6 +484,11 @@ class _ConversionLock:
 
     def __init__(self, lock_path: Path) -> None:
         self.path = lock_path
+        self._token = uuid.uuid4().hex
+        self._stop = threading.Event()
+        self._released = threading.Event()
+        self._cleanup_lock = threading.Lock()
+        self._deferred_thread: threading.Thread | None = None
         with _conversion_lock_guard(lock_path), lock_path.open("x") as lock_file:
             try:
                 self._stat = os.fstat(lock_file.fileno())
@@ -394,12 +497,12 @@ class _ConversionLock:
                     "pid": os.getpid(),
                     "process_start": _process_start_time(os.getpid()),
                     "created": time.time(),
+                    "token": self._token,
                 }
                 # Publish a complete owner before a waiter can inspect it.
                 json.dump(payload, lock_file)
                 lock_file.flush()
                 os.fsync(lock_file.fileno())
-                self._stop = threading.Event()
                 self._thread = threading.Thread(
                     target=self._heartbeat,
                     name="deepmd-dpdata-conversion-lock",
@@ -413,52 +516,124 @@ class _ConversionLock:
                 self.path.unlink(missing_ok=True)
                 raise
 
+    def _unlink_owned_under_guard(self) -> None:
+        """Remove our lock file if still owned; caller must hold the guard."""
+        with self._cleanup_lock:
+            if self._released.is_set():
+                return
+            if _owns_lock_file(self.path, self._stat, self._token):
+                self.path.unlink(missing_ok=True)
+            _discard_retired_token(self._token)
+            self._released.set()
+
     def _heartbeat(self) -> None:
         while not self._stop.wait(_CONVERSION_LOCK_HEARTBEAT_SECONDS):
             try:
                 with _conversion_lock_guard(
                     self.path, timeout=_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS
                 ):
-                    if self._stop.is_set() or not _same_lock_file(
-                        self.path, self._stat
-                    ):
+                    if self._stop.is_set():
+                        self._unlink_owned_under_guard()
+                        return
+                    if not _owns_lock_file(self.path, self._stat, self._token):
                         return
                     # Windows does not support follow_symlinks=False on os.utime;
-                    # _same_lock_file already verified under the guard that this
-                    # path still names our regular lock inode.
+                    # _owns_lock_file already verified under the guard that this
+                    # path still names our regular lock inode and owner token.
                     if os.utime in os.supports_follow_symlinks:
                         os.utime(self.path, None, follow_symlinks=False)
                     else:
                         os.utime(self.path, None)
+                    # If release() ran while os.utime was blocked, unlink
+                    # immediately while we still hold the guard.
+                    if self._stop.is_set():
+                        self._unlink_owned_under_guard()
+                        return
             except Timeout:
-                # Treat inability to acquire the guard within the timeout as
-                # losing the heartbeat lease rather than blocking release().
+                if self._stop.is_set():
+                    return
                 log.warning(
                     "Timed out acquiring conversion lock guard during heartbeat "
-                    "for %s; stopping heartbeat",
+                    "for %s; will retry on next heartbeat",
                     self.path,
+                )
+            except OSError:
+                if self._stop.is_set():
+                    return
+                log.warning(
+                    "Failed to update conversion lock heartbeat for %s; "
+                    "will retry on next heartbeat",
+                    self.path,
+                    exc_info=True,
+                )
+
+    def _deferred_release(self) -> None:
+        """Wait for a transiently stalled guard to clear and remove our lock."""
+        while not self._released.is_set():
+            if _lock_clearly_not_owned(self.path, self._stat, self._token):
+                with self._cleanup_lock:
+                    _discard_retired_token(self._token)
+                    self._released.set()
+                return
+            try:
+                with _conversion_lock_guard(
+                    self.path, timeout=_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS
+                ):
+                    self._unlink_owned_under_guard()
+                    return
+            except Timeout:
+                continue
+            except OSError:
+                log.warning(
+                    "Failed during deferred release of dpdata conversion lock %s",
+                    self.path,
+                    exc_info=True,
                 )
                 return
 
     def release(self) -> None:
-        """Stop heartbeating and remove only the lock inode we own."""
+        """Stop heartbeating and remove only the lock inode/token we own.
+
+        If the guard lock is transiently stalled beyond the release timeout,
+        mark this lock token retired for immediate same-process recovery and
+        schedule a daemon cleanup thread to remove our owned lock file once
+        the guard clears so waiting processes never wedge indefinitely.
+        """
         self._stop.set()
-        self._thread.join(timeout=_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS)
+        if self._released.is_set():
+            return
+        deadline = time.monotonic() + _CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS
+        self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
         if self._thread.is_alive():
             log.warning(
                 "Timed out waiting for dpdata conversion lock heartbeat thread "
                 "to stop for %s",
                 self.path,
             )
+        if self._released.is_set():
+            return
+        remaining = max(0.0, deadline - time.monotonic())
         try:
-            with _conversion_lock_guard(
-                self.path, timeout=_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS
-            ):
-                if _same_lock_file(self.path, self._stat):
-                    self.path.unlink(missing_ok=True)
+            with _conversion_lock_guard(self.path, timeout=remaining):
+                self._unlink_owned_under_guard()
         except Timeout:
+            with self._cleanup_lock:
+                if self._released.is_set():
+                    return
+                _mark_retired_token(self._token)
+                if (
+                    self._deferred_thread is None
+                    or not self._deferred_thread.is_alive()
+                ):
+                    self._deferred_thread = threading.Thread(
+                        target=self._deferred_release,
+                        name="deepmd-dpdata-conversion-lock-release",
+                        daemon=True,
+                    )
+                    self._deferred_thread.start()
             log.warning(
-                "Timed out acquiring conversion lock guard while releasing %s",
+                "Timed out acquiring conversion lock guard while releasing %s; "
+                "scheduled deferred cleanup once guard clears",
                 self.path,
             )
 
@@ -477,6 +652,10 @@ def _lock_owner_is_alive(payload: dict[str, Any]) -> bool | None:
     # interprets it as CTRL_C_EVENT and can terminate the lock owner.
     if os.name != "posix":
         return None
+    # Unreaped Linux zombies keep their /proc/<pid>/stat start time and respond
+    # to os.kill(pid, 0), so check task state before trusting the start token.
+    if _process_is_zombie(pid):
+        return False
     expected_start = payload.get("process_start")
     current_start = _process_start_time(pid)
     if expected_start is not None and current_start is not None:
@@ -495,7 +674,7 @@ def _lock_owner_is_alive(payload: dict[str, Any]) -> bool | None:
 
 
 def _recover_stale_conversion_lock(lock_path: Path) -> bool:
-    """Recover dead local owners and abandoned, uninitialized lock files.
+    """Recover dead local owners, retired local locks and abandoned lock files.
 
     A heartbeat may look stale because of filesystem caching or clock skew.
     If a writer is identified but we cannot safely check whether it is alive,
@@ -517,6 +696,14 @@ def _recover_stale_conversion_lock(lock_path: Path) -> bool:
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
+
+        if _is_retired_local_lock(payload):
+            if not _same_lock_file(lock_path, lock_stat):
+                return False
+            log.warning("Recovering retired dpdata conversion lock %s", lock_path)
+            lock_path.unlink(missing_ok=True)
+            _discard_retired_token(payload.get("token"))
+            return True
 
         owner_alive = _lock_owner_is_alive(payload)
         lease_expired = (
@@ -581,12 +768,15 @@ def _publish_conversion_output(tmp_output: Path, output: Path) -> None:
         _remove_path(backup)
 
 
-def _dpdata_format_supports_multi_systems(dpdata_mod: Any, fmt: str) -> bool | None:
+def _dpdata_format_supports_multi_systems(
+    dpdata_mod: Any, fmt: str, *, source: Path | None = None
+) -> bool | None:
     """Return whether *fmt* implements dpdata's MultiSystems reader, if known.
 
     Returns ``None`` when the format registry is unavailable (for example,
     minimal test doubles) or *fmt* is not directly registered (such as
-    ``"auto"`` on extensionless filenames like ``OUTCAR``).
+    ``"auto"`` on extensionless filenames like ``OUTCAR``). Directory-only
+    MultiSystems formats return ``False`` when *source* is a regular file.
     """
     format_mod = getattr(dpdata_mod, "format", None)
     format_base = getattr(format_mod, "Format", None)
@@ -596,13 +786,20 @@ def _dpdata_format_supports_multi_systems(dpdata_mod: Any, fmt: str) -> bool | N
     fmt_cls = get_formats().get(fmt.lower())
     if fmt_cls is None:
         return None
-    not_implemented_mode = getattr(
-        getattr(format_base, "MultiModes", None), "NotImplemented", 0
-    )
-    return (
-        fmt_cls.from_multi_systems is not format_base.from_multi_systems
-        or getattr(fmt_cls, "MultiMode", not_implemented_mode) != not_implemented_mode
-    )
+    multi_modes = getattr(format_base, "MultiModes", None)
+    not_implemented_mode = getattr(multi_modes, "NotImplemented", 0)
+    directory_mode = getattr(multi_modes, "Directory", None)
+    has_custom_multi = fmt_cls.from_multi_systems is not format_base.from_multi_systems
+    multi_mode = getattr(fmt_cls, "MultiMode", not_implemented_mode)
+    if (
+        source is not None
+        and source.is_file()
+        and not has_custom_multi
+        and directory_mode is not None
+        and multi_mode == directory_mode
+    ):
+        return False
+    return has_custom_multi or multi_mode != not_implemented_mode
 
 
 def _write_dpdata_conversion(
@@ -628,10 +825,11 @@ def _write_dpdata_conversion(
             "automatic dataset conversion."
         ) from exc
 
-    supports_multi = _dpdata_format_supports_multi_systems(dpdata, fmt)
+    supports_multi = _dpdata_format_supports_multi_systems(dpdata, fmt, source=source)
     if supports_multi is False:
-        # Format only implements the single-system reader; load directly so
-        # parse errors are reported verbatim while keeping the label contract.
+        # Format only implements the single-system reader (or only scans
+        # directories for MultiSystems); load directly so parse errors are
+        # reported verbatim while keeping the label contract.
         system_class = dpdata.LabeledSystem if labeled else dpdata.System
         multi_systems = dpdata.MultiSystems(system_class(str(source), fmt=fmt))
     else:
@@ -653,6 +851,15 @@ def _write_dpdata_conversion(
             except Exception:
                 raise load_error from None
             multi_systems = dpdata.MultiSystems(system)
+        else:
+            if len(multi_systems) == 0 and source.is_file():
+                # Formats such as vasp/outcar in dpdata>=1.1.0 implement
+                # from_multi_systems(directory) via os.walk, which yields zero
+                # systems without raising when passed a regular file. Retry via
+                # the single-system reader only when no parse error occurred,
+                # preserving the label contract.
+                system_class = dpdata.LabeledSystem if labeled else dpdata.System
+                multi_systems = dpdata.MultiSystems(system_class(str(source), fmt=fmt))
     if len(multi_systems) == 0 or (
         hasattr(multi_systems, "get_nframes") and multi_systems.get_nframes() == 0
     ):

@@ -82,6 +82,34 @@ class TestH5Path(PathTest, unittest.TestCase):
                 [match.name for match in reader.glob("new_*")], ["new_data"]
             )
 
+    def test_write_and_exclusive_modes_create_and_truncate(self) -> None:
+        """Create/truncate/append modes must work on new files and never bypass 'w'/'x'."""
+        fresh_w = str(Path(self.tempdir.name) / "fresh_write.h5")
+        first = DPH5Path(fresh_w, "w")
+        try:
+            (first / "stale").save_numpy(np.array([1.0]))
+            self.assertTrue((first / "stale").is_file())
+            with self.assertRaisesRegex(OSError, "exists"):
+                DPH5Path(fresh_w, "x")
+        finally:
+            first.root.close()
+
+        # Re-opening with mode="w" must truncate rather than reusing stale state.
+        reopened = DPH5Path(fresh_w, "w")
+        try:
+            self.assertFalse((reopened / "stale").is_file())
+        finally:
+            reopened.root.close()
+
+        # Append mode on a brand-new file must create it without FileNotFoundError.
+        fresh_a = str(Path(self.tempdir.name) / "fresh_append.h5")
+        appended = DPH5Path(fresh_a, "a")
+        try:
+            (appended / "val").save_numpy(np.array([2.0]))
+            self.assertTrue((appended / "val").is_file())
+        finally:
+            appended.root.close()
+
 
 class TestH5PathReadOnly(unittest.TestCase):
     def setUp(self) -> None:

@@ -44,6 +44,91 @@ def _successor(path, attempting, acquired, release):
         lock.release()
 
 
+def _hold_guard_process(path, acquired, release):
+    """Hold the conversion guard lock in a separate process until released."""
+    with data_conversion._conversion_lock_guard(Path(path)):
+        acquired.set()
+        assert release.wait(20), "parent did not release external guard"
+
+
+def _waiter_after_deferred_release(source_path, output_path, lock_path, done):
+    """Wait for the retired lock to disappear and then acquire a fresh lock."""
+    source = Path(source_path)
+    output = Path(output_path)
+    lock = Path(lock_path)
+    published = data_conversion._wait_for_conversion(source, output, lock)
+    assert published is None
+    new_lock = data_conversion._ConversionLock(lock)
+    try:
+        assert lock.exists()
+    finally:
+        new_lock.release()
+    done.set()
+
+
+@pytest.mark.timeout(40)
+def test_timed_out_release_recovers_for_cross_process_waiter(tmp_path):
+    """A timed-out release cleans up once the guard clears, unblocking waiters."""
+    source = tmp_path / "input.xyz"
+    source.write_text("1\n\nH 0 0 0\n")
+    output = tmp_path / "output.lmdb"
+    lock_path = tmp_path / "conversion.lock"
+    ctx = multiprocessing.get_context("spawn")
+    guard_acquired, release_guard, waiter_done = [ctx.Event() for _ in range(3)]
+    holder = ctx.Process(
+        target=_hold_guard_process,
+        args=(str(lock_path), guard_acquired, release_guard),
+    )
+    waiter = ctx.Process(
+        target=_waiter_after_deferred_release,
+        args=(str(source), str(output), str(lock_path), waiter_done),
+    )
+    processes = []
+    try:
+        with (
+            patch.object(data_conversion, "_CONVERSION_LOCK_HEARTBEAT_SECONDS", 0.02),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS", 0.05
+            ),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS", 0.1
+            ),
+        ):
+            lock = data_conversion._ConversionLock(lock_path)
+            holder.start()
+            processes.append(holder)
+            assert guard_acquired.wait(15)
+
+            # release() returns promptly despite the held guard and schedules
+            # deferred cleanup instead of stranding the lock permanently.
+            lock.release()
+            assert lock_path.exists()
+
+            # Start a separate-process waiter while the original owner PID is
+            # still alive and without manually unlinking lock_path.
+            waiter.start()
+            processes.append(waiter)
+            release_guard.set()
+            holder.join(10)
+            assert holder.exitcode == 0
+
+            assert waiter_done.wait(15), "waiter did not complete after guard cleared"
+            waiter.join(10)
+            assert waiter.exitcode == 0
+            if lock._deferred_thread is not None:
+                lock._deferred_thread.join(timeout=5)
+            assert not lock_path.exists()
+            with data_conversion._RETIRED_LOCK_TOKENS_LOCK:
+                assert lock._token not in data_conversion._RETIRED_LOCK_TOKENS
+    finally:
+        release_guard.set()
+        for process in processes:
+            process.join(5)
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+
+
 @pytest.mark.timeout(40)
 def test_competing_recovery_cannot_unlink_live_successor(tmp_path):
     """A successor cannot enter the inode-check/unlink critical section."""

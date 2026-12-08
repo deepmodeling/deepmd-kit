@@ -2168,7 +2168,7 @@ class TestDpdataFormatConversion(unittest.TestCase):
     def test_conversion_lock_heartbeat_and_release_do_not_hang_on_held_guard(
         self,
     ) -> None:
-        """Stalled guard locks must not hang the heartbeat or release()."""
+        """Stalled guard locks must not hang release() or wedge subsequent waiters."""
         lock_path = self.root / "stalled.lock"
         with (
             patch.object(data_conversion, "_CONVERSION_LOCK_HEARTBEAT_SECONDS", 0.02),
@@ -2180,27 +2180,49 @@ class TestDpdataFormatConversion(unittest.TestCase):
             ),
         ):
             lock = data_conversion._ConversionLock(lock_path)
-            # Hold the guard lock externally as a contending peer would.
-            external_guard = data_conversion._conversion_lock_guard(lock_path)
-            with external_guard:
-                # Heartbeat wakes, times out on the guard, and exits cleanly.
-                deadline = data_conversion.time.monotonic() + 2.0
-                while lock._thread.is_alive() and (
-                    data_conversion.time.monotonic() < deadline
-                ):
-                    data_conversion.time.sleep(0.01)
-                self.assertFalse(lock._thread.is_alive())
+            guard_acquired = data_conversion.threading.Event()
+            release_guard = data_conversion.threading.Event()
 
-                # release() also uses a bounded guard timeout and returns promptly.
+            def hold_guard() -> None:
+                with data_conversion._conversion_lock_guard(lock_path):
+                    guard_acquired.set()
+                    release_guard.wait(5.0)
+
+            holder = data_conversion.threading.Thread(target=hold_guard, daemon=True)
+            holder.start()
+            try:
+                self.assertTrue(guard_acquired.wait(2.0))
+                # A transient guard timeout while converting must not permanently
+                # kill the heartbeat thread.
+                data_conversion.time.sleep(0.1)
+                self.assertTrue(lock._thread.is_alive())
+
+                # release() returns promptly within the bounded timeout and
+                # schedules deferred cleanup.
                 start = data_conversion.time.monotonic()
                 lock.release()
                 self.assertLess(data_conversion.time.monotonic() - start, 2.0)
+                self.assertFalse(lock._thread.is_alive())
+                self.assertTrue(lock_path.exists())
+            finally:
+                release_guard.set()
+                holder.join(timeout=2.0)
 
-            # Once the external guard is released, the lock file can be cleaned up.
-            lock_path.unlink(missing_ok=True)
+            # Without manually unlinking lock_path and with our PID still alive,
+            # a waiter completes once the guard clears and can acquire a fresh lock.
+            self.assertIsNone(
+                data_conversion._wait_for_conversion(self.source, self.root, lock_path)
+            )
+            if lock._deferred_thread is not None:
+                lock._deferred_thread.join(timeout=2.0)
+            self.assertFalse(lock_path.exists())
+            fresh = data_conversion._ConversionLock(lock_path)
+            fresh.release()
+            self.assertFalse(lock_path.exists())
 
-            # Even if the heartbeat thread is stalled in a blocking call,
-            # release()'s join() returns within the configured timeout.
+            # Even if the heartbeat thread is stalled in os.utime while holding
+            # the guard, release() returns promptly and the heartbeat unlinks
+            # the lock once os.utime finishes without manual cleanup.
             entered = data_conversion.threading.Event()
             unblock = data_conversion.threading.Event()
             original_utime = os.utime
@@ -2220,7 +2242,230 @@ class TestDpdataFormatConversion(unittest.TestCase):
                 finally:
                     unblock.set()
                     lock2._thread.join(timeout=2.0)
-                    lock_path.unlink(missing_ok=True)
+                    if lock2._deferred_thread is not None:
+                        lock2._deferred_thread.join(timeout=2.0)
+            self.assertFalse(lock_path.exists())
+
+            # Deferred cleanup must never unlink a successor's lock even if the
+            # underlying filesystem reuses the exact same inode.
+            lock3 = data_conversion._ConversionLock(lock_path)
+            guard_acquired2 = data_conversion.threading.Event()
+            release_guard2 = data_conversion.threading.Event()
+
+            def hold_guard_and_replace() -> None:
+                with data_conversion._conversion_lock_guard(lock_path):
+                    guard_acquired2.set()
+                    release_guard2.wait(5.0)
+
+            holder2 = data_conversion.threading.Thread(
+                target=hold_guard_and_replace, daemon=True
+            )
+            holder2.start()
+            try:
+                self.assertTrue(guard_acquired2.wait(2.0))
+                lock3.release()
+                # Rewrite the same inode in place with a successor token.
+                successor_payload = {
+                    "hostname": data_conversion.socket.gethostname(),
+                    "pid": os.getpid(),
+                    "process_start": data_conversion._process_start_time(os.getpid()),
+                    "created": data_conversion.time.time(),
+                    "token": "successor-token",
+                }
+                lock_path.write_text(json.dumps(successor_payload))
+            finally:
+                release_guard2.set()
+                holder2.join(timeout=2.0)
+            if lock3._deferred_thread is not None:
+                lock3._deferred_thread.join(timeout=2.0)
+            self.assertTrue(lock_path.exists())
+            self.assertEqual(
+                json.loads(lock_path.read_text())["token"], "successor-token"
+            )
+            lock_path.unlink(missing_ok=True)
+
+    def test_heartbeat_survives_transient_oserror(self) -> None:
+        """A transient OSError during os.utime must not kill the heartbeat."""
+        lock_path = self.root / "transient-oserror.lock"
+        calls = 0
+        succeeded = data_conversion.threading.Event()
+        original_utime = os.utime
+
+        def flaky_utime(*args: object, **kwargs: object) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("transient NFS hiccup")
+            original_utime(args[0], args[1])
+            succeeded.set()
+
+        with (
+            patch.object(data_conversion, "_CONVERSION_LOCK_HEARTBEAT_SECONDS", 0.02),
+            patch.object(data_conversion.os, "utime", side_effect=flaky_utime),
+        ):
+            lock = data_conversion._ConversionLock(lock_path)
+            try:
+                self.assertTrue(succeeded.wait(2.0))
+                self.assertTrue(lock._thread.is_alive())
+            finally:
+                lock.release()
+        self.assertFalse(lock_path.exists())
+
+    def test_zombie_linux_lock_owner_is_recovered(self) -> None:
+        """An unreaped Linux zombie process must be treated as dead, not alive."""
+        lock_path = self.root / "zombie.lock"
+        payload = {
+            "hostname": data_conversion.socket.gethostname(),
+            "pid": os.getpid(),
+            "process_start": "99999",
+            "token": "zombie-token",
+        }
+        lock_path.write_text(json.dumps(payload))
+        with (
+            patch.object(data_conversion, "os", Mock(wraps=os)) as posix_os,
+            patch.object(
+                data_conversion, "_read_proc_stat", return_value=("Z", "99999")
+            ),
+        ):
+            posix_os.name = "posix"
+            self.assertFalse(data_conversion._lock_owner_is_alive(payload))
+            self.assertTrue(data_conversion._recover_stale_conversion_lock(lock_path))
+        self.assertFalse(lock_path.exists())
+
+    def test_directory_multisystems_format_converts_single_file(self) -> None:
+        """Directory-based MultiSystems formats (e.g. vasp/outcar) work on files."""
+        source = self.root / "OUTCAR"
+        source.write_text("dummy outcar\n")
+
+        class FakeFormatBase:
+            class MultiModes:
+                NotImplemented = 0
+                Directory = 1
+
+            MultiMode = MultiModes.NotImplemented
+
+            def from_multi_systems(self, directory: str, **kwargs: object) -> list[str]:
+                raise NotImplementedError
+
+            @classmethod
+            def get_formats(cls) -> dict[str, type]:
+                return {
+                    "vasp/outcar": FakeOutcarFormat,
+                    "dir_only": FakeDirOnlyFormat,
+                }
+
+        class FakeOutcarFormat(FakeFormatBase):
+            def from_multi_systems(self, directory: str, **kwargs: object) -> list[str]:
+                # Mirrors dpdata>=1.1 VASPOutcarFormat using os.walk(directory),
+                # which yields nothing without raising on a regular file.
+                return []
+
+        class FakeDirOnlyFormat(FakeFormatBase):
+            MultiMode = FakeFormatBase.MultiModes.Directory
+
+        single_calls: list[tuple[str, str, bool]] = []
+
+        class FakeSystem:
+            def __init__(self, path: str, fmt: str = "auto") -> None:
+                single_calls.append((path, fmt, False))
+
+        class FakeLabeledSystem:
+            def __init__(self, path: str, fmt: str = "auto") -> None:
+                single_calls.append((path, fmt, True))
+
+        class FakeMultiSystems:
+            def __init__(self, *systems: object) -> None:
+                self._systems = list(systems)
+
+            def load_systems_from_file(
+                self, path: str, fmt: str, labeled: bool = True
+            ) -> None:
+                # Simulate os.walk returning nothing for vasp/outcar on a file.
+                if fmt == "dir_only":
+                    raise AssertionError(
+                        "Directory-only format should bypass MultiSystems"
+                    )
+
+            def __len__(self) -> int:
+                return len(self._systems)
+
+            def get_nframes(self) -> int:
+                return len(self._systems)
+
+            def to(self, out_fmt: str, output: str) -> None:
+                out = Path(output)
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "data.mdb").write_bytes(b"ok")
+
+        fake_dpdata = types.SimpleNamespace(
+            format=types.SimpleNamespace(Format=FakeFormatBase),
+            MultiSystems=FakeMultiSystems,
+            LabeledSystem=FakeLabeledSystem,
+            System=FakeSystem,
+        )
+        with patch.dict(sys.modules, {"dpdata": fake_dpdata}):
+            out_outcar = self.root / "outcar.lmdb"
+            data_conversion._write_dpdata_conversion(
+                source, "vasp/outcar", "deepmd/lmdb", out_outcar, labeled=True
+            )
+            self.assertTrue((out_outcar / "data.mdb").is_file())
+
+            out_dir_only = self.root / "dir_only.lmdb"
+            data_conversion._write_dpdata_conversion(
+                source, "dir_only", "deepmd/lmdb", out_dir_only, labeled=False
+            )
+            self.assertTrue((out_dir_only / "data.mdb").is_file())
+
+        self.assertEqual(
+            single_calls,
+            [(str(source), "vasp/outcar", True), (str(source), "dir_only", False)],
+        )
+
+    def test_hash_in_source_stem_converts_to_hdf5(self) -> None:
+        """A '#' character in the source filename must not break HDF5 discovery."""
+        source = self.root / "sample#1.extxyz"
+        source.write_text("dummy\n")
+        cache_path = data_conversion._conversion_cache_path(
+            source, "extxyz", "deepmd/hdf5"
+        )
+        self.assertNotIn("#", cache_path.name)
+        with patch.dict(sys.modules, {"dpdata": self.fake_dpdata}):
+            systems = process_systems(str(source), fmt="extxyz", out_fmt="deepmd/hdf5")
+        self.assertEqual(len(systems), 1)
+        self.assertNotIn("#", Path(systems[0].split("#")[0]).name)
+
+    def test_lmdb_add_and_add_dict_preserve_source_policy_and_special_shape(
+        self,
+    ) -> None:
+        """LmdbDataSystem.add/add_dict must forward source_policy and special_shape."""
+        lmdb_path = self.root / "policy.lmdb"
+        _write_minimal_lmdb(str(lmdb_path))
+        data = LmdbDataSystem(str(lmdb_path), ["H"], batch_size=1, seed=0)
+        self.addCleanup(data_system.close_data_systems, data)
+        data.add_dict(
+            {
+                "atom_pref": DataRequirementItem(
+                    "atom_pref",
+                    1,
+                    atomic=True,
+                    default=1.0,
+                    source_policy="default",
+                ).dict
+            }
+        )
+        self.assertEqual(data.get_data_dict()["atom_pref"]["source_policy"], "default")
+        self.assertNotIn("atom_pref", data._reader.availability_keys)
+        data.add(
+            "hessian",
+            9,
+            atomic=False,
+            must=False,
+            special_shape="hessian",
+            source_policy="tracked",
+        )
+        self.assertEqual(
+            data._reader._data_requirements["hessian"].special_shape, "hessian"
+        )
 
 
 if __name__ == "__main__":

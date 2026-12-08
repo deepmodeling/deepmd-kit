@@ -1234,8 +1234,6 @@ def test_training_entrypoint_closes_data_on_setup_failure(monkeypatch, failure):
         side_effect=ValueError("summary failed") if failure == "summary" else None
     )
     monkeypatch.setattr(module, "print_data_summaries", summary)
-    if failure == "trainer":
-        trainer_factory.side_effect = ValueError("trainer failed")
     config = {
         "model": {"type_map": ["H"]},
         "training": {"training_data": {}, "validation_data": {}, "seed": 42},

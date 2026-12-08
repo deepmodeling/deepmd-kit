@@ -20,6 +20,7 @@ from types import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
 )
 
 import numpy as np
@@ -1083,6 +1084,8 @@ class LmdbDataSystem:
                 output_natoms_for_type_sel=spec.get(
                     "output_natoms_for_type_sel", False
                 ),
+                special_shape=spec.get("special_shape"),
+                source_policy=spec.get("source_policy", "tracked"),
             )
             for key, spec in adict.items()
         ]
@@ -1105,6 +1108,8 @@ class LmdbDataSystem:
         default: float = 0.0,
         dtype: np.dtype | None = None,
         output_natoms_for_type_sel: bool = False,
+        special_shape: str | None = None,
+        source_policy: Literal["tracked", "default", "derived"] = "tracked",
     ) -> None:
         item = DataRequirementItem(
             key,
@@ -1117,6 +1122,8 @@ class LmdbDataSystem:
             default=default,
             dtype=dtype,
             output_natoms_for_type_sel=output_natoms_for_type_sel,
+            special_shape=special_shape,
+            source_policy=source_policy,
         )
         self.add_data_requirements([item])
 
@@ -1606,7 +1613,7 @@ def get_data(
                 type_map,
                 batch_size,
                 auto_prob_style=auto_prob,
-                seed=seed if seed is not None else int(dp_random.choice(2**32)),
+                seed=seed if seed is not None else int(dp_random.choice(2**31)),
             )
 
     groups = resolve_data_groups(
