@@ -132,6 +132,34 @@ void PairDeepBaseModel::make_fparam_from_compute(vector<double>& fparam) {
                                       fparam);
 }
 
+// Nested computes consult invocation bits without checking timestamps. Keep
+// same-step results cached when pair evaluation runs between output steps.
+static void expire_compute_results(LAMMPS* lmp) {
+  const auto step = lmp->update->ntimestep;
+  for (int i = 0; i < lmp->modify->ncompute; ++i) {
+#if LAMMPS_VERSION_NUMBER >= 20220107
+    auto* c = lmp->modify->get_compute_by_index(i);
+#else
+    auto* c = lmp->modify->compute[i];
+#endif
+    if (c->invoked_scalar != step) {
+      c->invoked_flag &= ~Compute::INVOKED_SCALAR;
+    }
+    if (c->invoked_vector != step) {
+      c->invoked_flag &= ~Compute::INVOKED_VECTOR;
+    }
+    if (c->invoked_array != step) {
+      c->invoked_flag &= ~Compute::INVOKED_ARRAY;
+    }
+    if (c->invoked_peratom != step) {
+      c->invoked_flag &= ~Compute::INVOKED_PERATOM;
+    }
+    if (c->invoked_local != step) {
+      c->invoked_flag &= ~Compute::INVOKED_LOCAL;
+    }
+  }
+}
+
 void LAMMPS_NS::make_fparam_from_compute(LAMMPS* lmp,
                                          const std::string& compute_fparam_id,
                                          int dim_fparam,
@@ -141,6 +169,7 @@ void LAMMPS_NS::make_fparam_from_compute(LAMMPS* lmp,
     lmp->error->all(
         FLERR, "compute " + compute_fparam_id + " for fparam is not found");
   }
+  expire_compute_results(lmp);
   fparam.resize(dim_fparam);
 
   if (dim_fparam == 1) {
@@ -148,8 +177,7 @@ void LAMMPS_NS::make_fparam_from_compute(LAMMPS* lmp,
       lmp->error->all(FLERR, "compute " + compute_fparam_id +
                                  " does not provide a scalar for fparam");
     }
-    if (compute->invoked_scalar != lmp->update->ntimestep ||
-        !(compute->invoked_flag & Compute::INVOKED_SCALAR)) {
+    if (!(compute->invoked_flag & Compute::INVOKED_SCALAR)) {
       compute->compute_scalar();
       compute->invoked_flag |= Compute::INVOKED_SCALAR;
     }
@@ -159,8 +187,7 @@ void LAMMPS_NS::make_fparam_from_compute(LAMMPS* lmp,
       lmp->error->all(FLERR, "compute " + compute_fparam_id +
                                  " does not provide a vector for fparam");
     }
-    if (compute->invoked_vector != lmp->update->ntimestep ||
-        !(compute->invoked_flag & Compute::INVOKED_VECTOR)) {
+    if (!(compute->invoked_flag & Compute::INVOKED_VECTOR)) {
       compute->compute_vector();
       compute->invoked_flag |= Compute::INVOKED_VECTOR;
     }
@@ -318,8 +345,8 @@ void LAMMPS_NS::make_aparam_from_compute(LAMMPS* lmp,
   copy_atomic_parameters(
       lmp, compute, "compute " + compute_aparam_id, dim_aparam, aparam,
       [compute, lmp] {
-        if (compute->invoked_peratom != lmp->update->ntimestep ||
-            !(compute->invoked_flag & Compute::INVOKED_PERATOM)) {
+        expire_compute_results(lmp);
+        if (!(compute->invoked_flag & Compute::INVOKED_PERATOM)) {
           compute->compute_peratom();
           compute->invoked_flag |= Compute::INVOKED_PERATOM;
         }

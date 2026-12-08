@@ -286,6 +286,27 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
             2,
         ),
         (
+            "fparam_from_compute sums aparam 0.1",
+            [
+                "compute xy all property/atom x y",
+                "compute sums all reduce sum c_xy[1] c_xy[2]",
+            ],
+            [33.4, 12.0],
+            [0.1, 0.1],
+            2,
+        ),
+        (
+            "fparam 0.3 -0.2 aparam_from_compute mapped",
+            [
+                "compute ids all property/atom id",
+                "compute cm all com",
+                "compute mapped all global/atom c_ids c_cm",
+            ],
+            [0.3, -0.2],
+            [16.7, 6.0],
+            2,
+        ),
+        (
             "fparam_from_compute cm aparam_from_fix xpos",
             ["compute cm all com", "fix xpos all store/state 1 x"],
             [16.7, 6.0],
@@ -318,7 +339,8 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
         *setup,
         f'pair_style dpa4spin "{model}" {options}',
         "pair_coeff * * Ni O",
-        "thermo_style custom step pe",
+        "compute monitor all com",
+        "thermo_style custom step c_monitor[1] pe",
         "thermo_modify format float %.16g",
         "timestep 0.001",
         "fix shift all move linear 100 0 0 units box",
@@ -334,9 +356,9 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
         stderr=subprocess.STDOUT,
     )
     assert result.returncode == 0, result.stdout
-    energy = float(
-        result.stdout.split("PotEng", 1)[1].split("Loop time", 1)[0].split()[-1]
-    )
+    thermo = result.stdout.split("PotEng", 1)[1].split("Loop time", 1)[0]
+    center_x, energy = map(float, thermo.splitlines()[-1].split()[-2:])
+    assert center_x == pytest.approx(16.5 + 0.1 * steps)
     forces = np.loadtxt(tmp_path / "forces", skiprows=9)[:, 1:]
     ref = DeepPot(str(model)).eval(
         np.array([[16.0 + 0.1 * steps, 6.0, 6.0, 17.0 + 0.1 * steps, 6.0, 6.0]]),
