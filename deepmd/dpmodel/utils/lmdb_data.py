@@ -4921,18 +4921,30 @@ def merge_lmdb(
     # leave a partial output.
     destination = Path(dst_path).resolve()
     for source in map(Path, src_paths):
-        path = source.resolve()
-        if (
-            destination == path
-            or any(
-                parent.resolve() == destination for parent in source.absolute().parents
-            )
-            or destination in path.parents
-            or path in destination.parents
-        ):
+        path = source.resolve(strict=True)
+        if path == destination or path in destination.parents:
             raise ValueError(
                 f"LMDB source and destination overlap: {source} and {dst_path}"
             )
+        # Walk each symlink hop: deleting an intermediate link also breaks the input.
+        absolute = source.absolute()
+        current = Path(absolute.anchor)
+        pending = list(reversed(absolute.parts[1:]))
+        while pending:
+            part = pending.pop()
+            current = current.parent if part == ".." else current / part
+            if current == destination:
+                raise ValueError(
+                    f"LMDB source and destination overlap: {source} and {dst_path}"
+                )
+            if current.is_symlink():
+                target = current.readlink()
+                current = (
+                    Path(target.anchor) if target.is_absolute() else current.parent
+                )
+                pending.extend(
+                    reversed(target.parts[1:] if target.is_absolute() else target.parts)
+                )
     source_metadata: list[tuple[str, dict[str, Any]]] = []
     for src_path in src_paths:
         src_env = _open_lmdb(src_path)
