@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "atom.h"
+#include "brick_neighbor_list.h"
 #include "citeme.h"
 #include "comm.h"
 #include "compute.h"
@@ -122,8 +123,7 @@ static const char cite_user_deepmd_package[] =
     "}\n\n";
 
 PairDeepMD::PairDeepMD(LAMMPS* lmp)
-    : PairDeepBaseModel(lmp, cite_user_deepmd_package, deep_pot),
-      commdata_(nullptr) {
+    : PairDeepBaseModel(lmp, cite_user_deepmd_package, deep_pot) {
   print_summary("  ");
 }
 
@@ -145,7 +145,6 @@ double PairDeepMD::eval_energy_with_fparam(
   }
 
   bool do_ghost = true;
-  commdata_ = (CommBrickDeepMD*)comm;
   double** x = atom->x;
   int* type = atom->type;
   int nlocal = atom->nlocal;
@@ -219,11 +218,8 @@ double PairDeepMD::eval_energy_with_fparam(
       error->all(FLERR,
                  "deepmd/fparam/dedn requires an available pair neighbor list");
     }
-    deepmd_compat::InputNlist lmp_list(
-        list->inum, list->ilist, list->numneigh, list->firstneigh,
-        commdata_->nswap, commdata_->sendnum, commdata_->recvnum,
-        commdata_->firstrecv, commdata_->sendlist, commdata_->sendproc,
-        commdata_->recvproc, &world, comm->nprocs);
+    auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
+        comm, error, &world, list);
     lmp_list.set_mask(NEIGHMASK);
     if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
       lmp_list.set_mapping(mapping_vec.data());
@@ -243,11 +239,8 @@ double PairDeepMD::eval_energy_with_fparam(
 }
 
 deepmd_compat::InputNlist PairDeepMD::make_comm_nlist() {
-  commdata_ = (CommBrickDeepMD*)comm;
-  return deepmd_compat::InputNlist(
-      0, nullptr, nullptr, nullptr, commdata_->nswap, commdata_->sendnum,
-      commdata_->recvnum, commdata_->firstrecv, commdata_->sendlist,
-      commdata_->sendproc, commdata_->recvproc, &world, comm->nprocs);
+  return BrickNeighborList::make<deepmd_compat::InputNlist>(comm, error, &world,
+                                                            nullptr);
 }
 
 void PairDeepMD::compute(int eflag, int vflag) {
@@ -260,8 +253,6 @@ void PairDeepMD::compute(int eflag, int vflag) {
                "centroid/stress/atom command for 9-element atomic virial.");
   }
   bool do_ghost = true;
-  // Ghost communicator used to assemble the send/recv swap metadata.
-  commdata_ = (CommBrickDeepMD*)comm;
   double** x = atom->x;
   double** f = atom->f;
   int* type = atom->type;
@@ -345,11 +336,8 @@ void PairDeepMD::compute(int eflag, int vflag) {
 
   int ago = neighbor->ago;
   if (do_ghost) {
-    deepmd_compat::InputNlist lmp_list(
-        list->inum, list->ilist, list->numneigh, list->firstneigh,
-        commdata_->nswap, commdata_->sendnum, commdata_->recvnum,
-        commdata_->firstrecv, commdata_->sendlist, commdata_->sendproc,
-        commdata_->recvproc, &world, comm->nprocs);
+    auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
+        comm, error, &world, list);
     lmp_list.set_mask(NEIGHMASK);
     if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
       lmp_list.set_mapping(mapping_vec.data());
