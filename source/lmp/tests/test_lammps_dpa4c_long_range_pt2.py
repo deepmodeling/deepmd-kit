@@ -250,6 +250,31 @@ def _check_reference(lmp: PyLammps, ref: dict, section: str) -> None:
         )
 
 
+@pytest.mark.parametrize("periodic", [False, True], ids=["cluster", "periodic"])
+def test_pair_deepmd_dpa4_graph(periodic: bool) -> None:
+    """Read a two-block DPA4 graph archive, including periodic ghost images."""
+    stem = "deeppot_dpa4_long_range" + ("_periodic" if periodic else "")
+    model = pt2_file.with_name(stem + ".pt2")
+    if periodic and not model.is_file():
+        pytest.skip("The periodic graph fixture requires PyTorch >= 2.12.")
+    # Unlike the mesh export, the cluster fixture is required when pt-expt
+    # support is enabled. A missing fixture must not silently skip this path.
+    assert model.is_file(), f"Missing DPA4 graph regression fixture: {model}"
+    reference = read_expected_ref(model.with_suffix(".expected"))
+    boundary, data, section = (
+        ("p p p", periodic_data_file, "periodic")
+        if periodic
+        else ("f f f", data_file, "default")
+    )
+    lmp = make_atomic_lammps(data, boundary=boundary, atom_map="yes")
+    try:
+        lmp.pair_style(f"deepmd {model.resolve()}")
+        lmp.pair_coeff("* *")
+        _check_reference(lmp, reference, section)
+    finally:
+        lmp.close()
+
+
 @pytest.mark.parametrize("bridged", [False, True])
 @pytest.mark.parametrize(
     ("boundary", "section"), [("p p p", "periodic"), ("f f f", "cluster")]

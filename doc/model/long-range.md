@@ -232,7 +232,10 @@ so that the ranks share the cost of the direct sum, while each evaluates the
 mesh of a periodic system whole. This requires DeePMD-kit built with MPI. Any
 other model, like an uncompressed one, runs on a single rank;
 `pair_style deepmd/kk` evaluates an uncompressed model on non-periodic systems
-only.
+only. For periodic DPA4 with `pair_style deepmd`, enable the atom map with
+`atom_modify map yes` so the graph can map ghost images to their owners.
+For the C++ neighbor-list interface, provide the same mapping in
+`InputNlist.mapping`.
 
 Compressing a descriptor conditioned on `charge_spin` specializes the model
 to one charge state at a time, and a constraint that reads its total charge
