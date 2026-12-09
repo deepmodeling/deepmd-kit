@@ -71,7 +71,7 @@ def build_neighbor_graph_ase(
     coord
         Rectangular (nf, nloc, 3) or frame-major packed (N, 3) coordinates.
     atype
-        (nf, nloc) local atom types; ``type < 0`` marks a virtual atom, excluded
+        (nf, nloc) or packed (N,) local atom types; ``type < 0`` marks a virtual atom, excluded
         as center and neighbor (the search itself is type-blind).
     box
         (nf, 3, 3) simulation cell, or ``None`` for non-periodic.
@@ -129,7 +129,16 @@ def build_neighbor_graph_ase(
         return np.asarray(x.detach().cpu()) if hasattr(x, "detach") else np.asarray(x)
 
     coord_np = _to_cpu_numpy(coord)
+    atype_np = _to_cpu_numpy(atype)
     if n_node is None:
+        if (
+            coord_np.ndim != 3
+            or coord_np.shape[-1] != 3
+            or atype_np.shape != coord_np.shape[:2]
+        ):
+            raise ValueError(
+                "rectangular coord and atype must match; packed coordinates require n_node"
+            )
         nf, nloc = coord_np.shape[:2]
         counts = np.full(nf, nloc, dtype=np.int64)
     else:
@@ -139,11 +148,12 @@ def build_neighbor_graph_ase(
             or counts.dtype.kind not in "iu"
             or np.any(counts < 0)
             or coord_np.shape != (int(counts.sum()), 3)
-            or tuple(atype.shape) != (coord_np.shape[0],)
+            or atype_np.shape != (coord_np.shape[0],)
         ):
             raise ValueError(
                 "packed coord and atype must match the per-frame n_node counts"
             )
+        counts = counts.astype(np.int64, copy=False)
         nf = len(counts)
     coord_np = coord_np.reshape(-1, 3)
     offsets = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
@@ -176,7 +186,7 @@ def build_neighbor_graph_ase(
     # virtual atoms (atype < 0) are excluded as centers AND neighbors -- the
     # World-2 builder contract shared with the dense reference builder; the
     # geometric search above cannot know about them.
-    atype_np = _to_cpu_numpy(atype).reshape(-1)
+    atype_np = atype_np.reshape(-1)
     keep = (atype_np[offsets[nframe_all] + i_all] >= 0) & (
         atype_np[offsets[nframe_all] + j_all] >= 0
     )

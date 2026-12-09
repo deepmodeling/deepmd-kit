@@ -79,6 +79,77 @@ class TestAseCarryAll(unittest.TestCase):
         )
         self.assertEqual(len(graph.destination_row_ptr), len(coords) + 1)
 
+    def test_packed_invalid_axes(self):
+        pytest.importorskip("ase")
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_neighbor_graph_ase,
+        )
+
+        coords = np.zeros((2, 3))
+        for counts, types in [
+            (None, [0, 0]),
+            ([-1, 3], [0, 0]),
+            ([1], [0, 0]),
+            ([2.0], [0, 0]),
+            ([[2]], [0, 0]),
+            ([2], [0]),
+        ]:
+            with (
+                self.subTest(counts=counts, types=types),
+                self.assertRaises(ValueError),
+            ):
+                build_neighbor_graph_ase(
+                    coords,
+                    np.asarray(types),
+                    None,
+                    0.5,
+                    n_node=None if counts is None else np.asarray(counts),
+                )
+
+    def test_periodic_packed_graph_matches_individual_frames(self):
+        pytest.importorskip("ase")
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_neighbor_graph_ase,
+        )
+
+        xyz = np.array(
+            [[0.1, 0, 0], [1.9, 0, 0], [0.1, 0, 0], [2.8, 0, 0], [1.4, 0, 0]]
+        )
+        types = np.zeros(5, dtype=int)
+        boxes = np.array([np.eye(3) * length for length in (2, 4, 3)])
+        packed = build_neighbor_graph_ase(
+            xyz, types, boxes, 0.5, n_node=np.array([2, 0, 3]), canonicalize=True
+        )
+        start = edges = 0
+        for box, count in zip(boxes, (2, 0, 3), strict=True):
+            stop = start + count
+            ref = build_neighbor_graph_ase(
+                xyz[None, start:stop],
+                types[None, start:stop],
+                box[None],
+                0.5,
+                canonicalize=True,
+            )
+            active = int(ref.edge_mask.sum())
+            np.testing.assert_array_equal(
+                packed.edge_index[:, edges : edges + active],
+                ref.edge_index[:, :active] + start,
+            )
+            np.testing.assert_allclose(
+                packed.edge_vec[edges : edges + active], ref.edge_vec[:active]
+            )
+            for field in ("destination_row_ptr", "source_row_ptr"):
+                np.testing.assert_array_equal(
+                    getattr(packed, field)[start : stop + 1],
+                    getattr(ref, field) + edges,
+                )
+            np.testing.assert_array_equal(
+                packed.source_order[edges : edges + active],
+                ref.source_order[:active] + edges,
+            )
+            start, edges = stop, edges + active
+        assert edges == int(packed.edge_mask.sum()) == 4
+
     def test_ase_matches_intree_carry_all(self) -> None:
         """ASE carry-all builder yields the SAME neighbor set as the in-tree
         carry-all build_neighbor_graph (both carry ALL neighbors in rcut).
