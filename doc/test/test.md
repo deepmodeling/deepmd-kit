@@ -34,6 +34,8 @@ supported by energy-model testing.
 
 With `dp test -m graph.pb -s /path/to/system -d detail`, `detail.e.out` contains reference and predicted **total energies**, one row per frame. Plot the second column against the first and compare with the equality line. Systems with different compositions or atom counts can occupy distinct energy ranges even when their errors are small. Use `detail.e_peratom.out` to compare energies per atom, and inspect the prediction minus the reference separately for each system to identify systematic offsets. For ordinary energy models, `detail.f.out` contains the three reference and three predicted force components for each atom; these can share one parity plot across systems.
 
+Use only frames with a reference label for the quantity plotted. Detail files include zero placeholders for missing energy or force labels even though the summary metrics skip them. To keep systems separate, run each with its own detail prefix. A shared prefix appends rows without a new system header.
+
 ## Evaluate stress
 
 For periodic energy-model test systems with reference virials, `dp test` reports stress MAE and RMSE in eV/Å³. It computes both tensors as $\sigma=-\mathrm{virial}/V$ using each frame's cell volume, with positive stress in tension. The final summary pools the component errors across systems. Each nonsingular frame contributes nine components: MAE averages their absolute errors, and RMSE takes the square root of their mean squared error.
