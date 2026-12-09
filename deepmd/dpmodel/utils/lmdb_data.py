@@ -527,15 +527,25 @@ class _StoredAvailability:
         if "label_availability" not in meta:
             return None
         index = meta["label_availability"]
-        if not isinstance(index, dict) or index.get("version") != 1:
+        if (
+            not isinstance(index, dict)
+            or type(index.get("version")) is not int
+            or index["version"] != 1
+        ):
             raise ValueError("unsupported LMDB label_availability version")
         rows = index.get("signatures")
         if (
             not isinstance(rows, list)
-            or not rows
+            or (not rows and nframes != 0)
             or not all(
                 isinstance(row, list)
-                and all(isinstance(k, str) and _canonical_lmdb_key(k) == k for k in row)
+                and all(
+                    isinstance(k, str)
+                    and k
+                    and not k.startswith("find_")
+                    and _canonical_lmdb_key(k) == k
+                    for k in row
+                )
                 and len(set(row)) == len(row)
                 for row in rows
             )
@@ -546,21 +556,23 @@ class _StoredAvailability:
             raise ValueError("duplicate LMDB label_availability signatures")
         if len(rows) == 1 and "frame_ids" not in index:
             return cls(signatures, None)
-        ids = np.asarray(index.get("frame_ids"))
-        if (
-            ids.shape != (nframes,)
-            or ids.dtype.kind not in "iu"
-            or np.any(ids < 0)
-            or np.any(ids >= len(rows))
-        ):
-            raise ValueError("invalid LMDB label_availability frame_ids")
-        return cls(
-            signatures, ids.astype(np.min_scalar_type(len(rows) - 1), copy=False)
-        )
+        # The signature count fixes the width; the wire representation is little endian.
+        dtype = np.dtype(np.min_scalar_type(max(0, len(rows) - 1))).newbyteorder("<")
+        raw = index.get("frame_ids")
+        if not isinstance(raw, bytes) or len(raw) != nframes * dtype.itemsize:
+            raise ValueError(
+                "invalid LMDB label_availability frame_ids length or encoding"
+            )
+        ids = np.frombuffer(raw, dtype=dtype)
+        if ids.size and int(ids.max()) >= len(rows):
+            raise ValueError("invalid LMDB label_availability frame_ids range")
+        return cls(signatures, ids)
 
     def groups(
         self, keys: Sequence[str], indices: np.ndarray, positions: np.ndarray
     ) -> list[np.ndarray]:
+        if not len(indices):
+            return []
         if self.frame_ids is None:
             return [indices]
         masks = [tuple(k in row for k in keys) for row in self.signatures]
@@ -2373,12 +2385,11 @@ class LmdbDataReader:
         # the readahead this one large sequential value depends on. Training
         # draws frames in shuffled order and so leaves it disabled.
         meta = _read_metadata_of(self.lmdb_path)
-        self._env = _open_lmdb(self.lmdb_path)
-
         self.nframes, self._frame_fmt, self._natoms_per_type = _parse_metadata(meta)
         self._stored_availability = _StoredAvailability.from_metadata(
             meta, self.nframes
         )
+        self._env = _open_lmdb(self.lmdb_path)
         self._natoms = sum(self._natoms_per_type)
         self._ntypes = len(type_map)
 
@@ -4312,12 +4323,11 @@ class LmdbTestData:
         meta = _read_metadata_of(self.lmdb_path)
         # Every read this class serves walks a group in ascending key order,
         # which is the pattern kernel readahead exists for.
-        self._env = _open_lmdb(self.lmdb_path, sequential=True)
-
         self.nframes, self._frame_fmt, self._natoms_per_type = _parse_metadata(meta)
         self._stored_availability = _StoredAvailability.from_metadata(
             meta, self.nframes
         )
+        self._env = _open_lmdb(self.lmdb_path, sequential=True)
         self._natoms = sum(self._natoms_per_type)
         self._ntypes = (
             len(self._type_map) if self._type_map else len(self._natoms_per_type)
