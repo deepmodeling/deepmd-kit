@@ -288,10 +288,11 @@ class TypeEmbedNet(NativeOP):
             first_layer_matrix = self.embedding_net.layers[0].w
             # Use array_api_compat to handle both numpy and torch
             xp = array_api_compat.array_namespace(first_layer_matrix)
+            device = _array_device_or_none(first_layer_matrix)
             eye_vector = xp.eye(
                 self.ntypes,
                 dtype=first_layer_matrix.dtype,
-                device=array_api_compat.device(first_layer_matrix),
+                device=device,
             )
             # preprocess for resnet connection
             if self.neuron[0] == self.ntypes:
@@ -310,18 +311,19 @@ class TypeEmbedNet(NativeOP):
                 extend_type_params = xp.asarray(
                     extend_type_params,
                     dtype=first_layer_matrix.dtype,
-                    device=array_api_compat.device(first_layer_matrix),
+                    device=device,
                 )
                 first_layer_matrix = xp.concat(
                     [first_layer_matrix, extend_type_params], axis=0
                 )
 
-            first_layer_matrix = first_layer_matrix[remap_index]
+            indices = xp.asarray(remap_index, dtype=xp.int64, device=device)
+            first_layer_matrix = first_layer_matrix[indices]
             new_ntypes = len(type_map)
             eye_vector = xp.eye(
                 new_ntypes,
                 dtype=first_layer_matrix.dtype,
-                device=array_api_compat.device(first_layer_matrix),
+                device=device,
             )
 
             if self.neuron[0] == new_ntypes:
