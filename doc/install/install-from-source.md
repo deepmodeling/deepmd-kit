@@ -192,7 +192,7 @@ export PATH="$CUDA_HOME/bin:$PATH"
 export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
 nvcc --version
 python -c 'import torch; print(torch.version.cuda)'
-CMAKE_ARGS="-DCMAKE_CUDA_COMPILER=$CUDACXX" SKBUILD_BUILD_DIR="" \
+CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_CUDA_COMPILER=\"$CUDACXX\"" SKBUILD_BUILD_DIR="" \
   DP_VARIANT=cuda DP_ENABLE_PYTORCH=1 DP_ENABLE_TENSORFLOW=0 python -m pip install -Cbuild-dir= .
 ```
 
