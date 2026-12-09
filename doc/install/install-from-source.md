@@ -192,8 +192,8 @@ export PATH="$CUDA_HOME/bin:$PATH"
 export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
 nvcc --version
 python -c 'import torch; print(torch.version.cuda)'
-CMAKE_ARGS="-DCMAKE_CUDA_COMPILER=$CUDACXX" SKBUILD_BUILD_DIR="$(mktemp -d)" \
-  DP_VARIANT=cuda DP_ENABLE_PYTORCH=1 DP_ENABLE_TENSORFLOW=0 python -m pip install .
+CMAKE_ARGS="-DCMAKE_CUDA_COMPILER=$CUDACXX" SKBUILD_BUILD_DIR="" \
+  DP_VARIANT=cuda DP_ENABLE_PYTORCH=1 DP_ENABLE_TENSORFLOW=0 python -m pip install -Cbuild-dir= .
 ```
 
 For a workflow that compiles CUDA code at runtime, set `CUDA_HOME` in the shell or batch job that launches DeePMD. Check what PyTorch discovers with `python -c 'from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)'`. A working GPU driver alone does not supply the toolkit compiler.
