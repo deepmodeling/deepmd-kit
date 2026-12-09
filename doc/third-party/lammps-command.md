@@ -105,6 +105,8 @@ The model deviation evaluates the consistency of the force predictions from mult
 The unit follows [LAMMPS units](#units) and the [scale factor](https://docs.lammps.org/pair_hybrid.html) is not applied.
 Every element selected by `pair_coeff` must have the same index in every
 model's type map. Elements not selected by the simulation may differ.
+On CUDA, `deepmd/kk` and `dpa4spin/kk` load their models on the device selected by Kokkos. Other execution spaces keep the base pair style’s device selection.
+
 The Kokkos variant `deepmd/kk` computes the model deviation in the same way, for models of one cutoff frozen alike: either every model carries the compact canonical lower, which a compressed DPA4C model and a single-precision DPA4 model frozen with `dp --pt-expt freeze` on a CUDA device carry, or none does and all are frozen in the same precision; and either every model carries a long-range module or none does.
 
 By default, the model deviation is output in absolute value. If the keyword `relative` is set, then the relative model deviation of the force will be output, including values output by the keyword `atomic`. The relative model deviation of the force on atom $i$ is defined by

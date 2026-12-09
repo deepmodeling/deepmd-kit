@@ -34,6 +34,18 @@
 
 namespace LAMMPS_NS {
 
+// CUDA execution uses the device selected by Kokkos. Other spaces keep
+// the base pair style's mapping.
+template <class DeviceType, class Fallback>
+inline int kokkos_model_device(Fallback fallback) {
+#ifdef KOKKOS_ENABLE_CUDA
+  if (std::is_same<DeviceType, LMPDeviceType>::value) {
+    return Kokkos::Cuda().cuda_device();
+  }
+#endif
+  return fallback();
+}
+
 #if defined(KOKKOS_ENABLE_CUDA)
 /// Arrangement of the 32 * K elements a warp holds K per lane in registers:
 /// element ``k * 32 + lane`` in register ``k`` of ``lane`` (register-major),
