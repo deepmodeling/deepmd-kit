@@ -928,7 +928,7 @@ def _compute_output_stats_global(
                 type_mask=type_mask,
             )
             scanned_keys.add(kk)
-        elif kk in stats_input:
+        elif residual_scan is None and kk in stats_input:
             if not stats_distinguish_types:
                 bias_atom_e[kk], std_atom_e[kk] = (
                     compute_stats_do_not_distinguish_types(

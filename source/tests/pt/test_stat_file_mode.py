@@ -621,3 +621,12 @@ def test_intensive_delta_bias_excludes_masked_atoms() -> None:
     model.change_out_bias(sampled)
     delta = (model.get_out_bias() - old_bias).detach().cpu().numpy().ravel()
     np.testing.assert_allclose(delta, [2.0, 0.0])
+
+    loader = torch.utils.data.DataLoader(
+        [excluded], batch_size=None, collate_fn=lambda item: item
+    )
+    sampled.return_value = [excluded]
+    before = model.get_out_bias().detach().clone()
+    with pytest.raises(RuntimeError, match="Fail to compute stat"):
+        model.change_out_bias(sampled)
+    torch.testing.assert_close(model.get_out_bias(), before)
