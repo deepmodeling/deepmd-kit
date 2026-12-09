@@ -30,8 +30,8 @@ class DeepPolar(DeepTensor):
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
         External ASE neighbor list for TensorFlow frozen graphs (.pb) or PyTorch
-        Exportable neighbor-list models. Graph-routed exports and TensorFlow 2
-        SavedModels use their own neighbor search.
+        Exportable neighbor-list models. Other evaluators, including graph-routed
+        exports and TensorFlow 2 SavedModels, raise an error if supplied a list.
     **kwargs : dict
         Keyword arguments.
     """

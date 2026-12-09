@@ -151,8 +151,8 @@ class DP(Calculator):
         will infer this information from model, by default None
     neighbor_list : ase.neighborlist.NeighborList, optional
         External ASE neighbor list for TensorFlow frozen graphs (.pb) or PyTorch
-        Exportable neighbor-list models. Graph-routed exports and TensorFlow 2
-        SavedModels use their own neighbor search.
+        Exportable neighbor-list models. Other evaluators, including graph-routed
+        exports and TensorFlow 2 SavedModels, raise an error if supplied a list.
     head : Union[str, None], optional
         a specific model branch choosing from pretrained model, by default None
     nlist_backend : str, optional
