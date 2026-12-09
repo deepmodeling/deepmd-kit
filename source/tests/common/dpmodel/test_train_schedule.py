@@ -224,3 +224,27 @@ def test_explicit_prob_overrides_epoch_policy() -> None:
         epoch_length=_unreachable_epoch_length,
     )
     np.testing.assert_allclose(schedule.model_prob, [0.25, 0.75])
+
+
+@pytest.mark.parametrize("policy", ["unknown", None])
+def test_invalid_fixed_step_policy(policy):
+    with pytest.raises(ValueError, match="model_prob_policy"):
+        resolve_step_schedule(
+            {"numb_steps": 1, "model_prob_policy": policy},
+            multi_task=True,
+            model_keys=["a", "b"],
+            training_data={},
+            epoch_length=lambda _: 1,
+        )
+
+
+@pytest.mark.parametrize("policy", ["epoch_length", "native_size"])
+def test_epoch_budgets_override_explicit_policy(policy):
+    schedule = resolve_step_schedule(
+        {"num_epoch_dict": {"a": 1, "b": 2}, "model_prob_policy": policy},
+        multi_task=True,
+        model_keys=["a", "b"],
+        training_data={},
+        epoch_length=lambda _: 3,
+    )
+    np.testing.assert_allclose(schedule.model_prob, [1 / 3, 2 / 3])

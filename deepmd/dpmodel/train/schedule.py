@@ -118,6 +118,13 @@ def resolve_step_schedule(
         If the run length is unspecified, over-specified, or non-positive.
     """
     keys = list(model_keys)
+    policy = training_params.get("model_prob_policy", "native_size")
+    if policy not in ("native_size", "epoch_length"):
+        raise ValueError(
+            "training.model_prob_policy must be native_size or epoch_length"
+        )
+    if "model_prob_policy" in training_params and (not multi_task or len(keys) < 2):
+        raise ValueError("training.model_prob_policy requires at least two tasks")
     num_steps = training_params.get("numb_steps")
     num_epoch = training_params.get("numb_epoch")
     num_epoch_dict = training_params.get("num_epoch_dict") or {}
@@ -175,14 +182,18 @@ def resolve_step_schedule(
             "Either training.numb_steps (multi-task only) or "
             "training.num_epoch_dict must be set."
         )
-    policy = training_params.get("model_prob_policy", "native_size")
     if policy == "epoch_length" and not training_params.get("model_prob"):
         lengths = np.asarray(
             _epoch_lengths(keys, epoch_length, broadcast), dtype=np.float64
         )
-        return StepSchedule(
-            num_steps=int(num_steps), model_prob=lengths / lengths.sum()
-        )
+        model_prob = lengths / lengths.sum()
+        if is_node_main_process(rank):
+            log.info(
+                "Computed model_prob=%s from nominal epoch lengths %s.",
+                model_prob,
+                lengths,
+            )
+        return StepSchedule(num_steps=int(num_steps), model_prob=model_prob)
     model_prob = resolve_model_prob(
         keys,
         training_params.get("model_prob"),
