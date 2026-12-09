@@ -32,9 +32,9 @@ supported by energy-model testing.
 
 ## Compare energy and force errors across systems
 
-With `dp test -m graph.pb -s /path/to/system -d detail`, `detail.e.out` contains reference and predicted **total energies**, one row per frame. Plot the second column against the first and compare with the equality line. Systems with different compositions or atom counts can occupy distinct energy ranges even when their errors are small. Use `detail.e_peratom.out` to compare energies per atom, and inspect the prediction minus the reference separately for each system to identify systematic offsets. For ordinary energy models, `detail.f.out` contains the three reference and three predicted force components for each atom; these can share one parity plot across systems.
+With `dp test -m graph.pb -s /path/to/system -d detail`, `detail.e.out` contains reference and predicted **total energies**, one row per frame. Plot the second column against the first and compare with the equality line. Systems with different compositions or atom counts can occupy distinct energy ranges even when their errors are small. For mixed-type data, `detail.e_peratom.out` divides by the padded atom count. Divide total energy by the number of real atoms to compare energies per real atom. Inspect the prediction minus the reference separately for each system to identify systematic offsets. For ordinary energy models, `detail.f.out` contains the three reference and three predicted force components for each atom; exclude rows with input atom type `-1` (padding) before plotting.
 
-Use only frames with a reference label for the quantity plotted. Detail files include zero placeholders for missing energy or force labels even though the summary metrics skip them. To keep systems separate, run each with its own detail prefix. A shared prefix appends rows without a new system header.
+Use only frames with a reference label for the quantity plotted. Detail files include zero placeholders for missing energy or force labels. Summary metrics use the first set to determine label availability, so mixed availability can include placeholders or omit later labels. Within one invocation, successive systems append to the same files. Separate invocations overwrite them. Use suffix-free prefixes such as `run_sysA` and `run_sysB` to retain both results.
 
 ## Evaluate stress
 
