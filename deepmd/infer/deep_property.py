@@ -29,8 +29,9 @@ class DeepProperty(DeepEval):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        External ASE neighbor list for TensorFlow frozen graphs (.pb) or PyTorch
+        Exportable neighbor-list models. Graph-routed exports and TensorFlow 2
+        SavedModels use their own neighbor search.
     **kwargs : dict
         Keyword arguments.
     """

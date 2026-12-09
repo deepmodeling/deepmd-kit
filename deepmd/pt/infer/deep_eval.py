@@ -180,7 +180,6 @@ class DeepEval(DeepEvalBackend):
             )
         self.output_def = output_def
         self.model_path = model_file
-        self.neighbor_list = neighbor_list
         self._neighbor_graph_method = neighbor_graph_method
         self._neighbor_skin = neighbor_skin
         # data modifier, populated only for frozen .pth models that carry one
@@ -370,7 +369,6 @@ class DeepEval(DeepEvalBackend):
             # backend output is "polar").  Restrict strategies to energy models
             # and fall back to native for the other fitting types.
             unsupported = "non-energy models"
-        ase_provided = self.neighbor_list is not None
 
         if nlist_backend in ("vesin", "nv"):
             if unsupported is not None:
@@ -378,14 +376,9 @@ class DeepEval(DeepEvalBackend):
                     f"nlist_backend='{nlist_backend}' is not supported for "
                     f"{unsupported}; use nlist_backend='native' (or 'auto')."
                 )
-            if ase_provided:
-                raise ValueError(
-                    f"nlist_backend='{nlist_backend}' conflicts with an "
-                    "explicitly supplied ASE neighbor_list; pass only one."
-                )
         self._nlist_builder = (
             make_neighbor_list(nlist_backend, DEVICE, self._neighbor_skin)
-            if unsupported is None and not ase_provided
+            if unsupported is None
             else None
         )
 

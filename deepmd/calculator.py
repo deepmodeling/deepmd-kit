@@ -150,7 +150,9 @@ class DP(Calculator):
         mapping of element types and their numbers, best left None and the calculator
         will infer this information from model, by default None
     neighbor_list : ase.neighborlist.NeighborList, optional
-        The neighbor list object. If None, then build the native neighbor list.
+        External ASE neighbor list for TensorFlow frozen graphs (.pb) or PyTorch
+        Exportable neighbor-list models. Graph-routed exports and TensorFlow 2
+        SavedModels use their own neighbor search.
     head : Union[str, None], optional
         a specific model branch choosing from pretrained model, by default None
     nlist_backend : str, optional

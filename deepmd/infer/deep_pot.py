@@ -31,9 +31,9 @@ class DeepPot(DeepEval):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        Optional external ASE neighbor list for TensorFlow or a compatible PyTorch
-        Exportable neighbor-list model. Other backends use their native search
-        and reject an external list.
+        External ASE neighbor list for TensorFlow frozen graphs (.pb) or PyTorch
+        Exportable neighbor-list models. Graph-routed exports and TensorFlow 2
+        SavedModels use their own neighbor search.
     **kwargs : dict
         Keyword arguments.
 

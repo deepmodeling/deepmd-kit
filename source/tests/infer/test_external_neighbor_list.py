@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import importlib
 
 import pytest
+
+from deepmd.infer import (
+    DeepEval,
+    DeepPot,
+)
 
 
 @pytest.mark.parametrize(
@@ -11,10 +15,11 @@ import pytest
         ("torch", "pt", ".pth"),
         ("flax", "jax", ".savedmodel"),
         ("paddle", "pd", ".pd"),
+        ("tensorflow", "tf2", ".savedmodeltf"),
     ],
 )
 def test_reject_external_neighbor_list(package, backend, suffix):
     pytest.importorskip(package)
-    evaluator = importlib.import_module(f"deepmd.{backend}.infer.deep_eval").DeepEval
-    with pytest.raises(NotImplementedError, match="neighbor_list"):
-        evaluator("unused" + suffix, None, neighbor_list=object())
+    for evaluator in (DeepEval, DeepPot):
+        with pytest.raises(NotImplementedError, match="neighbor_list"):
+            evaluator("unused" + suffix, neighbor_list=object())
