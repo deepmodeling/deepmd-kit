@@ -51,6 +51,7 @@ class TestGetModel(unittest.TestCase):
         for config in (
             params,
             dict(params, descriptor={"type": "DPA4C"}),
+            dict(params, descriptor={"type": "hybrid", "list": [{"type": "DPA4C"}]}),
             dict(params, spin={"scheme": "native"}),
             dict(params, bridging_method="zbl"),
             {"type": "linear_ener", "models": [params]},

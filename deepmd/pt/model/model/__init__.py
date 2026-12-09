@@ -117,6 +117,9 @@ def _reject_dpa4c(model_params: dict, shared: dict | None = None) -> None:
             "DPA4C requires the PyTorch Exportable backend. "
             "To freeze this checkpoint, use dp --pt-expt freeze."
         )
+    if isinstance(descriptor, dict) and descriptor.get("type") == "hybrid":
+        for child in descriptor.get("list", []):
+            _reject_dpa4c({"descriptor": child}, shared)
     for submodel in model_params.get("models", []):
         _reject_dpa4c(submodel, model_params.get("shared_dict", shared))
 
