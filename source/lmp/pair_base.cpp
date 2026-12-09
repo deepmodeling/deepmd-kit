@@ -135,6 +135,11 @@ void PairDeepBaseModel::make_fparam_from_compute(vector<double>& fparam) {
 // Nested computes consult invocation bits without checking timestamps. Keep
 // same-step results cached when pair evaluation runs between output steps.
 static void expire_compute_results(LAMMPS* lmp) {
+  if (lmp->update->whichflag == 2) {
+    lmp->error->all(
+        FLERR,
+        "Compute-derived model parameters are unsupported during minimization");
+  }
   const auto step = lmp->update->ntimestep;
   for (int i = 0; i < lmp->modify->ncompute; ++i) {
 #if LAMMPS_VERSION_NUMBER >= 20220107

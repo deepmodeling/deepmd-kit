@@ -370,3 +370,20 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
     )
     np.testing.assert_allclose(energy, ref[0].item(), atol=1e-9)
     np.testing.assert_allclose(forces, ref[1][0], atol=1e-9)
+    if (
+        options.startswith("fparam_from_compute sums")
+        or "aparam_from_compute mapped" in options
+    ):
+        commands[-2:] = ["min_style cg", "minimize 0.0 1e-8 10 100"]
+        trial = subprocess.run(
+            [lmp, "-log", "none"],
+            input="\n".join(commands) + "\n",
+            cwd=tmp_path,
+            text=True,
+            capture_output=True,
+        )
+        assert trial.returncode != 0
+        assert (
+            "Compute-derived model parameters are unsupported during minimization"
+            in trial.stdout + trial.stderr
+        )
