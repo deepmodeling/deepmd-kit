@@ -387,8 +387,9 @@ def main_parser() -> argparse.ArgumentParser:
     )
     parser_frz.add_argument(
         "--no-comm-artifact",
+        "--single-rank",
         action="store_true",
-        help="(PyTorch Exportable) Skip compiling the MPI communication artifact "
+        help="(Supported backend: PyTorch Exportable) Skip compiling the MPI communication artifact "
         "when freezing a .pt2 model for single-rank inference.",
     )
     parser_frz.add_argument(
@@ -1219,7 +1220,9 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         and (parsed_args.compress or parsed_args.no_comm_artifact)
         and BACKEND_TABLE[parsed_args.backend] != "pytorch-exportable"
     ):
-        option = "--compress" if parsed_args.compress else "--no-comm-artifact"
+        option = (
+            "--compress" if parsed_args.compress else "--single-rank/--no-comm-artifact"
+        )
         parser.error(f"freeze {option} requires --pt-expt (PyTorch Exportable)")
     if parsed_args.command is None:
         parser.print_help()
