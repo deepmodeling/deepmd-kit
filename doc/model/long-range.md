@@ -215,10 +215,11 @@ evaluates, whose mesh the operator transforms.
 A trained checkpoint (`.pt`) and the frozen model are evaluated by `dp test`
 and the Python inference interface; the C++ interface and LAMMPS, with
 `pair_style deepmd` and `pair_style deepmd/kk`, read the `.pt2` archive.
-A DPA4 model keeps the module on its graph lower: the archive carries the
-topologies of the module, and every consumer evaluates them there. A DPA4
-descriptor is not compressed, so the compressed deployment and its dedicated
-operator do not apply.
+A DPA4 model keeps the long-range module on its graph lower. The archive
+records the required topology names and parameters. The Python and C++
+inference interfaces use this metadata to build the topology inputs for each
+frame before calling the graph lower. A DPA4 descriptor is not compressed,
+so the compressed deployment and its dedicated operator do not apply.
 Since the sum covers the complete system, LAMMPS runs a model whose module
 serves no periodic system with non-periodic boundaries (`f`, `s` or `m`) in
 every dimension, and a model with `periodic: true` with boundaries periodic in
