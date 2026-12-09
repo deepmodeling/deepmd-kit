@@ -130,6 +130,128 @@ def test_timed_out_release_recovers_for_cross_process_waiter(tmp_path):
 
 
 @pytest.mark.timeout(40)
+def test_deferred_release_retries_transient_read_and_unlink_errors_for_waiter(
+    tmp_path,
+):
+    """Transient read/unlink errors during deferred release retry and unblock waiters."""
+    source = tmp_path / "input.xyz"
+    source.write_text("1\n\nH 0 0 0\n")
+    output = tmp_path / "output.lmdb"
+    lock_path = tmp_path / "conversion.lock"
+    ctx = multiprocessing.get_context("spawn")
+    guard_acquired, release_guard, waiter_done = [ctx.Event() for _ in range(3)]
+    holder = ctx.Process(
+        target=_hold_guard_process,
+        args=(str(lock_path), guard_acquired, release_guard),
+    )
+    waiter = ctx.Process(
+        target=_waiter_after_deferred_release,
+        args=(str(source), str(output), str(lock_path), waiter_done),
+    )
+    processes = []
+    read_failed = False
+    unlink_failed = False
+    retired_kept_after_read_err = False
+    retired_kept_after_unlink_err = False
+    original_read_text = Path.read_text
+    original_unlink = Path.unlink
+    original_unlink_owned = data_conversion._ConversionLock._unlink_owned_under_guard
+    in_guarded_unlink = False
+
+    def flaky_read_text(self, *args, **kwargs):
+        nonlocal read_failed
+        if self == lock_path and in_guarded_unlink and not read_failed:
+            read_failed = True
+            raise OSError("transient NFS read error")
+        return original_read_text(self, *args, **kwargs)
+
+    def flaky_unlink(self, *args, **kwargs):
+        nonlocal unlink_failed
+        if self == lock_path and in_guarded_unlink and not unlink_failed:
+            unlink_failed = True
+            raise OSError("transient NFS unlink error")
+        return original_unlink(self, *args, **kwargs)
+
+    def tracked_unlink_owned(self):
+        nonlocal in_guarded_unlink
+        nonlocal retired_kept_after_read_err, retired_kept_after_unlink_err
+        had_read_err = read_failed
+        had_unlink_err = unlink_failed
+        in_guarded_unlink = True
+        try:
+            done = original_unlink_owned(self)
+        finally:
+            in_guarded_unlink = False
+        if not had_read_err and read_failed:
+            with data_conversion._RETIRED_LOCK_TOKENS_LOCK:
+                retired_kept_after_read_err = (
+                    not done
+                    and not self._released.is_set()
+                    and self._token in data_conversion._RETIRED_LOCK_TOKENS
+                )
+        if not had_unlink_err and unlink_failed:
+            with data_conversion._RETIRED_LOCK_TOKENS_LOCK:
+                retired_kept_after_unlink_err = (
+                    not done
+                    and not self._released.is_set()
+                    and self._token in data_conversion._RETIRED_LOCK_TOKENS
+                )
+        return done
+
+    try:
+        with (
+            patch.object(data_conversion, "_CONVERSION_LOCK_HEARTBEAT_SECONDS", 0.02),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS", 0.05
+            ),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS", 0.1
+            ),
+            patch.object(data_conversion, "_CONVERSION_LOCK_RETRY_SECONDS", 0.01),
+            patch.object(Path, "read_text", flaky_read_text),
+            patch.object(Path, "unlink", flaky_unlink),
+            patch.object(
+                data_conversion._ConversionLock,
+                "_unlink_owned_under_guard",
+                tracked_unlink_owned,
+            ),
+        ):
+            lock = data_conversion._ConversionLock(lock_path)
+            holder.start()
+            processes.append(holder)
+            assert guard_acquired.wait(15)
+
+            lock.release()
+            assert lock_path.exists()
+
+            waiter.start()
+            processes.append(waiter)
+            release_guard.set()
+            holder.join(10)
+            assert holder.exitcode == 0
+
+            assert waiter_done.wait(15), "waiter stranded after transient release error"
+            waiter.join(10)
+            assert waiter.exitcode == 0
+            if lock._deferred_thread is not None:
+                lock._deferred_thread.join(timeout=5)
+            assert read_failed
+            assert unlink_failed
+            assert retired_kept_after_read_err
+            assert retired_kept_after_unlink_err
+            assert not lock_path.exists()
+            with data_conversion._RETIRED_LOCK_TOKENS_LOCK:
+                assert lock._token not in data_conversion._RETIRED_LOCK_TOKENS
+    finally:
+        release_guard.set()
+        for process in processes:
+            process.join(5)
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+
+
+@pytest.mark.timeout(40)
 def test_competing_recovery_cannot_unlink_live_successor(tmp_path):
     """A successor cannot enter the inode-check/unlink critical section."""
     path = tmp_path / "conversion.lock"

@@ -2311,6 +2311,220 @@ class TestDpdataFormatConversion(unittest.TestCase):
                 lock.release()
         self.assertFalse(lock_path.exists())
 
+    def test_release_retries_inconclusive_read_and_unlink_without_evicting_successor(
+        self,
+    ) -> None:
+        """Inconclusive read/unlink errors retry and never unlink a successor."""
+        lock_path = self.root / "flaky-release.lock"
+        original_read_text = Path.read_text
+        original_unlink = Path.unlink
+
+        with (
+            patch.object(data_conversion, "_CONVERSION_LOCK_HEARTBEAT_SECONDS", 5.0),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS", 0.05
+            ),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS", 0.5
+            ),
+            patch.object(data_conversion, "_CONVERSION_LOCK_RETRY_SECONDS", 0.01),
+        ):
+            # 1) One-shot payload read error during direct release() retries
+            # instead of falsely treating the lock as replaced and stranding it.
+            read_calls = 0
+
+            def flaky_read_once(path: Path, *args: object, **kwargs: object) -> str:
+                nonlocal read_calls
+                if path == lock_path:
+                    read_calls += 1
+                    if read_calls == 1:
+                        raise OSError("transient read error")
+                return original_read_text(path, *args, **kwargs)
+
+            lock = data_conversion._ConversionLock(lock_path)
+            with patch.object(Path, "read_text", flaky_read_once):
+                lock.release()
+            self.assertGreaterEqual(read_calls, 2)
+            self.assertIsNone(
+                data_conversion._wait_for_conversion(self.source, self.root, lock_path)
+            )
+            self.assertFalse(lock_path.exists())
+
+            # 2) One-shot unlink error during direct release() retries and
+            # allows a real waiter to proceed.
+            unlink_calls = 0
+
+            def flaky_unlink_once(path: Path, *args: object, **kwargs: object) -> None:
+                nonlocal unlink_calls
+                if path == lock_path:
+                    unlink_calls += 1
+                    if unlink_calls == 1:
+                        raise OSError("transient unlink error")
+                return original_unlink(path, *args, **kwargs)
+
+            lock2 = data_conversion._ConversionLock(lock_path)
+            with patch.object(Path, "unlink", flaky_unlink_once):
+                lock2.release()
+            self.assertGreaterEqual(unlink_calls, 2)
+            self.assertIsNone(
+                data_conversion._wait_for_conversion(self.source, self.root, lock_path)
+            )
+            self.assertFalse(lock_path.exists())
+
+            # 3) An inconclusive read error followed by a same-inode successor
+            # replacement must retry, recognize the successor token, and leave
+            # the successor's lock intact while retiring our own token.
+            lock3 = data_conversion._ConversionLock(lock_path)
+            replaced = False
+
+            def read_error_then_successor(
+                path: Path, *args: object, **kwargs: object
+            ) -> str:
+                nonlocal replaced
+                if path == lock_path and not replaced:
+                    replaced = True
+                    successor_payload = {
+                        "hostname": data_conversion.socket.gethostname(),
+                        "pid": os.getpid(),
+                        "process_start": data_conversion._process_start_time(
+                            os.getpid()
+                        ),
+                        "created": data_conversion.time.time(),
+                        "token": "successor-after-inconclusive-read",
+                    }
+                    path.write_text(json.dumps(successor_payload))
+                    raise OSError("transient read before successor")
+                return original_read_text(path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", read_error_then_successor):
+                lock3.release()
+            if lock3._deferred_thread is not None:
+                lock3._deferred_thread.join(timeout=2.0)
+            self.assertTrue(replaced)
+            self.assertTrue(lock_path.exists())
+            self.assertEqual(
+                json.loads(lock_path.read_text())["token"],
+                "successor-after-inconclusive-read",
+            )
+            with data_conversion._RETIRED_LOCK_TOKENS_LOCK:
+                self.assertNotIn(lock3._token, data_conversion._RETIRED_LOCK_TOKENS)
+            lock_path.unlink(missing_ok=True)
+
+        # 4) Heartbeat also survives a one-shot ownership read OSError.
+        hb_reads = 0
+        hb_succeeded = data_conversion.threading.Event()
+        original_utime = os.utime
+
+        def flaky_hb_read(path: Path, *args: object, **kwargs: object) -> str:
+            nonlocal hb_reads
+            if path == lock_path:
+                hb_reads += 1
+                if hb_reads == 1:
+                    raise OSError("transient heartbeat read error")
+            return original_read_text(path, *args, **kwargs)
+
+        def record_utime(*args: object, **kwargs: object) -> None:
+            original_utime(args[0], args[1])
+            hb_succeeded.set()
+
+        with (
+            patch.object(data_conversion, "_CONVERSION_LOCK_HEARTBEAT_SECONDS", 0.02),
+            patch.object(Path, "read_text", flaky_hb_read),
+            patch.object(data_conversion.os, "utime", side_effect=record_utime),
+        ):
+            lock4 = data_conversion._ConversionLock(lock_path)
+            try:
+                self.assertTrue(hb_succeeded.wait(2.0))
+                self.assertGreaterEqual(hb_reads, 2)
+                self.assertTrue(lock4._thread.is_alive())
+            finally:
+                lock4.release()
+        self.assertFalse(lock_path.exists())
+
+    def test_release_timeout_stays_bounded_when_ownership_io_stalls(self) -> None:
+        """Stalled ownership I/O in heartbeat cleanup must not block release()."""
+        lock_path = self.root / "stalled-ownership-io.lock"
+        utime_entered = data_conversion.threading.Event()
+        utime_unblock = data_conversion.threading.Event()
+        ownership_io_entered = data_conversion.threading.Event()
+        ownership_io_unblock = data_conversion.threading.Event()
+        original_utime = os.utime
+        original_read_text = Path.read_text
+
+        with (
+            patch.object(data_conversion, "_CONVERSION_LOCK_HEARTBEAT_SECONDS", 0.02),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS", 0.05
+            ),
+            patch.object(
+                data_conversion, "_CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS", 0.1
+            ),
+            patch.object(data_conversion, "_CONVERSION_LOCK_RETRY_SECONDS", 0.01),
+        ):
+            lock_holder: list[data_conversion._ConversionLock] = []
+
+            def paused_utime(*args: object, **kwargs: object) -> None:
+                utime_entered.set()
+                utime_unblock.wait(5.0)
+                original_utime(args[0], args[1])
+
+            def stalled_read_text(path: Path, *args: object, **kwargs: object) -> str:
+                if (
+                    path == lock_path
+                    and lock_holder
+                    and lock_holder[0]._stop.is_set()
+                    and not ownership_io_entered.is_set()
+                ):
+                    # Heartbeat has seen _stop and entered _unlink_owned_under_guard;
+                    # stall its ownership read while it holds the OS guard.
+                    ownership_io_entered.set()
+                    ownership_io_unblock.wait(5.0)
+                return original_read_text(path, *args, **kwargs)
+
+            with (
+                patch.object(data_conversion.os, "utime", side_effect=paused_utime),
+                patch.object(Path, "read_text", stalled_read_text),
+            ):
+                lock = data_conversion._ConversionLock(lock_path)
+                lock_holder.append(lock)
+
+                def release_utime_once_stopping() -> None:
+                    while not lock._stop.is_set():
+                        data_conversion.time.sleep(0.005)
+                    utime_unblock.set()
+
+                trigger = data_conversion.threading.Thread(
+                    target=release_utime_once_stopping, daemon=True
+                )
+                trigger.start()
+                try:
+                    self.assertTrue(utime_entered.wait(2.0))
+                    start = data_conversion.time.monotonic()
+                    lock.release()
+                    elapsed = data_conversion.time.monotonic() - start
+                    # Heartbeat was actively stalled in ownership I/O, yet
+                    # release() still returned within its bounded timeout
+                    # instead of blocking on _cleanup_lock.
+                    self.assertTrue(ownership_io_entered.is_set())
+                    self.assertFalse(ownership_io_unblock.is_set())
+                    self.assertLess(elapsed, 2.0)
+                    with data_conversion._RETIRED_LOCK_TOKENS_LOCK:
+                        self.assertIn(lock._token, data_conversion._RETIRED_LOCK_TOKENS)
+                finally:
+                    utime_unblock.set()
+                    ownership_io_unblock.set()
+                    trigger.join(timeout=2.0)
+                    lock._thread.join(timeout=2.0)
+                    if lock._deferred_thread is not None:
+                        lock._deferred_thread.join(timeout=2.0)
+
+            self.assertFalse(lock_path.exists())
+            with data_conversion._RETIRED_LOCK_TOKENS_LOCK:
+                self.assertNotIn(lock._token, data_conversion._RETIRED_LOCK_TOKENS)
+            fresh = data_conversion._ConversionLock(lock_path)
+            fresh.release()
+            self.assertFalse(lock_path.exists())
+
     def test_zombie_linux_lock_owner_is_recovered(self) -> None:
         """An unreaped Linux zombie process must be treated as dead, not alive."""
         lock_path = self.root / "zombie.lock"

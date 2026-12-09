@@ -52,6 +52,7 @@ _CONVERSION_LOCK_HEARTBEAT_SECONDS = 5.0
 # never hangs the converting process indefinitely during shutdown.
 _CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS = 5.0
 _CONVERSION_LOCK_RELEASE_TIMEOUT_SECONDS = 10.0
+_CONVERSION_LOCK_RETRY_SECONDS = 0.25
 # Allow for shared-filesystem attribute caching before diagnosing a stalled
 # heartbeat. Remote owner liveness still cannot be inferred from elapsed time.
 _CONVERSION_LOCK_STALE_SECONDS = 300.0
@@ -429,44 +430,35 @@ def _same_lock_file(lock_path: Path, expected: os.stat_result) -> bool:
     return (current.st_dev, current.st_ino) == (expected.st_dev, expected.st_ino)
 
 
-def _owns_lock_file(lock_path: Path, expected: os.stat_result, token: str) -> bool:
-    """Whether *lock_path* still names our exact lock inode and owner token.
+def _check_lock_ownership(
+    lock_path: Path, expected: os.stat_result, token: str
+) -> bool | None:
+    """Return lock ownership state: True (owned), False (absent/replaced), or None.
 
     Checking both the stat identity and per-acquisition token protects
     successors even on filesystems that reuse or report constant/zero inodes.
-    """
-    if not _same_lock_file(lock_path, expected):
-        return False
-    try:
-        payload = json.loads(lock_path.read_text())
-    except (OSError, ValueError):
-        return False
-    return isinstance(payload, dict) and payload.get("token") == token
-
-
-def _lock_clearly_not_owned(
-    lock_path: Path, expected: os.stat_result, token: str
-) -> bool:
-    """Return True only when *lock_path* is definitively absent or replaced.
-
-    Transient read errors outside the guard return False so deferred cleanup
-    still acquires the guard and verifies ownership before giving up.
+    Returning ``None`` on transient ``OSError`` or unreadable/malformed
+    payloads distinguishes inconclusive reads from a confirmed missing or
+    replaced lock so callers retry instead of unlinking an unverified file or
+    falsely marking release complete.
     """
     try:
         current = lock_path.stat(follow_symlinks=False)
     except FileNotFoundError:
-        return True
-    except OSError:
         return False
+    except OSError:
+        return None
     if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
-        return True
+        return False
     try:
         payload = json.loads(lock_path.read_text())
     except FileNotFoundError:
-        return True
-    except (OSError, ValueError):
         return False
-    return isinstance(payload, dict) and payload.get("token") != token
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload.get("token") == token
 
 
 def _conversion_lock_guard(lock_path: Path, *, timeout: float = -1) -> FileLock:
@@ -516,15 +508,54 @@ class _ConversionLock:
                 self.path.unlink(missing_ok=True)
                 raise
 
-    def _unlink_owned_under_guard(self) -> None:
-        """Remove our lock file if still owned; caller must hold the guard."""
+    def _unlink_owned_under_guard(self) -> bool:
+        """Remove our lock file if still owned; caller must hold the guard.
+
+        Returns ``True`` only when release is definitively complete (our lock
+        was unlinked or confirmed absent/replaced). Returns ``False`` on an
+        inconclusive ownership read or transient unlink error so the caller
+        keeps the retired token active and retries without touching another
+        owner's lock.
+
+        All filesystem I/O stays outside ``self._cleanup_lock`` so a stalled
+        ownership check or unlink cannot block ``release()``'s timeout handler
+        from retiring the token and scheduling deferred cleanup within its
+        bounded timeout.
+        """
+        if self._released.is_set():
+            return True
+        owned = _check_lock_ownership(self.path, self._stat, self._token)
+        if owned is None:
+            return False
+        if owned:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                log.warning(
+                    "Failed to unlink dpdata conversion lock %s; will retry",
+                    self.path,
+                    exc_info=True,
+                )
+                return False
+        with self._cleanup_lock:
+            _discard_retired_token(self._token)
+            self._released.set()
+        return True
+
+    def _schedule_deferred_release(self, message: str) -> None:
+        """Retire this lock token and ensure a deferred cleanup thread runs."""
         with self._cleanup_lock:
             if self._released.is_set():
                 return
-            if _owns_lock_file(self.path, self._stat, self._token):
-                self.path.unlink(missing_ok=True)
-            _discard_retired_token(self._token)
-            self._released.set()
+            _mark_retired_token(self._token)
+            if self._deferred_thread is None or not self._deferred_thread.is_alive():
+                self._deferred_thread = threading.Thread(
+                    target=self._deferred_release,
+                    name="deepmd-dpdata-conversion-lock-release",
+                    daemon=True,
+                )
+                self._deferred_thread.start()
+        log.warning(message, self.path)
 
     def _heartbeat(self) -> None:
         while not self._stop.wait(_CONVERSION_LOCK_HEARTBEAT_SECONDS):
@@ -535,11 +566,20 @@ class _ConversionLock:
                     if self._stop.is_set():
                         self._unlink_owned_under_guard()
                         return
-                    if not _owns_lock_file(self.path, self._stat, self._token):
+                    owned = _check_lock_ownership(self.path, self._stat, self._token)
+                    if owned is False:
                         return
+                    if owned is None:
+                        log.warning(
+                            "Could not verify ownership of conversion lock %s "
+                            "during heartbeat; will retry on next heartbeat",
+                            self.path,
+                        )
+                        continue
                     # Windows does not support follow_symlinks=False on os.utime;
-                    # _owns_lock_file already verified under the guard that this
-                    # path still names our regular lock inode and owner token.
+                    # _check_lock_ownership already verified under the guard
+                    # that this path still names our regular lock inode and
+                    # owner token.
                     if os.utime in os.supports_follow_symlinks:
                         os.utime(self.path, None, follow_symlinks=False)
                     else:
@@ -568,9 +608,10 @@ class _ConversionLock:
                 )
 
     def _deferred_release(self) -> None:
-        """Wait for a transiently stalled guard to clear and remove our lock."""
+        """Retry until a stalled guard or transient I/O error clears and unlink."""
+        logged_error = False
         while not self._released.is_set():
-            if _lock_clearly_not_owned(self.path, self._stat, self._token):
+            if _check_lock_ownership(self.path, self._stat, self._token) is False:
                 with self._cleanup_lock:
                     _discard_retired_token(self._token)
                     self._released.set()
@@ -579,25 +620,38 @@ class _ConversionLock:
                 with _conversion_lock_guard(
                     self.path, timeout=_CONVERSION_LOCK_GUARD_TIMEOUT_SECONDS
                 ):
-                    self._unlink_owned_under_guard()
-                    return
+                    if self._unlink_owned_under_guard():
+                        return
             except Timeout:
                 continue
             except OSError:
+                if not logged_error:
+                    log.warning(
+                        "Transient error during deferred release of dpdata "
+                        "conversion lock %s; will retry",
+                        self.path,
+                        exc_info=True,
+                    )
+                    logged_error = True
+                self._released.wait(_CONVERSION_LOCK_RETRY_SECONDS)
+                continue
+            if not logged_error:
                 log.warning(
-                    "Failed during deferred release of dpdata conversion lock %s",
+                    "Could not yet verify or unlink dpdata conversion lock %s "
+                    "during deferred release; will retry",
                     self.path,
-                    exc_info=True,
                 )
-                return
+                logged_error = True
+            self._released.wait(_CONVERSION_LOCK_RETRY_SECONDS)
 
     def release(self) -> None:
         """Stop heartbeating and remove only the lock inode/token we own.
 
-        If the guard lock is transiently stalled beyond the release timeout,
+        If the guard lock is transiently stalled or ownership verification /
+        unlinking hits a transient filesystem error beyond the release timeout,
         mark this lock token retired for immediate same-process recovery and
-        schedule a daemon cleanup thread to remove our owned lock file once
-        the guard clears so waiting processes never wedge indefinitely.
+        schedule a daemon cleanup thread to retry once the stall or error
+        clears so waiting processes never wedge indefinitely.
         """
         self._stop.set()
         if self._released.is_set():
@@ -612,30 +666,36 @@ class _ConversionLock:
             )
         if self._released.is_set():
             return
-        remaining = max(0.0, deadline - time.monotonic())
-        try:
-            with _conversion_lock_guard(self.path, timeout=remaining):
-                self._unlink_owned_under_guard()
-        except Timeout:
-            with self._cleanup_lock:
-                if self._released.is_set():
-                    return
-                _mark_retired_token(self._token)
-                if (
-                    self._deferred_thread is None
-                    or not self._deferred_thread.is_alive()
-                ):
-                    self._deferred_thread = threading.Thread(
-                        target=self._deferred_release,
-                        name="deepmd-dpdata-conversion-lock-release",
-                        daemon=True,
-                    )
-                    self._deferred_thread.start()
-            log.warning(
-                "Timed out acquiring conversion lock guard while releasing %s; "
-                "scheduled deferred cleanup once guard clears",
-                self.path,
+        while not self._released.is_set():
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                with _conversion_lock_guard(self.path, timeout=remaining):
+                    if self._unlink_owned_under_guard():
+                        return
+            except Timeout:
+                self._schedule_deferred_release(
+                    "Timed out acquiring conversion lock guard while releasing "
+                    "%s; scheduled deferred cleanup once guard clears"
+                )
+                return
+            except OSError:
+                log.warning(
+                    "Transient error acquiring conversion lock guard while "
+                    "releasing %s; will retry",
+                    self.path,
+                    exc_info=True,
+                )
+            retry_wait = min(
+                _CONVERSION_LOCK_RETRY_SECONDS,
+                max(0.0, deadline - time.monotonic()),
             )
+            if retry_wait <= 0.0:
+                self._schedule_deferred_release(
+                    "Could not verify or unlink dpdata conversion lock %s "
+                    "before release timeout; scheduled deferred cleanup"
+                )
+                return
+            self._released.wait(retry_wait)
 
 
 def _lock_owner_is_alive(payload: dict[str, Any]) -> bool | None:
