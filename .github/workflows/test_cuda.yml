@@ -131,19 +131,24 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install -U uv
-      - run: source/install/uv_with_retry.sh pip install --system torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-      - *check-cuda-device
+      - name: Install a PyTorch wheel compatible with the runner GPU
+        run: |
+          capability=$(nvidia-smi --id=0 --query-gpu=compute_cap --format=csv,noheader)
+          wheel=cu128
+          if (( ${capability%%.*} < 8 )); then wheel=cu126; fi
+          source/install/uv_with_retry.sh pip install --system torch==2.11.0 --index-url "https://download.pytorch.org/whl/$wheel"
       - run: source/install/uv_with_retry.sh pip install --system -e '.[torch,test]'
         env:
           DP_ENABLE_TENSORFLOW: "0"
           DP_ENABLE_PYTORCH: "0"
+      - *check-cuda-device
       - name: Compare compiled and eager training across batch shapes
         env:
           CUDA_VISIBLE_DEVICES: 0
           DEVICE: cuda
           NUM_WORKERS: 0
         run: |
-          python -c 'from deepmd.pt_expt.utils.env import DEVICE; assert DEVICE.type == "cuda"'
+          python -c 'import torch; from deepmd.pt_expt.utils.env import DEVICE; assert torch.__version__.startswith("2.11."); assert DEVICE.type == "cuda"'
           python -m pytest -q source/tests/pt_expt/test_training.py::TestCompiledVaryingNatoms::test_compiled_matches_uncompiled_varying_natoms_se_e2_a --junitxml=compile.xml
           python -c 'import xml.etree.ElementTree as ET; suite = ET.parse("compile.xml").find(".//testsuite"); assert int(suite.attrib["tests"]) == 1 and int(suite.attrib["skipped"]) == 0'
 
