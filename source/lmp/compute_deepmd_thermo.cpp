@@ -56,17 +56,17 @@ double ComputeDeepmdThermo::compute_scalar() {
   invoked_scalar = update->ntimestep;
 
   if (thermo_type == FREE_ENERGY) {
-    const double local = pair->get_free_energy_LAMMPS();
+    double local = pair->get_free_energy_LAMMPS();
     MPI_Allreduce(&local, &scalar, 1, MPI_DOUBLE, MPI_SUM, world);
     return scalar;
   }
 
   // A rank without model output contributes zero. Check availability across
   // all ranks so empty ranks neither reject a valid model nor imply support.
-  const double local[2] = {thermo_type == ELE_ENTROPY
-                               ? pair->get_ele_entropy_LAMMPS()
-                               : pair->get_internal_energy_LAMMPS(),
-                           pair->has_electronic_thermo() ? 1.0 : 0.0};
+  double local[2] = {thermo_type == ELE_ENTROPY
+                         ? pair->get_ele_entropy_LAMMPS()
+                         : pair->get_internal_energy_LAMMPS(),
+                     pair->has_electronic_thermo() ? 1.0 : 0.0};
   double global[2];
   MPI_Allreduce(local, global, 2, MPI_DOUBLE, MPI_SUM, world);
   if (global[1] == 0.0) {
