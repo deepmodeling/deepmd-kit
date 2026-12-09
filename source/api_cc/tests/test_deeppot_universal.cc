@@ -2069,6 +2069,12 @@ TEST_P(FParamAParamDeepPotTest, JAXZeroesReusedOutputsWithoutRealAtoms) {
   dp.compute(energy, force, virial, atomic_energy, atomic_virial, coord, atype,
              box, deepmd_test::fparam_value(), deepmd_test::aparam_value());
 
+  // Check the sizes first so the loop below cannot pass on cleared buffers.
+  ASSERT_EQ(energy.size(), 1u);
+  ASSERT_EQ(force.size(), static_cast<std::size_t>(natoms * 3));
+  ASSERT_EQ(virial.size(), 9u);
+  ASSERT_EQ(atomic_energy.size(), static_cast<std::size_t>(natoms));
+  ASSERT_EQ(atomic_virial.size(), static_cast<std::size_t>(natoms * 9));
   for (const auto* values :
        {&energy, &force, &virial, &atomic_energy, &atomic_virial}) {
     for (const double value : *values) {
