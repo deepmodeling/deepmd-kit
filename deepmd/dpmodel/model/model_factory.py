@@ -259,13 +259,10 @@ def get_linear_atomic_model(
         Backend learned atomic-model class.
     pairtab_model : type
         Backend pair-tabulation atomic-model class.
-    linear_atomic_model : type, optional
-        Backend linear composition atomic-model class. Defaults to the
-        dpmodel class. A backend that wraps dpmodel classes must pass its
-        own wrapper: otherwise the composition it gets back is a dpmodel
-        instance that its model wrapper has to convert, and conversion
-        keeps only what the portable record carries -- dropping any
-        runtime state the children hold (e.g. ``use_amp``).
+    linear_atomic_model : type
+        Backend linear composition class.
+    inner_potential_model : type
+        Backend analytical inner-potential class.
     descriptor_child_builder : callable, optional
         Backend hook for descriptor-bearing children: called with the
         child config (``type_map`` and the derived contact clamp already

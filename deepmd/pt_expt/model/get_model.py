@@ -11,7 +11,7 @@ import logging
 
 from deepmd.dpmodel.atomic_model.dp_atomic_model import DPAtomicModel as DPAtomicModelDP
 from deepmd.dpmodel.atomic_model.inner_potential import (
-    InnerPotentialAtomicModel,
+    InnerPotentialAtomicModel as InnerPotentialAtomicModelDP,
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel as LinearEnergyAtomicModelDP,
@@ -70,6 +70,7 @@ _WARNED_ONCE: set[str] = set()
 
 # wrapped atomic classes: constructed directly so live children keep their
 # runtime state (see the auto_wrapped_class invariant)
+InnerPotentialAtomicModel = auto_wrapped_class(InnerPotentialAtomicModelDP)
 DPAtomicModel = auto_wrapped_class(DPAtomicModelDP)
 PairTabAtomicModel = auto_wrapped_class(PairTabAtomicModelDP)
 LinearEnergyAtomicModel = auto_wrapped_class(LinearEnergyAtomicModelDP)

@@ -138,6 +138,43 @@ class TestModelFactory(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(TypeError, name):
                 BackendModelFactory(**{k: v for k, v in params.items() if k != name})
 
+    def test_injected_bridging_classes(self):
+        class Linear(_StandardModel):
+            pass
+
+        class Inner(_StandardModel):
+            pass
+
+        factory = BackendModelFactory(
+            descriptor_base=_DescriptorBase,
+            fitting_base=_FittingBase,
+            model_base=_BaseModel,
+            backend_name="test",
+            atomic_model=_AtomicModel,
+            pairtab_model=_PairTabModel,
+            zbl_model=_ZBLModel,
+            linear_atomic_model=Linear,
+            inner_potential_model=Inner,
+        )
+        descriptor = _Descriptor()
+        descriptor.precision = "float64"
+        learned = _AtomicModel(descriptor, None)
+        composed = factory.get_linear_atomic_model(
+            {
+                "type_map": ["H"],
+                "weights": "sum",
+                "models": [
+                    {"descriptor": {"type": "dpa4"}},
+                    {"type": "inner_potential"},
+                ],
+            },
+            descriptor_child_builder=lambda _: learned,
+        )
+        self.assertIsInstance(composed, Linear)
+        first, second = composed.kwargs["models"]
+        self.assertIs(first, learned)
+        self.assertIsInstance(second, Inner)
+
     def test_standard_routes(self) -> None:
         standard = _factory("standard")
         spin = _factory("spin")

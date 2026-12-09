@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
 
-from deepmd.dpmodel.atomic_model.inner_potential import (
-    InnerPotentialAtomicModel,
-)
 from deepmd.dpmodel.fitting.dpa4_ener import (
     _resolve_auto_neuron,
 )
@@ -12,6 +9,9 @@ from deepmd.dpmodel.model.model_factory import (
 )
 from deepmd.jax.atomic_model.dp_atomic_model import (
     DPAtomicModel,
+)
+from deepmd.jax.atomic_model.inner_potential import (
+    InnerPotentialAtomicModel,
 )
 from deepmd.jax.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
