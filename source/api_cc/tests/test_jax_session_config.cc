@@ -130,3 +130,10 @@ TEST(JaxSessionConfig, DecodesThreadCountsAndOptions) {
     }
   }
 }
+
+TEST(JaxSessionConfig, RejectsNegativeThreadCounts) {
+  EXPECT_THROW(deepmd::serialize_jax_session_config(-1, 0, 0.9),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::serialize_jax_session_config(0, -1, 0.9),
+               deepmd::deepmd_exception);
+}

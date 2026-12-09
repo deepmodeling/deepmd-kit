@@ -217,11 +217,20 @@ void get_env_nthreads(int& num_intra_nthreads, int& num_inter_nthreads);
  * @param[in] num_inter_nthreads inter_op_parallelism_threads (>= 0).
  * @param[in] gpu_memory_fraction per_process_gpu_memory_fraction.
  * @return The serialized ConfigProto.
+ * @throws deepmd::deepmd_exception If a thread count is negative.
  **/
 inline std::vector<std::uint8_t> serialize_jax_session_config(
     const int num_intra_nthreads,
     const int num_inter_nthreads,
     const double gpu_memory_fraction) {
+  if (num_intra_nthreads < 0 || num_inter_nthreads < 0) {
+    throw deepmd::deepmd_exception(
+        "The thread counts of the JAX session config must be non-negative, "
+        "got intra_op_parallelism_threads=" +
+        std::to_string(num_intra_nthreads) +
+        " and inter_op_parallelism_threads=" +
+        std::to_string(num_inter_nthreads));
+  }
   auto append_varint = [](std::vector<std::uint8_t>& out, std::uint32_t value) {
     while (value >= 0x80u) {
       out.push_back(static_cast<std::uint8_t>((value & 0x7fu) | 0x80u));
