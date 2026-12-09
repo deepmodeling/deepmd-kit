@@ -161,6 +161,11 @@ void PairDeepMDKokkos<DeviceType>::unpack_reverse_comm_kokkos(
 
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::init_style() {
+  // This style folds ghost forces itself. A Newton-enabled integrator
+  // would reverse-communicate the same contributions a second time.
+  if (comm->nprocs > 1 && force->newton) {
+    error->all(FLERR, "Multi-rank deepmd/kk requires newton off");
+  }
   // Base setup and the full neighbor-list request.
   PairDeepMD::init_style();
 

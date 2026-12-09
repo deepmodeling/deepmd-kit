@@ -22,7 +22,7 @@ def test_kokkos_pressure(tmp_path):
     with zipfile.ZipFile(model) as archive:
         species = json.loads(archive.read("model/extra/metadata.json"))["type_map"][0]
 
-    def pressure(style, newton, per_atom):
+    def pressure(style, newton, per_atom, ranks=1):
         args = [lmp]
         if style.endswith("/kk"):
             args += [
@@ -58,6 +58,13 @@ def test_kokkos_pressure(tmp_path):
             + (" c_s" if per_atom else "")
             + "\nthermo_modify format float %.16g\nrun 0\n"
         )
+        if ranks > 1:
+            args = [
+                os.environ.get("DPA4SPIN_KOKKOS_MPIEXEC", "mpirun"),
+                "-np",
+                str(ranks),
+                *args,
+            ]
         run = subprocess.run(
             [*args, "-log", "none", "-in", str(script)],
             cwd=tmp_path,
@@ -65,6 +72,10 @@ def test_kokkos_pressure(tmp_path):
             text=True,
             timeout=120,
         )
+        if ranks > 1:
+            assert run.returncode != 0
+            assert "Multi-rank deepmd/kk requires newton off" in run.stdout + run.stderr
+            return None
         assert run.returncode == 0, run.stdout + run.stderr
         header = next(
             i
@@ -73,6 +84,7 @@ def test_kokkos_pressure(tmp_path):
         )
         return np.asarray(run.stdout.splitlines()[header + 1].split()[1:7], dtype=float)
 
+    pressure("deepmd/kk", "on", False, ranks=2)
     reference = pressure("deepmd", "on", False)
     assert np.all(np.abs(reference) > 1e-6), reference
     for newton in ("on", "off"):
