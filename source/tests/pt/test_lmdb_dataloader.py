@@ -7,6 +7,7 @@ Consistency tests (dpmodel vs pt) live in source/tests/consistent/test_lmdb_data
 """
 
 import gc
+import os
 from itertools import (
     chain,
     islice,
@@ -1306,6 +1307,28 @@ class TestMergeLmdbSystemIds:
         assert alias.is_symlink()
         assert sentinel.read_text() == "original"
         assert LmdbDataReader(str(source), ["O", "H"]).nframes == 3
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX double-slash paths")
+    @pytest.mark.parametrize("kind", ["descendant", "link", "chain"])
+    def test_merge_preserves_double_slash_source(self, tmp_path, kind):
+        dst = tmp_path / "output"
+        dst.mkdir()
+        (dst / "sentinel").touch()
+        src = (dst if kind == "descendant" else tmp_path) / "input"
+        _create_test_lmdb(str(src), nframes=3, natoms=6)
+        source = "/" + str(src)
+        if kind != "descendant":
+            alias = dst / "link"
+            alias.symlink_to(src)
+            source = "/" + str(alias)
+            if kind == "chain":
+                outer = tmp_path / "outer"
+                outer.symlink_to(source)
+                source = str(outer)
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([source], str(dst))
+        assert (dst / "sentinel").is_file()
+        assert LmdbDataReader(source, ["O", "H"]).nframes == 3
 
     def test_merge_old_lmdb_no_system_ids(self, tmp_path):
         src1, src2 = str(tmp_path / "old1.lmdb"), str(tmp_path / "old2.lmdb")

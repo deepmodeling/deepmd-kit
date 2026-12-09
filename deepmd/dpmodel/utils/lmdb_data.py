@@ -4920,9 +4920,14 @@ def merge_lmdb(
     # type-map validation failure must not destroy an existing dataset or
     # leave a partial output.
     destination = Path(dst_path).resolve()
+    destination_stat = destination.stat() if destination.exists() else None
     for source in map(Path, src_paths):
         path = source.resolve(strict=True)
-        if path == destination or path in destination.parents:
+        if (
+            path == destination
+            or path in destination.parents
+            or destination in path.parents
+        ):
             raise ValueError(
                 f"LMDB source and destination overlap: {source} and {dst_path}"
             )
@@ -4933,7 +4938,9 @@ def merge_lmdb(
         while pending:
             part = pending.pop()
             current = current.parent if part == ".." else current / part
-            if current == destination:
+            if destination_stat is not None and os.path.samestat(
+                current.stat(), destination_stat
+            ):
                 raise ValueError(
                     f"LMDB source and destination overlap: {source} and {dst_path}"
                 )
