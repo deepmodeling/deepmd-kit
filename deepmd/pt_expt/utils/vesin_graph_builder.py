@@ -226,15 +226,15 @@ def build_canonical_graph_vesin(
         None includes all nodes. Inactive nodes remain in the node axis but
         have no incoming or outgoing edges.
     with_source_csr : bool
-        Whether to build the source CSR. ``False`` returns two-entry zero
-        placeholders for a DPA4C consumer that declines the per-atom virial;
-        the destination CSR, geometry, and node counts are unchanged.
+        Whether to build the source CSR. ``False`` leaves two-entry zero
+        placeholders for consumers that decline the per-atom virial.
 
     Returns
     -------
     CanonicalGraph
-        Local graph with exact-cutoff float32 geometry and dual CSR. Geometry
-        is detached; this builder serves exported models with explicit forces.
+        Local graph with exact-cutoff float32 geometry, destination CSR, and
+        optional source CSR. Geometry is detached; this builder serves exported
+        models with explicit forces.
     """
     nf, nloc, _ = coord.shape
     centers, sources, vectors = [], [], []

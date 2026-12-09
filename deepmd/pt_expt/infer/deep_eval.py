@@ -2231,10 +2231,6 @@ class DeepEval(DeepEvalBackend):
         preparation uses the artifact's geometry dtype and layout; both
         forwards return local public outputs without extended-atom
         communication.
-
-        Whether this call needs the per-atom virial is read from the current
-        ``request_defs`` alone; the graph of a DPA4C model may then omit the
-        source CSR that only the per-atom virial reads.
         """
         do_atomic_virial = any(
             x.category == OutputVariableCategory.DERV_C for x in request_defs
@@ -2289,9 +2285,7 @@ class DeepEval(DeepEvalBackend):
         canonical
             Whether the graph takes the compact canonical layout.
         with_source_csr
-            Whether a compact canonical graph keeps its source CSR. Default
-            ``True``; only a DPA4C caller that declines the per-atom virial
-            passes ``False``.
+            Whether a compact canonical graph builds its source CSR.
 
         Returns
         -------
@@ -2369,38 +2363,18 @@ class DeepEval(DeepEvalBackend):
         return graph, atype_t, nframes, natoms
 
     def _wants_source_csr(self, do_atomic_virial: bool) -> bool:
-        """Whether the compact canonical graph keeps its source CSR.
+        """Return whether the current request needs the source CSR.
 
-        The export records in ``canonical_requires_source_csr`` whether the
-        compiled lower reads the source CSR on every call. ``False`` means
-        the lower reads it only for the per-atom virial, and that recorded
-        capability — not the architecture — is what permits the placeholders.
-        A missing field counts as required, so an artifact that predates the
-        field always keeps the complete graph.
-
-        The remaining gates restrict omission to short-range canonical exports,
-        including native spin. Message passing and reciprocal edges do not by
-        themselves require source CSR; the export's explicit capability does.
-        DPA1, generic graphs and long-range topologies keep the complete graph.
-
-        Parameters
-        ----------
-        do_atomic_virial
-            Whether the current request asks for ``DERV_C``. Read from the
-            request of this call only, never cached.
-
-        Returns
-        -------
-        bool
-            ``False`` only for a short-range canonical
-            compact graph whose export declines the source CSR and whose
-            request asks for no per-atom virial.
+        Short-range compact canonical exports whose
+        ``canonical_requires_source_csr`` is ``False`` read the source CSR
+        only for per-atom virials (``DERV_C``).
         """
-        return not (
-            self.metadata.get("lower_input_kind") == CANONICAL_LOWER_KIND
-            and self.metadata.get("canonical_requires_source_csr", True) is False
-            and not do_atomic_virial
-            and not self.metadata.get("topologies", ())
+        if self.metadata.get("lower_input_kind") != CANONICAL_LOWER_KIND:
+            return True
+        return (
+            do_atomic_virial
+            or bool(self.metadata["canonical_requires_source_csr"])
+            or bool(self.metadata.get("topologies", ()))
         )
 
     def _prepare_graph_inputs(
@@ -2415,13 +2389,7 @@ class DeepEval(DeepEvalBackend):
         spins: np.ndarray | None = None,
         do_atomic_virial: bool = True,
     ) -> tuple[tuple[torch.Tensor | None, ...], int, int]:
-        """Pack local graph inputs according to the exported artifact's ABI.
-
-        ``do_atomic_virial`` describes the current request only. A DPA4C
-        compact canonical graph may omit its source CSR when no per-atom
-        virial is requested; every other layout, and every caller that keeps
-        the default, keeps the complete graph.
-        """
+        """Pack local graph inputs according to the exported artifact's ABI."""
         from deepmd.pt_expt.utils.canonical_graph import (
             BorderPlan,
             canonical_index_bytes,
@@ -2619,7 +2587,7 @@ class DeepEval(DeepEvalBackend):
         caller transfers its fields to the model device. Vesin emits the
         compact canonical layout directly when ``canonical`` asks for it and no
         pair exclusions are needed; only that direct branch honours
-        ``with_source_csr``, and every fallback keeps the complete graph.
+        ``with_source_csr``.
         """
         # A caller may pass broadcast views, whose zero strides survive the
         # zero-copy conversion to torch; the Warp neighbor search on the

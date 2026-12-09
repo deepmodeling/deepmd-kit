@@ -559,16 +559,16 @@ def canonical_graph_from_pairs(
     node_count : int
         Total number of local nodes across frames, equal to ``n_node.sum()``.
     with_source_csr : bool
-        Whether to build the source CSR. ``False`` skips the source ordering
-        and leaves two-entry zero placeholders, which serves a DPA4C consumer
-        that declines the per-atom virial. The destination CSR, geometry, and
-        node counts are identical either way.
+        Whether to build the source CSR. ``False`` skips the source sort and
+        leaves two-entry zero placeholders for consumers that decline the
+        per-atom virial.
 
     Returns
     -------
     CanonicalGraph
-        Destination-major graph with dual CSR and at least two storage slots.
-        All nodes are local; no coordinate differentiation is required.
+        Destination-major graph with destination CSR, optional source CSR, and
+        at least two storage slots. All nodes are local; no coordinate
+        differentiation is required.
     """
     edge_count = source.shape[0]
     destination_order = torch.argsort(center, stable=True)
@@ -583,9 +583,8 @@ def canonical_graph_from_pairs(
             source.index_select(0, source_order), boundaries
         )
     else:
-        # Two-entry zero placeholders: the compact deployment contract reads no
-        # source row and allocates no edge gradient when the caller declines the
-        # per-atom virial, so no source ordering is needed here.
+        # Two-entry zero placeholders decline the per-atom virial without
+        # building a source ordering.
         source_row_ptr = torch.zeros(2, dtype=torch.int64, device=source.device)
         source_order = torch.zeros(2, dtype=torch.int64, device=source.device)
     # Guard slots keep the exported edge axis dynamic even for zero or one
