@@ -614,6 +614,11 @@ class SeZMAtomicModel(DPAtomicModel):
         if normalized not in {"ener", "dens"}:
             raise ValueError(f"Unsupported SeZM mode: {mode!r}")
         if normalized == "dens":
+            if getattr(self, "long_range", None) is not None:
+                raise ValueError(
+                    "SeZM `dens` mode does not support `long_range` corrections; "
+                    "use `ener` mode instead."
+                )
             self._ensure_dens_fitting_net()
         self._mode_locked = True
         self._active_mode = normalized
@@ -895,6 +900,13 @@ class SeZMAtomicModel(DPAtomicModel):
         check_version_compatibility(version, 3, 2)
         payload.pop("@class", None)
         payload.pop("type", None)
+        long_range_data = payload.pop("long_range", None)
+        if long_range_data is not None:
+            from deepmd.pt.long_range.base_long_range import (
+                BaseLongRange,
+            )
+
+            payload["long_range"] = BaseLongRange.deserialize(long_range_data)
 
         descriptor_obj = BaseDescriptor.deserialize(payload.pop("descriptor"))
         fitting_payload = payload.pop("fitting")
