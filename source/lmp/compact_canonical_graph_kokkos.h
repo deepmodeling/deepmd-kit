@@ -42,7 +42,9 @@ inline int kokkos_model_device(Error* error) {
     return Kokkos::Cuda().cuda_device();
   }
 #endif
-  error->all(FLERR, "Compact DeePMD Kokkos pair styles require a CUDA execution space");
+  error->all(
+      FLERR,
+      "Compact DeePMD Kokkos pair styles require a CUDA execution space");
 }
 
 #if defined(KOKKOS_ENABLE_CUDA)
