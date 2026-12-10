@@ -235,14 +235,16 @@ class DP(Calculator):
                 f"neighbor_skin must be finite and non-negative, got {neighbor_skin}"
             )
         model_path = Path(model).resolve()
-        self.dp = DeepPot(
+        probe = freeze and model_path.suffix == ".pt"
+        load_checkpoint = partial(
+            DeepPot,
             str(model_path),
-            neighbor_list=neighbor_list,
             head=head,
             nlist_backend=nlist_backend,
             neighbor_graph_method=neighbor_graph_method,
             neighbor_skin=neighbor_skin,
         )
+        self.dp = load_checkpoint(neighbor_list=None if probe else neighbor_list)
         freezer = (
             _checkpoint_freezer(self.dp.deep_eval, head, freeze_requested=freeze)
             if model_path.suffix == ".pt"
@@ -275,6 +277,9 @@ class DP(Calculator):
                 publication.replace(output)
                 weakref.finalize(self.dp.deep_eval, temporary.cleanup)
                 cleanup.pop_all()
+        elif probe and neighbor_list is not None:
+            self.dp.close()
+            self.dp = load_checkpoint(neighbor_list=neighbor_list)
         elif freezer is not None:
             log.warning(
                 "ASE inference directly from a .pt checkpoint can be SUBSTANTIALLY "

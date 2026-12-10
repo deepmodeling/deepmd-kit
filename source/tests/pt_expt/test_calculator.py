@@ -228,6 +228,24 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     return freezer
 
 
+@pytest.mark.parametrize("exportable", [True, False])
+def test_external_list_reaches_only_the_final_evaluator(
+    tmp_path, file_freezer, monkeypatch, exportable
+):
+    if not exportable:
+        monkeypatch.setattr(
+            calculator_module, "_checkpoint_freezer", lambda *a, **kw: None
+        )
+    loader = mock.Mock(wraps=calculator_module.DeepPot)
+    monkeypatch.setattr(calculator_module, "DeepPot", loader)
+    neighbors = mock.sentinel.neighbors
+    DP(tmp_path / "model.pt", freeze=True, neighbor_list=neighbors)
+    assert [call.kwargs["neighbor_list"] for call in loader.call_args_list] == [
+        None,
+        neighbors,
+    ]
+
+
 def test_automatic_freeze_retains_owned_artifact(
     tmp_path: Path, file_freezer: mock.Mock
 ) -> None:
