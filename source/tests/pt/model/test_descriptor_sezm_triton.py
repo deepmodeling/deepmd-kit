@@ -30,10 +30,14 @@ from unittest import (
 )
 
 import torch
+from packaging.version import (
+    Version,
+)
 from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.pt.model.descriptor.sezm_nn import wignerd as wignerd_mod
 from deepmd.pt.model.descriptor.sezm_nn.indexing import (
     build_m_major_index,
     get_so3_dim_of_lmax,
@@ -59,6 +63,13 @@ from deepmd.pt_expt.kernels.triton.sezm.so2_rotation import (
 )
 
 _CUDA = torch.cuda.is_available()
+
+# The assembly operator registers only where the running torch accepts its
+# schema (torch >= 2.7); torch 2.4-2.6 have ``torch.library.custom_op`` but
+# reject a ``list[torch.Tensor]`` parameter, so tests that call the operator
+# directly gate on registration success, not on API presence.
+_WIGNER_ASSEMBLE_OP = wignerd_mod._wigner_d_assemble_op
+_WIGNER_OP_REGISTERED = _WIGNER_ASSEMBLE_OP is not None
 
 # All SeZM Triton kernels ship together (every per-module availability flag
 # reduces to "the triton package imports"), so one gate covers every
@@ -2435,6 +2446,627 @@ class TestParityTileConfigs(_TileConfigRuntimeIsolation):
                 "stack_fp16x3_parity", {key: config}
             )
             self.assertTrue(selects_fp16x3(True))
+
+
+class TestSeZMWignerDAssembleOp(unittest.TestCase):
+    """Focused coverage for the op-bound dense Wigner-D assembly."""
+
+    WIDTHS = (3, 5, 7)  # lmax = 3 ladder
+
+    def _make_blocks(self, widths, n_edge, seed, dtype=torch.float64, device="cuda"):
+        generator = torch.Generator(device=device).manual_seed(seed)
+        return [
+            torch.randn(n_edge, w, w, device=device, dtype=dtype, generator=generator)
+            for w in widths
+        ]
+
+    def _reference_assemble(self, blocks, poly, dim_full, poly_lmin):
+        ref = blocks[0]
+        dense = ref.new_zeros(ref.shape[0], dim_full, dim_full)
+        dense[:, 0, 0] = 1.0
+        off = 1
+        for block in blocks:
+            size = block.shape[1]
+            dense[:, off : off + size, off : off + size] = block
+            off += size
+        if poly is not None:
+            po = poly_lmin * poly_lmin
+            dense[:, po:, po:] = poly
+        return dense
+
+    def _loss(self, dense, seed):
+        generator = torch.Generator(device=dense.device).manual_seed(seed)
+        w1 = torch.randn(
+            dense.shape, device=dense.device, dtype=dense.dtype, generator=generator
+        )
+        w2 = torch.randn(
+            dense.shape, device=dense.device, dtype=dense.dtype, generator=generator
+        )
+        # cotangent contributions through both D and its transpose
+        return (dense * w1).sum() + (dense.transpose(-1, -2) * w2).sum()
+
+    @unittest.skipUnless(
+        _WIGNER_OP_REGISTERED,
+        "the operator registration needs a torch that accepts its schema",
+    )
+    def test_op_matches_reference_with_grads(self):
+        """Pure-PyTorch operator math; runs wherever the CPU CI runs."""
+        device = "cuda" if _CUDA else "cpu"
+        n_edge = 64
+        for widths, poly_lmin in ((self.WIDTHS, None), ((3, 5), 3)):
+            with self.subTest(widths=widths, tail=poly_lmin is not None):
+                blocks = self._make_blocks(widths, n_edge, seed=5, device=device)
+                poly = None
+                n_regular = len(blocks)
+                if poly_lmin is not None:
+                    poly_w = 4
+                    poly = self._make_blocks([poly_w], n_edge, seed=7, device=device)[0]
+                dim_full = sum(widths) + 1 if poly is None else poly_lmin**2 + poly_w
+                args = (
+                    blocks + ([poly] if poly is not None else []),
+                    dim_full,
+                    poly_lmin or 11,
+                    n_regular,
+                )
+
+                leaves_op = [
+                    b.clone().requires_grad_(True)
+                    for b in (blocks + ([poly] if poly is not None else []))
+                ]
+                dense_op = wignerd_mod._wigner_d_assemble_op(
+                    leaves_op, args[1], args[2], args[3]
+                )
+                leaves_ref = [
+                    b.clone().requires_grad_(True)
+                    for b in (blocks + ([poly] if poly is not None else []))
+                ]
+                dense_ref = wignerd_mod._wigner_d_assemble_impl(
+                    leaves_ref, args[1], args[2], args[3]
+                )
+                self.assertTrue(torch.equal(dense_op.detach(), dense_ref.detach()))
+                self.assertTrue(
+                    torch.equal(
+                        dense_op.detach(),
+                        self._reference_assemble(blocks, poly, args[1], args[2]),
+                    )
+                )
+
+                grads_op = torch.autograd.grad(
+                    self._loss(dense_op, 11), leaves_op, allow_unused=True
+                )
+                grads_ref = torch.autograd.grad(
+                    self._loss(dense_ref, 11), leaves_ref, allow_unused=True
+                )
+                for g1, g2 in zip(grads_op, grads_ref, strict=True):
+                    torch.testing.assert_close(g1, g2, atol=0.0, rtol=0.0)
+
+                # fp64 gradcheck on the operator route (small edge count)
+                small = [
+                    b[:3].clone().detach().requires_grad_(True)
+                    for b in (blocks + ([poly] if poly is not None else []))
+                ]
+                self.assertTrue(
+                    torch.autograd.gradcheck(
+                        lambda *bs: wignerd_mod._wigner_d_assemble_op(
+                            list(bs), args[1], args[2], args[3]
+                        ),
+                        small,
+                    )
+                )
+
+    @unittest.skipUnless(
+        _WIGNER_OP_REGISTERED,
+        "the operator registration needs a torch that accepts its schema",
+    )
+    def test_opcheck_schema_fake_autograd(self):
+        """Schema/fake/autograd contract; pure PyTorch, CPU CI included."""
+        device = "cuda" if _CUDA else "cpu"
+        for widths, poly_lmin in ((self.WIDTHS, None), ((3, 5), 3)):
+            with self.subTest(widths=widths, tail=poly_lmin is not None):
+                blocks = self._make_blocks(widths, 8, seed=9, device=device)
+                args_tail = []
+                n_regular = len(blocks)
+                if poly_lmin is not None:
+                    args_tail = self._make_blocks([4], 8, seed=13, device=device)
+                    blocks = blocks + args_tail
+                dim_full = sum(widths) + 1 if not args_tail else poly_lmin**2 + 4
+                saved = torch.get_default_device()
+                torch.set_default_device(None)
+                try:
+                    with torch.device(device):
+                        torch.library.opcheck(
+                            wignerd_mod._wigner_d_assemble_op,
+                            (blocks, dim_full, poly_lmin or 11, n_regular),
+                        )
+                finally:
+                    torch.set_default_device(saved)
+
+    @unittest.skipUnless(
+        _WIGNER_OP_REGISTERED,
+        "the operator registration needs a torch that accepts its schema",
+    )
+    def test_make_fx_trace_selects_the_assemble_op(self):
+        """The fake-mode probe half: make_fx tracing picks the opaque op.
+
+        The production eval path lowers through make_fx, whose fake
+        tensors carry the mode this check exercises (``is_compiling``
+        stays False there).  The graph-node assertion locks in the
+        mechanism: with the probe silently false, the traced route would
+        fall back to the raw scatter and every value comparison would
+        still pass.
+        """
+
+        def _run(quat):
+            return calc.forward(quat)
+
+        calc = wignerd_mod.WignerDCalculator(lmax=3, dtype=torch.float32).cpu()
+        calc.eval()
+        quat = torch.randn(8, 4, dtype=torch.float32, device="cpu")
+        quat = quat / quat.norm(dim=-1, keepdim=True)
+        graph = make_fx(_run, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
+            quat
+        )
+        self.assertIn("sezm_nn.wigner_d_assemble", graph.code)
+
+    @unittest.skipIf(
+        Version(torch.__version__).release < (2, 7),
+        "the schema is only accepted from torch 2.7",
+    )
+    def test_operator_registers_on_schema_capable_torch(self):
+        """A registration regression on a capable torch must fail, not skip.
+
+        The operator tests skip on ``_WIGNER_OP_REGISTERED``, so a regression
+        that silently turns the flag off would leave the suite green with
+        the traced route reverted to the scatter.  This check is gated on
+        the torch release instead of the observed flag and therefore fails
+        when registration breaks on a schema-capable torch (CI pins 2.10
+        and 2.11).
+        """
+        self.assertIsNotNone(
+            wignerd_mod._wigner_d_assemble_op,
+            "wigner_d_assemble failed to register on a schema-capable torch",
+        )
+
+    def test_export_suppression_keeps_the_eager_assembly(self):
+        """Export traces keep the scatter: AOTI archives cannot carry the op.
+
+        AOTInductor lowers a plain custom_op to a proxy-executor node
+        resolved by name in the C++ runtime, where nothing registers
+        ``sezm_nn::wigner_d_assemble`` -- an exported .pt2 built through
+        the operator fails to load.  Under the freeze seam's suppression
+        context the traced graph must carry the eager scatter instead.
+        """
+
+        def _run(quat):
+            return calc.forward(quat)
+
+        calc = wignerd_mod.WignerDCalculator(lmax=3, dtype=torch.float32).cpu()
+        calc.eval()
+        quat = torch.randn(8, 4, dtype=torch.float32, device="cpu")
+        quat = quat / quat.norm(dim=-1, keepdim=True)
+
+        plain = make_fx(_run, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
+            quat
+        )
+        # Unsuppressed, the trace follows the registration: the op where the
+        # torch release accepts its schema, the eager scatter where it does not.
+        if _WIGNER_OP_REGISTERED:
+            self.assertIn("sezm_nn.wigner_d_assemble", plain.code)
+        else:
+            self.assertNotIn("sezm_nn.wigner_d_assemble", plain.code)
+
+        with wignerd_mod.assemble_op_suppressed_for_export():
+            suppressed = make_fx(
+                _run, tracing_mode="symbolic", _allow_non_fake_inputs=True
+            )(quat)
+        self.assertNotIn("sezm_nn.wigner_d_assemble", suppressed.code)
+        torch.testing.assert_close(suppressed(quat), plain(quat), atol=0.0, rtol=0.0)
+
+    def test_export_suppression_is_thread_local(self):
+        """Two overlapping suppression contexts must not see each other.
+
+        The flag is thread-local.  While one thread is inside the context,
+        another thread outside it must read False, and inside its own
+        context True; the first thread leaving must neither clear the
+        other's context nor leak the flag to later callers.  A process-global
+        boolean fails the first of these, which is the failure this
+        context exists to prevent: a trace that silently keeps the operator
+        ends up in an archive the C++ runtime cannot load.
+        """
+        import threading
+
+        suppressed_for_export = wignerd_mod._assemble_op_suppressed_for_export
+        suppress_for_export = wignerd_mod.assemble_op_suppressed_for_export
+
+        seen = {}
+        holder_entered = threading.Event()
+        reader_done = threading.Event()
+
+        def hold_context():
+            try:
+                with suppress_for_export():
+                    holder_entered.set()
+                    reader_done.wait(timeout=60)
+                    seen["holder_while_other_inside"] = suppressed_for_export()
+                seen["holder_after_exit"] = suppressed_for_export()
+            except Exception as exc:  # reported to the main thread below
+                seen["holder_error"] = repr(exc)
+
+        holder = threading.Thread(target=hold_context)
+        holder.start()
+        try:
+            self.assertTrue(holder_entered.wait(timeout=60))
+            # This thread is outside the holder's context.
+            seen["reader_before"] = suppressed_for_export()
+            with suppress_for_export():
+                seen["reader_inside"] = suppressed_for_export()
+            seen["reader_after"] = suppressed_for_export()
+        finally:
+            reader_done.set()
+            holder.join(timeout=60)
+        self.assertNotIn("holder_error", seen)
+        self.assertFalse(seen["reader_before"])
+        self.assertTrue(seen["reader_inside"])
+        self.assertFalse(seen["reader_after"])
+        self.assertTrue(seen["holder_while_other_inside"])
+        self.assertFalse(seen["holder_after_exit"])
+
+    @staticmethod
+    def _without_profiling_ranges():
+        """Disable the nvtx ranges of the degree ladder for one trace.
+
+        The ranges break Dynamo's graph and stop the strict exporter on
+        some torch releases.  They are no part of the property under test,
+        so the traces below run without them.
+        """
+        import contextlib
+
+        return mock.patch.object(
+            wignerd_mod, "nvtx_range", lambda name: contextlib.nullcontext()
+        )
+
+    @unittest.skipIf(
+        Version(torch.__version__).release < (2, 7),
+        "the schema is only accepted from torch 2.7",
+    )
+    def test_strict_export_keeps_the_operator_unless_suppressed(self):
+        """A strict export keeps the operator; the export seam drops it.
+
+        The production freeze traces through make_fx, which has its own
+        graph-node test.  This one goes through ``torch.export`` with
+        ``strict=True``: the node must be present, and gone inside the
+        export suppression, and the exported module must reproduce the
+        eager forward.  Dynamo itself is covered by
+        ``test_dynamo_captures_the_operator_unless_suppressed``.
+        """
+        calc = wignerd_mod.WignerDCalculator(lmax=3, dtype=torch.float32).cpu()
+        calc.eval()
+        quat = torch.randn(8, 4, dtype=torch.float32, device="cpu")
+        quat = quat / quat.norm(dim=-1, keepdim=True)
+
+        with self._without_profiling_ranges():
+            exported = torch.export.export(calc, (quat,), strict=True)
+            with wignerd_mod.assemble_op_suppressed_for_export():
+                suppressed = torch.export.export(calc, (quat,), strict=True)
+        self.assertIn("sezm_nn.wigner_d_assemble", str(exported.graph_module.code))
+        self.assertNotIn("sezm_nn.wigner_d_assemble", str(suppressed.graph_module.code))
+        d_eager, dt_eager = calc.forward(quat)
+        d_traced, dt_traced = exported.module()(quat)
+        torch.testing.assert_close(d_traced, d_eager, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(dt_traced, dt_eager, atol=1e-5, rtol=1e-5)
+
+    @unittest.skipIf(
+        Version(torch.__version__).release < (2, 7),
+        "the schema is only accepted from torch 2.7",
+    )
+    def test_dynamo_captures_the_operator_unless_suppressed(self):
+        """Dynamo itself captures the assembly operator in a compiled graph.
+
+        ``torch.compile`` runs with a recording backend, so the graphs it
+        hands over are inspected directly: the node must sit in a compiled
+        graph, and in none under the export suppression.  Two controls show
+        that the assertion can fail: with the ``is_compiling`` term forced
+        off, or with the operator unregistered, no compiled graph carries
+        the node.  Each run takes a fresh calculator, so Dynamo's code cache
+        cannot hand back an earlier graph.
+        """
+        import contextlib
+
+        def compiled_graph_nodes(**conditions):
+            calc = wignerd_mod.WignerDCalculator(lmax=3, dtype=torch.float32).cpu()
+            calc.eval()
+            quat = torch.randn(8, 4, dtype=torch.float32, device="cpu")
+            quat = quat / quat.norm(dim=-1, keepdim=True)
+            nodes = []
+
+            def record(graph_module, example_inputs):
+                nodes.append("sezm_nn.wigner_d_assemble" in graph_module.code)
+                return graph_module.forward
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(self._without_profiling_ranges())
+                if conditions:
+                    stack.enter_context(mock.patch.multiple(wignerd_mod, **conditions))
+                torch.compile(calc.forward, backend=record, dynamic=False)(quat)
+            return nodes
+
+        with wignerd_mod.assemble_op_suppressed_for_export():
+            suppressed = compiled_graph_nodes()
+        self.assertIn(True, compiled_graph_nodes(), "Dynamo must capture the operator")
+        self.assertNotIn(True, suppressed, "the export seam must keep it out")
+        # Controls: either way of taking the operator route removes the node.
+        self.assertNotIn(
+            True,
+            compiled_graph_nodes(_COMPILER_IS_COMPILING=lambda: False),
+        )
+        self.assertNotIn(True, compiled_graph_nodes(_wigner_d_assemble_op=None))
+
+    @unittest.skipUnless(
+        _WIGNER_OP_REGISTERED,
+        "the operator registration needs a torch that accepts its schema",
+    )
+    def test_is_compiling_half_of_the_probe_selects_the_operator(self):
+        """The ``is_compiling`` disjunct of the probe must stay live.
+
+        The fake-mode half has its own graph-node pin; this check drives
+        the other disjunct directly -- a truthy ``is_compiling`` against
+        real (non-fake) tensors routes the assembly through the operator,
+        which a dropped disjunct or a broken callable lookup silently
+        reverts to the scatter.  The mock pins the mechanism on every torch
+        release; ``test_dynamo_captures_the_operator_unless_suppressed``
+        inspects real compiled graphs and separates the two terms.
+        """
+        calls = []
+        real_op = wignerd_mod._wigner_d_assemble_op
+
+        def _spy(*args, **kwargs):
+            calls.append(1)
+            return real_op(*args, **kwargs)
+
+        calc = wignerd_mod.WignerDCalculator(lmax=3, dtype=torch.float32).cpu()
+        calc.eval()
+        quat = torch.randn(8, 4, dtype=torch.float32, device="cpu")
+        quat = quat / quat.norm(dim=-1, keepdim=True)
+
+        with (
+            mock.patch.object(wignerd_mod, "_COMPILER_IS_COMPILING", lambda: True),
+            mock.patch.object(wignerd_mod, "_wigner_d_assemble_op", _spy),
+        ):
+            calc.forward(quat)
+        self.assertTrue(
+            bool(calls),
+            "a truthy is_compiling must route the assembly through the operator",
+        )
+
+    def test_import_and_tracing_fall_back_when_registration_fails(self):
+        """Unsupported torches must import the module and stay eager.
+
+        Three emulations run in subprocesses.  Two stand for incompatible
+        classes: ``hide`` removes ``torch.library.custom_op`` for the
+        module's re-execution (torch 2.1-2.3, where the API is absent -- on
+        a torch that really lacks it the attribute is already gone and
+        nothing is deleted), and ``reject`` replaces it with a stub raising
+        the schema-inference error (torch 2.4-2.6, where the API exists but
+        rejects a ``list[torch.Tensor]`` parameter). In both, torch's own
+        lazily importing users of the API stay intact (the change is scoped
+        to the reload window), the operator stays unregistered, the eager
+        forward/backward works, and make_fx tracing keeps the eager
+        implementation instead of the operator node.
+
+        The third, ``hide_no_is_compiling``, stands for torch 2.1-2.2,
+        which ship neither ``custom_op`` nor ``torch.compiler.is_compiling``:
+        the import must resolve the absent callable to ``None`` instead of
+        failing.  The absence is emulated on the installed torch; those
+        releases themselves are not run.
+
+        The child first imports the module untouched and asserts the
+        registration state its parent observed (passed as an argument), so
+        the successful-registration control is measured against reality
+        instead of API presence: on a torch whose registration legitimately
+        fails at import, the control asserts the import-time fallback, and
+        the operator-specific tests above are skipped by their decorator.
+        """
+        import pathlib
+        import subprocess
+        import sys
+        import textwrap
+
+        tree = pathlib.Path(wignerd_mod.__file__).resolve().parents[5]
+        child = textwrap.dedent(
+            """
+            import pathlib
+            import sys
+
+            mode = sys.argv[1]
+            tree = pathlib.Path(sys.argv[2])
+            expected_registered = sys.argv[3] == "1"
+            # Warm the package while the editable finder is still alive: a
+            # scikit-build editable install serves ``deepmd.lib`` (the C
+            # extension) through that finder and the source tree has no
+            # ``deepmd/lib`` -- importing first keeps the module resident
+            # while the tree takes over the pure-Python resolution below.
+            import torch
+            import torch.distributed._functional_collectives  # noqa: F401
+
+            import deepmd.lib  # noqa: F401  (plain deepmd is lazy; warm the C ext)
+
+            sys.meta_path = [
+                f
+                for f in sys.meta_path
+                if "editable"
+                not in (type(f).__module__ + "." + type(f).__name__).lower()
+                and "editable" not in getattr(f, "__name__", "").lower()
+            ]
+            sys.path.insert(0, str(tree))
+            # The warm import cached the installed tree of packages; drop
+            # every deepmd module except the C extension (location
+            # independent once loaded) so the tree path takes over the
+            # pure-Python resolution below.
+            for _name in [
+                k for k in list(sys.modules) if k.startswith("deepmd")
+            ]:
+                if _name != "deepmd.lib":
+                    del sys.modules[_name]
+            # Re-link the cached C extension onto the freshly imported
+            # parent package: a plain cache-hit import does NOT restore
+            # the submodule attribute, so assign it explicitly.
+            import deepmd
+
+            sys.modules["deepmd"].lib = sys.modules["deepmd.lib"]
+            import importlib
+
+            import deepmd.pt.model.descriptor.sezm_nn.wignerd as wd
+
+            if expected_registered:
+                assert wd._wigner_d_assemble_op is not None, "control: registers"
+            else:
+                assert wd._wigner_d_assemble_op is None, "control: import fallback"
+
+            saved_custom_op = getattr(torch.library, "custom_op", None)
+            saved_is_compiling = getattr(torch.compiler, "is_compiling", None)
+            if mode == "hide":
+                if saved_custom_op is not None:
+                    del torch.library.custom_op
+            elif mode == "reject":
+                def _rejected(*args, **kwargs):
+                    raise TypeError(
+                        "cannot infer schema for blocks: list[torch.Tensor]"
+                    )
+
+                torch.library.custom_op = _rejected
+            elif mode == "hide_no_is_compiling":
+                if saved_custom_op is not None:
+                    del torch.library.custom_op
+                # Taken away only for the reload: later torch internals
+                # import the callable by name, so it goes back as soon as
+                # the module has resolved it for itself.
+                if saved_is_compiling is not None:
+                    del torch.compiler.is_compiling
+            else:
+                raise AssertionError(f"unknown mode {mode}")
+            wd = importlib.reload(wd)
+            if saved_is_compiling is not None and mode == "hide_no_is_compiling":
+                torch.compiler.is_compiling = saved_is_compiling
+            if saved_custom_op is not None:
+                torch.library.custom_op = saved_custom_op
+            elif mode == "reject":
+                # The stub was injected over a missing attribute; remove it.
+                del torch.library.custom_op
+            assert wd._wigner_d_assemble_op is None, "fallback: op stays out"
+            if mode == "hide_no_is_compiling":
+                assert wd._COMPILER_IS_COMPILING is None, (
+                    "torch 2.1-2.2: the absent callable resolves to None"
+                )
+
+            calc = wd.WignerDCalculator(lmax=1, dtype=torch.float64).cpu()
+            calc.eval()
+            quat = torch.randn(4, 4, dtype=torch.float64, device="cpu")
+            quat = (quat / quat.norm(dim=-1, keepdim=True)).requires_grad_(True)
+            dense, _dt = calc.forward(quat)
+            dense.sum().backward()
+
+            from torch.fx.experimental.proxy_tensor import make_fx
+
+            def _run(q):
+                return calc.forward(q)
+
+            graph = make_fx(
+                _run, tracing_mode="symbolic", _allow_non_fake_inputs=True
+            )(quat)
+            assert (
+                "sezm_nn.wigner_d_assemble" not in graph.code
+            ), "without a registration the traced route keeps the eager path"
+            print("fallback-ok")
+            """
+        )
+        registered = wignerd_mod._wigner_d_assemble_op is not None
+        for mode in ("hide", "reject", "hide_no_is_compiling"):
+            with self.subTest(emulation=mode, registered=registered):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        child,
+                        mode,
+                        str(tree),
+                        "1" if registered else "0",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                self.assertEqual(
+                    result.returncode,
+                    0,
+                    f"fallback child ({mode}) failed:"
+                    f"\n{result.stdout}\n{result.stderr}",
+                )
+                self.assertIn("fallback-ok", result.stdout)
+
+    @_GPU_KERNELS
+    def test_traced_matches_eager_and_layout_policy(self):
+        generator = torch.Generator(device="cuda").manual_seed(21)
+        quat = torch.randn(32, 4, device="cuda", generator=generator)
+        quat = quat / quat.norm(dim=-1, keepdim=True)
+        calc = wignerd_mod.WignerDCalculator(lmax=3, dtype=torch.float32).cuda()
+        calc.eval()
+
+        saved_device = torch.get_default_device()
+        torch.set_default_device(None)
+        try:
+            with torch.device("cuda"):
+                d_eager, dt_eager = calc.forward(quat)
+                d_compiled, dt_compiled = torch.compile(calc.forward)(quat)
+            # The assembly op itself is bitwise (see the reference test);
+            # the compiled ladder reassociates the degree-block math, so the
+            # cross-route comparison holds at rounding level.
+            torch.testing.assert_close(d_compiled, d_eager, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(dt_compiled, dt_eager, atol=1e-5, rtol=1e-5)
+        finally:
+            torch.set_default_device(saved_device)
+
+        # The inverse-layout policy is one shared exit: both routes honor
+        # the compatibility flag instead of the traced route bypassing it.
+        def _run_routes():
+            saved = torch.get_default_device()
+            torch.set_default_device(None)
+            try:
+                with torch.device("cuda"):
+                    _, dt_eager_i = calc.forward(quat)
+                    _, dt_compiled_i = torch.compile(calc.forward)(quat)
+                return dt_eager_i, dt_compiled_i
+            finally:
+                torch.set_default_device(saved)
+
+        calc._materialize_inverse_rotation = False
+        dt_view, dt_view_c = _run_routes()
+        self.assertFalse(dt_view.is_contiguous())
+        self.assertFalse(dt_view_c.is_contiguous())
+        calc._materialize_inverse_rotation = True
+        dt_dense, dt_dense_c = _run_routes()
+        self.assertTrue(dt_dense.is_contiguous())
+        self.assertTrue(dt_dense_c.is_contiguous())
+        torch.testing.assert_close(dt_dense, dt_view, atol=0.0, rtol=0.0)
+
+    @_GPU_KERNELS
+    def test_lmax_zero_and_empty_edges(self):
+        quat = torch.randn(8, 4, device="cuda")
+        quat = quat / quat.norm(dim=-1, keepdim=True)
+        calc0 = wignerd_mod.WignerDCalculator(lmax=0, dtype=torch.float32).cuda()
+        calc0.eval()
+        d0, dt0 = calc0.forward(quat)
+        expected = torch.zeros(8, 1, 1, dtype=torch.float32, device="cuda")
+        expected[:, 0, 0] = 1.0
+        self.assertTrue(torch.equal(d0, expected))
+        self.assertTrue(torch.equal(dt0, expected))
+
+        calc3 = wignerd_mod.WignerDCalculator(lmax=3, dtype=torch.float32).cuda()
+        calc3.eval()
+        d_empty, dt_empty = calc3.forward(
+            torch.empty(0, 4, dtype=torch.float32, device="cuda")
+        )
+        self.assertEqual(tuple(d_empty.shape), (0, 16, 16))
+        self.assertEqual(tuple(dt_empty.shape), (0, 16, 16))
 
 
 if __name__ == "__main__":
