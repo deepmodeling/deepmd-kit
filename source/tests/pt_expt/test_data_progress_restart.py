@@ -369,24 +369,31 @@ def test_restart_matches_uninterrupted_training(
             )
 
 
-def test_best_validation_checkpoint_resumes_training(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("explicit_best_dir", [False, True])
+def test_best_validation_checkpoint_resumes_training(
+    tmp_path, monkeypatch, explicit_best_dir
+) -> None:
     """The real full-validation callback writes a restartable snapshot."""
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
-    config["training"].update(numb_steps=6, save_freq=0)
+    config["training"].update(
+        numb_steps=6, save_freq=0, save_dir=str(tmp_path / "models")
+    )
     config["validating"] = {
         "full_validation": True,
         "full_val_start": 3,
         "validation_freq": 3,
         "save_best": True,
-        "save_best_dir": str(tmp_path / "best"),
         "max_best_ckpt": 2,
     }
+    directory = tmp_path / ("best" if explicit_best_dir else "models")
+    if explicit_best_dir:
+        config["validating"]["save_best_dir"] = str(directory)
     original = get_trainer(deepcopy(config))
     expected = _record_training(original)
-    checkpoint = next((tmp_path / "best").glob("*-3.t-*.pt"))
+    checkpoint = next(directory.glob("*-3.t-*.pt"))
     restarted = get_trainer(deepcopy(config), restart_model=str(checkpoint))
     assert restarted.start_step == 3
     _assert_records_equal(expected[3:], _record_training(restarted))

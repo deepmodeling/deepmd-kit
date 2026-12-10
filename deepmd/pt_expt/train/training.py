@@ -2751,7 +2751,8 @@ class Trainer(AbstractTrainer):
             rank=self.rank,
             restart_training=self.restart_training,
             checkpoint_dir=resolve_best_checkpoint_dir(
-                validating_params, self.save_ckpt
+                validating_params,
+                str(self.ckpt_store.directory / self.ckpt_store.prefix.name),
             ),
             ensure_supported=lambda: self._raise_if_full_validation_unsupported(
                 validation_data
