@@ -148,7 +148,7 @@ def resolve_phys_muon_start_step(
                     "PhysMuon start_lr=%.3g is never reached within num_steps=%d "
                     "(final scheduled lr=%.3g); keeping single-EMA HybridMuon updates "
                     "for the whole run (resolved start_step=%d). Set "
-                    'optimizer.start_lr=null or an explicit optimizer.start_step to '
+                    "optimizer.start_lr=null or an explicit optimizer.start_step to "
                     "force two-mode activation at higher learning rates.",
                     start_lr,
                     num_steps,
@@ -160,7 +160,9 @@ def resolve_phys_muon_start_step(
     else:
         grid = np.unique(
             np.append(
-                np.linspace(min_step, num_steps - 1, _LR_SCAN_GRID_SIZE, dtype=np.int64),
+                np.linspace(
+                    min_step, num_steps - 1, _LR_SCAN_GRID_SIZE, dtype=np.int64
+                ),
                 num_steps - 1,
             )
         )
@@ -173,7 +175,7 @@ def resolve_phys_muon_start_step(
                     "PhysMuon start_lr=%.3g is never reached within num_steps=%d "
                     "(final scheduled lr=%.3g); keeping single-EMA HybridMuon updates "
                     "for the whole run (resolved start_step=%d). Set "
-                    'optimizer.start_lr=null or an explicit optimizer.start_step to '
+                    "optimizer.start_lr=null or an explicit optimizer.start_step to "
                     "force two-mode activation at higher learning rates.",
                     start_lr,
                     num_steps,
@@ -186,9 +188,7 @@ def resolve_phys_muon_start_step(
         hi = int(grid[min(idx + 1, len(grid) - 1)])
         fine_steps = np.arange(lo, hi + 1, dtype=np.int64)
         fine_lrs = _eval_lr_steps(lr_schedule, fine_steps)
-        tail_max = (
-            float(grid_suffix_max[idx + 1]) if idx + 1 < len(grid) else -math.inf
-        )
+        tail_max = float(grid_suffix_max[idx + 1]) if idx + 1 < len(grid) else -math.inf
         fine_suffix_max = np.maximum(
             np.maximum.accumulate(fine_lrs[::-1])[::-1],
             tail_max,
@@ -201,7 +201,9 @@ def resolve_phys_muon_start_step(
         )
 
     if is_node_main_process(rank):
-        resolved_lr = float(_eval_lr_steps(lr_schedule, np.asarray([resolved], dtype=np.int64))[0])
+        resolved_lr = float(
+            _eval_lr_steps(lr_schedule, np.asarray([resolved], dtype=np.int64))[0]
+        )
         log.info(
             "Resolved PhysMuon start_step=%d / %d (%.1f%%, scheduled lr=%.3g; "
             "start_ratio=%.3g, start_lr=%.3g).",

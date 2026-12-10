@@ -325,9 +325,7 @@ def _two_mode_update(
 
     if gate:
         rho_f = (1.0 - beta_fast) / (1.0 + beta_fast)
-        w = w_max / (
-            1.0 + rho_f * osc_next / jnp.maximum(drift_next, PHYSMUON_EPS)
-        )
+        w = w_max / (1.0 + rho_f * osc_next / jnp.maximum(drift_next, PHYSMUON_EPS))
         work_dtype = jnp.promote_types(mf_upd.dtype, jnp.float32)
         w_work = w.astype(work_dtype)
         m_two = (

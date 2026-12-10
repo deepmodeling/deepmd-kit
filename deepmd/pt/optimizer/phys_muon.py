@@ -169,9 +169,7 @@ def _compute_gate_weight(
     rho_f: float,
 ) -> torch.Tensor:
     """Compute per-tensor [0/1] Padé rational oscillation-gated readout weight."""
-    return (
-        1.0 + rho_f * osc / drift.clamp(min=PHYSMUON_EPS)
-    ).reciprocal() * w_max
+    return (1.0 + rho_f * osc / drift.clamp(min=PHYSMUON_EPS)).reciprocal() * w_max
 
 
 def _blend_two_mode(
