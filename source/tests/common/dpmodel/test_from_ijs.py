@@ -150,6 +150,31 @@ class TestAseCarryAll(unittest.TestCase):
             start, edges = stop, edges + active
         assert edges == int(packed.edge_mask.sum()) == 4
 
+    def test_virtual_guard_and_real_pair_exclusion(self):
+        pytest.importorskip("ase")
+        from deepmd.dpmodel.utils.exclude_mask import (
+            PairExcludeMask,
+        )
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_neighbor_graph_ase,
+        )
+
+        for types in ([-3], [-3, 0, 1]):
+            coord = np.arange(len(types) * 3, dtype=float).reshape(-1, 3) / 10
+            graph = build_neighbor_graph_ase(
+                coord,
+                np.array(types),
+                None,
+                1.0,
+                n_node=np.array([len(types)]),
+                pair_excl=PairExcludeMask(2, [(0, 1)]),
+            )
+            assert not graph.edge_mask.any()
+            reference = build_neighbor_graph_ase(
+                coord, np.array(types), None, 1.0, n_node=np.array([len(types)])
+            )
+            assert reference.edge_mask.sum() == (2 if len(types) == 3 else 0)
+
     def test_ase_all_empty_exclusions(self):
         pytest.importorskip("ase")
         from deepmd.dpmodel.utils.exclude_mask import (
