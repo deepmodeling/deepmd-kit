@@ -1092,7 +1092,9 @@ class TestLmdbDataReader(unittest.TestCase):
             )
         for index in ({"version": 1, "signatures": [["energy"]]}, base):
             stored = parse({"label_availability": index}, 2)
-            groups = stored.groups(["missing"], np.array([1, 0]), np.array([1, 0]))
+            keys = mock.MagicMock()
+            groups = stored.groups(["missing"], np.array([1, 0]), keys)
+            keys.__getitem__.assert_not_called()
             np.testing.assert_array_equal(groups[0], [1, 0])
 
     def test_stored_index_uses_original_frame_positions(self):

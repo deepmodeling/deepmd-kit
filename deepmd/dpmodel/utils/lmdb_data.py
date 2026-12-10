@@ -569,7 +569,10 @@ class _StoredAvailability:
         return cls(signatures, ids)
 
     def groups(
-        self, keys: Sequence[str], indices: np.ndarray, positions: np.ndarray
+        self,
+        keys: Sequence[str],
+        indices: np.ndarray,
+        retained_keys: np.ndarray | None = None,
     ) -> list[np.ndarray]:
         if not len(indices):
             return []
@@ -582,6 +585,7 @@ class _StoredAvailability:
         projection = np.asarray(
             [distinct[mask] for mask in masks], dtype=self.frame_ids.dtype
         )
+        positions = indices if retained_keys is None else retained_keys[indices]
         return _AvailabilityIndex(
             projection[self.frame_ids[positions]], len(distinct)
         ).groups(indices)
@@ -2972,7 +2976,9 @@ class LmdbDataReader:
             return [indices]
         if self._stored_availability is not None:
             return self._stored_availability.groups(
-                availability_keys, indices, self._retained_keys[indices]
+                availability_keys,
+                indices,
+                None if self._keys_are_identity else self._retained_keys,
             )
         if self._uniform_availability is None:
             self._uniform_availability = _probe_uniform_availability(
@@ -4499,9 +4505,7 @@ class LmdbTestData:
             self._uniform_availability = True
             return [frame_indices]
         if self._stored_availability is not None:
-            return self._stored_availability.groups(
-                availability_keys, frame_indices, frame_indices
-            )
+            return self._stored_availability.groups(availability_keys, frame_indices)
         if self._uniform_availability is None:
             groups = list(self._nloc_groups.values())
             per_group = max(1, _AVAILABILITY_PROBE_FRAMES // max(len(groups), 1))
