@@ -11,13 +11,20 @@ import numpy as np
 import pytest
 
 
-def test_kokkos_pressure(tmp_path):
+@pytest.mark.parametrize("base", ["deepmd", "dpa4spin"])
+def test_kokkos_pressure(tmp_path, base):
     if os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
         pytest.skip("requires CUDA Kokkos LAMMPS")
     lmp = Path(os.environ["DEEPMD_KOKKOS_LMP"])
     assert lmp.is_absolute() and lmp.is_file(), lmp
     model = (
-        Path(__file__).resolve().parents[2] / "tests/infer/deeppot_dpa4c_canonical.pt2"
+        Path(__file__).resolve().parents[2]
+        / "tests/infer"
+        / (
+            "deeppot_dpa4c_canonical.pt2"
+            if base == "deepmd"
+            else "deeppot_dpa4c_spin_lmp_kokkos.pt2"
+        )
     )
     with zipfile.ZipFile(model) as archive:
         species = json.loads(archive.read("model/extra/metadata.json"))["type_map"][0]
@@ -43,12 +50,13 @@ def test_kokkos_pressure(tmp_path):
             ]
         script = tmp_path / "pressure.in"
         script.write_text(
-            f"units metal\natom_style atomic\natom_modify map yes\nnewton {newton}\n"
+            f"units metal\natom_style {'spin' if base == 'dpa4spin' else 'atomic'}\natom_modify map yes\nnewton {newton}\n"
             "region box block 0 20 0 20 0 20 units box\ncreate_box 1 box\n"
             "create_atoms 1 single 6 6 6 units box\n"
             "create_atoms 1 single 7.25 6.1 6.4 units box\n"
             "create_atoms 1 single 6.4 7.5 6.2 units box\nmass * 12\n"
-            f"velocity all set 0 0 0\npair_style {style} {model}\npair_coeff * * {species}\n"
+            + ("set atom * spin/atom 1.2 0 0 1\n" if base == "dpa4spin" else "")
+            + f"velocity all set 0 0 0\npair_style {style} {model}\npair_coeff * * {species}\n"
             + (
                 "compute pa all centroid/stress/atom NULL virial\ncompute s all reduce sum c_pa[1]\n"
                 if per_atom
@@ -74,7 +82,9 @@ def test_kokkos_pressure(tmp_path):
         )
         if ranks > 1:
             assert run.returncode != 0
-            assert "Multi-rank deepmd/kk requires newton off" in run.stdout + run.stderr
+            assert (
+                f"Multi-rank {base}/kk requires newton off" in run.stdout + run.stderr
+            )
             return None
         assert run.returncode == 0, run.stdout + run.stderr
         header = next(
@@ -84,13 +94,13 @@ def test_kokkos_pressure(tmp_path):
         )
         return np.asarray(run.stdout.splitlines()[header + 1].split()[1:7], dtype=float)
 
-    pressure("deepmd/kk", "on", False, ranks=2)
-    reference = pressure("deepmd", "on", False)
+    pressure(f"{base}/kk", "on", False, ranks=2)
+    reference = pressure(base, "on", False)
     assert np.all(np.abs(reference) > 1e-6), reference
     for newton in ("on", "off"):
         for per_atom in (False, True):
             np.testing.assert_allclose(
-                pressure("deepmd/kk", newton, per_atom),
+                pressure(f"{base}/kk", newton, per_atom),
                 reference,
                 rtol=1e-4,
                 atol=1e-5,
