@@ -4915,6 +4915,7 @@ def merge_lmdb(
     """
     import os
     import shutil
+    import stat
 
     # Validate every source before replacing or creating the destination. A
     # type-map validation failure must not destroy an existing dataset or
@@ -4944,7 +4945,11 @@ def merge_lmdb(
                 raise ValueError(
                     f"LMDB source and destination overlap: {source} and {dst_path}"
                 )
-            if current.is_symlink():
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode) or (
+                os.name == "nt"
+                and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+            ):
                 target = current.readlink()
                 current = (
                     Path(target.anchor) if target.is_absolute() else current.parent

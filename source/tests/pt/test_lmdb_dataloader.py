@@ -1330,6 +1330,26 @@ class TestMergeLmdbSystemIds:
         assert (dst / "sentinel").is_file()
         assert LmdbDataReader(source, ["O", "H"]).nframes == 3
 
+    @pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
+    def test_merge_preserves_junction_chain(self, tmp_path):
+        import subprocess
+
+        dst = tmp_path / "output"
+        dst.mkdir()
+        sentinel = dst / "sentinel"
+        sentinel.touch()
+        src = tmp_path / "input"
+        _create_test_lmdb(str(src), nframes=3, natoms=6)
+        outer = tmp_path / "outer"
+        for link, target in [(dst / "inner", src), (outer, dst / "inner")]:
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True
+            )
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([str(outer)], str(dst))
+        assert sentinel.is_file()
+        assert LmdbDataReader(str(outer), ["O", "H"]).nframes == 3
+
     def test_merge_old_lmdb_no_system_ids(self, tmp_path):
         src1, src2 = str(tmp_path / "old1.lmdb"), str(tmp_path / "old2.lmdb")
         _create_test_lmdb(src1, nframes=5, natoms=6)
