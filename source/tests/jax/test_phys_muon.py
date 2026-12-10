@@ -5,12 +5,16 @@ from __future__ import (
     annotations,
 )
 
+import json
 import math
 from copy import (
     deepcopy,
 )
 from importlib.util import (
     find_spec,
+)
+from pathlib import (
+    Path,
 )
 from types import (
     SimpleNamespace,
@@ -19,8 +23,12 @@ from types import (
 import numpy as np
 import optax
 import pytest
+from packaging.version import (
+    Version,
+)
 
 from deepmd.jax.env import (
+    OptState,
     jax,
     jnp,
     nnx,
@@ -359,8 +367,8 @@ def test_budget_parity_with_torch(enable_gram: bool, shape: tuple[int, int]) -> 
 def test_shard_map_budget_fluctuations() -> None:
     """compute_muon_grad_fluctuations matches exact cross-device variance in shard_map."""
     devices = jax.local_devices()
-    if len(devices) < 2:
-        pytest.skip("requires >= 2 JAX local devices")
+    if len(devices) < 2 or Version(jax.__version__) < Version("0.7.2"):
+        pytest.skip("requires >= 2 JAX local devices and jax >= 0.7.2")
     from jax.sharding import (
         Mesh,
         PartitionSpec,
@@ -424,13 +432,10 @@ def test_zero_gradient_step0_stays_finite() -> None:
 
 def test_two_device_dpa45_physmuon_budget_training() -> None:
     """End-to-end 2-device JAX DPTrainer run with DPA4.5 + PhysMuon budget=True."""
-    if len(jax.local_devices()) < 2:
-        pytest.skip("requires >= 2 JAX local devices")
+    if len(jax.local_devices()) < 2 or Version(jax.__version__) < Version("0.7.2"):
+        pytest.skip("requires >= 2 JAX local devices and jax >= 0.7.2")
     import os
     import tempfile
-    from pathlib import (
-        Path,
-    )
 
     from deepmd.jax.entrypoints.train import (
         _build_data_system,
@@ -505,7 +510,7 @@ def test_two_device_dpa45_physmuon_budget_training() -> None:
             assert prepared_probe.inputs["atype"].shape[0] == jax.local_device_count()
 
             trainer.train({"Default": train_data}, {"Default": None})
-            opt_state = nnx.state(trainer.optimizer, nnx.OptState)
+            opt_state = nnx.state(trainer.optimizer, OptState)
             leaves = {
                 ".".join(
                     str(getattr(k, "key", getattr(k, "name", k))) for k in path
@@ -521,12 +526,13 @@ def test_two_device_dpa45_physmuon_budget_training() -> None:
             assert budget_rows and all(np.all(np.isfinite(v)) for v in budget_rows)
             assert budget_cols and all(np.all(np.isfinite(v)) for v in budget_cols)
 
-            # Restart budget=True checkpoint with budget=False (same Orbax tree shape).
+            # An omitted budget follows the new input's false default on restart.
             ckpt_path = str(Path(tmp) / "model.ckpt.jax")
             cfg_off = deepcopy(cfg)
-            cfg_off["optimizer"]["budget"] = False
+            del cfg_off["optimizer"]["budget"]
             cfg_off["training"]["numb_steps"] = 4
             cfg_off["training"]["save_freq"] = 1
+            cfg_off = normalize(json.loads(json.dumps(cfg_off)), backend="jax")
             trainer_off = DPTrainer(cfg_off, restart=ckpt_path)
             assert trainer_off._uses_per_device_budget is False
             trainer_off.train({"Default": train_data}, {"Default": None})
@@ -535,7 +541,7 @@ def test_two_device_dpa45_physmuon_budget_training() -> None:
                     str(getattr(k, "key", getattr(k, "name", k))) for k in path
                 ): np.asarray(v)
                 for path, v in jax.tree_util.tree_leaves_with_path(
-                    nnx.state(trainer_off.optimizer, nnx.OptState)
+                    nnx.state(trainer_off.optimizer, OptState)
                 )
             }
             off_steps = [v for k, v in off_leaves.items() if k.endswith(".step.value")]
@@ -555,7 +561,7 @@ def test_two_device_dpa45_physmuon_budget_training() -> None:
                     str(getattr(k, "key", getattr(k, "name", k))) for k in path
                 ): np.asarray(v)
                 for path, v in jax.tree_util.tree_leaves_with_path(
-                    nnx.state(trainer_on.optimizer, nnx.OptState)
+                    nnx.state(trainer_on.optimizer, OptState)
                 )
             }
             on_steps = [v for k, v in on_leaves.items() if k.endswith(".step.value")]
@@ -564,3 +570,105 @@ def test_two_device_dpa45_physmuon_budget_training() -> None:
             assert on_inits and any(bool(v) for v in on_inits)
         finally:
             os.chdir(old)
+
+
+def test_native_restart_keeps_resolved_start_step(tmp_path: Path) -> None:
+    """Extending a native JAX checkpoint must not delay or undo the switch."""
+    from deepmd.dpmodel.train import (
+        DEFAULT_TASK_KEY,
+        TrainingTask,
+    )
+    from deepmd.jax.entrypoints.train import (
+        _build_data_system,
+    )
+    from deepmd.jax.train.trainer import (
+        DPTrainer,
+    )
+
+    data_dir = tmp_path / "train"
+    data_set = data_dir / "set.000"
+    data_set.mkdir(parents=True)
+    (data_dir / "type.raw").write_text("0 0 0\n")
+    (data_dir / "nopbc").touch()
+    coords = np.tile([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.1, 0.0], (10, 1))
+    coords[:, 3] += 0.01 * np.arange(10)
+    np.save(data_set / "coord.npy", coords)
+    np.save(data_set / "energy.npy", np.arange(10, dtype=float)[:, None])
+    np.save(data_set / "force.npy", np.zeros_like(coords))
+    cfg = normalize(
+        {
+            "model": {
+                "type_map": ["H"],
+                "descriptor": {
+                    "type": "se_e2_a",
+                    "sel": [4],
+                    "neuron": [4],
+                    "type_one_side": True,
+                    "axis_neuron": 2,
+                    "seed": 42,
+                },
+                "fitting_net": {"neuron": [4], "seed": 42},
+                "data_stat_nbatch": 1,
+            },
+            "learning_rate": {"type": "exp", "start_lr": 1e-3},
+            "loss": {"type": "ener"},
+            "optimizer": {
+                "type": "PhysMuon",
+                "shadow": False,
+                "gate": False,
+                "enable_gram": False,
+            },
+            "training": {
+                "training_data": {"systems": [str(data_dir)], "batch_size": 1},
+                "numb_epoch": 1,
+                "seed": 42,
+            },
+        },
+        backend="jax",
+    )
+
+    def setup(config, restart=None):
+        trainer = DPTrainer(deepcopy(config), restart=restart)
+        model = trainer.models[DEFAULT_TASK_KEY]
+        data = _build_data_system(
+            config["training"]["training_data"],
+            model.get_rcut(),
+            model.get_type_map(),
+            seed=42,
+        )
+        trainer._setup_training({DEFAULT_TASK_KEY: data}, {DEFAULT_TASK_KEY: None})
+        return trainer, TrainingTask(DEFAULT_TASK_KEY, data)
+
+    def fast_modes(trainer):
+        return [
+            np.asarray(value)
+            for path, value in jax.tree_util.tree_leaves_with_path(
+                nnx.state(trainer.optimizer, OptState)
+            )
+            if any(getattr(key, "key", None) == "m_fast" for key in path)
+        ]
+
+    original, task = setup(cfg)
+    assert original.num_steps == 10
+    for step in range(4):
+        original.train_step(task, step)
+        if step + 1 in (2, 4):
+            original._write_checkpoint(
+                tmp_path / f"model-{step + 1}.jax", step=step + 1
+            )
+
+    cfg["training"]["numb_epoch"] = 2
+    for saved_step in (2, 4):
+        resumed, task = setup(cfg, restart=str(tmp_path / f"model-{saved_step}.jax"))
+        assert resumed.num_steps == 20
+        assert resumed.start_step == saved_step
+        for step in (2, 3) if saved_step == 2 else (4,):
+            before = fast_modes(resumed)
+            assert before
+            resumed.train_step(task, step)
+            changed = any(
+                not np.array_equal(old, new)
+                for old, new in zip(before, fast_modes(resumed), strict=True)
+            )
+            assert changed == (step >= 3)
+        assert resumed.optimizer_params["start_step"] == 3

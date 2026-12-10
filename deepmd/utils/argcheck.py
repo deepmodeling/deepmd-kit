@@ -5567,7 +5567,9 @@ def optimizer_phys_muon() -> list[Argument]:
             default=None,
             doc=all_label
             + "Explicit zero-based optimizer step at which the two-mode readout "
-            "switches on. Overrides start_ratio when set.",
+            "switches on. Overrides start_ratio when set. A native PhysMuon "
+            "checkpoint preserves the resolved step on restart, even when the "
+            "training length changes.",
         ),
         Argument(
             "beta_fast",
@@ -5639,7 +5641,10 @@ def optimizer_phys_muon() -> list[Argument]:
             doc=all_label + "Enable fluctuation-calibrated output budget (change 2). "
             "Weights Newton-Schulz inputs and outputs by diagonal channel metrics "
             "estimated from cross-device gradient variance. Requires multi-device "
-            "data-parallel training (zero_stage 0 or 1 with >= 2 devices).",
+            "data-parallel training (zero_stage 0 or 1 with >= 2 devices). "
+            "On restart, this switch follows the current input, not the checkpoint. "
+            "Omitting it disables the budget even if the checkpoint used it; set "
+            "it to true again to keep using the budget on a supported topology.",
         ),
         Argument(
             "budget_lam",

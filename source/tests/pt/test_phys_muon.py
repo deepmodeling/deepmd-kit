@@ -1626,6 +1626,21 @@ class TestPhysMuonIntegration(unittest.TestCase):
                 self.assertIs(norm2["optimizer"]["budget"], True)
                 self.assertEqual(norm2["optimizer"]["budget_lam"], 0.75)
 
+                # Reading a normalized input without the switch must not
+                # restore the checkpoint's topology-dependent budget.
+                p = torch.nn.Parameter(torch.eye(2))
+                saved = PhysMuonOptimizer([p], budget=True).state_dict()
+                omitted = normalize(
+                    {**copy.deepcopy(base_cfg), "optimizer": {"type": "PhysMuon"}},
+                    backend=backend,
+                )
+                config = json.loads(json.dumps(omitted))["optimizer"]
+                opt = PhysMuonOptimizer(
+                    [p], **PhysMuonOptimizer.kwargs_from_config(config)
+                )
+                opt.load_state_dict(saved)
+                self.assertFalse(opt.param_groups[0]["budget"])
+
 
 if __name__ == "__main__":
     unittest.main()

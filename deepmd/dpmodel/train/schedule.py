@@ -43,7 +43,23 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-__all__ = ["StepSchedule", "resolve_step_schedule"]
+__all__ = ["StepSchedule", "resolve_phys_muon_start_step", "resolve_step_schedule"]
+
+
+def resolve_phys_muon_start_step(
+    optimizer_params: Mapping[str, Any], num_steps: int
+) -> int:
+    """Resolve PhysMuon's zero-based switch step from the run length."""
+    step = optimizer_params.get("start_step")
+    if step is None:
+        ratio = float(optimizer_params.get("start_ratio", 0.3077))
+        if not 0.0 <= ratio <= 1.0:
+            raise ValueError(f"start_ratio must be in [0, 1], got {ratio}.")
+        step = round(num_steps * ratio)
+    step = int(step)
+    if step < 0:
+        raise ValueError(f"start_step must be >= 0, got {step}.")
+    return step
 
 
 @dataclass(frozen=True)

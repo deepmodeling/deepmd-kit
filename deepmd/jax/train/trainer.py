@@ -81,6 +81,9 @@ from deepmd.dpmodel.train.inference import (
     infer_env_defaults,
     scoped_env_defaults,
 )
+from deepmd.dpmodel.train.schedule import (
+    resolve_phys_muon_start_step,
+)
 from deepmd.dpmodel.train.validation import (
     resolve_best_checkpoint_dir,
 )
@@ -809,6 +812,11 @@ class DPTrainer(AbstractTrainer):
         )
         self.num_steps = schedule.num_steps
         self.model_prob = schedule.model_prob
+        if self.optimizer_params.get("type") == "PhysMuon":
+            # Persist the actual switch step so extending a restart cannot move it.
+            self.optimizer_params["start_step"] = resolve_phys_muon_start_step(
+                self.optimizer_params, self.num_steps
+            )
         self.lr = self._get_lr_and_coef(self.learning_rate_params)
         self.trainer_config = replace(self.trainer_config, num_steps=self.num_steps)
         self.checkpoint_store, self.ema_checkpoint_store = build_checkpoint_stores(

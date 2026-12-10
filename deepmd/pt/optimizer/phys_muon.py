@@ -30,6 +30,10 @@ from torch.nn.parallel import (
     DistributedDataParallel,
 )
 
+from deepmd.dpmodel.train.schedule import (
+    resolve_phys_muon_start_step,
+)
+
 from .hybrid_muon import (
     HybridMuonOptimizer,
     _compute_muon_nesterov_updates,
@@ -300,22 +304,13 @@ class PhysMuonOptimizer(HybridMuonOptimizer):
     ) -> dict[str, Any]:
         """Resolve PhysMuon constructor kwargs against the configured training horizon."""
         get = optimizer_params.get
-        start = get("start_step")
-        if start is None:
-            ratio = float(get("start_ratio", 0.3077))
-            if not 0.0 <= ratio <= 1.0:
-                raise ValueError(f"start_ratio must be in [0, 1], got {ratio}.")
-            start = round(num_steps * ratio)
-        start = int(start)
-        if start < 0:
-            raise ValueError(f"start_step must be >= 0, got {start}.")
         return {
             **HybridMuonOptimizer.kwargs_from_config(
                 optimizer_params,
                 adam_patterns=adam_patterns,
                 use_foreach=use_foreach,
             ),
-            "start_step": start,
+            "start_step": resolve_phys_muon_start_step(optimizer_params, num_steps),
             "beta_fast": float(get("beta_fast", 0.90)),
             "beta_slow": float(get("beta_slow", 0.995)),
             "w_fast": float(get("w_fast", 0.3)),

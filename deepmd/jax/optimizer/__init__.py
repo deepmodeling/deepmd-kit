@@ -17,6 +17,9 @@ from packaging.version import (
     Version,
 )
 
+from deepmd.dpmodel.train.schedule import (
+    resolve_phys_muon_start_step,
+)
 from deepmd.jax.common import (
     from_flat_state,
     to_flat_state,
@@ -95,18 +98,14 @@ def build_optimizer(
                 matrix_sharding=matrix_sharding,
                 **params,
             )
-        start_ratio = params.pop("start_ratio", 0.3077)
-        start_step = params.pop("start_step", None)
-        if start_step is None:
-            ratio = float(start_ratio)
-            if not 0.0 <= ratio <= 1.0:
-                raise ValueError(f"start_ratio must be in [0, 1], got {ratio}.")
-            start_step = round(num_steps * ratio)
+        start_step = resolve_phys_muon_start_step(params, num_steps)
+        params.pop("start_ratio", None)
+        params.pop("start_step", None)
         return build_phys_muon(
             adam_betas=(beta1, beta2),
             adam_patterns=adam_patterns,
             matrix_sharding=matrix_sharding,
-            start_step=int(start_step),
+            start_step=start_step,
             **params,
         )
     if optimizer_type not in {"Adam", "AdamW"}:
