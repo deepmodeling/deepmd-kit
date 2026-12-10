@@ -387,7 +387,9 @@ def apply_pair_exclusion(
         return graph
     xp = array_api_compat.array_namespace(graph.edge_mask)
     keep = (
-        pair_excl.build_edge_exclude_mask(graph.edge_index, xp.maximum(atype, 0))
+        pair_excl.build_edge_exclude_mask(
+            graph.edge_index, xp.maximum(atype, xp.zeros_like(atype))
+        )
         if atype.shape[0]
         else xp.zeros_like(graph.edge_mask)
     )

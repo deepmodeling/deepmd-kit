@@ -175,6 +175,28 @@ class TestAseCarryAll(unittest.TestCase):
             )
             assert reference.edge_mask.sum() == (2 if len(types) == 3 else 0)
 
+    def test_torch_pair_exclusion(self):
+        torch = pytest.importorskip("torch")
+        pytest.importorskip("ase")
+        from deepmd.dpmodel.utils.exclude_mask import (
+            PairExcludeMask,
+        )
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_neighbor_graph_ase,
+        )
+
+        types = torch.tensor([-3, 0, 1], device="cpu")
+        coord = torch.arange(9, dtype=torch.float64, device="cpu").reshape(3, 3) / 10
+        for is_packed in (False, True):
+            args = (coord, types) if is_packed else (coord[None], types[None])
+            kwargs = {"n_node": types.new_tensor([3])} if is_packed else {}
+            native = build_neighbor_graph_ase(*args, None, 1.0, **kwargs)
+            masked = build_neighbor_graph_ase(
+                *args, None, 1.0, pair_excl=PairExcludeMask(2, [(0, 1)]), **kwargs
+            )
+            assert native.edge_mask.sum().item() == 2
+            assert not masked.edge_mask.any()
+
     def test_ase_all_empty_exclusions(self):
         pytest.importorskip("ase")
         from deepmd.dpmodel.utils.exclude_mask import (
