@@ -1266,3 +1266,63 @@ def test_two_rank_restart_preserves_each_rank(
         nprocs=2,
         join=True,
     )
+
+
+def test_training_tensorboard_frequency(tmp_path, monkeypatch):
+    accumulator = pytest.importorskip(
+        "tensorboard.backend.event_processing.event_accumulator"
+    )
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=3,
+        tensorboard=True,
+        tensorboard_freq=2,
+        tensorboard_log_dir="events",
+        disp_freq=3,
+    )
+    trainer = get_trainer(config)
+    trainer.run()
+    assert trainer.writer is None
+    log = accumulator.EventAccumulator("events").Reload()
+    assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
+    assert any("/train/" in tag for tag in log.Tags()["scalars"])
+
+
+def _ddp_event_worker(rank, directory, rendezvous):
+    import os
+
+    root = Path(directory)
+    os.chdir(root)
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        config = _config(root / "data", mode="directory", multitask=False)
+        config["training"].update(
+            numb_steps=2, tensorboard=True, tensorboard_log_dir="events"
+        )
+        get_trainer(config).run()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
+def test_tensorboard_chief_owns_event_stream(tmp_path, monkeypatch):
+    acc = pytest.importorskip("tensorboard.backend.event_processing.event_accumulator")
+    monkeypatch.setenv("DEVICE", "cpu")
+    _write_directory(tmp_path / "data")
+    mp.spawn(
+        _ddp_event_worker,
+        args=(str(tmp_path), (tmp_path / "rendezvous").as_uri()),
+        nprocs=2,
+    )
+    files = list((tmp_path / "events").glob("events.out.tfevents.*"))
+    assert len(files) == 1
+    assert [
+        e.step
+        for e in acc.EventAccumulator(str(files[0]))
+        .Reload()
+        .Scalars("train/learning_rate")
+    ] == [1, 2]
