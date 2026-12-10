@@ -218,6 +218,7 @@ class DPTrainer:
         self.stop_batch = stop_batch
 
         if not self.is_compress and data.mixed_type:
+            self.model.descrpt.validate_mixed_type(data.mixed_type)
             assert isinstance(self.fitting, EnerFitting), (
                 "Data in mixed_type format must use ener fitting!"
             )
@@ -461,6 +462,11 @@ class DPTrainer:
     ) -> None:
         # if valid_data is None:  # no validation set specified.
         #     valid_data = train_data  # using training set as validation set.
+        if valid_data is not None and getattr(valid_data, "mixed_type", False):
+            self.model.descrpt.validate_mixed_type(valid_data.mixed_type)
+            assert isinstance(self.fitting, EnerFitting), (
+                "Data in mixed_type format must use ener fitting!"
+            )
 
         stop_batch = self.stop_batch
         self._init_session()

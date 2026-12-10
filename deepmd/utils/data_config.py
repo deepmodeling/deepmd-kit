@@ -153,9 +153,14 @@ def resolve_data_groups(
             else group["systems"]
         )
         if "lmdb" not in formats and any(is_lmdb(path) for path in roots):
-            raise ValueError("LMDB training data requires the pt or pt_expt backend.")
+            raise ValueError("Selected backend does not support LMDB data yet.")
         systems = process_systems(
-            group["systems"], group.get("rglob_patterns"), formats=formats
+            group["systems"],
+            group.get("rglob_patterns"),
+            formats=formats,
+            fmt=group.get("format"),
+            out_fmt=group.get("out_format", group.get("output_format")),
+            labeled=group.get("labeled", True),
         )
         if not systems:
             raise ValueError(f"Data group {index} contains no supported data systems.")
