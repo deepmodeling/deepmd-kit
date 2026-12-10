@@ -789,7 +789,13 @@ class AbstractTrainer(ABC):
             return False
         return display_step == 1 or (
             self.trainer_config.disp_freq > 0
-            and display_step % self.trainer_config.disp_freq == 0
+            and (
+                display_step % self.trainer_config.disp_freq == 0
+                or (
+                    self.metric_accumulator is not None
+                    and display_step == self.trainer_config.num_steps
+                )
+            )
         )
 
     def _participates_in_checkpoint(self) -> bool:
