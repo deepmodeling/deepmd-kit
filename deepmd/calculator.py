@@ -90,7 +90,11 @@ def _compress_dpa4c_for_ase(model: Any) -> bool:
 
 
 def _checkpoint_freezer(
-    evaluator: "DeepEvalBackend", head: str | None, *, freeze_requested: bool
+    evaluator: "DeepEvalBackend",
+    head: str | None,
+    *,
+    freeze_requested: bool,
+    neighbor_list: Optional["NeighborList"] = None,
 ) -> "Callable[..., None] | None":
     """Select an exporter for the loaded checkpoint's model and head."""
     from deepmd.pt.infer.deep_eval import DeepEval as PTDeepEval
@@ -115,6 +119,10 @@ def _checkpoint_freezer(
         isinstance(evaluator, PTExptDeepEval)
         and evaluator.metadata["lower_input_kind"] == "graph"
     ):
+        if neighbor_list is not None:
+            raise ValueError(
+                "neighbor_list cannot be used with this graph-routed model; use neighbor_graph_method='ase' instead."
+            )
         from deepmd.pt_expt.entrypoints.main import (
             freeze,
         )
@@ -246,7 +254,12 @@ class DP(Calculator):
         )
         self.dp = load_checkpoint(neighbor_list=None if probe else neighbor_list)
         freezer = (
-            _checkpoint_freezer(self.dp.deep_eval, head, freeze_requested=freeze)
+            _checkpoint_freezer(
+                self.dp.deep_eval,
+                head,
+                freeze_requested=freeze,
+                neighbor_list=neighbor_list,
+            )
             if model_path.suffix == ".pt"
             else None
         )

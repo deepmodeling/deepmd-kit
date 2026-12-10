@@ -246,6 +246,15 @@ def test_external_list_reaches_only_the_final_evaluator(
     ]
 
 
+def test_graph_checkpoint_rejects_external_list_before_export(tmp_path, monkeypatch):
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4c")
+    exporter = mock.Mock(side_effect=AssertionError("unexpected export"))
+    monkeypatch.setattr("deepmd.pt_expt.entrypoints.main.freeze", exporter)
+    with pytest.raises(ValueError, match="graph-routed"):
+        DP(checkpoint, freeze=True, neighbor_list=mock.sentinel.neighbors)
+    exporter.assert_not_called()
+
+
 def test_automatic_freeze_retains_owned_artifact(
     tmp_path: Path, file_freezer: mock.Mock
 ) -> None:
