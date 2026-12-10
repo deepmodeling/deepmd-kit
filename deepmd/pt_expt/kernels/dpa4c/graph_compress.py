@@ -2451,6 +2451,8 @@ def dpa4c_graph_compress(
     graph: Any,
     atype: torch.Tensor,
     spin: torch.Tensor | None = None,
+    *,
+    portable: bool = False,
 ) -> torch.Tensor:
     """Evaluate the compressed DPA4C graph descriptor.
 
@@ -2476,7 +2478,6 @@ def dpa4c_graph_compress(
     ValueError
         If the graph lacks destination CSR topology.
     """
-    ensure_registered()
     if graph.destination_order is None or graph.destination_row_ptr is None:
         raise ValueError("DPA4C compressed CUDA requires destination CSR topology")
     operator_args = (
@@ -2490,6 +2491,11 @@ def dpa4c_graph_compress(
         int(descriptor.lmax),
         *descriptor._compression_scalars,
     )
+    if portable:
+        # The generic uncompressed descriptor does not read folded charge tables.
+        result, _ = _reference_forward(graph.edge_vec, *operator_args)
+        return result.to(graph.edge_vec.dtype)
+    ensure_registered()
     if spin is not None and spin.requires_grad:
         if graph.source_order is None or graph.source_row_ptr is None:
             raise ValueError(

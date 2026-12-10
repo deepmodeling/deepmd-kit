@@ -112,11 +112,14 @@ def canonical_lower_evaluator(model: Any) -> str | None:
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         canonical_model_eligible as dpa4c_eligible,
     )
+    from deepmd.pt_expt.kernels.dpa4c.canonical import (
+        op_available as dpa4c_op_available,
+    )
     from deepmd.pt_expt.kernels.utils import (
         backend_device_type,
     )
 
-    if dpa4c_eligible(model):
+    if dpa4c_eligible(model) and dpa4c_op_available():
         return "dpa4c"
     if dpa1_eligible(model):
         return "dpa1"

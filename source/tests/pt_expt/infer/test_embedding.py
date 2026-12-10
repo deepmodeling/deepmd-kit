@@ -600,12 +600,9 @@ class TestDPA4CEmbedding:
     os.environ.get("CI") == "true",
     reason="AOTInductor compile is slow (minutes); run locally only by default.",
 )
-@pytest.mark.skipif(
-    not graph_compress.op_available(),
-    reason="the compressed DPA4C operator is not built",
-)
+@pytest.mark.parametrize("portable", [False, True])
 def test_compressed_charge_state(
-    tmp_path: "os.PathLike[str]", monkeypatch: pytest.MonkeyPatch
+    tmp_path: "os.PathLike[str]", monkeypatch: pytest.MonkeyPatch, portable: bool
 ) -> None:
     """A compressed archive serves every charge state to its embeddings.
 
@@ -615,6 +612,11 @@ def test_compressed_charge_state(
     uncompressed checkpoint at both states, within the compression error,
     which the separation of the two states exceeds.
     """
+    if portable:
+        monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
+        monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
+    elif not graph_compress.op_available():
+        pytest.skip("the compressed DPA4C operator is not built")
     config = {
         "type_map": ["O", "H"],
         "descriptor": {
@@ -666,6 +668,17 @@ def test_compressed_charge_state(
             )
             _assert_embeddings_close(actual, expected[name], rtol=1e-4, atol=1e-5)
     assert kernel.call_count == len(states)
+    # The exported energy/force lower must read the updated tables too.
+    for state in states.values():
+        args = (_COORDS[:1], _CELLS[:1], atype)
+        for actual_value, reference_value in zip(
+            frozen.eval(*args, charge_spin=state),
+            reference.eval(*args, charge_spin=state),
+            strict=True,
+        ):
+            np.testing.assert_allclose(
+                actual_value, reference_value, rtol=1e-4, atol=1e-5
+            )
     # The whole call shares one folded state even when batching splits frames.
     for batch_size in (None, AutoBatchSize(initial_batch_size=len(atype))):
         monkeypatch.setattr(frozen.deep_eval, "auto_batch_size", batch_size)
