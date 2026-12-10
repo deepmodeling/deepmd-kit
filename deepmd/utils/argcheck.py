@@ -4197,7 +4197,7 @@ def model_args(
         "(bias and standard deviation of the fitting target) exactly, instead of "
         "estimating them from `data_stat_nbatch` batches per system. Recommended "
         "for datasets containing rare elements, whose bias is otherwise fitted "
-        "from too few frames. Input statistics still use `data_stat_nbatch`."
+        "from too few frames. Input statistics still use `data_stat_nbatch`. PyTorch virtual-atom spin models require sampled statistics."
     )
     doc_data_bias_nsample = "The number of training samples in a system to compute and change the energy bias."
     doc_type_embedding = "The type embedding. In other backends, the type embedding is already included in the descriptor."

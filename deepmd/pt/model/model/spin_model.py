@@ -27,6 +27,9 @@ from deepmd.pt.utils.spin import (
 from deepmd.pt.utils.utils import (
     to_torch_tensor,
 )
+from deepmd.utils.out_stat import (
+    get_redu_stat_scanner,
+)
 from deepmd.utils.path import (
     DPPath,
 )
@@ -518,11 +521,23 @@ class SpinModel(torch.nn.Module):
     def _get_spin_sampled_func(
         self, sampled_func: Callable[[], list[dict]]
     ) -> Callable[[], list[dict]]:
+        return self.backbone_model.atomic_model._make_wrapped_sampler(
+            self._spin_stat_sampler(sampled_func)
+        )
+
+    def _spin_stat_sampler(
+        self, sampled_func: Callable[[], list[dict]]
+    ) -> Callable[[], list[dict]]:
+        if get_redu_stat_scanner(sampled_func) is not None:
+            raise ValueError(
+                "data_stat_full is unsupported for virtual-atom spin models; set data_stat_full=false to use sampled statistics"
+            )
+
         @functools.lru_cache
         def spin_sampled_func() -> list[dict]:
             return [_pack_spin_stat_sample(self, sys) for sys in sampled_func()]
 
-        return self.backbone_model.atomic_model._make_wrapped_sampler(spin_sampled_func)
+        return spin_sampled_func
 
     def change_out_bias(
         self,
@@ -600,13 +615,8 @@ class SpinModel(torch.nn.Module):
         preset_observed_type
             Atom types known to occur in the sampled data, if already computed.
         """
-
-        @functools.lru_cache
-        def spin_sampled_func() -> list[dict[str, Any]]:
-            return [_pack_spin_stat_sample(self, sys) for sys in sampled_func()]
-
         self.backbone_model.compute_or_load_stat(
-            spin_sampled_func,
+            self._spin_stat_sampler(sampled_func),
             stat_file_path,
             preset_observed_type=preset_observed_type,
         )

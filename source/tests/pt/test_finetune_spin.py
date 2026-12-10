@@ -158,6 +158,21 @@ class SpinFinetuneTest:
         np.testing.assert_almost_equal(finetune_shift, ground_truth_shift, decimal=10)
         os.unlink(tmp_model.name)
 
+    def test_virtual_spin_rejects_full_stats(self) -> None:
+        from deepmd.utils.out_stat import (
+            ReduStatScanner,
+        )
+
+        model = get_model(self.config["model"])
+
+        def sample():
+            raise AssertionError("full scan must not fall back to sampling")
+
+        sample.redu_stat_scanner = ReduStatScanner(sample)
+        for method in (model.compute_or_load_stat, model.change_out_bias):
+            with self.assertRaisesRegex(ValueError, "data_stat_full"):
+                method(sample)
+
     def test__get_spin_sampled_func(self) -> None:
         """Test that _get_spin_sampled_func correctly transforms spin data."""
         # get data
