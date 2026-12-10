@@ -3070,6 +3070,25 @@ class TestSeZMModelModes(unittest.TestCase):
         self.assertNotIn("virial", out)
         self.assertEqual(out["force"].shape, force.shape)
 
+    def test_dens_force_reduction_is_frame_weighted(self) -> None:
+        for kind in ("mae", "mse"):
+            module = DeNSLoss(loss_func=kind)
+            pred = torch.tensor(
+                [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+                device="cpu",
+                requires_grad=True,
+            )
+            target = torch.zeros_like(pred)
+            weights = pred.new_tensor([0.5, 0.25, 0.25])
+            actual = module._compute_force_subset_loss(pred, target, weights)
+            per_atom = pred.square().mean(-1) if kind == "mse" else pred.norm(dim=-1)
+            expected = (per_atom[0] + per_atom[1:].mean()) / 2
+            torch.testing.assert_close(actual, expected.to(actual))
+            torch.testing.assert_close(
+                torch.autograd.grad(actual, pred)[0],
+                torch.autograd.grad(expected, pred)[0],
+            )
+
     def test_dens_loss_forward_smoke(self) -> None:
         """`DeNSLoss` should build noisy inputs and return a finite training loss."""
         model = get_sezm_model(self._build_model_params(use_compile=False))

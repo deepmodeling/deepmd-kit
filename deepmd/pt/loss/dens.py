@@ -258,23 +258,16 @@ class DeNSLoss(EnergyStdLoss):
         coefficient: float | torch.Tensor,
     ) -> torch.Tensor:
         """Compute one clean-force or denoising-force subset loss."""
-        if force_pred.numel() == 0:
-            return force_pred.new_zeros((), dtype=GLOBAL_PT_FLOAT_PRECISION)
-        diff_f = (force_target - force_pred).reshape(-1)
+        diff = (force_target - force_pred).reshape(-1, 3)
         if self.loss_func == "mse":
-            subset_loss = torch.mean(torch.square(diff_f))
+            subset_loss = diff.square().mean(dim=-1)
         elif self.loss_func == "mae":
-            subset_loss = torch.linalg.vector_norm(
-                (force_target - force_pred).reshape(-1, 3),
-                ord=2,
-                dim=1,
-                keepdim=True,
-            ).mean()
+            subset_loss = torch.linalg.vector_norm(diff, dim=-1)
         else:
             raise NotImplementedError(
                 f"Loss type {self.loss_func} is not implemented for `dens` force loss."
             )
-        return (coefficient * subset_loss).to(GLOBAL_PT_FLOAT_PRECISION)
+        return (coefficient * subset_loss).sum().to(GLOBAL_PT_FLOAT_PRECISION)
 
     def forward(
         self,
@@ -314,9 +307,9 @@ class DeNSLoss(EnergyStdLoss):
         # width with phantom atoms that belong to no system. The factor is
         # therefore applied inside the mean over frames, where on a batch of
         # uniform atom count it reduces to the scalar ``1 / natoms``.
-        inv_natoms = 1.0 / (input_dict["atype"] >= 0).sum(dim=-1, keepdim=True).to(
-            dtype=force_label.dtype
-        )  # [nf, 1]
+        inv_natoms = 1.0 / (input_dict["atype"] >= 0).sum(
+            dim=-1, keepdim=True
+        ).clamp_min(1).to(dtype=force_label.dtype)  # [nf, 1]
 
         if self.has_e and "energy" in model_pred and "energy" in label:
             energy_pred = model_pred.get("energy_norm", model_pred["energy"])
@@ -414,27 +407,19 @@ class DeNSLoss(EnergyStdLoss):
                 force_pred_phys = atomic_model.denorm_dens_force(clean_force_pred_norm)
             force_target_norm = atomic_model.norm_dens_force(force_label)
             noise_only_mask = noise_mask if use_dens else torch.zeros_like(noise_mask)
-            # Each subset loss averages over its own atoms and is then scaled
-            # by that subset's share, so the two recombine into one average
-            # over the real atoms. The share is taken against the real-atom
-            # count rather than the padded width, or phantom slots would
-            # dilute both terms by the padding fraction.
-            real_count = (
-                (input_dict["atype"] >= 0).sum().to(dtype=GLOBAL_PT_FLOAT_PRECISION)
-            )
-            clean_fraction = clean_mask.sum() / real_count
-            noise_fraction = noise_only_mask.sum() / real_count
+            # Average within each frame before averaging the batch.
+            weights = inv_natoms.expand_as(clean_mask) / clean_mask.shape[0]
             clean_force_loss = self._compute_force_subset_loss(
                 clean_force_pred_norm[clean_mask].reshape(-1, 3),
                 force_target_norm[clean_mask].reshape(-1, 3),
-                coefficient=(pref_f * find_force) * clean_fraction,
+                coefficient=(pref_f * find_force) * weights[clean_mask],
             )
             loss += clean_force_loss
             if use_dens:
                 noise_force_loss = self._compute_force_subset_loss(
                     denoising_force_pred_norm[noise_only_mask].reshape(-1, 3),
                     noise_target[noise_only_mask].reshape(-1, 3),
-                    coefficient=(denoise_pref * find_force) * noise_fraction,
+                    coefficient=(denoise_pref * find_force) * weights[noise_only_mask],
                 )
                 loss += noise_force_loss
             if self.loss_func == "mse":
