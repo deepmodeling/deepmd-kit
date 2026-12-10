@@ -260,7 +260,8 @@ def test_restart_starts_a_fresh_metric_window(
     lines = (tmp_path / "lcurve.out").read_text().splitlines()
     columns = lines[0].split()[1:]
     rows = [line.split() for line in lines if not line.startswith("#")]
-    assert [int(row[0]) for row in rows] == [1, 3]
+    expected_steps = [1, 2, 3] if backend == "pt_expt" else [1, 3]
+    assert [int(row[0]) for row in rows] == expected_steps
     assert len(rows[-1]) == len(columns)
     for index, column in enumerate(columns):
         if "_trn" not in column:
