@@ -5001,10 +5001,48 @@ def merge_lmdb(
     """
     import os
     import shutil
+    import stat
 
     # Validate every source before replacing or creating the destination. A
     # type-map validation failure must not destroy an existing dataset or
     # leave a partial output.
+    destination = Path(dst_path).resolve()
+    destination_stat = destination.stat() if destination.exists() else None
+    for source in map(Path, src_paths):
+        path = source.resolve(strict=True)
+        if (
+            path == destination
+            or path in destination.parents
+            or destination in path.parents
+        ):
+            raise ValueError(
+                f"LMDB source and destination overlap: {source} and {dst_path}"
+            )
+        # Walk each symlink hop: deleting an intermediate link also breaks the input.
+        absolute = source.absolute()
+        current = Path(absolute.anchor)
+        pending = list(reversed(absolute.parts[1:]))
+        while pending:
+            part = pending.pop()
+            current = current.parent if part == ".." else current / part
+            if destination_stat is not None and os.path.samestat(
+                current.stat(), destination_stat
+            ):
+                raise ValueError(
+                    f"LMDB source and destination overlap: {source} and {dst_path}"
+                )
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode) or (
+                os.name == "nt"
+                and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+            ):
+                target = current.readlink()
+                current = (
+                    Path(target.anchor) if target.is_absolute() else current.parent
+                )
+                pending.extend(
+                    reversed(target.parts[1:] if target.is_absolute() else target.parts)
+                )
     source_metadata: list[tuple[str, dict[str, Any]]] = []
     for src_path in src_paths:
         src_env = _open_lmdb(src_path)
