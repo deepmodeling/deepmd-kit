@@ -287,6 +287,26 @@ def test_pair_deepmd_graph_matches_nlist_ref() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(not pb_file.exists(), reason="requires the DPA4 graph fixture")
+def test_hybrid_overlay_retains_global_pressure(lammps) -> None:
+    lammps.thermo_style("custom step pe pxx pyy pzz pxy pxz pyz")
+
+    def pressure():
+        lammps.run(0)
+        return np.array(
+            [lammps.eval(key) for key in ("pxx", "pyy", "pzz", "pxy", "pxz", "pyz")]
+        )
+
+    lammps.pair_style(f"deepmd {pb_file.resolve()}")
+    lammps.pair_coeff("* *")
+    standalone = pressure()
+    assert np.linalg.norm(standalone) > 0
+    lammps.pair_style(f"hybrid/overlay deepmd {pb_file.resolve()} zero 4.0")
+    lammps.pair_coeff("* * deepmd")
+    lammps.pair_coeff("* * zero")
+    np.testing.assert_allclose(pressure(), standalone, rtol=1e-6, atol=1e-6)
+
+
 def _run_mpi_subprocess(
     extra_args: list[str] | None = None,
     nprocs: int = 2,
