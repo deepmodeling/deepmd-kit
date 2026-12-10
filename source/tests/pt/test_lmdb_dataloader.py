@@ -1623,6 +1623,8 @@ class TestMultitaskLmdbTraining:
 
         config, tmp_path = multitask_lmdb_setup
         if grouped:
+            config["training"].pop("model_prob")
+            config["training"]["model_prob_policy"] = "epoch_length"
             branches = config["training"]["data_dict"]
             branches["model_1"]["training_data"] = [
                 {
@@ -1630,7 +1632,7 @@ class TestMultitaskLmdbTraining:
                     "prob": 0.6,
                     "min_pair_dist": 0.1,
                 },
-                {**branches["model_2"]["training_data"], "prob": 0.4},
+                {**branches["model_2"]["training_data"], "batch_size": 2, "prob": 0.4},
             ]
             branches["model_1"]["validation_data"]["systems"] = [
                 branches["model_1"]["validation_data"]["systems"],
@@ -1641,7 +1643,22 @@ class TestMultitaskLmdbTraining:
         config = update_deepmd_input(deepcopy(config), warning=True)
         config["model"], shared_links = preprocess_shared_params(config["model"])
         config = normalize(config, multi_task=True)
+        if grouped:
+            for backend in ("jax", "pd", "tf", "tf2"):
+                with pytest.raises(ValueError, match="model_prob_policy"):
+                    normalize(deepcopy(config), multi_task=True, backend=backend)
+            for invalid in ("typo", None):
+                bad = deepcopy(config)
+                bad["training"]["model_prob_policy"] = invalid
+                with pytest.raises(Exception, match="model_prob_policy"):
+                    normalize(bad, multi_task=True, backend="pt")
+            one = deepcopy(config)
+            del one["model"]["model_dict"]["model_2"]
+            with pytest.raises(ValueError, match="at least two tasks"):
+                normalize(one, multi_task=True, backend="pt")
         trainer = get_trainer(config, shared_links=shared_links)
+        if grouped:
+            np.testing.assert_allclose(trainer.model_prob, [25 / 30, 5 / 30])
 
         # -- trainer init assertions --
         assert trainer.multi_task

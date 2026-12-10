@@ -196,3 +196,55 @@ def test_multi_task_requires_a_run_length() -> None:
             training_data={"model_1": FakeData(1)},
             epoch_length=_unreachable_epoch_length,
         )
+
+
+def test_fixed_step_epoch_weighting_uses_broadcast_batch_counts() -> None:
+    schedule = resolve_step_schedule(
+        {"numb_steps": 12, "model_prob_policy": "epoch_length"},
+        multi_task=True,
+        model_keys=["a", "b"],
+        training_data={},
+        epoch_length=lambda key: 1,
+        broadcast=lambda counts: [6, 2],
+    )
+    assert schedule.num_steps == 12
+    np.testing.assert_allclose(schedule.model_prob, [0.75, 0.25])
+
+
+def test_explicit_prob_overrides_epoch_policy() -> None:
+    schedule = resolve_step_schedule(
+        {
+            "numb_steps": 12,
+            "model_prob_policy": "epoch_length",
+            "model_prob": {"a": 1, "b": 3},
+        },
+        multi_task=True,
+        model_keys=["a", "b"],
+        training_data={},
+        epoch_length=_unreachable_epoch_length,
+    )
+    np.testing.assert_allclose(schedule.model_prob, [0.25, 0.75])
+
+
+@pytest.mark.parametrize("policy", ["unknown", None])
+def test_invalid_fixed_step_policy(policy):
+    with pytest.raises(ValueError, match="model_prob_policy"):
+        resolve_step_schedule(
+            {"numb_steps": 1, "model_prob_policy": policy},
+            multi_task=True,
+            model_keys=["a", "b"],
+            training_data={},
+            epoch_length=lambda _: 1,
+        )
+
+
+@pytest.mark.parametrize("policy", ["epoch_length", "native_size"])
+def test_epoch_budgets_override_explicit_policy(policy):
+    schedule = resolve_step_schedule(
+        {"num_epoch_dict": {"a": 1, "b": 2}, "model_prob_policy": policy},
+        multi_task=True,
+        model_keys=["a", "b"],
+        training_data={},
+        epoch_length=lambda _: 3,
+    )
+    np.testing.assert_allclose(schedule.model_prob, [1 / 3, 2 / 3])

@@ -6896,6 +6896,14 @@ def training_args(
                 + "Multitask selection across ranks: synchronized or independent. "
                 "Requires at least two tasks; omission uses synchronized sampling.",
             ),
+            Argument(
+                "model_prob_policy",
+                str,
+                optional=True,
+                extra_check=lambda x: x in ("native_size", "epoch_length"),
+                doc=supported_backends("pt", "pt_expt")
+                + "Default task weights for fixed-step multi-task training: native_size (default) or epoch_length, proportional to nominal batches per task. Explicit model_prob takes precedence.",
+            ),
             Argument("model_prob", dict, optional=True, default={}, doc=doc_model_prob),
             Argument(
                 "num_epoch_dict",
@@ -7806,6 +7814,15 @@ def normalize(
     backend: str | None = None,
 ) -> dict[str, Any]:
     """Normalize config values and optionally run strict schema checks."""
+    training = data.get("training", {})
+    if "model_prob_policy" in training:
+        from deepmd.dpmodel.train.task_sampling import (
+            validate_model_prob_policy_backend,
+        )
+
+        validate_model_prob_policy_backend(training, backend)
+        if not multi_task or len(data.get("model", {}).get("model_dict", {})) < 2:
+            raise ValueError("training.model_prob_policy requires at least two tasks")
     base = Argument("base", dict, gen_args(multi_task=multi_task))
     data = base.normalize_value(data, trim_pattern="_*")
     training = data.get("training", {})
