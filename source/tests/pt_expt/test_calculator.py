@@ -246,6 +246,29 @@ def test_external_list_reaches_only_the_final_evaluator(
     ]
 
 
+@REQUIRES_SUPPORTED_COMPILE
+def test_periodic_checkpoint_freeze_with_primitive_neighbors(tmp_path):
+    from ase.neighborlist import (
+        NewPrimitiveNeighborList,
+    )
+
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", "pt")
+    atoms = Atoms(
+        "OH2", positions=[[0, 0, 0], [7.1, 0, 0], [0, 0.8, 0]], cell=[8, 8, 8], pbc=True
+    )
+    neighbors = NewPrimitiveNeighborList(cutoffs=5.0, bothways=True)
+    atoms.calc = DP(checkpoint, freeze=True, neighbor_list=neighbors)
+    actual = (atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress())
+    assert neighbors.nupdates > 0
+    atoms.calc = DP(tmp_path / "model-ase_single.pt2", nlist_backend="native")
+    for a, b in zip(
+        actual,
+        (atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress()),
+        strict=True,
+    ):
+        np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-8)
+
+
 def test_graph_checkpoint_rejects_external_list_before_export(tmp_path, monkeypatch):
     checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4c")
     exporter = mock.Mock(side_effect=AssertionError("unexpected export"))

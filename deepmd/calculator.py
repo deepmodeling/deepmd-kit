@@ -47,7 +47,8 @@ if TYPE_CHECKING:
         Atoms,
     )
     from ase.neighborlist import (
-        NeighborList,
+        NewPrimitiveNeighborList,
+        PrimitiveNeighborList,
     )
 
     from deepmd.infer.deep_eval import (
@@ -94,7 +95,7 @@ def _checkpoint_freezer(
     head: str | None,
     *,
     freeze_requested: bool,
-    neighbor_list: Optional["NeighborList"] = None,
+    neighbor_list: Optional["NewPrimitiveNeighborList | PrimitiveNeighborList"] = None,
 ) -> "Callable[..., None] | None":
     """Select an exporter for the loaded checkpoint's model and head."""
     from deepmd.pt.infer.deep_eval import DeepEval as PTDeepEval
@@ -157,8 +158,9 @@ class DP(Calculator):
     type_dict : dict[str, int], optional
         mapping of element types and their numbers, best left None and the calculator
         will infer this information from model, by default None
-    neighbor_list : ase.neighborlist.NeighborList, optional
-        External ASE neighbor list for TensorFlow frozen graphs (.pb) or PyTorch
+    neighbor_list : ase.neighborlist.NewPrimitiveNeighborList or PrimitiveNeighborList, optional
+        The list must implement the primitive update(pbc, cell, positions) interface.
+        External ASE neighbor lists are supported for TensorFlow frozen graphs (.pb) or PyTorch
         Exportable neighbor-list models. Other evaluators, including graph-routed
         exports and TensorFlow 2 SavedModels, raise an error if supplied a list.
     head : Union[str, None], optional
@@ -229,7 +231,9 @@ class DP(Calculator):
         model: Union[str, "Path"],
         label: str = "DP",
         type_dict: dict[str, int] | None = None,
-        neighbor_list: Optional["NeighborList"] = None,
+        neighbor_list: Optional[
+            "NewPrimitiveNeighborList | PrimitiveNeighborList"
+        ] = None,
         head: str | None = None,
         nlist_backend: str = "auto",
         freeze: bool = False,
@@ -292,6 +296,7 @@ class DP(Calculator):
                 cleanup.pop_all()
         elif probe and neighbor_list is not None:
             self.dp.close()
+            del self.dp
             self.dp = load_checkpoint(neighbor_list=neighbor_list)
         elif freezer is not None:
             log.warning(
