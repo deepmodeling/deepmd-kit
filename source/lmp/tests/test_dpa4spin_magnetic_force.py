@@ -18,6 +18,7 @@ from __future__ import (
 import ctypes
 import importlib
 import os
+import re
 import shutil
 import subprocess
 from contextlib import (
@@ -347,6 +348,8 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
         f"run {steps}",
         "write_dump all custom forces id fx fy fz modify sort id format float %.16g",
     ]
+    if options == "fparam_from_compute cm aparam_from_compute ids":
+        commands.insert(1, "boundary f f f")
     result = subprocess.run(
         [lmp, "-log", "none"],
         input="\n".join(commands) + "\n",
@@ -370,6 +373,41 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
     )
     np.testing.assert_allclose(energy, ref[0].item(), atol=1e-9)
     np.testing.assert_allclose(forces, ref[1][0], atol=1e-9)
+    if options == "fparam_from_compute cm aparam_from_compute ids":
+        mpi = shutil.which("mpirun")
+        if mpi is None:
+            _unavailable("requires mpirun for the empty-rank collective")
+        # Fixed boundaries leave no periodic ghost images on either rank.
+        parallel = commands.copy()
+        parallel.insert(1, "processors 2 1 1")
+        parallel[-1] = parallel[-1].replace("custom forces", "custom forces_mpi")
+        run = subprocess.run(
+            [mpi, "-np", "2", lmp, "-log", "none"],
+            input="\n".join(parallel) + "\n",
+            cwd=tmp_path,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=120,
+            env={
+                **os.environ,
+                "OMPI_ALLOW_RUN_AS_ROOT": "1",
+                "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+            },
+        )
+        assert run.returncode == 0, run.stdout
+        assert re.search(r"^Nlocal:.*\s0 min$", run.stdout, re.MULTILINE)
+        assert re.search(r"^Nghost:.*\s0 max", run.stdout, re.MULTILINE)
+        thermo = run.stdout.split("PotEng", 1)[1].split("Loop time", 1)[0]
+        assert float(thermo.splitlines()[-1].split()[-1]) == pytest.approx(
+            energy, abs=1e-9, rel=0
+        )
+        np.testing.assert_allclose(
+            np.loadtxt(tmp_path / "forces_mpi", skiprows=9)[:, 1:],
+            forces,
+            atol=1e-9,
+            rtol=0,
+        )
     if (
         options.startswith("fparam_from_compute sums")
         or "aparam_from_compute mapped" in options
