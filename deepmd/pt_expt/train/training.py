@@ -1961,6 +1961,17 @@ class Trainer(AbstractTrainer):
 
         model_params = config["model"]
         training_params = config["training"]
+        self.profile_file = (
+            Path(training_params.get("profiling_file", "timeline.json"))
+            if training_params.get("profiling")
+            else None
+        )
+        self.profile_log_dir = (
+            Path(training_params.get("tensorboard_log_dir", "log"))
+            if training_params.get("enable_profiler")
+            else None
+        )
+        self.profiler = None
         self._configured_data_seed = training_params.get("seed")
         optimizer_params = config.get("optimizer", {})
         validating_params = config.get("validating", {}) or {}
@@ -3703,6 +3714,47 @@ class Trainer(AbstractTrainer):
     def on_train_begin(self, tasks: TrainingTaskCollection) -> None:
         """Switch the wrapper to training mode."""
         self.wrapper.train()
+        if self.profile_file is not None or self.profile_log_dir is not None:
+            self.profiler = torch.profiler.profile(
+                record_shapes=True,
+                with_stack=True,
+                schedule=torch.profiler.schedule(wait=1, warmup=15, active=3, repeat=1)
+                if self.profile_file is None
+                else None,
+                on_trace_ready=self._write_profile,
+            )
+            self.profiler.start()
+
+    def _write_profile(self, profiler: torch.profiler.profile) -> None:
+        import shutil
+
+        path = self.profile_file
+        if path is not None and self.world_size > 1:
+            path = path.with_name(f"{path.stem}.rank{self.rank}{path.suffix}")
+        if self.profile_log_dir is not None:
+            self.profile_log_dir.mkdir(parents=True, exist_ok=True)
+            extension = (
+                "json.gz" if path is not None and path.suffix == ".gz" else "json"
+            )
+            event = (
+                self.profile_log_dir
+                / f"rank{self.rank}.{time.time_ns()}.pt.trace.{extension}"
+            )
+            if path is None:
+                profiler.export_chrome_trace(str(event))
+                return
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            profiler.export_chrome_trace(str(path))
+            if self.profile_log_dir is not None:
+                shutil.copyfile(path, event)
+
+    def on_train_end(self, tasks: TrainingTaskCollection) -> None:
+        if self.profiler is not None:
+            try:
+                self.profiler.stop()
+            finally:
+                self.profiler = None
 
     def collect_display_results(
         self,
@@ -3769,6 +3821,8 @@ class Trainer(AbstractTrainer):
         synchronize_contact_edges(self.wrapper)
         if self.model_ema is not None:
             self.model_ema.update()
+        if self.profiler is not None:
+            self.profiler.step()
         return TrainStepResult(
             task_key=task_key,
             step=step,

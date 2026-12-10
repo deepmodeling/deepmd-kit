@@ -1266,3 +1266,65 @@ def test_two_rank_restart_preserves_each_rank(
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("tensorboard_trace", [False, True])
+def test_training_chrome_trace(tmp_path, monkeypatch, tensorboard_trace):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=2,
+        profiling=True,
+        profiling_file="trace.json",
+        enable_profiler=tensorboard_trace,
+        tensorboard_log_dir="events",
+    )
+    trainer = get_trainer(config)
+    trainer.run()
+    trace = Path("trace.json").read_bytes()
+    assert json.loads(trace)["traceEvents"]
+    assert trainer.profiler is None
+    if tensorboard_trace:
+        assert next(Path("events").glob("rank0.*.pt.trace.json")).read_bytes() == trace
+
+
+def test_training_profiler_closes_after_failure(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(numb_steps=3, profiling=True)
+    trainer = get_trainer(config)
+    train_step = trainer.train_step
+
+    def fail_on_second(task, step):
+        if step == 1:
+            raise RuntimeError("interrupted training step")
+        return train_step(task, step)
+
+    monkeypatch.setattr(trainer, "train_step", fail_on_second)
+    with pytest.raises(RuntimeError, match="interrupted training step"):
+        trainer.run()
+    assert trainer.profiler is None
+    assert Path("timeline.json").stat().st_size > 0
+
+
+def test_training_scheduled_trace(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=20, enable_profiler=True, tensorboard_log_dir="events"
+    )
+    get_trainer(config).run()
+    events = list(Path("events").glob("rank0.*.pt.trace.json"))
+    assert len(events) == 1
+    assert json.loads(events[0].read_bytes())["traceEvents"]
+    assert not Path("timeline.json").exists()
