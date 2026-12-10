@@ -315,6 +315,11 @@ def scan_redu_stats(
     min_pair_dist
         Radius the training-frame filter was registered with. When
         positive, frames holding a pair inside its window are excluded.
+    model_forward
+        If supplied, accumulate reference minus model prediction for each label.
+    type_mask
+        For intensive targets, count only included atom types and omit frames
+        with no included atoms.
     filter_enabled_by_system
         Optional source-specific filter policies for grouped datasets. The
         registered requirements retain each source's filter radius.

@@ -382,7 +382,9 @@ class ReduStatScanner:
     ----------
     scan_fn
         Backend function performing one pass, called as
-        ``scan_fn(ntypes, keys, intensive)``.
+        ``scan_fn(ntypes, keys, intensive)``. Residual scans additionally pass
+        the keyword arguments ``model_forward`` and ``type_mask`` and do not
+        populate the absolute-statistics cache.
     """
 
     def __init__(self, scan_fn: Callable[..., ReduScanResult]) -> None:
