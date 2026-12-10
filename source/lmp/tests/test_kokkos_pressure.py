@@ -41,20 +41,23 @@ def test_kokkos_pressure(tmp_path, base):
                 "kk",
                 "-pk",
                 "kokkos",
-                "newton",
-                newton,
-                "neigh",
-                "half" if newton == "on" else "full",
+                *(
+                    ["newton", newton, "neigh", "half" if newton == "on" else "full"]
+                    if newton
+                    else []
+                ),
                 "gpu/aware",
                 "off",
             ]
         script = tmp_path / "pressure.in"
         script.write_text(
-            f"units metal\natom_style {'spin' if base == 'dpa4spin' else 'atomic'}\natom_modify map yes\nnewton {newton}\n"
-            "region box block 0 20 0 20 0 20 units box\ncreate_box 1 box\n"
-            "create_atoms 1 single 6 6 6 units box\n"
-            "create_atoms 1 single 7.25 6.1 6.4 units box\n"
-            "create_atoms 1 single 6.4 7.5 6.2 units box\nmass * 12\n"
+            f"units metal\natom_style {'spin' if base == 'dpa4spin' else 'atomic'}\natom_modify map yes\n"
+            + (f"newton {newton}\n" if newton else "")
+            + f"processors {ranks} 1 1\n"
+            + "region box block 0 20 0 20 0 20 units box\ncreate_box 1 box\n"
+            "create_atoms 1 single 9.5 6 6 units box\n"
+            "create_atoms 1 single 10.75 6.1 6.4 units box\n"
+            "create_atoms 1 single 9.9 7.5 6.2 units box\nmass * 12\n"
             + ("set atom * spin/atom 1.2 0 0 1\n" if base == "dpa4spin" else "")
             + f"velocity all set 0 0 0\npair_style {style} {model}\npair_coeff * * {species}\n"
             + (
@@ -64,7 +67,7 @@ def test_kokkos_pressure(tmp_path, base):
             )
             + "thermo_style custom step pxx pyy pzz pxy pxz pyz"
             + (" c_s" if per_atom else "")
-            + "\nthermo_modify format float %.16g\nrun 0\n"
+            + "\nthermo_modify format float %.16g\nrun 0\nwrite_dump all custom forces id fx fy fz modify sort id format float %.16g\n"
         )
         if ranks > 1:
             args = [
@@ -80,7 +83,7 @@ def test_kokkos_pressure(tmp_path, base):
             text=True,
             timeout=120,
         )
-        if ranks > 1:
+        if ranks > 1 and newton == "on":
             assert run.returncode != 0
             assert (
                 f"Multi-rank {base}/kk requires newton off" in run.stdout + run.stderr
@@ -96,6 +99,15 @@ def test_kokkos_pressure(tmp_path, base):
 
     pressure(f"{base}/kk", "on", False, ranks=2)
     reference = pressure(base, "on", False)
+    reference_forces = np.loadtxt(tmp_path / "forces", skiprows=9)
+    default = pressure(f"{base}/kk", None, False, ranks=2)
+    np.testing.assert_allclose(default, reference, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(
+        np.loadtxt(tmp_path / "forces", skiprows=9),
+        reference_forces,
+        rtol=1e-4,
+        atol=1e-5,
+    )
     assert np.all(np.abs(reference) > 1e-6), reference
     for newton in ("on", "off"):
         for per_atom in (False, True):
