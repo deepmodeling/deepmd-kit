@@ -150,6 +150,34 @@ class TestAseCarryAll(unittest.TestCase):
             start, edges = stop, edges + active
         assert edges == int(packed.edge_mask.sum()) == 4
 
+    def test_ase_all_empty_exclusions(self):
+        pytest.importorskip("ase")
+        from deepmd.dpmodel.utils.exclude_mask import (
+            PairExcludeMask,
+        )
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_neighbor_graph_ase,
+        )
+
+        for packed in (False, True):
+            shape = (0,) if packed else (2, 0)
+            for compact in (False, True):
+                for canonical in (False, True):
+                    graph = build_neighbor_graph_ase(
+                        np.empty((*shape, 3)),
+                        np.empty(shape, dtype=int),
+                        None,
+                        1.0,
+                        n_node=np.array([0, 0]) if packed else None,
+                        pair_excl=PairExcludeMask(2, exclude_types=[(0, 1)]),
+                        compact=compact,
+                        canonicalize=canonical,
+                    )
+                    assert not graph.edge_mask.any()
+                    if canonical:
+                        np.testing.assert_array_equal(graph.destination_row_ptr, [0])
+                        np.testing.assert_array_equal(graph.source_row_ptr, [0])
+
     def test_ase_matches_intree_carry_all(self) -> None:
         """ASE carry-all builder yields the SAME neighbor set as the in-tree
         carry-all build_neighbor_graph (both carry ALL neighbors in rcut).

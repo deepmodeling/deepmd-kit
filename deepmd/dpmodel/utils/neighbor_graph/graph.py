@@ -386,7 +386,11 @@ def apply_pair_exclusion(
     if pair_excl is None or len(pair_excl.get_exclude_types()) == 0:
         return graph
     xp = array_api_compat.array_namespace(graph.edge_mask)
-    keep = pair_excl.build_edge_exclude_mask(graph.edge_index, atype)
+    keep = (
+        pair_excl.build_edge_exclude_mask(graph.edge_index, atype)
+        if atype.shape[0]
+        else xp.zeros_like(graph.edge_mask)
+    )
     out = dataclasses.replace(
         graph,
         edge_mask=xp.logical_and(graph.edge_mask, xp.astype(keep, xp.bool)),
