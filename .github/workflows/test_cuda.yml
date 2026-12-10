@@ -1,6 +1,11 @@
 on:
   # manually trigger
   workflow_dispatch:
+    inputs:
+      require_two_kokkos_gpus:
+        description: Require the two-device Kokkos regression
+        type: boolean
+        default: false
   pull_request:
     types:
       - "labeled"
@@ -245,7 +250,7 @@ jobs:
         env:
           CMAKE_GENERATOR: Ninja
           DP_VARIANT: cuda
-          CUDA_VISIBLE_DEVICES: 0
+          DEEPMD_KOKKOS_TWO_GPUS_REQUIRED: ${{ inputs.require_two_kokkos_gpus && '1' || '0' }}
           OMP_NUM_THREADS: 1
           TF_INTRA_OP_PARALLELISM_THREADS: 1
           TF_INTER_OP_PARALLELISM_THREADS: 1

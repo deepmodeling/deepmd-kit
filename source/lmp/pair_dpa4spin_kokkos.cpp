@@ -42,8 +42,7 @@ PairDPA4SpinKokkos<DeviceType>::PairDPA4SpinKokkos(LAMMPS* lmp)
 
 template <class DeviceType>
 int PairDPA4SpinKokkos<DeviceType>::model_device() {
-  return kokkos_model_device<DeviceType>(
-      [this] { return PairDPA4Spin::model_device(); });
+  return kokkos_model_device<DeviceType>(error);
 }
 
 template <class DeviceType>

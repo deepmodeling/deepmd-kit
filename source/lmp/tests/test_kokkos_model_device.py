@@ -4,6 +4,7 @@
 import json
 import os
 import subprocess
+import warnings
 import zipfile
 from pathlib import (
     Path,
@@ -31,6 +32,10 @@ def test_explicit_cuda_device(tmp_path: Path, style: str, filename: str) -> None
     if torch.cuda.device_count() < 2:
         if require_two:
             pytest.fail("two visible CUDA devices are required")
+        warnings.warn(
+            "Two-device Kokkos regression requires two visible CUDA devices",
+            stacklevel=1,
+        )
         pytest.skip("requires two visible CUDA devices")
     executable = Path(os.environ["DEEPMD_KOKKOS_LMP"])
     infer = Path(__file__).resolve().parents[2] / "tests/infer"

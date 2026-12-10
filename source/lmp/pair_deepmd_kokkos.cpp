@@ -79,8 +79,7 @@ PairDeepMDKokkos<DeviceType>::PairDeepMDKokkos(LAMMPS* lmp)
 
 template <class DeviceType>
 int PairDeepMDKokkos<DeviceType>::model_device() {
-  return kokkos_model_device<DeviceType>(
-      [this] { return PairDeepMD::model_device(); });
+  return kokkos_model_device<DeviceType>(error);
 }
 
 template <class DeviceType>
