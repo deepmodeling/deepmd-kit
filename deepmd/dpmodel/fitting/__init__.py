@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from .density import (
+    DensityFittingNet,
+)
 from .dipole_fitting import (
     DipoleFitting,
 )
@@ -29,6 +32,7 @@ from .property_fitting import (
 
 __all__ = [
     "DOSFittingNet",
+    "DensityFittingNet",
     "DipoleFitting",
     "EnergyFittingNet",
     "InvarFitting",
