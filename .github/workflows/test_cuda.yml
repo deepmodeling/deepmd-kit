@@ -139,7 +139,9 @@ jobs:
           wheel=cu128
           if (( ${capability%%.*} < 8 )); then wheel=cu126; fi
           source/install/uv_with_retry.sh pip install --system torch==2.11.0 --index-url "https://download.pytorch.org/whl/$wheel"
-      - run: source/install/uv_with_retry.sh pip install --system -e '.[torch,test]'
+      - run: |
+          torch_version=$(python -c 'from importlib.metadata import version; print(version("torch"))')
+          source/install/uv_with_retry.sh pip install --system -e '.[torch,test]' "torch==$torch_version"
         env:
           DP_ENABLE_TENSORFLOW: "0"
           DP_ENABLE_PYTORCH: "0"
