@@ -139,6 +139,8 @@ def scan_redu_stats(
     ntypes: int,
     keys: Sequence[str],
     intensive: bool = False,
+    *,
+    type_mask: np.ndarray | None = None,
 ) -> ReduScanResult:
     """Accumulate exact reduced-label statistics over every training frame.
 
@@ -180,10 +182,19 @@ def scan_redu_stats(
             natoms = to_numpy_array(batch[natoms_key])[:, 2:]
             natoms_total += natoms.sum(axis=0).astype(np.int64)
             nframes += natoms.shape[0]
+            valid = None
+            if intensive and type_mask is not None:
+                natoms = natoms * type_mask
+                valid = natoms.sum(axis=1) > 0
+                natoms = natoms[valid]
+                if not len(natoms):
+                    continue
             for key in keys:
                 if key not in batch or float(batch.get(f"find_{key}", 0.0)) <= 0.0:
                     continue
                 label = to_numpy_array(batch[key])
+                if valid is not None:
+                    label = label[valid]
                 if key not in stats:
                     var_shape = list(label.shape[1:])
                     stats[key] = ReduStatAccumulator(
@@ -583,18 +594,18 @@ def _compute_output_stats_global(
             if kk in merged_output
         }
 
-    scan = (
-        redu_scanner.scan(ntypes, keys, intensive)
-        if redu_scanner is not None and model_pred is None and stats_distinguish_types
-        else None
-    )
     # one model-level source writes atom_exclude_types onto every sample, so
     # the first one carries the mask the whole scan needs
     type_mask = (
         to_numpy_array(
             AtomExcludeMask(ntypes, sampled[0]["atom_exclude_types"]).get_type_mask()
         )
-        if scan is not None and "atom_exclude_types" in sampled[0]
+        if redu_scanner is not None and sampled and "atom_exclude_types" in sampled[0]
+        else None
+    )
+    scan = (
+        redu_scanner.scan(ntypes, keys, intensive, type_mask=type_mask)
+        if redu_scanner is not None and model_pred is None and stats_distinguish_types
         else None
     )
 
@@ -609,7 +620,9 @@ def _compute_output_stats_global(
                 type_mask=type_mask,
             )
             scanned_keys.add(kk)
-        elif kk in stats_input:
+        elif kk in stats_input and not (
+            scan is not None and intensive and type_mask is not None
+        ):
             if not stats_distinguish_types:
                 bias_atom_e[kk], std_atom_e[kk] = (
                     compute_stats_do_not_distinguish_types(

@@ -390,12 +390,27 @@ class ReduStatScanner:
         self._cache: dict[tuple, ReduScanResult] = {}
 
     def scan(
-        self, ntypes: int, keys: Sequence[str], intensive: bool = False
+        self,
+        ntypes: int,
+        keys: Sequence[str],
+        intensive: bool = False,
+        *,
+        type_mask: np.ndarray | None = None,
     ) -> ReduScanResult:
         """Return the statistics for *keys*, scanning the data once per request."""
-        cache_key = (ntypes, tuple(keys), bool(intensive))
+        mask = (
+            tuple(bool(value) for value in type_mask)
+            if intensive and type_mask is not None
+            else None
+        )
+        cache_key = (ntypes, tuple(keys), bool(intensive), mask)
         if cache_key not in self._cache:
-            self._cache[cache_key] = self._scan_fn(ntypes, tuple(keys), bool(intensive))
+            self._cache[cache_key] = self._scan_fn(
+                ntypes,
+                tuple(keys),
+                bool(intensive),
+                **({"type_mask": type_mask} if mask is not None else {}),
+            )
         return self._cache[cache_key]
 
     def natoms_total(self, ntypes: int) -> np.ndarray:

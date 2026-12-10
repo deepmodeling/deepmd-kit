@@ -536,3 +536,29 @@ def test_stat_file_mode_configuration_validation() -> None:
     config["training"].pop("stat_file")
     with pytest.raises(ValueError, match="stat_file_mode"):
         normalize(config)
+
+
+def test_full_intensive_scan_masks_before_normalization(monkeypatch):
+    from deepmd.pt.utils import (
+        stat,
+    )
+    from deepmd.utils.out_stat import (
+        ReduStatScanner,
+    )
+
+    batch = {
+        "find_energy": 1.0,
+        "natoms": torch.tensor([[2, 2, 1, 1], [1, 1, 0, 1]], device="cpu"),
+        "energy": torch.tensor([[2.0], [99.0]], device="cpu"),
+    }
+    monkeypatch.setattr(stat, "_full_pass_loader", lambda loader: loader)
+    scanner = ReduStatScanner(
+        lambda n, keys, intensive, **kwargs: stat.scan_redu_stats(
+            [[batch]], n, keys, intensive, **kwargs
+        )
+    )
+    result = scanner.scan(2, ["energy"], True, type_mask=np.array([1, 0]))
+    bias, _ = result.stats["energy"].solve()
+    np.testing.assert_allclose(bias.ravel(), [2, 0])
+    assert result.stats["energy"].nframes == 1
+    assert scanner.scan(2, ["energy"], True, type_mask=np.array([0, 1])) is not result
