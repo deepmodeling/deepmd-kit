@@ -430,6 +430,59 @@ def test_zero_gradient_step0_stays_finite() -> None:
     assert np.isfinite(float(state.parameters[0].osc))
 
 
+@pytest.mark.skipif(not TEST_PT, reason="requires PyTorch for parity check")
+def test_extreme_gradient_gate_overflow_safety_and_torch_parity() -> None:
+    """Extreme 1e30 and zero gradients keep rational-gate stats finite and match PyTorch."""
+    import torch
+
+    from deepmd.pt.optimizer.phys_muon import (
+        PhysMuonOptimizer,
+    )
+
+    w0 = np.eye(4, dtype=np.float32)
+    jax_params = {"w": jnp.asarray(w0)}
+    pt_w = torch.nn.Parameter(torch.from_numpy(w0.copy()))
+    opts = {
+        "momentum": 0.95,
+        "weight_decay": 0.0,
+        "enable_gram": False,
+        "magma_muon": False,
+        "start_step": 0,
+        "gate": True,
+        "w_max": 0.3,
+        "gate_beta": 0.9,
+        "shadow": True,
+    }
+    tx = build_phys_muon(**opts)
+    state = tx.init(jax_params)
+    pt_opt = PhysMuonOptimizer([pt_w], lr=1e-3, flash_muon=False, **opts)
+
+    for scale in (1e30, -1e30, 1e-15, -1e-15, 1e-45, 0.0, 1.0):
+        g_np = np.full((4, 4), scale, dtype=np.float32)
+        updates, state = tx.update(
+            {"w": jnp.asarray(g_np)}, state, jax_params, learning_rate=1e-3
+        )
+        jax_params = optax.apply_updates(jax_params, updates)
+        pt_w.grad = torch.from_numpy(g_np.copy())
+        pt_opt.step()
+        pm_st = state.parameters[0]
+        assert np.all(np.isfinite(np.asarray(jax_params["w"])))
+        assert np.isfinite(float(pm_st.osc))
+        assert np.isfinite(float(pm_st.drift))
+        np.testing.assert_allclose(
+            float(pm_st.osc),
+            float(pt_opt.state[pt_w]["pm_osc"].item()),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(
+            np.asarray(jax_params["w"]),
+            pt_w.detach().cpu().numpy(),
+            rtol=2e-4,
+            atol=2e-4,
+        )
+
+
 def test_two_device_dpa45_physmuon_budget_training() -> None:
     """End-to-end 2-device JAX DPTrainer run with DPA4.5 + PhysMuon budget=True."""
     if len(jax.local_devices()) < 2 or Version(jax.__version__) < Version("0.7.2"):
@@ -526,10 +579,18 @@ def test_two_device_dpa45_physmuon_budget_training() -> None:
             assert budget_rows and all(np.all(np.isfinite(v)) for v in budget_rows)
             assert budget_cols and all(np.all(np.isfinite(v)) for v in budget_cols)
 
-            # An omitted budget follows the new input's false default on restart.
+            # An omitted budget defaults to 'auto' (True on 2-device sparse DPA-4.5),
+            # whereas explicit budget=False disables the budget on restart.
             ckpt_path = str(Path(tmp) / "model.ckpt.jax")
+            cfg_auto = deepcopy(cfg)
+            del cfg_auto["optimizer"]["budget"]
+            cfg_auto = normalize(json.loads(json.dumps(cfg_auto)), backend="jax")
+            assert cfg_auto["optimizer"]["budget"] == "auto"
+            trainer_auto = DPTrainer(cfg_auto, restart=ckpt_path)
+            assert trainer_auto._uses_per_device_budget is True
+
             cfg_off = deepcopy(cfg)
-            del cfg_off["optimizer"]["budget"]
+            cfg_off["optimizer"]["budget"] = False
             cfg_off["training"]["numb_steps"] = 4
             cfg_off["training"]["save_freq"] = 1
             cfg_off = normalize(json.loads(json.dumps(cfg_off)), backend="jax")
@@ -572,7 +633,9 @@ def test_two_device_dpa45_physmuon_budget_training() -> None:
             os.chdir(old)
 
 
-def test_native_restart_keeps_resolved_start_step(tmp_path: Path) -> None:
+def test_native_restart_keeps_resolved_start_step(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Extending a native JAX checkpoint must not delay or undo the switch."""
     from deepmd.dpmodel.train import (
         DEFAULT_TASK_KEY,
@@ -614,6 +677,8 @@ def test_native_restart_keeps_resolved_start_step(tmp_path: Path) -> None:
             "loss": {"type": "ener"},
             "optimizer": {
                 "type": "PhysMuon",
+                "start_ratio": 0.3,
+                "start_lr": None,
                 "shadow": False,
                 "gate": False,
                 "enable_gram": False,
@@ -658,8 +723,10 @@ def test_native_restart_keeps_resolved_start_step(tmp_path: Path) -> None:
             )
 
     cfg["training"]["numb_epoch"] = 2
+    caplog.clear()
     for saved_step in (2, 4):
         resumed, task = setup(cfg, restart=str(tmp_path / f"model-{saved_step}.jax"))
+        assert "continues with the optimizer settings" not in caplog.text
         assert resumed.num_steps == 20
         assert resumed.start_step == saved_step
         for step in (2, 3) if saved_step == 2 else (4,):

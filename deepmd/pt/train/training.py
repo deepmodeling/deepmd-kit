@@ -1042,6 +1042,9 @@ class Trainer:
                     extra = PhysMuonOptimizer.kwargs_from_config(
                         self.opt_param,
                         num_steps=self.num_steps,
+                        lr_schedule=self.lr_schedule,
+                        wrapper=self.wrapper,
+                        rank=self.rank,
                         adam_patterns=adam_patterns,
                         use_foreach=use_foreach,
                     )

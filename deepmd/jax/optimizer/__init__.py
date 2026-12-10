@@ -18,6 +18,7 @@ from packaging.version import (
 )
 
 from deepmd.dpmodel.train.schedule import (
+    resolve_phys_muon_budget,
     resolve_phys_muon_start_step,
 )
 from deepmd.jax.common import (
@@ -49,6 +50,7 @@ def build_optimizer(
     *,
     matrix_sharding: NamedSharding | None = None,
     num_steps: int = 0,
+    lr_schedule: Any | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """Build the optimizer an input ``optimizer`` section configures.
 
@@ -98,9 +100,24 @@ def build_optimizer(
                 matrix_sharding=matrix_sharding,
                 **params,
             )
-        start_step = resolve_phys_muon_start_step(params, num_steps)
+        start_step = resolve_phys_muon_start_step(
+            params, num_steps, lr_schedule=lr_schedule
+        )
         params.pop("start_ratio", None)
+        params.pop("start_lr", None)
         params.pop("start_step", None)
+        budget_supported = (
+            matrix_sharding is not None
+            and matrix_sharding.num_devices >= 2
+            and all(
+                getattr(model, "uses_full_neighbor_list", lambda: True)()
+                for model in models.values()
+            )
+        )
+        params["budget"] = resolve_phys_muon_budget(
+            params.get("budget", "auto"),
+            supported=budget_supported,
+        )
         return build_phys_muon(
             adam_betas=(beta1, beta2),
             adam_patterns=adam_patterns,

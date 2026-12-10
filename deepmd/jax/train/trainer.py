@@ -82,6 +82,7 @@ from deepmd.dpmodel.train.inference import (
     scoped_env_defaults,
 )
 from deepmd.dpmodel.train.schedule import (
+    resolve_phys_muon_budget,
     resolve_phys_muon_start_step,
 )
 from deepmd.dpmodel.train.validation import (
@@ -339,15 +340,18 @@ class DPTrainer(AbstractTrainer):
         self.distributed = DistributedTraining(
             self.training_param, devices=self._training_devices()
         )
-        self._uses_per_device_budget: bool = self.optimizer_params.get(
-            "type"
-        ) == "PhysMuon" and bool(self.optimizer_params.get("budget", False))
-        if self._uses_per_device_budget and (
-            not self.distributed.is_distributed
-            or not all(
-                model.uses_full_neighbor_list() for model in self.models.values()
+        budget_supported = self.distributed.is_distributed and all(
+            model.uses_full_neighbor_list() for model in self.models.values()
+        )
+        if self.optimizer_params.get("type") == "PhysMuon":
+            self._uses_per_device_budget: bool = resolve_phys_muon_budget(
+                self.optimizer_params.get("budget", "auto"),
+                supported=budget_supported,
             )
-        ):
+            self.optimizer_params["budget"] = self._uses_per_device_budget
+        else:
+            self._uses_per_device_budget = False
+        if self._uses_per_device_budget and not budget_supported:
             raise ValueError(
                 "PhysMuon budget=True in JAX requires >= 2 local devices with "
                 "sparse-graph models (such as DPA4)."
@@ -532,6 +536,11 @@ class DPTrainer(AbstractTrainer):
             self._adopt_checkpoint_optimizer(metadata["optimizer"])
             self.shared_links = metadata.get("shared_links", self.shared_links)
 
+    def _physmuon_budget_supported(self) -> bool:
+        return len(self._training_devices()) > 1 and all(
+            model.uses_full_neighbor_list() for model in self.models.values()
+        )
+
     def _adopt_checkpoint_optimizer(self, config: Mapping[str, Any]) -> None:
         """Continue a restart with the optimizer settings of its checkpoint.
 
@@ -540,19 +549,28 @@ class DPTrainer(AbstractTrainer):
         topology-dependent ``budget`` switch follows the current input.
         """
         config = deepcopy(dict(config))
+        input_comparable = deepcopy(dict(self.optimizer_params))
         if (
             config.get("type") == "PhysMuon"
             and self.optimizer_params.get("type") == "PhysMuon"
         ):
-            saved_budget = bool(config.get("budget", False))
-            want_budget = bool(self.optimizer_params.get("budget", False))
+            supported = self._physmuon_budget_supported()
+            saved_budget = resolve_phys_muon_budget(
+                config.get("budget", False), supported=supported
+            )
+            want_budget = resolve_phys_muon_budget(
+                self.optimizer_params.get("budget", "auto"), supported=supported
+            )
             config["budget"] = want_budget
+            input_comparable["budget"] = want_budget
+            if input_comparable.get("start_step") is None and "start_step" in config:
+                input_comparable["start_step"] = config["start_step"]
             if not saved_budget and want_budget:
                 for key in ("budget_lam", "budget_clamp", "budget_beta"):
                     if key in self.optimizer_params:
                         config[key] = self.optimizer_params[key]
                 self._reset_physmuon_budget_state = True
-        if config != self.optimizer_params:
+        if config != input_comparable:
             log.warning(
                 "The restart continues with the optimizer settings of the "
                 "checkpoint, %s, instead of the input settings %s.",
@@ -812,12 +830,15 @@ class DPTrainer(AbstractTrainer):
         )
         self.num_steps = schedule.num_steps
         self.model_prob = schedule.model_prob
+        self.lr = self._get_lr_and_coef(self.learning_rate_params)
         if self.optimizer_params.get("type") == "PhysMuon":
             # Persist the actual switch step so extending a restart cannot move it.
             self.optimizer_params["start_step"] = resolve_phys_muon_start_step(
-                self.optimizer_params, self.num_steps
+                self.optimizer_params,
+                self.num_steps,
+                lr_schedule=self.lr,
+                rank=self.rank_context.rank,
             )
-        self.lr = self._get_lr_and_coef(self.learning_rate_params)
         self.trainer_config = replace(self.trainer_config, num_steps=self.num_steps)
         self.checkpoint_store, self.ema_checkpoint_store = build_checkpoint_stores(
             self.training_param,
@@ -877,6 +898,7 @@ class DPTrainer(AbstractTrainer):
                 else None
             ),
             num_steps=self.num_steps,
+            lr_schedule=self.lr,
         )
         self.optimizer = nnx.Optimizer(self.models, tx, wrt=nnx.Param)
         self.optimizer.nonfinite_gradient_seen = OptState(jnp.asarray(False))

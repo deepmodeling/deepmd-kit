@@ -18,9 +18,11 @@ The {ref}`optimizer <optimizer>` section in `input.json` is given as follows
 ```
 
 - TensorFlow/Paddle: only {ref}`Adam <optimizer[Adam]>` is supported.
-- PyTorch: {ref}`Adam <optimizer[Adam]>`, {ref}`AdamW <optimizer[AdamW]>`, {ref}`LKF <optimizer[LKF]>`, {ref}`AdaMuon <optimizer[AdaMuon]>`, {ref}`HybridMuon <optimizer[HybridMuon]>`, {ref}`PhysMuon <optimizer[PhysMuon]>`.
+- PyTorch / PyTorch Exportable: {ref}`Adam <optimizer[Adam]>`, {ref}`AdamW <optimizer[AdamW]>`, {ref}`LKF <optimizer[LKF]>`, {ref}`AdaMuon <optimizer[AdaMuon]>`, {ref}`HybridMuon <optimizer[HybridMuon]>`, {ref}`PhysMuon <optimizer[PhysMuon]>`.
+- JAX: {ref}`Adam <optimizer[Adam]>`, {ref}`AdamW <optimizer[AdamW]>`, {ref}`HybridMuon <optimizer[HybridMuon]>`, {ref}`PhysMuon <optimizer[PhysMuon]>`.
 - {ref}`adam_beta1 <optimizer[Adam]/adam_beta1>` and {ref}`adam_beta2 <optimizer[Adam]/adam_beta2>` control the Adam/AdamW moment decay.
 - {ref}`weight_decay <optimizer[Adam]/weight_decay>` applies L2 penalty in Adam, while {ref}`weight_decay <optimizer[AdamW]/weight_decay>` is decoupled in AdamW. TensorFlow does not support weight decay in Adam.
+- {ref}`PhysMuon <optimizer[PhysMuon]>` extends `HybridMuon` with two-timescale relaxation memory (`beta_fast=0.90`, `beta_slow=0.995`), `[0/1]` Padé rational oscillation-gated readout (`w_max=0.3`), deferred annealing activation (`start_ratio=0.2`, `start_lr=7e-5`), topology-aware multi-device fluctuation budget (`budget="auto"`), and running-median spike protection (`spike_guard=10.0`). For DPA-4.5 Pro and Max models, `weight_decay: 0.03` is recommended (see `$deepmd_source_dir/examples/water/dpa4/input_dpa45_physmuon.json`).
 
 ## Training parameters
 

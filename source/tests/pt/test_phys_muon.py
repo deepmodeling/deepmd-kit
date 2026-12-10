@@ -96,12 +96,16 @@ class TestPhysMuonOptimizer(unittest.TestCase):
         assert isinstance(m_slow, torch.Tensor)
 
         if use_gate:
-            gf, mf = grad.float(), m_fast.float()
-            g_norm = gf.norm().clamp_min(1e-20)
-            osc = (-(gf * mf).sum() / (g_norm * mf.norm().clamp_min(1e-20))).clamp_min(
-                0.0
-            )
-            drift = m_slow.float().norm() / g_norm
+            gf, mf, ms = grad.float(), m_fast.float(), m_slow.float()
+            g_s = gf.abs().amax().clamp_min(1e-20)
+            mf_s = mf.abs().amax().clamp_min(1e-20)
+            ms_s = ms.abs().amax().clamp_min(1e-20)
+            g_u_norm = (gf / g_s).norm().clamp_min(1e-20 / g_s)
+            mf_u_norm = (mf / mf_s).norm().clamp_min(1e-20 / mf_s)
+            ms_u_norm = (ms / ms_s).norm()
+            denom = g_u_norm * mf_u_norm
+            osc = (-((gf / g_s) * (mf / mf_s)).sum() / denom).clamp_min(0.0)
+            drift = ((ms_s / g_s) * (ms_u_norm / g_u_norm)).clamp_max(1e30)
             if "osc" not in ref:
                 ref["osc"] = osc.clone()
                 ref["drift"] = drift.clone()
@@ -122,9 +126,9 @@ class TestPhysMuonOptimizer(unittest.TestCase):
             rho_f = (1.0 - beta_fast) / (1.0 + beta_fast)
             assert isinstance(ref["osc"], torch.Tensor)
             assert isinstance(ref["drift"], torch.Tensor)
-            w: torch.Tensor | float = w_max * (
-                1.0 - rho_f * ref["osc"] / ref["drift"].clamp_min(1e-20)
-            ).clamp(0.0, 1.0)
+            w: torch.Tensor | float = w_max / (
+                1.0 + rho_f * ref["osc"] / ref["drift"].clamp_min(1e-20)
+            )
         else:
             w = w_fast
         m_eff = (w * m_fast + (1.0 - w) * m_slow).to(dtype=buf.dtype)
@@ -237,6 +241,63 @@ class TestPhysMuonOptimizer(unittest.TestCase):
                         torch.testing.assert_close(
                             st["pm_drift"], ref["drift"], rtol=1e-6, atol=1e-6
                         )
+
+    def test_rational_gate_and_extreme_gradient_overflow_safety(self) -> None:
+        """[0/1] Padé rational gate stays smooth > 0 and scale-invariant across 1e-18..1e30."""
+        from deepmd.pt.optimizer.phys_muon import (
+            _compute_gate_stats,
+            _compute_gate_weight,
+        )
+
+        # Where a clipped linear gate collapses to 0 (rho_f * osc / drift = 2.0),
+        # the [0/1] Padé rational gate yields w_max / (1 + 2.0) = w_max / 3.
+        w_val = _compute_gate_weight(
+            torch.tensor(1.0, device=self.device),
+            torch.tensor(0.25, device=self.device),
+            w_max=0.3,
+            rho_f=0.5,
+        )
+        torch.testing.assert_close(
+            w_val, torch.tensor(0.1, device=self.device), rtol=1e-6, atol=1e-6
+        )
+
+        # Exact scale invariance from 1e-18 to 1e30 (no underflow at 1e-11..1e-18, no overflow at 1e30).
+        for s in (1e-18, 1e-15, 1e-11, 1.0, 1e30):
+            gf = torch.full((4, 4), s, dtype=torch.float32, device=self.device)
+            osc_s, drift_s = _compute_gate_stats(gf, -gf, 2.0 * gf, dim=None)
+            torch.testing.assert_close(
+                osc_s, torch.tensor(1.0, device=self.device), rtol=1e-5, atol=1e-5
+            )
+            torch.testing.assert_close(
+                drift_s, torch.tensor(2.0, device=self.device), rtol=1e-5, atol=1e-5
+            )
+
+        for foreach in (False, True):
+            with self.subTest(foreach=foreach):
+                params = [
+                    torch.nn.Parameter(torch.eye(4, device=self.device))
+                    for _ in range(2)
+                ]
+                opt = PhysMuonOptimizer(
+                    params,
+                    lr=1e-3,
+                    weight_decay=0.0,
+                    enable_gram=False,
+                    magma_muon=False,
+                    start_step=0,
+                    gate=True,
+                    shadow=True,
+                    use_foreach=foreach,
+                )
+                for scale in (1e30, -1e30, 1e-15, -1e-15, 1e-45, 0.0, 1.0):
+                    for p in params:
+                        p.grad = torch.full_like(p, scale)
+                    opt.step()
+                    for p in params:
+                        st = opt.state[p]
+                        self.assertTrue(torch.isfinite(p).all())
+                        self.assertTrue(torch.isfinite(st["pm_osc"]).all())
+                        self.assertTrue(torch.isfinite(st["pm_drift"]).all())
 
     def test_spike_guard_matches_bisect_reference_and_protects_slow_mode(self) -> None:
         """Device-resident spike guard matches bisect median and freezes m_slow."""
@@ -1299,11 +1360,16 @@ class TestPhysMuonIntegration(unittest.TestCase):
         torch.set_default_device("cpu")
 
     def test_trainer_switch_step(self) -> None:
+        from deepmd.dpmodel.utils.learning_rate import (
+            make_learning_rate_schedule,
+        )
+
         def start(**config: object) -> int:
             return PhysMuonOptimizer.kwargs_from_config(
                 config, num_steps=80, adam_patterns=["embedding"]
             )["start_step"]
 
+        self.assertEqual(start(), 16)
         self.assertEqual(start(start_ratio=0.3125), 25)
         self.assertEqual(start(start_step=0, start_ratio=2), 0)
         for ratio in (-0.1, 1.1, float("nan")):
@@ -1311,6 +1377,63 @@ class TestPhysMuonIntegration(unittest.TestCase):
                 start(start_ratio=ratio)
         with self.assertRaisesRegex(ValueError, "start_step"):
             start(start_step=-1)
+        for bad_lr in (0.0, -1e-4, float("nan"), float("inf")):
+            with (
+                self.subTest(start_lr=bad_lr),
+                self.assertRaisesRegex(ValueError, "start_lr"),
+            ):
+                start(start_lr=bad_lr)
+
+        # WSD 2M example (4.5e-4 -> 1e-6, decay_phase_ratio=0.65): delayed until lr <= 7e-5.
+        wsd_lr = make_learning_rate_schedule(
+            {
+                "type": "wsd",
+                "start_lr": 4.5e-4,
+                "stop_lr": 1e-6,
+                "warmup_ratio": 0.003,
+                "warmup_start_factor": 0.2,
+                "decay_phase_ratio": 0.65,
+                "decay_type": "cosine",
+            },
+            2_000_000,
+        )
+        wsd_step = PhysMuonOptimizer.kwargs_from_config(
+            {}, num_steps=2_000_000, lr_schedule=wsd_lr
+        )["start_step"]
+        self.assertGreater(wsd_step, 1_600_000)
+        self.assertLessEqual(wsd_lr.value(wsd_step), 7e-5)
+        self.assertGreater(wsd_lr.value(wsd_step - 1), 7e-5)
+
+        # Low-LR Stage-2 schedule (5e-5 -> 1e-6): switches immediately at start_ratio=0.2.
+        low_lr = make_learning_rate_schedule(
+            {"type": "cosine", "start_lr": 5e-5, "stop_lr": 1e-6},
+            1000,
+        )
+        self.assertEqual(
+            PhysMuonOptimizer.kwargs_from_config(
+                {}, num_steps=1000, lr_schedule=low_lr
+            )["start_step"],
+            200,
+        )
+
+        # Schedule that never drops <= start_lr warns and keeps single-EMA (num_steps),
+        # unless start_lr=None disables the LR gate or start_step is set explicitly.
+        high_lr = make_learning_rate_schedule(
+            {"type": "cosine", "start_lr": 5e-4, "stop_lr": 1e-4},
+            1000,
+        )
+        with self.assertLogs("deepmd.dpmodel.train.schedule", level="WARNING") as cm:
+            never_step = PhysMuonOptimizer.kwargs_from_config(
+                {}, num_steps=1000, lr_schedule=high_lr
+            )["start_step"]
+        self.assertEqual(never_step, 1000)
+        self.assertTrue(any("start_lr" in msg for msg in cm.output))
+        self.assertEqual(
+            PhysMuonOptimizer.kwargs_from_config(
+                {"start_lr": None}, num_steps=1000, lr_schedule=high_lr
+            )["start_step"],
+            200,
+        )
 
     def test_hook_selection(self) -> None:
         wrapper = Mock(spec=DDP)
@@ -1626,20 +1749,42 @@ class TestPhysMuonIntegration(unittest.TestCase):
                 self.assertIs(norm2["optimizer"]["budget"], True)
                 self.assertEqual(norm2["optimizer"]["budget_lam"], 0.75)
 
-                # Reading a normalized input without the switch must not
-                # restore the checkpoint's topology-dependent budget.
-                p = torch.nn.Parameter(torch.eye(2))
+                # Reading a normalized input without the switch resolves
+                # budget='auto' against the current topology (False on 1 rank,
+                # True on >= 2 DDP ranks), never inheriting a stale True on 1 rank.
+                p = torch.nn.Parameter(torch.eye(2, device="cpu"))
                 saved = PhysMuonOptimizer([p], budget=True).state_dict()
                 omitted = normalize(
                     {**copy.deepcopy(base_cfg), "optimizer": {"type": "PhysMuon"}},
                     backend=backend,
                 )
                 config = json.loads(json.dumps(omitted))["optimizer"]
+                self.assertEqual(config["budget"], "auto")
+                self.assertEqual(config["spike_guard"], 10.0)
+                self.assertEqual(config["start_ratio"], 0.2)
+                self.assertEqual(config["start_lr"], 7e-5)
                 opt = PhysMuonOptimizer(
                     [p], **PhysMuonOptimizer.kwargs_from_config(config)
                 )
                 opt.load_state_dict(saved)
                 self.assertFalse(opt.param_groups[0]["budget"])
+
+                ddp_wrapper = Mock(spec=DDP)
+                ddp_wrapper.process_group = object()
+                with (
+                    patch.object(dist, "is_initialized", return_value=True),
+                    patch.object(dist, "get_world_size", return_value=2),
+                ):
+                    ddp_kwargs = PhysMuonOptimizer.kwargs_from_config(
+                        config, wrapper=ddp_wrapper
+                    )
+                    ddp_unnorm = PhysMuonOptimizer.kwargs_from_config(
+                        {}, wrapper=ddp_wrapper
+                    )
+                self.assertTrue(ddp_kwargs["budget"])
+                self.assertTrue(ddp_unnorm["budget"])
+                with self.assertRaisesRegex(ValueError, "budget"):
+                    PhysMuonOptimizer.kwargs_from_config({"budget": "invalid"})
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ from torch.nn.parallel import (
 )
 
 from deepmd.dpmodel.train.schedule import (
+    resolve_phys_muon_budget,
     resolve_phys_muon_start_step,
 )
 
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     )
 
 PHYSMUON_EPS: float = 1e-20
+PHYSMUON_DRIFT_MAX: float = 1e30
 PHYSMUON_BUDGET_EPS: float = 1e-30
 PHYSMUON_BUDGET_NORM_EPS: float = 1e-12
 PHYSMUON_SPIKE_WARMUP: int = 100
@@ -118,14 +120,58 @@ def _ensure_gate_state(state: dict[str, Any], device: torch.device) -> None:
             state[key] = tensor.to(device=device, dtype=torch.float32)
 
 
+def _compute_gate_stats(
+    gf: torch.Tensor,
+    mff: torch.Tensor,
+    msf: torch.Tensor,
+    *,
+    dim: int | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute overflow-safe FP32 gate oscillation and drift ratios."""
+    keepdim = dim is not None
+    # Use aten.clamp.default / aten.where / aten.reciprocal so FSDP2 DTensor
+    # propagation succeeds across PyTorch >= 2.6 (where clamp_min / clamp.Tensor
+    # lack DTensor sharding rules).
+    g_scale_keep = torch.linalg.vector_norm(
+        gf, ord=float("inf"), dim=dim, keepdim=keepdim
+    ).clamp(min=PHYSMUON_EPS)
+    mf_scale_keep = torch.linalg.vector_norm(
+        mff, ord=float("inf"), dim=dim, keepdim=keepdim
+    ).clamp(min=PHYSMUON_EPS)
+    ms_scale_keep = torch.linalg.vector_norm(
+        msf, ord=float("inf"), dim=dim, keepdim=keepdim
+    ).clamp(min=PHYSMUON_EPS)
+    gf_u = gf / g_scale_keep
+    mff_u = mff / mf_scale_keep
+    msf_u = msf / ms_scale_keep
+    g_u_norm = torch.linalg.vector_norm(gf_u, ord=2.0, dim=dim)
+    mf_u_norm = torch.linalg.vector_norm(mff_u, ord=2.0, dim=dim)
+    ms_u_norm = torch.linalg.vector_norm(msf_u, ord=2.0, dim=dim)
+    g_scale = g_scale_keep.squeeze(dim) if dim is not None else g_scale_keep
+    mf_scale = mf_scale_keep.squeeze(dim) if dim is not None else mf_scale_keep
+    ms_scale = ms_scale_keep.squeeze(dim) if dim is not None else ms_scale_keep
+    g_floor = g_scale.reciprocal() * PHYSMUON_EPS
+    mf_floor = mf_scale.reciprocal() * PHYSMUON_EPS
+    g_u_denom = torch.where(g_u_norm >= g_floor, g_u_norm, g_floor)
+    mf_u_denom = torch.where(mf_u_norm >= mf_floor, mf_u_norm, mf_floor)
+    denom = g_u_denom * mf_u_denom
+    osc = (-(gf_u * mff_u).sum(dim=dim) / denom).clamp(min=0.0)
+    drift = ((ms_scale / g_scale) * (ms_u_norm / g_u_denom)).clamp(
+        max=PHYSMUON_DRIFT_MAX
+    )
+    return osc, drift
+
+
 def _compute_gate_weight(
     osc: torch.Tensor,
     drift: torch.Tensor,
     w_max: float,
     rho_f: float,
 ) -> torch.Tensor:
-    """Compute per-tensor oscillation-gated fast-mode readout weight."""
-    return w_max * (1.0 - rho_f * osc / drift.clamp_min(PHYSMUON_EPS)).clamp(0.0, 1.0)
+    """Compute per-tensor [0/1] Padé rational oscillation-gated readout weight."""
+    return (
+        1.0 + rho_f * osc / drift.clamp(min=PHYSMUON_EPS)
+    ).reciprocal() * w_max
 
 
 def _blend_two_mode(
@@ -299,18 +345,33 @@ class PhysMuonOptimizer(HybridMuonOptimizer):
         optimizer_params: Mapping[str, Any],
         *,
         num_steps: int = 0,
+        lr_schedule: Any | None = None,
+        wrapper: torch.nn.Module | None = None,
+        rank: int = 0,
         adam_patterns: Sequence[str] = (),
         use_foreach: bool | None = None,
     ) -> dict[str, Any]:
         """Resolve PhysMuon constructor kwargs against the configured training horizon."""
         get = optimizer_params.get
+        budget_supported = (
+            wrapper is not None
+            and dist.is_available()
+            and dist.is_initialized()
+            and isinstance(wrapper, DistributedDataParallel)
+            and dist.get_world_size(wrapper.process_group) >= 2
+        )
         return {
             **HybridMuonOptimizer.kwargs_from_config(
                 optimizer_params,
                 adam_patterns=adam_patterns,
                 use_foreach=use_foreach,
             ),
-            "start_step": resolve_phys_muon_start_step(optimizer_params, num_steps),
+            "start_step": resolve_phys_muon_start_step(
+                optimizer_params,
+                num_steps,
+                lr_schedule=lr_schedule,
+                rank=rank,
+            ),
             "beta_fast": float(get("beta_fast", 0.90)),
             "beta_slow": float(get("beta_slow", 0.995)),
             "w_fast": float(get("w_fast", 0.3)),
@@ -318,7 +379,10 @@ class PhysMuonOptimizer(HybridMuonOptimizer):
             "w_max": float(get("w_max", 0.3)),
             "gate_beta": float(get("gate_beta", 0.9)),
             "shadow": bool(get("shadow", True)),
-            "budget": bool(get("budget", False)),
+            "budget": resolve_phys_muon_budget(
+                get("budget", "auto"),
+                supported=budget_supported,
+            ),
             "budget_lam": float(get("budget_lam", 0.5)),
             "budget_clamp": float(get("budget_clamp", 2.0)),
             "budget_beta": float(get("budget_beta", 0.95)),
@@ -1147,12 +1211,9 @@ class PhysMuonOptimizer(HybridMuonOptimizer):
 
         weight: torch.Tensor | float = w_fixed
         if use_gate:
-            gf, mff, msf = g_b.float(), mf_b.float(), ms_b.float()
-            g_norm = gf.norm(dim=1).clamp_min(PHYSMUON_EPS)
-            mf_norm = mff.norm(dim=1).clamp_min(PHYSMUON_EPS)
-            denom = (g_norm * mf_norm).clamp_min(PHYSMUON_EPS)
-            osc = (-(gf * mff).sum(dim=1) / denom).clamp_min(0.0)
-            drift = msf.norm(dim=1) / g_norm
+            osc, drift = _compute_gate_stats(
+                g_b.float(), mf_b.float(), ms_b.float(), dim=1
+            )
             osc_cur, drift_cur = self._update_gate_stats_bucket(
                 states, bufs, osc, drift, gate_beta
             )
@@ -1258,12 +1319,9 @@ class PhysMuonOptimizer(HybridMuonOptimizer):
 
         weight: torch.Tensor | float = w_fixed
         if use_gate:
-            gf = grad.float()
-            g_norm = gf.norm().clamp_min(PHYSMUON_EPS)
-            mf = m_fast.float()
-            denom = (g_norm * mf.norm().clamp_min(PHYSMUON_EPS)).clamp_min(PHYSMUON_EPS)
-            osc = (-(gf * mf).sum() / denom).clamp_min(0.0)
-            drift = m_slow.float().norm() / g_norm
+            osc, drift = _compute_gate_stats(
+                grad.float(), m_fast.float(), m_slow.float(), dim=None
+            )
             if "pm_osc" not in state:
                 state["pm_osc"] = osc.detach().clone()
                 state["pm_drift"] = drift.detach().clone()

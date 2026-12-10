@@ -5453,7 +5453,8 @@ def _muon_common_args(*backends: str) -> list[Argument]:
             default=0.001,
             doc=label
             + "Weight decay coefficient. Applied to Muon-routed parameters and "
-            + "the AdamW-style decay path for matrix parameters.",
+            + "the AdamW-style decay path for matrix parameters (default 0.001; "
+            + "for DPA-4.5 Pro and Max models, 0.03 is recommended).",
         ),
         Argument(
             "lr_adjust",
@@ -5543,9 +5544,12 @@ def optimizer_hybrid_muon() -> list[Argument]:
     + "PhysMuon optimizer (arXiv:2608.22994) built on HybridMuon's parameter routing, "
     + "Newton-Schulz orthogonalization, Magma-lite damping, and CUDA-graph engine. "
     + "Replaces the Muon route's single-EMA momentum with two-timescale relaxation memory "
-    + "(default fast/slow EMAs 0.90/0.995, oscillation-gated readout w_max=0.3, switch at "
-    + "30.77% of training), optional multi-device fluctuation-calibrated output budget, "
-    + "and an optional running-median gradient spike guard.",
+    + "(default fast/slow EMAs 0.90/0.995, Padé rational oscillation-gated readout w_max=0.3, "
+    + "deferred annealing activation from the earliest step >= 20% of training from which "
+    + "the scheduled lr stays <= 7e-5), "
+    + "multi-device fluctuation-calibrated output budget (default 'auto'), "
+    + "and a running-median gradient spike guard (default 10.0). "
+    + "For DPA-4.5 Pro and Max models, setting weight_decay to 0.03 is recommended.",
 )
 def optimizer_phys_muon() -> list[Argument]:
     all_label = supported_backends("jax", "pt", "pt_expt")
@@ -5555,10 +5559,26 @@ def optimizer_phys_muon() -> list[Argument]:
             "start_ratio",
             float,
             optional=True,
-            default=0.3077,
+            default=0.2,
             doc=all_label
-            + "Fraction of total training steps at which the two-mode readout "
-            "switches on (default 0.3077). Ignored when start_step is explicitly set.",
+            + "Minimum fraction of total training steps before the two-mode readout "
+            "may switch on (default 0.2). Combined with start_lr unless start_step is "
+            "explicitly set.",
+        ),
+        Argument(
+            "start_lr",
+            [float, type(None)],
+            optional=True,
+            default=7e-5,
+            doc=all_label
+            + "Conservative annealing learning-rate threshold for two-mode readout "
+            "activation (default 7e-5; set to null to disable the LR gate and switch "
+            "purely at start_ratio). When set and start_step is omitted, PhysMuon "
+            "resolves start_step at initialization to the earliest step >= "
+            "round(num_steps * start_ratio) from which the scheduled learning rate "
+            "stays <= start_lr. If the schedule never drops to start_lr, two-mode "
+            "readout remains off with a warning unless start_lr is null or start_step "
+            "is explicitly set.",
         ),
         Argument(
             "start_step",
@@ -5567,9 +5587,9 @@ def optimizer_phys_muon() -> list[Argument]:
             default=None,
             doc=all_label
             + "Explicit zero-based optimizer step at which the two-mode readout "
-            "switches on. Overrides start_ratio when set. A native PhysMuon "
-            "checkpoint preserves the resolved step on restart, even when the "
-            "training length changes.",
+            "switches on. Overrides start_ratio and start_lr when set. A native "
+            "PhysMuon checkpoint preserves the resolved step on restart, even when "
+            "the training length changes.",
         ),
         Argument(
             "beta_fast",
@@ -5602,8 +5622,9 @@ def optimizer_phys_muon() -> list[Argument]:
             optional=True,
             default=True,
             doc=all_label
-            + "Enable oscillation-gated fast-mode readout per Muon parameter tensor "
-            "(default true).",
+            + "Enable smooth [0/1] Padé (rational) oscillation-gated fast-mode readout "
+            "w = w_max / (1 + rho_f * osc / drift), strictly positive in (0, w_max] "
+            "instead of truncating to zero, per Muon parameter tensor (default true).",
         ),
         Argument(
             "w_max",
@@ -5635,16 +5656,18 @@ def optimizer_phys_muon() -> list[Argument]:
         ),
         Argument(
             "budget",
-            bool,
+            [bool, str],
             optional=True,
-            default=False,
-            doc=all_label + "Enable fluctuation-calibrated output budget (change 2). "
+            default="auto",
+            doc=all_label + "Enable fluctuation-calibrated output budget (change 2); "
+            "accepts true, false, or 'auto' (default 'auto'). "
             "Weights Newton-Schulz inputs and outputs by diagonal channel metrics "
-            "estimated from cross-device gradient variance. Requires multi-device "
-            "data-parallel training (zero_stage 0 or 1 with >= 2 devices). "
-            "On restart, this switch follows the current input, not the checkpoint. "
-            "Omitting it disables the budget even if the checkpoint used it; set "
-            "it to true again to keep using the budget on a supported topology.",
+            "estimated from cross-device gradient variance. 'auto' enables the budget "
+            "on supported multi-device data-parallel topologies (PyTorch DDP with "
+            ">= 2 ranks under zero_stage 0 or 1; JAX with >= 2 local devices on "
+            "sparse-graph models) and falls back to false otherwise, whereas explicit "
+            "true raises ValueError on unsupported topologies. "
+            "On restart, this switch follows the current input, not the checkpoint.",
         ),
         Argument(
             "budget_lam",
@@ -5675,9 +5698,9 @@ def optimizer_phys_muon() -> list[Argument]:
             "spike_guard",
             float,
             optional=True,
-            default=0.0,
+            default=10.0,
             doc=all_label
-            + "Optional heavy-tailed gradient safeguard threshold K (0.0 disables; "
+            + "Heavy-tailed gradient safeguard threshold K (default 10.0; 0.0 disables; "
             "negative values raise ValueError). Non-finite norms are flagged "
             "immediately, and after min(100, spike_window) finite steps with a "
             "positive running median, steps whose pre-clip global gradient norm "

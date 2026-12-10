@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     )
 
 PHYSMUON_EPS: float = 1e-20
+PHYSMUON_DRIFT_MAX: float = 1e30
 PHYSMUON_BUDGET_EPS: float = 1e-30
 PHYSMUON_BUDGET_NORM_EPS: float = 1e-12
 PHYSMUON_SPIKE_WARMUP: int = 100
@@ -281,11 +282,23 @@ def _two_mode_update(
         gf = grad.astype(jnp.float32)
         mf = previous.m_fast.astype(jnp.float32)
         ms = previous.m_slow.astype(jnp.float32)
-        g_norm = jnp.maximum(jnp.linalg.norm(gf), PHYSMUON_EPS)
-        mf_norm = jnp.maximum(jnp.linalg.norm(mf), PHYSMUON_EPS)
-        denom = jnp.maximum(g_norm * mf_norm, PHYSMUON_EPS)
-        osc_val = jnp.maximum(-jnp.sum(gf * mf) / denom, 0.0)
-        drift_val = jnp.linalg.norm(ms) / g_norm
+        g_scale = jnp.maximum(jnp.max(jnp.abs(gf)), PHYSMUON_EPS)
+        mf_scale = jnp.maximum(jnp.max(jnp.abs(mf)), PHYSMUON_EPS)
+        ms_scale = jnp.maximum(jnp.max(jnp.abs(ms)), PHYSMUON_EPS)
+        gf_u = gf / g_scale
+        mf_u = mf / mf_scale
+        ms_u = ms / ms_scale
+        g_u_norm = jnp.linalg.norm(gf_u)
+        mf_u_norm = jnp.linalg.norm(mf_u)
+        ms_u_norm = jnp.linalg.norm(ms_u)
+        g_u_denom = jnp.maximum(g_u_norm, PHYSMUON_EPS / g_scale)
+        mf_u_denom = jnp.maximum(mf_u_norm, PHYSMUON_EPS / mf_scale)
+        denom = g_u_denom * mf_u_denom
+        osc_val = jnp.maximum(-jnp.sum(gf_u * mf_u) / denom, 0.0)
+        drift_val = jnp.minimum(
+            (ms_scale / g_scale) * (ms_u_norm / g_u_denom),
+            PHYSMUON_DRIFT_MAX,
+        )
         osc_ema = jnp.where(
             previous.gate_initialized,
             _lerp(previous.osc, osc_val, 1.0 - gate_beta),
@@ -312,8 +325,8 @@ def _two_mode_update(
 
     if gate:
         rho_f = (1.0 - beta_fast) / (1.0 + beta_fast)
-        w = w_max * jnp.clip(
-            1.0 - rho_f * osc_next / jnp.maximum(drift_next, PHYSMUON_EPS), 0.0, 1.0
+        w = w_max / (
+            1.0 + rho_f * osc_next / jnp.maximum(drift_next, PHYSMUON_EPS)
         )
         work_dtype = jnp.promote_types(mf_upd.dtype, jnp.float32)
         w_work = w.astype(work_dtype)
