@@ -153,8 +153,10 @@ jobs:
           NUM_WORKERS: 0
         run: |
           python -c 'import torch; from deepmd.pt_expt.utils.env import DEVICE; assert torch.__version__.startswith("2.11."); assert DEVICE.type == "cuda"'
-          python -m pytest -q source/tests/pt_expt/test_training.py::TestCompiledVaryingNatoms::test_compiled_matches_uncompiled_varying_natoms_se_e2_a --junitxml=compile.xml
-          python -c 'import xml.etree.ElementTree as ET; suite = ET.parse("compile.xml").find(".//testsuite"); assert int(suite.attrib["tests"]) == 1 and int(suite.attrib["skipped"]) == 0'
+          suite=source/tests/pt_expt/test_training.py
+          varying="$suite::TestCompiledVaryingNatoms::test_compiled_matches_uncompiled_varying_natoms"
+          python -m pytest -q "${varying}_se_e2_a" "${varying}_dpa1_no_attn" "$suite::test_finalize_compiled_lower_indexing_and_tiling" --junitxml=compile.xml
+          python -c 'import xml.etree.ElementTree as ET; suite = ET.parse("compile.xml").find(".//testsuite"); assert int(suite.attrib["tests"]) == 3 and int(suite.attrib["skipped"]) == 0'
 
   test_cc:
     name: Test ${{ matrix.name }} on CUDA

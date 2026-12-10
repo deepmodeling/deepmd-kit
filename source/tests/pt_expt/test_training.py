@@ -81,6 +81,31 @@ _COMPILE_PRED_KEYS = ("atom_energy", "energy", "force", "virial")
 _COMPILE_TOL = {"atol": 1e-10, "rtol": 1e-10}
 
 
+@REQUIRES_SUPPORTED_COMPILE
+def test_finalize_compiled_lower_indexing_and_tiling(monkeypatch) -> None:
+    from torch._inductor.codegen.simd import (
+        SIMDScheduling,
+    )
+
+    # Start from a permissive scheduler even if another test compiled earlier.
+    monkeypatch.setattr(SIMDScheduling, "_dp_force_int64_patched", False, raising=False)
+    monkeypatch.setattr(
+        SIMDScheduling, "can_use_32bit_indexing", staticmethod(lambda *args: True)
+    )
+
+    def capture(module, *, options, **kwargs):
+        assert not SIMDScheduling.can_use_32bit_indexing(1, [])
+        assert options["triton.max_tiles"] == 1
+        return module
+
+    monkeypatch.setattr(torch, "compile", capture)
+    graph = torch.fx.Graph()
+    graph.output(graph.placeholder("value"))
+    training_module._finalize_compiled_lower(
+        torch.fx.GraphModule(torch.nn.Module(), graph), compile_opts=None
+    )
+
+
 def test_finalize_compiled_lower_relaxes_views(monkeypatch) -> None:
     """The shared compile tail preserves runtime-dependent reshape semantics."""
     graph = torch.fx.Graph()
