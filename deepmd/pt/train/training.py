@@ -370,8 +370,8 @@ class Trainer:
                         ntypes,
                         keys,
                         intensive=intensive,
-                        min_pair_dist=_filter_enabled,
                         **kwargs,
+                        min_pair_dist=_filter_enabled,
                         filter_enabled_by_system=getattr(
                             _training_data, "stat_filter_enabled", None
                         ),
