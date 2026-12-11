@@ -3071,23 +3071,69 @@ class TestSeZMModelModes(unittest.TestCase):
         self.assertEqual(out["force"].shape, force.shape)
 
     def test_dens_force_reduction_is_frame_weighted(self) -> None:
-        for kind in ("mae", "mse"):
-            module = DeNSLoss(loss_func=kind)
-            pred = torch.tensor(
-                [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
-                device="cpu",
-                requires_grad=True,
+        for counts in ((1, 2), (2, 2)):
+            types = torch.tensor(
+                [[0, -1 if counts[0] == 1 else 0], [0, 0]], device="cpu"
             )
-            target = torch.zeros_like(pred)
-            weights = pred.new_tensor([0.5, 0.25, 0.25])
-            actual = module._compute_force_subset_loss(pred, target, weights)
-            per_atom = pred.square().mean(-1) if kind == "mse" else pred.norm(dim=-1)
-            expected = (per_atom[0] + per_atom[1:].mean()) / 2
-            torch.testing.assert_close(actual, expected.to(actual))
-            torch.testing.assert_close(
-                torch.autograd.grad(actual, pred)[0],
-                torch.autograd.grad(expected, pred)[0],
-            )
+            coord = torch.zeros((2, 2, 3), dtype=torch.float64, device="cpu")
+            for kind in ("mae", "mse"):
+                for mixed in (False, True):
+                    objective = DeNSLoss(
+                        loss_func=kind,
+                        dens_prob=float(mixed),
+                        dens_corrupt_ratio=0.5,
+                        start_pref_e=0,
+                        limit_pref_e=0,
+                        start_pref_f=2,
+                        limit_pref_f=2,
+                        dens_denoising_pos_coefficient=5,
+                    )
+                    pred = (
+                        torch.arange(1, 13, dtype=coord.dtype, device="cpu")
+                        .reshape_as(coord)
+                        .requires_grad_()
+                    )
+                    model = mock.Mock(
+                        training=True, return_value={"force": pred, "force_norm": pred}
+                    )
+                    model.atomic_model.norm_dens_force.side_effect = lambda x: x
+                    # Corrupt atom zero of the second frame. Each noise target is one.
+                    draws = [
+                        coord.new_tensor(0.0),
+                        coord.new_tensor([[1.0, 1.0], [0.0, 1.0]]),
+                    ]
+                    with (
+                        mock.patch.object(torch, "rand", side_effect=draws),
+                        mock.patch.object(
+                            torch, "randn_like", side_effect=torch.ones_like
+                        ),
+                    ):
+                        _, actual, _ = objective(
+                            {"coord": coord, "atype": types},
+                            model,
+                            {"force": torch.zeros_like(coord), "find_force": 1.0},
+                            natoms=2,
+                            learning_rate=1.0,
+                        )
+                    frames = []
+                    for i, count in enumerate(counts):
+                        terms = []
+                        for j in range(count):
+                            noisy = mixed and (i, j) == (1, 0)
+                            residual = pred[i, j] - int(noisy)
+                            error = (
+                                residual.square().mean()
+                                if kind == "mse"
+                                else residual.norm()
+                            )
+                            terms.append((5 if noisy else 2) * error)
+                        frames.append(torch.stack(terms).mean())
+                    expected = torch.stack(frames).mean()
+                    torch.testing.assert_close(actual, expected.to(actual))
+                    torch.testing.assert_close(
+                        torch.autograd.grad(actual, pred)[0],
+                        torch.autograd.grad(expected, pred)[0],
+                    )
 
     def test_dens_loss_forward_smoke(self) -> None:
         """`DeNSLoss` should build noisy inputs and return a finite training loss."""

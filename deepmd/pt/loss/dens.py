@@ -31,8 +31,8 @@ class DeNSLoss(EnergyStdLoss):
 
     A batch enters the denoising path with probability `dens_prob`. Otherwise the
     batch falls back to clean direct-force supervision while still using the `dens`
-    head. When only part of the batch is corrupted, each subset loss is weighted by
-    its atom fraction so the mixed objective matches one full-batch per-atom average.
+    head. The training objective averages over real atoms within each frame, then
+    over frames. Reported force diagnostics pool components or atoms across frames.
     """
 
     def __init__(
