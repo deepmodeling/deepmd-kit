@@ -181,6 +181,11 @@ class SO2Convolution(SO2ConvolutionDP):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        # Export override for the folded radial head's device dispatch in the
+        # Triton value path. ``None`` keeps the runtime ``radial_feat.is_cuda``
+        # dispatch; the freeze sets it so the AOTI graph follows the *target*
+        # device, not the CPU trace.
+        self._force_radial_packed: bool | None = None
         # The inference gates are read once at construction so they become
         # compile-time constants in the traced (``make_fx``) graph. Triton,
         # CuTe and cuTile claim the same SO(2) value path and are mutually
