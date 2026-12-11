@@ -258,3 +258,47 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
     )
     assert run.returncode != 0
     assert "requires units metal" in run.stdout + run.stderr
+
+
+def test_host_spin_overlay_pressure(tmp_path):
+    model = Path(os.environ.get("DPA4SPIN_LMP_MODEL", _MODEL))
+    executable = shutil.which("lmp")
+    if not executable or not model.is_file():
+        _unavailable("requires LAMMPS and a native-spin fixture")
+    commands = [
+        "units metal",
+        "atom_style spin",
+        "atom_modify map yes",
+        "region box block 0 13 0 13 0 13",
+        "create_box 2 box",
+        "create_atoms 1 single 12.4 6 6",
+        "create_atoms 2 single 0.7 6.3 6.1",
+        "mass * 12",
+        "set atom * spin/atom 1.2 0 0 1",
+        f'pair_style dpa4spin "{model}"',
+        "pair_coeff * * Ni O",
+        "thermo_style custom step pxx pyy pzz pxy pxz pyz",
+        "thermo_modify format float %.16g",
+        "run 0",
+        f'pair_style hybrid/overlay dpa4spin "{model}" zero 4.0',
+        "pair_coeff * * dpa4spin Ni O",
+        "pair_coeff * * zero",
+        "run 0",
+    ]
+    run = subprocess.run(
+        [executable, "-log", "none"],
+        input="\n".join(commands) + "\n",
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    lines = run.stdout.splitlines()
+    reference, overlay = [
+        np.fromstring(lines[i + 1], sep=" ")[1:]
+        for i, line in enumerate(lines)
+        if line.split() == ["Step", "Pxx", "Pyy", "Pzz", "Pxy", "Pxz", "Pyz"]
+    ]
+    assert reference.shape == (6,) and np.linalg.norm(reference) > 0
+    np.testing.assert_allclose(overlay, reference, rtol=1e-5, atol=1e-5)
