@@ -515,6 +515,10 @@ def compact_nodes(
     n_total = node_mask.shape[0]
 
     keep_index = xp.reshape(xp.nonzero(node_mask)[0], (-1,))
+    if n_total == 0:
+        if bool(xp.any(graph.edge_mask)):
+            raise ValueError("a graph with no nodes cannot carry an active edge")
+        return graph, keep_index
     # Position of each retained node on the compacted axis, and -1 for the
     # nodes that go away. Renumbering by a prefix sum keeps the frame blocks
     # contiguous and in order.

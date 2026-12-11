@@ -197,6 +197,28 @@ class TestAseCarryAll(unittest.TestCase):
             assert native.edge_mask.sum().item() == 2
             assert not masked.edge_mask.any()
 
+    def test_compact_packed_frames_with_empty_nodes(self):
+        torch = pytest.importorskip("torch")
+        pytest.importorskip("ase")
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_neighbor_graph_ase,
+        )
+        from deepmd.dpmodel.utils.neighbor_graph.graph import (
+            compact_nodes,
+        )
+
+        for size in (0, 2):
+            counts = torch.tensor([0, size])
+            coords = torch.zeros((size, 3))
+            graph = build_neighbor_graph_ase(
+                coords, torch.zeros(size, dtype=torch.int64), None, 1.0, n_node=counts
+            )
+            compacted, kept = compact_nodes(graph, torch.ones(size, dtype=torch.bool))
+            torch.testing.assert_close(compacted.n_node, counts)
+            torch.testing.assert_close(kept, torch.arange(size))
+            torch.testing.assert_close(compacted.edge_index, graph.edge_index)
+            assert compacted.edge_mask.sum().item() == size
+
     def test_ase_all_empty_exclusions(self):
         pytest.importorskip("ase")
         from deepmd.dpmodel.utils.exclude_mask import (
