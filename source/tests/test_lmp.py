@@ -189,3 +189,27 @@ def test_configure_lammps_environment_adds_installed_backend_paths(monkeypatch):
         ]
     )
     assert os.environ[lmp.preload_env] == "/existing/preload:/libpython.so"
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="Linux CUDA wheel libraries")
+def test_preload_nvjitlink_before_cuda_consumers(monkeypatch):
+    libraries = {
+        "nvidia.nvjitlink.lib": "/cuda/libnvJitLink.so.12",
+        "nvidia.cusolver.lib": "/cuda/libcusolver.so.11",
+        "nvidia.cusparse.lib": "/cuda/libcusparse.so.12",
+    }
+    monkeypatch.setenv(lmp.lib_env, "")
+    monkeypatch.setenv(lmp.preload_env, "")
+    monkeypatch.setattr(lmp, "_get_tensorflow_library_paths", lambda: ([], []))
+    monkeypatch.setattr(lmp, "_get_pytorch_library_paths", lambda: [])
+    monkeypatch.setattr(
+        lmp,
+        "get_library_path",
+        lambda module, filename: [libraries[module]] if module in libraries else [],
+    )
+    lmp._configure_lammps_environment()
+    preload = os.environ[lmp.preload_env].split(":")
+    for module in ("nvidia.cusolver.lib", "nvidia.cusparse.lib"):
+        assert preload.index(libraries["nvidia.nvjitlink.lib"]) < preload.index(
+            libraries[module]
+        )

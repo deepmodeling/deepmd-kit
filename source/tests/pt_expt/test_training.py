@@ -648,6 +648,20 @@ class TestTraining(unittest.TestCase):
         self.assertIsNone(trainer.full_validator)
         self.assertIsNone(trainer.ema_full_validator)
 
+    def _train_with_npy_force_norm(self, compiled: bool) -> None:
+        config = _make_config(self.data_dir, numb_steps=1)
+        config["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
+        config["loss"].update(loss_func="mae", f_use_norm=True)
+        config["training"]["enable_compile"] = compiled
+        self._run_training(normalize(update_deepmd_input(config, warning=False)))
+
+    def test_graph_training_with_npy_force_norm(self) -> None:
+        self._train_with_npy_force_norm(False)
+
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_compiled_graph_training_with_npy_force_norm(self) -> None:
+        self._train_with_npy_force_norm(True)
+
     def test_training_loop_dpa4(self) -> None:
         """Run a few DPA4/SeZM training steps (model type "dpa4" dispatch)."""
         config = _make_config(self.data_dir, numb_steps=5)

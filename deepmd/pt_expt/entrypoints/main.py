@@ -957,6 +957,7 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             head=FLAGS.head,
             lower_kind=getattr(FLAGS, "lower_kind", "auto"),
             compress=getattr(FLAGS, "compress", False),
+            with_comm=not getattr(FLAGS, "no_comm_artifact", False),
         )
     elif FLAGS.command == "change-bias":
         change_bias(
