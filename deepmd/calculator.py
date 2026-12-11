@@ -48,7 +48,6 @@ if TYPE_CHECKING:
     )
     from ase.neighborlist import (
         NewPrimitiveNeighborList,
-        PrimitiveNeighborList,
     )
 
     from deepmd.infer.deep_eval import (
@@ -95,7 +94,7 @@ def _checkpoint_freezer(
     head: str | None,
     *,
     freeze_requested: bool,
-    neighbor_list: Optional["NewPrimitiveNeighborList | PrimitiveNeighborList"] = None,
+    neighbor_list: Optional["NewPrimitiveNeighborList"] = None,
 ) -> "Callable[..., None] | None":
     """Select an exporter for the loaded checkpoint's model and head."""
     from deepmd.pt.infer.deep_eval import DeepEval as PTDeepEval
@@ -158,8 +157,9 @@ class DP(Calculator):
     type_dict : dict[str, int], optional
         mapping of element types and their numbers, best left None and the calculator
         will infer this information from model, by default None
-    neighbor_list : ase.neighborlist.NewPrimitiveNeighborList or PrimitiveNeighborList, optional
-        The list must implement the primitive update(pbc, cell, positions) interface.
+    neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
+        The evaluator reads the neighbor arrays ``first_neigh``, ``pair_second``,
+        and ``offset_vec`` populated by ``NewPrimitiveNeighborList.update``.
         External ASE neighbor lists are supported for TensorFlow frozen graphs (.pb) or PyTorch
         Exportable neighbor-list models. Other evaluators, including graph-routed
         exports and TensorFlow 2 SavedModels, raise an error if supplied a list.
@@ -231,9 +231,7 @@ class DP(Calculator):
         model: Union[str, "Path"],
         label: str = "DP",
         type_dict: dict[str, int] | None = None,
-        neighbor_list: Optional[
-            "NewPrimitiveNeighborList | PrimitiveNeighborList"
-        ] = None,
+        neighbor_list: Optional["NewPrimitiveNeighborList"] = None,
         head: str | None = None,
         nlist_backend: str = "auto",
         freeze: bool = False,
