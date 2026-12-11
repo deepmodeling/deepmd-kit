@@ -1345,6 +1345,11 @@ def test_tensorboard_close_preserves_training_error(tmp_path, monkeypatch, caplo
     writer = Mock()
     writer.close.side_effect = OSError("flush failed")
     monkeypatch.setattr("torch.utils.tensorboard.SummaryWriter", lambda **kw: writer)
+    try:
+        raise ValueError("handled by caller")
+    except ValueError:
+        with pytest.raises(OSError, match="flush failed"):
+            trainer.run()
     monkeypatch.setattr(
         trainer, "train_step", Mock(side_effect=RuntimeError("training interrupted"))
     )
