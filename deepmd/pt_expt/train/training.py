@@ -8,6 +8,7 @@ converted to torch tensors at the boundary.
 
 import functools
 import logging
+import sys
 import time
 from collections.abc import (
     Callable,
@@ -3715,12 +3716,16 @@ class Trainer(AbstractTrainer):
         """Switch the wrapper to training mode."""
         self.wrapper.train()
         if self.profile_file is not None or self.profile_log_dir is not None:
+            steps = max(1, self.num_steps - self.start_step)
+            active = min(3, steps)
+            wait = min(1, steps - active)
+            warmup = min(15, steps - active - wait)
             self.profiler = torch.profiler.profile(
                 record_shapes=True,
                 with_stack=True,
-                schedule=torch.profiler.schedule(wait=1, warmup=15, active=3, repeat=1)
-                if self.profile_file is None
-                else None,
+                schedule=torch.profiler.schedule(
+                    wait=wait, warmup=warmup, active=active, repeat=1
+                ),
                 on_trace_ready=self._write_profile,
             )
             self.profiler.start()
@@ -3751,8 +3756,13 @@ class Trainer(AbstractTrainer):
 
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:
         if self.profiler is not None:
+            training_failed = sys.exc_info()[0] is not None
             try:
                 self.profiler.stop()
+            except Exception:
+                if not training_failed:
+                    raise
+                log.exception("Could not close the training profiler")
             finally:
                 self.profiler = None
 

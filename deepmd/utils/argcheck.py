@@ -6786,7 +6786,7 @@ def training_args(
         "Enable performance profiling. TensorFlow and PyTorch can export a Chrome "
         "JSON trace; PaddlePaddle starts its Nsight Systems profiling flow."
     )
-    doc_profiling_file = "Output file for the TensorFlow or PyTorch Chrome JSON trace."
+    doc_profiling_file = "Output file for the TensorFlow or PyTorch Chrome JSON trace. PT Exportable records at most three active steps after one wait and fifteen warmup steps, shortening the warmup for short runs. An interruption before capture starts can leave no trace."
     doc_enable_profiler = (
         "Enable the backend profiler. TensorFlow and PyTorch write profiler data "
         "under `tensorboard_log_dir`; PaddlePaddle starts Nsight Systems profiling."

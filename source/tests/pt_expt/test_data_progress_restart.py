@@ -1277,7 +1277,7 @@ def test_training_chrome_trace(tmp_path, monkeypatch, tensorboard_trace):
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
     config["training"].update(
-        numb_steps=2,
+        numb_steps=24,
         profiling=True,
         profiling_file="trace.json",
         enable_profiler=tensorboard_trace,
@@ -1286,18 +1286,27 @@ def test_training_chrome_trace(tmp_path, monkeypatch, tensorboard_trace):
     trainer = get_trainer(config)
     trainer.run()
     trace = Path("trace.json").read_bytes()
-    assert json.loads(trace)["traceEvents"]
+    markers = [
+        e
+        for e in json.loads(trace)["traceEvents"]
+        if e.get("name", "").startswith("ProfilerStep#")
+    ]
+    assert len(markers) == 3
     assert trainer.profiler is None
     if tensorboard_trace:
         assert next(Path("events").glob("rank0.*.pt.trace.json")).read_bytes() == trace
 
 
-def test_training_profiler_closes_after_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("blocked", [False, True])
+def test_training_profiler_closes_after_failure(tmp_path, monkeypatch, blocked, caplog):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
     config["training"].update(numb_steps=3, profiling=True)
+    if blocked:
+        Path("blocked").touch()
+        config["training"]["profiling_file"] = "blocked/trace.json"
     trainer = get_trainer(config)
     train_step = trainer.train_step
 
@@ -1310,7 +1319,10 @@ def test_training_profiler_closes_after_failure(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="interrupted training step"):
         trainer.run()
     assert trainer.profiler is None
-    assert Path("timeline.json").stat().st_size > 0
+    if blocked:
+        assert "Could not close the training profiler" in caplog.text
+    else:
+        assert Path("timeline.json").stat().st_size > 0
 
 
 def test_training_scheduled_trace(tmp_path, monkeypatch):
@@ -1328,3 +1340,31 @@ def test_training_scheduled_trace(tmp_path, monkeypatch):
     assert len(events) == 1
     assert json.loads(events[0].read_bytes())["traceEvents"]
     assert not Path("timeline.json").exists()
+
+
+def test_profile_outputs_are_rank_specific(tmp_path):
+    from types import (
+        SimpleNamespace,
+    )
+
+    outputs = []
+    for rank in range(2):
+        trainer = SimpleNamespace(
+            rank=rank,
+            world_size=2,
+            profile_file=tmp_path / "trace.json",
+            profile_log_dir=tmp_path / "events",
+        )
+        profiler = Mock()
+        profiler.export_chrome_trace.side_effect = lambda path, rank=rank: Path(
+            path
+        ).write_text(str(rank))
+        Trainer._write_profile(trainer, profiler)
+        outputs.append(
+            (
+                tmp_path / f"trace.rank{rank}.json",
+                next((tmp_path / "events").glob(f"rank{rank}.*.pt.trace.json")),
+            )
+        )
+    for rank, paths in enumerate(outputs):
+        assert all(path.read_text() == str(rank) for path in paths)
