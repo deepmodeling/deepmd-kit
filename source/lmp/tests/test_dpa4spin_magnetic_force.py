@@ -261,7 +261,7 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
 
 
 def test_host_spin_overlay_pressure(tmp_path):
-    model = Path(os.environ.get("DPA4SPIN_LMP_MODEL", _MODEL))
+    model = Path(os.environ.get("DPA4SPIN_LMP_MODEL", _MODEL)).resolve()
     executable = shutil.which("lmp")
     if not executable or not model.is_file():
         _unavailable("requires LAMMPS and a native-spin fixture")
