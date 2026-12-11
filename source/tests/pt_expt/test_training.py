@@ -2043,6 +2043,9 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         ``descriptor`` overrides the default se_e2_a descriptor when given.
         """
         config = _make_config(self.data_dir)
+        if descriptor is _DESCRIPTOR_DPA1_NO_ATTN:
+            # Exercise the graph lower on CUDA without requiring a Warp-compatible GPU.
+            config["training"]["neighbor_graph_method"] = "dense"
         config["training"]["training_data"]["systems"].append(self.small_data_dir)
         config["training"]["training_data"]["batch_size"] = "auto"
         # enable virial in loss so the model returns it (virial.npy exists in
