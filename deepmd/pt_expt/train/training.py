@@ -3732,6 +3732,7 @@ class Trainer(AbstractTrainer):
 
     def _write_profile(self, profiler: torch.profiler.profile) -> None:
         import shutil
+        import tempfile
 
         path = self.profile_file
         if path is not None and self.world_size > 1:
@@ -3745,14 +3746,16 @@ class Trainer(AbstractTrainer):
                 self.profile_log_dir
                 / f"rank{self.rank}.{time.time_ns()}.pt.trace.{extension}"
             )
-            if path is None:
-                profiler.export_chrome_trace(str(event))
-                return
-        if path is not None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            profiler.export_chrome_trace(str(path))
-            if self.profile_log_dir is not None:
-                shutil.copyfile(path, event)
+        target = path if path is not None else event
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+            trace = Path(staging) / target.name
+            profiler.export_chrome_trace(str(trace))
+            if not trace.is_file() or trace.stat().st_size == 0:
+                raise OSError(f"Profiler did not write a trace for {target}")
+            if self.profile_log_dir is not None and path is not None:
+                shutil.copyfile(trace, event)
+            trace.replace(target)
 
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:
         if self.profiler is not None:

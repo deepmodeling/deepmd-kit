@@ -1368,3 +1368,20 @@ def test_profile_outputs_are_rank_specific(tmp_path):
         )
     for rank, paths in enumerate(outputs):
         assert all(path.read_text() == str(rank) for path in paths)
+
+
+def test_profile_silent_export_does_not_reuse_previous_trace(tmp_path):
+    from types import (
+        SimpleNamespace,
+    )
+
+    trace = tmp_path / "trace.json"
+    trace.write_text("previous")
+    events = tmp_path / "events"
+    trainer = SimpleNamespace(
+        profile_file=trace, profile_log_dir=events, world_size=1, rank=0
+    )
+    with pytest.raises(OSError, match="did not write"):
+        Trainer._write_profile(trainer, Mock())
+    assert trace.read_text() == "previous"
+    assert not list(events.iterdir())
