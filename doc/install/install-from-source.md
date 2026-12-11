@@ -190,7 +190,7 @@ If a job compiles CUDA code at runtime, set `CUDA_HOME` in the job and check it 
 
 ::::
 
-Execute
+If you installed the PyTorch CUDA build above, skip this step. For a default build, run:
 
 ```bash
 cd $deepmd_source_dir
