@@ -1,11 +1,16 @@
 # The temperature undulates violently during the early stages of MD
 
-This is probably because your structure is too far from the equilibrium configuration.
+If the temperature spikes while using Kokkos, compare the ordinary and
+Kokkos pair styles on the same starting snapshot. If they agree but the run
+is still unstable, compare the first suspect configuration with reference
+data. Model deviation can help you choose configurations to check.
 
-To make sure the potential model is truly accurate, we recommend checking model deviation.
+For the comparison, use an edge- or graph-input `.pt2` model on one MPI rank.
+Models with dense neighbor-list input require the ordinary pair style.
+For periodic systems with a [long-range module](../model/long-range.md),
+the Kokkos style requires a compressed DPA4C model.
 
-If the temperature spikes or the first step fails, compare the ordinary and
-Kokkos pair styles on one MPI rank. Start both runs from the same restart,
+Set `atom_modify map yes` before `read_restart` or `read_data`. Start both runs from the same restart,
 or use the same initial data, cell and velocities if no restart was written.
 Keep the model, units, type mapping and neighbor settings identical.
 
@@ -13,7 +18,7 @@ In separate directories, use the same LAMMPS executable:
 
 ```sh
 lmp -in in.host -log log.host
-lmp -k on g 1 -in in.kk -log log.kk
+lmp -k on g 1 -sf kk -in in.kk -log log.kk
 ```
 
 Set `pair_style deepmd` in `in.host` and `pair_style deepmd/kk` in `in.kk`,
@@ -29,6 +34,6 @@ write_dump all custom forces.dump id type x y z fx fy fz modify sort id format f
 
 Compare the potential energy, pressure components and forces by atom ID.
 Agreement at `run 0` checks only the starting snapshot. If the failure
-appears at a neighbor rebuild, replay through that step with the original
-timestep, integrator and neighbor settings and compare both logs. Check the
-first suspect configuration against reference data to assess model accuracy.
+appears at the first neighbor rebuild, launch both runs afresh from that
+snapshot. Keep the original timestep, integrator and neighbor settings,
+run through the failing step, and compare the logs.
