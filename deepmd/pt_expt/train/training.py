@@ -8,6 +8,7 @@ converted to torch tensors at the boundary.
 
 import functools
 import logging
+import sys
 import time
 from collections.abc import (
     Callable,
@@ -3723,8 +3724,15 @@ class Trainer(AbstractTrainer):
 
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:
         if self.writer is not None:
-            self.writer.close()
-            self.writer = None
+            training_failed = sys.exc_info()[0] is not None
+            try:
+                self.writer.close()
+            except Exception:
+                if not training_failed:
+                    raise
+                log.exception("Could not close the training writer")
+            finally:
+                self.writer = None
 
     def _write_train_event(
         self, task_key: str, step: int, metrics: dict[str, Any], lr: float
@@ -3902,7 +3910,7 @@ class Trainer(AbstractTrainer):
             }
         if self.writer is not None:
             for key, value in valid_results.items():
-                self.writer.add_scalar(f"{task.key}/validation/{key}", value, step)
+                self.writer.add_scalar(f"{task.key}/validation/{key}", value, step + 1)
         return valid_results
 
     def learning_rate(self, step: int) -> float:

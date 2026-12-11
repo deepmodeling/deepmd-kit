@@ -1288,7 +1288,13 @@ def test_training_tensorboard_frequency(tmp_path, monkeypatch):
     assert trainer.writer is None
     log = accumulator.EventAccumulator("events").Reload()
     assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
-    assert any("/train/" in tag for tag in log.Tags()["scalars"])
+    validation_tag = next(tag for tag in log.Tags()["scalars"] if "/validation/" in tag)
+    assert [e.step for e in log.Scalars(validation_tag)] == [1, 3]
+    config["training"]["numb_steps"] = 6
+    restart = get_trainer(config, restart_model="model.ckpt.pt")
+    restart.run()
+    log.Reload()
+    assert [e.step for e in log.Scalars(validation_tag)] == [1, 3, 6]
 
 
 def _ddp_event_worker(rank, directory, rendezvous):
@@ -1326,3 +1332,23 @@ def test_tensorboard_chief_owns_event_stream(tmp_path, monkeypatch):
         .Reload()
         .Scalars("train/learning_rate")
     ] == [1, 2]
+
+
+def test_tensorboard_close_preserves_training_error(tmp_path, monkeypatch, caplog):
+    pytest.importorskip("tensorboard")
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(numb_steps=2, tensorboard=True)
+    trainer = get_trainer(config)
+    writer = Mock()
+    writer.close.side_effect = OSError("flush failed")
+    monkeypatch.setattr("torch.utils.tensorboard.SummaryWriter", lambda **kw: writer)
+    monkeypatch.setattr(
+        trainer, "train_step", Mock(side_effect=RuntimeError("training interrupted"))
+    )
+    with pytest.raises(RuntimeError, match="training interrupted"):
+        trainer.run()
+    assert trainer.writer is None
+    assert "flush failed" in caplog.text
