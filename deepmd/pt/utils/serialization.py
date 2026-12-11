@@ -22,6 +22,9 @@ from deepmd.utils.dpa4_serialization import (
     is_dpa4_model,
     to_pt_dpa4_model,
 )
+from deepmd.utils.pt_checkpoint import (
+    normalize_pt_model_params,
+)
 
 
 def serialize_from_file(model_file: str) -> dict:
@@ -48,7 +51,9 @@ def serialize_from_file(model_file: str) -> dict:
         state_dict = checkpoint
         if "model" in state_dict:
             state_dict = state_dict["model"]
-        model_def_script = state_dict["_extra_state"]["model_params"]
+        model_def_script = normalize_pt_model_params(
+            state_dict["_extra_state"]["model_params"]
+        )
         multi_task = "model_dict" in model_def_script
         model = (
             {
