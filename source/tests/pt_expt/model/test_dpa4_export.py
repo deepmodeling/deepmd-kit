@@ -1215,8 +1215,8 @@ _SPIN_EVAL_SPINS = np.array(
 
 
 @pytest.mark.skipif(
-    os.environ.get("CI") == "true",
-    reason="AOTInductor compile is slow (minutes); run locally only by default.",
+    os.environ.get("CI") == "true" and os.environ.get("DP_TEST_SPIN_EXPORT") != "1",
+    reason="Set DP_TEST_SPIN_EXPORT=1 to run the native-spin AOTInductor check in CI.",
 )
 def test_deep_eval_graph_spin_parity(tmp_path) -> None:
     """DeepEval on a graph-kind native-spin ``.pt2`` matches eager ``forward``.
@@ -1260,7 +1260,7 @@ def test_deep_eval_graph_spin_parity(tmp_path) -> None:
     data = {"model": model.serialize()}
     deserialize_to_file(str(model_file), data, lower_kind="graph")
 
-    dp = DeepPot(str(model_file))
+    dp = DeepPot(str(model_file), auto_batch_size=False)
     assert dp.has_spin
     e, f, v, fm, mm = dp.eval(
         _SPIN_EVAL_COORDS,
@@ -1305,6 +1305,26 @@ def test_deep_eval_graph_spin_parity(tmp_path) -> None:
         atol=1e-10,
         err_msg="virial",
     )
+
+    # Distinct geometries and spins expose cross-frame indexing errors.
+    coords = np.concatenate([_SPIN_EVAL_COORDS, _SPIN_EVAL_COORDS * 1.06])
+    cells = np.concatenate([_SPIN_EVAL_CELL, _SPIN_EVAL_CELL * 1.06])
+    spins = np.concatenate([_SPIN_EVAL_SPINS, _SPIN_EVAL_SPINS * 0.8])
+    counts = []
+    for i in range(2):
+        graph, _, _, _ = dp.deep_eval._build_device_graph(
+            coords[i : i + 1], cells[i : i + 1], _SPIN_EVAL_ATYPES, canonical=False
+        )
+        counts.append(int(graph.edge_mask.sum()))
+    assert counts[0] != counts[1]
+    batch = dp.eval(coords, cells, _SPIN_EVAL_ATYPES, spin=spins)
+    second = dp.eval(coords[1:], cells[1:], _SPIN_EVAL_ATYPES, spin=spins[1:])
+    for actual, first_frame, second_frame in zip(
+        batch, (e, f, v, fm, mm), second, strict=True
+    ):
+        expected = np.concatenate([first_frame, second_frame])
+        assert np.isfinite(actual).all()
+        np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.skipif(

@@ -12,7 +12,14 @@ concurrency:
   cancel-in-progress: true
 name: Test C++
 jobs:
+  changes:
+    uses: ./.github/workflows/docs_only.yml
+    permissions:
+      contents: read
+
   testcc:
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     name: Test C++
     runs-on: ${{ matrix.check_memleak == false && github.repository_owner == 'deepmodeling' && 'cpu' || 'ubuntu-22.04' }}
     # Paddle's external interface download is occasionally unavailable. Keep
@@ -273,7 +280,7 @@ jobs:
       id-token: write
   pass:
     name: Pass testing C++
-    needs: [testcc]
+    needs: [changes, testcc]
     runs-on: ubuntu-slim
     if: always()
     steps:
@@ -281,3 +288,4 @@ jobs:
         uses: re-actors/alls-green@release/v1
         with:
           jobs: ${{ toJSON(needs) }}
+          allowed-skips: ${{ needs.changes.outputs.docs_only == 'true' && 'testcc' || '' }}
