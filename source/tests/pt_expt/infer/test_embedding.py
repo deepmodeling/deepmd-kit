@@ -600,9 +600,14 @@ class TestDPA4CEmbedding:
     os.environ.get("CI") == "true",
     reason="AOTInductor compile is slow (minutes); run locally only by default.",
 )
-@pytest.mark.parametrize("portable", [False, True])
+@pytest.mark.parametrize(
+    ("portable", "lower"), [(False, "auto"), (True, "auto"), (False, "graph")]
+)
 def test_compressed_charge_state(
-    tmp_path: "os.PathLike[str]", monkeypatch: pytest.MonkeyPatch, portable: bool
+    tmp_path: "os.PathLike[str]",
+    monkeypatch: pytest.MonkeyPatch,
+    portable: bool,
+    lower: str,
 ) -> None:
     """A compressed archive serves every charge state to its embeddings.
 
@@ -612,7 +617,19 @@ def test_compressed_charge_state(
     uncompressed checkpoint at both states, within the compression error,
     which the separation of the two states exceeds.
     """
+    from deepmd.pt_expt.kernels.dpa4c import (
+        canonical,
+    )
+    from deepmd.pt_expt.model.graph_lower import (
+        canonical_lower_evaluator,
+    )
+    from deepmd.pt_expt.utils.serialization import (
+        _resolve_lower_kind,
+    )
+
+    monkeypatch.setenv("DP_CUDA_INFER", "1")
     if portable:
+        monkeypatch.setattr(canonical, "op_available", lambda: False)
         monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
         monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
     elif not graph_compress.op_available():
@@ -630,7 +647,13 @@ def test_compressed_charge_state(
             "add_chg_spin_ebd": True,
             "default_chg_spin": [0.0, 1.0],
         },
-        "fitting_net": {"neuron": [16, 16], "precision": "float32", "seed": 11},
+        "fitting_net": {
+            "neuron": [16, 16],
+            "precision": "float32",
+            "seed": 11,
+            "resnet_dt": False,
+            "activation_function": "silu",
+        },
     }
     model_params = _normalize_model(config)
     model = get_model(copy.deepcopy(model_params)).eval()
@@ -643,7 +666,18 @@ def test_compressed_charge_state(
     )
     model.atomic_model.descriptor.enable_compression(1.4, table_stride_1=0.01)
     frozen_path = os.path.join(tmp_path, "compressed.pt2")
-    deserialize_to_file(frozen_path, {"model": model.serialize()}, lower_kind="graph")
+    data = {"model": model.serialize()}
+    assert canonical.canonical_model_eligible(model)
+    with monkeypatch.context() as route:
+        for available in (True, False):
+            route.setattr(
+                canonical, "op_available", lambda available=available: available
+            )
+            assert canonical_lower_evaluator(model) == ("dpa4c" if available else None)
+            assert _resolve_lower_kind(frozen_path, data, "auto") == (
+                "dpa_canonical" if available else "graph"
+            )
+    deserialize_to_file(frozen_path, data, lower_kind=lower)
     frozen = DeepPot(frozen_path)
 
     atype = np.array([0, 0, 1, 1, 1, 1], dtype=np.int32)
@@ -669,7 +703,7 @@ def test_compressed_charge_state(
             _assert_embeddings_close(actual, expected[name], rtol=1e-4, atol=1e-5)
     assert kernel.call_count == len(states)
     # The exported energy/force lower must read the updated tables too.
-    for state in states.values():
+    for state in (states["default"], states["other"], states["default"]):
         args = (_COORDS[:1], _CELLS[:1], atype)
         for actual_value, reference_value in zip(
             frozen.eval(*args, charge_spin=state),

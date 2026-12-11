@@ -3502,6 +3502,11 @@ def _deserialize_to_file_pt2(
     fused = metadata.get("canonical_evaluator") in ("dpa1", "dpa4c")
     if fused:
         lower_configs["aot_inductor.use_runtime_constant_folding"] = True
+    if charge_state_descriptor is not None:
+        long_range = _charge_state_long_range(data, metadata)
+        metadata["charge_state_constants"] = _match_charge_state_constants(
+            charge_state_descriptor, exported, long_range
+        )
     log.info(
         "Compiling the AOTInductor package for %s (the slowest freeze stage; "
         "typically several minutes)...",
@@ -3517,10 +3522,6 @@ def _deserialize_to_file_pt2(
     # state becomes known.
     charge_state_bytes: bytes | None = None
     if charge_state_descriptor is not None:
-        long_range = _charge_state_long_range(data, metadata)
-        metadata["charge_state_constants"] = _match_charge_state_constants(
-            charge_state_descriptor, exported, long_range
-        )
         charge_state_bytes = _compile_charge_state_fold(
             charge_state_descriptor, aoti_configs, long_range
         )
