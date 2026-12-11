@@ -32,9 +32,15 @@ supported by energy-model testing.
 
 ## Compare energy and force errors across systems
 
-With `dp test -m graph.pb -s /path/to/system -d detail`, `detail.e.out` contains reference and predicted **total energies**, one row per frame. Plot the second column against the first and compare with the equality line. Systems with different compositions or atom counts can occupy distinct energy ranges even when their errors are small. For mixed-type data, `detail.e_peratom.out` divides by the padded atom count. Divide total energy by the number of real atoms to compare energies per real atom. Inspect the prediction minus the reference separately for each system to identify systematic offsets. For ordinary energy models, `detail.f.out` contains the three reference and three predicted force components for each atom; exclude rows with input atom type `-1` (padding) before plotting.
+```bash
+dp test -m graph.pb -s /path/to/system -d run_sysA
+```
 
-Use only frames with a reference label for the quantity plotted. Detail files include zero placeholders for missing energy or force labels. Summary metrics use the first set to determine label availability, so mixed availability can include placeholders or omit later labels. Within one invocation, successive systems append to the same files. Separate invocations overwrite them. Use suffix-free prefixes such as `run_sysA` and `run_sysB` to retain both results.
+Plot only frames with a reference value for the quantity shown. Test labelled subsets separately if needed, since detail files can contain zero placeholders.
+
+- **Energy:** Plot column 2 (predicted total energy) against column 1 (reference) in `run_sysA.e.out`. Compare offsets from the equality line within each system. To compare energy per atom across mixed-size frames, divide each total by the number of real atoms. The per-atom detail file uses the padded count.
+- **Force:** In `run_sysA.f.out`, plot each predicted component (columns 4–6) against its reference (columns 1–3). Exclude atoms with input type `-1` (padding).
+- **Multiple systems:** One invocation appends all systems to the same files. Use distinct prefixes such as `run_sysA` and `run_sysB` for separate invocations to keep both outputs.
 
 ## Evaluate stress
 
