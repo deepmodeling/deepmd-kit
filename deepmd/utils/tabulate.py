@@ -261,13 +261,16 @@ class BaseTabulate(ABC):
         stride1: float,
     ) -> tuple[np.ndarray, int]:
         """Build knot vector ``[ll, uu, extrapolate * uu]`` without float32 arange drift."""
-        n_fine = self._validated_num_intervals(uu - ll, stride0, "fine")
+        ll_f = float(ll)
+        uu_f = float(uu)
+        extrapolate_f = float(extrapolate)
+        n_fine = self._validated_num_intervals(uu_f - ll_f, stride0, "fine")
         n_high = self._validated_num_intervals(
-            extrapolate * uu - uu, stride1, "extrapolation"
+            extrapolate_f * uu_f - uu_f, stride1, "extrapolation"
         )
-        xx_fine = float(ll) + np.arange(n_fine, dtype=np.float64) * float(stride0)
-        xx_high = float(uu) + np.arange(n_high, dtype=np.float64) * float(stride1)
-        xx_end = np.array([float(extrapolate * uu)], dtype=np.float64)
+        xx_fine = ll_f + np.arange(n_fine, dtype=np.float64) * float(stride0)
+        xx_high = uu_f + np.arange(n_high, dtype=np.float64) * float(stride1)
+        xx_end = np.array([extrapolate_f * uu_f], dtype=np.float64)
         xx = np.concatenate((xx_fine, xx_high, xx_end)).astype(self.data_type)
         return xx, n_fine + n_high
 
@@ -280,19 +283,22 @@ class BaseTabulate(ABC):
         stride1: float,
     ) -> tuple[np.ndarray, int]:
         """Build knot vector ``[extrapolate * ll, ll, uu, extrapolate * uu]``."""
+        ll_f = float(ll)
+        uu_f = float(uu)
+        extrapolate_f = float(extrapolate)
         n_low = self._validated_num_intervals(
-            ll - extrapolate * ll, stride1, "lower extrapolation"
+            ll_f - extrapolate_f * ll_f, stride1, "lower extrapolation"
         )
-        n_fine = self._validated_num_intervals(uu - ll, stride0, "fine")
+        n_fine = self._validated_num_intervals(uu_f - ll_f, stride0, "fine")
         n_high = self._validated_num_intervals(
-            extrapolate * uu - uu, stride1, "upper extrapolation"
+            extrapolate_f * uu_f - uu_f, stride1, "upper extrapolation"
         )
-        xx_low = float(extrapolate * ll) + np.arange(n_low, dtype=np.float64) * float(
+        xx_low = extrapolate_f * ll_f + np.arange(n_low, dtype=np.float64) * float(
             stride1
         )
-        xx_fine = float(ll) + np.arange(n_fine, dtype=np.float64) * float(stride0)
-        xx_high = float(uu) + np.arange(n_high, dtype=np.float64) * float(stride1)
-        xx_end = np.array([float(extrapolate * uu)], dtype=np.float64)
+        xx_fine = ll_f + np.arange(n_fine, dtype=np.float64) * float(stride0)
+        xx_high = uu_f + np.arange(n_high, dtype=np.float64) * float(stride1)
+        xx_end = np.array([extrapolate_f * uu_f], dtype=np.float64)
         xx = np.concatenate((xx_low, xx_fine, xx_high, xx_end)).astype(self.data_type)
         return xx, n_low + n_fine + n_high
 
@@ -313,19 +319,22 @@ class BaseTabulate(ABC):
         self.data[net] = np.zeros(
             [nspline, 6 * self.last_layer_size], dtype=self.data_type
         )
+        upper_f = float(upper)
+        lower_f = float(lower)
+        extrapolate_f = float(extrapolate)
 
         # tt.shape: [nspline, self.last_layer_size]
         if self.descrpt_type in ("Atten", "A", "AEbdV2", "R"):
             tt = np.full((nspline, self.last_layer_size), stride1)  # pylint: disable=no-explicit-dtype
-            n_fine = self._validated_num_intervals(upper - lower, stride0, "fine")
+            n_fine = self._validated_num_intervals(upper_f - lower_f, stride0, "fine")
             tt[:n_fine, :] = stride0
         elif self.descrpt_type in ("T", "T_TEBD"):
             tt = np.full((nspline, self.last_layer_size), stride1)  # pylint: disable=no-explicit-dtype
             start_index = self._validated_num_intervals(
-                lower - extrapolate * lower, stride1, "lower extrapolation"
+                lower_f - extrapolate_f * lower_f, stride1, "lower extrapolation"
             )
             end_index = start_index + self._validated_num_intervals(
-                upper - lower, stride0, "fine"
+                upper_f - lower_f, stride0, "fine"
             )
             tt[start_index:end_index, :] = stride0
         else:

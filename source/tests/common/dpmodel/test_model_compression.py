@@ -573,6 +573,11 @@ class TestDPModelCompression(unittest.TestCase):
         compressed.enable_compression(0.5, 5, 0.001, 0.01, -1)
         upper = float(compressed.compress_info[0][1])
 
+        # Verify fractional extrapolate on float32 bounds does not lose precision in span check
+        compressed_frac_ext = DescrptSeA.deserialize(descriptor.serialize())
+        compressed_frac_ext.enable_compression(0.5, 1.2, 0.01, 0.1, -1)
+        self.assertTrue(compressed_frac_ext.compress)
+
         # Probe both fine region and coarse extrapolation region (s > upper)
         for r_dist in (1.0, 1.0 / ((upper + 0.05) + 10.0)):
             coord_f32 = np.array(
