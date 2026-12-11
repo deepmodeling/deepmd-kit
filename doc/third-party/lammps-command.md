@@ -225,9 +225,15 @@ pair_style dpa4spin models ... keyword value ...
 - models = frozen native-spin model(s) to compute the interaction.
   If multiple models are provided, then only the first model serves to provide energy, force and magnetic force prediction for each timestep of molecular dynamics,
   and the model deviation will be computed among all models every `out_freq` timesteps.
-- Host parameter keywords are described below. Both styles accept _charge_spin_ or _out_file_ or _out_freq_ or _atomic_ or _relative_ or _relative_v_
+- Only host `dpa4spin` accepts `fparam`, `aparam` and their compute or fix forms. Both styles accept _charge_spin_ or _out_file_ or _out_freq_ or _atomic_ or _relative_ or _relative_v_
 
 <pre>
+    <i>fparam</i> values or <i>aparam</i> values
+        Supply the model's frame parameters or the same atomic parameters for every atom.
+    <i>fparam_from_compute</i> ID or <i>aparam_from_compute</i> ID
+        Read parameters from a compute.
+    <i>fparam_from_fix</i> ID [index] or <i>aparam_from_fix</i> ID
+        Read parameters from a fix. The optional frame index is one-based.
     <i>charge_spin</i> value = parameters
         parameters = the dim_chg_spin charge/spin values that a model trained with a charge/spin embedding takes for the whole run. If omitted, the model's stored default_chg_spin is used.
     <i>out_file</i> value = filename
@@ -266,7 +272,8 @@ The model deviation of the force and the magnetic force is written as by [pair_s
 ### Restrictions
 
 - The `dpa4spin` pair style requires `units metal`, `atom_style spin`, and on a single MPI rank an atom map (`atom_modify map yes`).
-- Host `dpa4spin` accepts `fparam` and `aparam` followed by the values expected by the model. A literal atomic parameter is shared by all atoms. Use `fparam_from_compute ID`, `fparam_from_fix ID [index]`, `aparam_from_compute ID`, or `aparam_from_fix ID` to supply the parameters. Computes are evaluated for the current force step. A fix supplies the value available when pair forces are evaluated: a fix that publishes at the end of a step supplies its previous update, including its initial stored value during setup. An atomic fix must provide per-atom data on every timestep when pair forces are evaluated. The optional frame fix index is one-based. Use one source per parameter. The compact `dpa4spin/kk` interface has no parameter inputs.
+- Use one source per frame or atomic parameter. Fix values must be available when pair forces are evaluated. An atomic fix must supply per-atom values every force step. A fix updated at the end of a step supplies its last stored value.
+- For compute-backed parameters during minimization, see the [`deepmd` minimization restriction](#pair_style-deepmd).
 - `dpa4spin/kk` requires archives of the compact canonical lower, which a compressed DPA4C model and a single-precision DPA4 model frozen with `dp --pt-expt freeze` on a CUDA device carry, for every model of an ensemble, and LAMMPS 4 Jul 2026 or newer with the KOKKOS package on the GPU backend. Earlier releases can corrupt ghost spin-field communication and migrated atom velocities.
 - In [plugin mode](../install/install-lammps.md#install-lammps-plugin-mode), `dpa4spin/kk` requires a DeePMD-kit plugin built with `DEEPMD_LAMMPS_KOKKOS=ON`.
 - The `fix nve/spin` of a stock LAMMPS build does not use the magnetic force of this pair style: the fix evaluates the magnetic force itself, through the pair styles whose names begin with `spin`. With no such pair style, the fix runs silently on a single MPI rank and stops with a sectoring error on several. Spin dynamics with this pair style uses the TSPIN fixes, which LAMMPS provides in its releases after 30 Sep 2026.
