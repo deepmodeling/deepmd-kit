@@ -2076,11 +2076,20 @@ class TestSeZMNativeSpinModel(unittest.TestCase):
         model = self._build_model()
         coord, atype, spin, box = self._mixed_padded_batch()
 
+        # Put a phantom between real atoms in the shorter frame.
+        order = [0, 3, 1, 4, 2]
+        coord, atype, spin = coord[:, order], atype[:, order], spin[:, order]
         out = model(coord, atype, spin, box=box)
-        expected_mask = ((atype == 0) & (atype >= 0)).unsqueeze(-1)
+        real = atype[1] >= 0
+        expected_mask = (atype == 0).unsqueeze(-1)
         torch.testing.assert_close(out["mask_mag"], expected_mask)
-        self.assertTrue(torch.all(out["force"][1, -2:] == 0.0))
-        self.assertTrue(torch.all(out["force_mag"][1, -2:] == 0.0))
+        single = model(
+            coord[1:2, real], atype[1:2, real], spin[1:2, real], box=box[1:2]
+        )
+        torch.testing.assert_close(out["energy"][1:2], single["energy"])
+        for name in ("force", "force_mag"):
+            torch.testing.assert_close(out[name][1:2, real], single[name])
+            self.assertTrue(torch.all(out[name][1, ~real] == 0.0))
 
         lower = model._attach_spin_masks(
             {
