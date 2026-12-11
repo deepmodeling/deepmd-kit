@@ -63,6 +63,7 @@ from deepmd.pt_expt.utils.serialization import (
     _dpa4_kernel_level_defaults,
     _make_sample_inputs,
     _trace_and_export,
+    _trace_and_export_impl,
     build_synthetic_graph_inputs,
     deserialize_to_file,
 )
@@ -350,6 +351,40 @@ def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:
     for size in (17, 40_000):
         values = torch.ones((size, 2))
         torch.testing.assert_close(loaded(values)[0], module(values)[0])
+
+
+@pytest.mark.parametrize(("with_comm", "atoms_per_frame"), [(False, 127), (True, 7)])
+def test_dpa4_cuda_aoti_trace_sample(
+    monkeypatch: pytest.MonkeyPatch, with_comm: bool, atoms_per_frame: int
+) -> None:
+    """Inspect the real graph inputs at the trace boundary; no GPU compiler needed."""
+    config = copy.deepcopy(_DPA4_CONFIG)
+    config["descriptor"].update(kmax=0, precision="float32")
+    config["fitting_net"]["precision"] = "float32"
+    monkeypatch.setattr(_env, "DEVICE", torch.device("cpu"))
+    # The trace is intercepted before any border operator is used.
+    monkeypatch.setattr(
+        "deepmd.pt_expt.utils.comm.ensure_comm_registered", lambda: None
+    )
+    model = get_model(config)
+    method = "forward_lower_graph_exportable" + ("_with_comm" if with_comm else "")
+
+    class SampleCaptured(Exception):
+        pass
+
+    def inspect_sample(self, atype, n_node, *args, **kwargs):
+        assert atype.numel() == n_node.numel() * atoms_per_frame
+        raise SampleCaptured
+
+    monkeypatch.setattr(type(model), method, inspect_sample)
+    with pytest.raises(SampleCaptured):
+        _trace_and_export_impl(
+            {"model": model.serialize()},
+            lower_kind="graph",
+            aoti=True,
+            target_device=torch.device("cuda"),
+            with_comm_dict=with_comm,
+        )
 
 
 def test_dpa4_fp32_cpu_export_runs_without_cuda_only_ops(monkeypatch) -> None:

@@ -283,6 +283,7 @@ def test_communication_artifact_is_optional(
     data = {"model": {"type": "dpa4"}}
 
     def trace(*args: object, **kwargs: object) -> serialization._TracedLower:
+        assert kwargs["aoti"] is True
         return serialization._TracedLower(
             None,
             {

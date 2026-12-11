@@ -1141,8 +1141,9 @@ class BaseGridNet(ExpertContainer, NativeOP):
         The final SeZM readout consumes only ``l=0``. SO(3) Haar orthogonality
         reduces its quadratic grid projection to a weighted coefficient inner
         product. Other projectors restrict the inverse grid projection to the
-        scalar row. An underintegrated SO(3) grid retains its checkpoint's
-        quadrature or analytic readout regardless of the available kernel.
+        scalar row. When the CUDA grid-pair operator is enabled, some SO(3)
+        layouts use the scalar row of the full grid projection instead. On
+        an underintegrated grid it need not equal the analytic inner product.
         """
         if self._full_grid_scalar and not getattr(self, "training", False):
             return self._slice_scalar_layout(self.call(query, context, route))
