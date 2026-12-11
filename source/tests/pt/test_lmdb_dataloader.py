@@ -7,6 +7,7 @@ Consistency tests (dpmodel vs pt) live in source/tests/consistent/test_lmdb_data
 """
 
 import gc
+import os
 from itertools import (
     chain,
     islice,
@@ -1271,6 +1272,84 @@ class TestMergeLmdbSystemIds:
         assert sids[15:18] == [2] * 3
         assert sids[18:25] == [3] * 7
 
+    @pytest.mark.parametrize("relation", ["same", "ancestor", "descendant", "symlink"])
+    def test_merge_rejects_overlapping_paths(self, tmp_path, relation):
+        src = tmp_path / "input.lmdb"
+        _create_test_lmdb(str(src), nframes=3, natoms=6)
+        alias = tmp_path / "alias"
+        alias.symlink_to(src, target_is_directory=True)
+        dst = {
+            "same": src,
+            "ancestor": tmp_path,
+            "descendant": src / "out",
+            "symlink": alias,
+        }[relation]
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([str(src)], str(dst))
+        assert LmdbDataReader(str(src), ["O", "H"]).nframes == 3
+
+    @pytest.mark.parametrize("chained", [False, True])
+    def test_merge_preserves_source_alias_inside_destination(self, tmp_path, chained):
+        src = tmp_path / "input.lmdb"
+        _create_test_lmdb(str(src), nframes=3, natoms=6)
+        dst = tmp_path / "output.lmdb"
+        dst.mkdir()
+        sentinel = dst / "sentinel"
+        sentinel.write_text("original")
+        alias = dst / "source-link"
+        alias.symlink_to(src, target_is_directory=True)
+        source = alias
+        if chained:
+            source = tmp_path / "outer-link"
+            source.symlink_to(alias.relative_to(tmp_path), target_is_directory=True)
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([str(source)], str(dst))
+        assert alias.is_symlink()
+        assert sentinel.read_text() == "original"
+        assert LmdbDataReader(str(source), ["O", "H"]).nframes == 3
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX double-slash paths")
+    @pytest.mark.parametrize("kind", ["descendant", "link", "chain"])
+    def test_merge_preserves_double_slash_source(self, tmp_path, kind):
+        dst = tmp_path / "output"
+        dst.mkdir()
+        (dst / "sentinel").touch()
+        src = (dst if kind == "descendant" else tmp_path) / "input"
+        _create_test_lmdb(str(src), nframes=3, natoms=6)
+        source = "/" + str(src)
+        if kind != "descendant":
+            alias = dst / "link"
+            alias.symlink_to(src)
+            source = "/" + str(alias)
+            if kind == "chain":
+                outer = tmp_path / "outer"
+                outer.symlink_to(source)
+                source = str(outer)
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([source], str(dst))
+        assert (dst / "sentinel").is_file()
+        assert LmdbDataReader(source, ["O", "H"]).nframes == 3
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
+    def test_merge_preserves_junction_chain(self, tmp_path):
+        import subprocess
+
+        dst = tmp_path / "output"
+        dst.mkdir()
+        sentinel = dst / "sentinel"
+        sentinel.touch()
+        src = tmp_path / "input"
+        _create_test_lmdb(str(src), nframes=3, natoms=6)
+        outer = tmp_path / "outer"
+        for link, target in [(dst / "inner", src), (outer, dst / "inner")]:
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True
+            )
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([str(outer)], str(dst))
+        assert sentinel.is_file()
+        assert LmdbDataReader(str(outer), ["O", "H"]).nframes == 3
+
     def test_merge_old_lmdb_no_system_ids(self, tmp_path):
         src1, src2 = str(tmp_path / "old1.lmdb"), str(tmp_path / "old2.lmdb")
         _create_test_lmdb(src1, nframes=5, natoms=6)
@@ -1623,6 +1702,8 @@ class TestMultitaskLmdbTraining:
 
         config, tmp_path = multitask_lmdb_setup
         if grouped:
+            config["training"].pop("model_prob")
+            config["training"]["model_prob_policy"] = "epoch_length"
             branches = config["training"]["data_dict"]
             branches["model_1"]["training_data"] = [
                 {
@@ -1630,7 +1711,7 @@ class TestMultitaskLmdbTraining:
                     "prob": 0.6,
                     "min_pair_dist": 0.1,
                 },
-                {**branches["model_2"]["training_data"], "prob": 0.4},
+                {**branches["model_2"]["training_data"], "batch_size": 2, "prob": 0.4},
             ]
             branches["model_1"]["validation_data"]["systems"] = [
                 branches["model_1"]["validation_data"]["systems"],
@@ -1641,7 +1722,22 @@ class TestMultitaskLmdbTraining:
         config = update_deepmd_input(deepcopy(config), warning=True)
         config["model"], shared_links = preprocess_shared_params(config["model"])
         config = normalize(config, multi_task=True)
+        if grouped:
+            for backend in ("jax", "pd", "tf", "tf2"):
+                with pytest.raises(ValueError, match="model_prob_policy"):
+                    normalize(deepcopy(config), multi_task=True, backend=backend)
+            for invalid in ("typo", None):
+                bad = deepcopy(config)
+                bad["training"]["model_prob_policy"] = invalid
+                with pytest.raises(Exception, match="model_prob_policy"):
+                    normalize(bad, multi_task=True, backend="pt")
+            one = deepcopy(config)
+            del one["model"]["model_dict"]["model_2"]
+            with pytest.raises(ValueError, match="at least two tasks"):
+                normalize(one, multi_task=True, backend="pt")
         trainer = get_trainer(config, shared_links=shared_links)
+        if grouped:
+            np.testing.assert_allclose(trainer.model_prob, [25 / 30, 5 / 30])
 
         # -- trainer init assertions --
         assert trainer.multi_task

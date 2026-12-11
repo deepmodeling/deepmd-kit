@@ -10,6 +10,9 @@ from deepmd.dpmodel.model.model_factory import (
 from deepmd.jax.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
+from deepmd.jax.atomic_model.inner_potential import (
+    InnerPotentialAtomicModel,
+)
 from deepmd.jax.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
@@ -50,6 +53,7 @@ _model_factory = BackendModelFactory(
     atomic_model=DPAtomicModel,
     pairtab_model=PairTabAtomicModel,
     zbl_model=DPZBLModel,
+    inner_potential_model=InnerPotentialAtomicModel,
     linear_atomic_model=LinearEnergyAtomicModel,
 )
 get_zbl_model = _model_factory.get_zbl_model
