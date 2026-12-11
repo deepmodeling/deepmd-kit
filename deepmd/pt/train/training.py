@@ -38,6 +38,9 @@ from deepmd.dpmodel.train import (
 from deepmd.dpmodel.train.data import (
     add_training_data_requirements,
 )
+from deepmd.dpmodel.train.trainer import (
+    should_display_step,
+)
 from deepmd.dpmodel.utils.multi_task import (
     get_case_embd_config,
 )
@@ -1514,8 +1517,11 @@ class Trainer:
                 )
 
             # Log and persist
-            if self.display_in_training and (
-                display_step_id % self.disp_freq == 0 or display_step_id == 1
+            if self.display_in_training and should_display_step(
+                display_step_id,
+                self.disp_freq,
+                self.num_steps,
+                average=self.metric_accumulator is not None,
             ):
                 self.wrapper.eval()  # Will set to train mode before fininshing validation
 

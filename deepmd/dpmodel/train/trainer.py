@@ -785,17 +785,11 @@ class AbstractTrainer(ABC):
         return open(disp_path, "a" if append else "w")
 
     def _should_display(self, display_step: int) -> bool:
-        if not self.trainer_config.display_in_training:
-            return False
-        return display_step == 1 or (
-            self.trainer_config.disp_freq > 0
-            and (
-                display_step % self.trainer_config.disp_freq == 0
-                or (
-                    self.metric_accumulator is not None
-                    and display_step == self.trainer_config.num_steps
-                )
-            )
+        return self.trainer_config.display_in_training and should_display_step(
+            display_step,
+            self.trainer_config.disp_freq,
+            self.trainer_config.num_steps,
+            average=self.metric_accumulator is not None,
         )
 
     def _participates_in_checkpoint(self) -> bool:
@@ -835,3 +829,12 @@ class AbstractTrainer(ABC):
         message = timer.format_average()
         if message is not None:
             log.info(message)
+
+
+def should_display_step(
+    step: int, frequency: int, final_step: int, *, average: bool
+) -> bool:
+    """Display the first step, regular intervals and a final partial average."""
+    return step == 1 or (
+        frequency > 0 and (step % frequency == 0 or (average and step == final_step))
+    )
