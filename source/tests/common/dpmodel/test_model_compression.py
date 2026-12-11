@@ -17,6 +17,12 @@ from deepmd.dpmodel.descriptor.se_e2_a import (
 from deepmd.dpmodel.descriptor.se_r import (
     DescrptSeR,
 )
+from deepmd.dpmodel.descriptor.se_t import (
+    DescrptSeT,
+)
+from deepmd.dpmodel.descriptor.se_t_tebd import (
+    DescrptSeTTebd,
+)
 from deepmd.dpmodel.entrypoints.compress import (
     enable_compression,
 )
@@ -29,6 +35,9 @@ from deepmd.dpmodel.model.model import (
 from deepmd.dpmodel.utils.serialization import (
     load_dp_model,
     save_dp_model,
+)
+from deepmd.utils.tabulate_math import (
+    DPTabulate,
 )
 
 
@@ -427,6 +436,157 @@ class TestDPModelCompression(unittest.TestCase):
                 np.testing.assert_allclose(
                     actual_output[key], expected_value, rtol=0.0, atol=1e-10
                 )
+
+    def _eval_two_sided_table_point(
+        self,
+        table: np.ndarray,
+        lower: float,
+        upper: float,
+        table_min: float,
+        table_max: float,
+        stride0: float,
+        stride1: float,
+        xx: float,
+    ) -> np.ndarray:
+        n_low = round((lower - table_min) / stride1)
+        n_fine = round((upper - lower) / stride0)
+        if xx < table_min:
+            table_idx = 0
+            dx = 0.0
+            delta = xx - table_min
+        elif xx < lower:
+            table_idx = int((xx - table_min) / stride1)
+            dx = xx - (table_idx * stride1 + table_min)
+            delta = 0.0
+        elif xx < upper:
+            table_idx = n_low + int((xx - lower) / stride0)
+            dx = xx - ((table_idx - n_low) * stride0 + lower)
+            delta = 0.0
+        elif xx < table_max:
+            first_stride = n_low + n_fine
+            table_idx = first_stride + int((xx - upper) / stride1)
+            dx = xx - ((table_idx - first_stride) * stride1 + upper)
+            delta = 0.0
+        else:
+            first_stride = n_low + n_fine
+            table_idx = table.shape[0] - 1
+            dx = table_max - ((table_idx - first_stride) * stride1 + upper)
+            delta = xx - table_max
+        coeff = np.reshape(table[table_idx], (-1, 6))
+        return self._poly5(coeff, dx) + self._poly5_grad(coeff, dx) * delta
+
+    def test_se_e3_and_se_e3_tebd_two_sided_junction_alignment(self) -> None:
+        se_t = DescrptSeT(
+            rcut=6.0,
+            rcut_smth=5.0,
+            sel=[4, 4],
+            neuron=[8, 16, 32],
+            resnet_dt=False,
+            precision="float64",
+            seed=1234,
+        )
+        se_t_tebd = DescrptSeTTebd(
+            rcut=6.0,
+            rcut_smth=5.0,
+            sel=8,
+            ntypes=2,
+            neuron=[8, 16, 32],
+            tebd_dim=4,
+            tebd_input_mode="strip",
+            resnet_dt=False,
+            precision="float64",
+            seed=1234,
+        )
+        cases = (
+            (se_t, se_t.embeddings[(0, 0)], "filter_0_net_0", 0.02, 0.2),
+            (
+                se_t_tebd,
+                se_t_tebd.se_ttebd.embeddings[0],
+                "filter_net",
+                0.02,
+                0.2,
+            ),
+        )
+        for descrpt, net_mod, net_key, stride0, stride1 in cases:
+            tab = DPTabulate(
+                descrpt,
+                [8, 16, 32],
+                type_one_side=False,
+                exclude_types=[],
+                activation_fn="tanh",
+            )
+            lower_d, upper_d = tab.build(0.9, 5, stride0, stride1)
+            ll = float(lower_d[net_key])
+            uu = float(upper_d[net_key])
+            probe_points = (
+                5.0 * ll + 0.5 * stride1,
+                ll - 1e-5,
+                ll + 0.5 * stride0,
+                ll + 0.9999 * stride0,
+                0.5 * (ll + uu),
+                uu - 1e-5,
+                uu + 0.5 * stride1,
+                uu + 0.9999 * stride1,
+                uu + 1.5 * stride1,
+            )
+            for xx in probe_points:
+                actual = self._eval_two_sided_table_point(
+                    tab.data[net_key],
+                    ll,
+                    uu,
+                    5.0 * ll,
+                    5.0 * uu,
+                    stride0,
+                    stride1,
+                    xx,
+                )
+                expected = np.reshape(
+                    net_mod.call(np.array([[xx]], dtype=np.float64)),
+                    (-1,),
+                )
+                np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-8)
+
+    def test_tabulate_rejects_non_divisible_strides(self) -> None:
+        for bad_s0, bad_s1 in ((0.03, 0.3), (0.01, 0.3), (-0.01, 0.1), (0.0, 0.1)):
+            compressed = DescrptSeA.deserialize(self._make_descriptor().serialize())
+            with self.assertRaises(ValueError):
+                compressed.enable_compression(1.0, 5, bad_s0, bad_s1, -1)
+
+    def test_float32_fine_stride_grid_and_coarse_lookup_alignment(self) -> None:
+        descriptor = DescrptSeA(
+            rcut=6.0,
+            rcut_smth=5.0,
+            sel=[4],
+            neuron=[8, 16, 32],
+            axis_neuron=4,
+            resnet_dt=False,
+            precision="float32",
+            seed=1234,
+        )
+        descriptor["davg"] = np.tile(
+            np.array([[[10.0, 0.0, 0.0, 0.0]]], dtype=np.float32),
+            (1, 4, 1),
+        )
+        descriptor["dstd"] = np.ones((1, 4, 4), dtype=np.float32)
+
+        compressed = DescrptSeA.deserialize(descriptor.serialize())
+        compressed.enable_compression(0.5, 5, 0.001, 0.01, -1)
+        upper = float(compressed.compress_info[0][1])
+
+        # Probe both fine region and coarse extrapolation region (s > upper)
+        for r_dist in (1.0, 1.0 / ((upper + 0.05) + 10.0)):
+            coord_f32 = np.array(
+                [[[0.0, 0.0, 0.0], [r_dist, 0.0, 0.0]]],
+                dtype=np.float32,
+            )
+            atype_i64 = np.array([[0, 0]], dtype=np.int64)
+            nlist_i64 = np.array(
+                [[[1, -1, -1, -1], [0, -1, -1, -1]]],
+                dtype=np.int64,
+            )
+            expected = descriptor.call(coord_f32, atype_i64, nlist_i64)[0]
+            actual = compressed.call(coord_f32, atype_i64, nlist_i64)[0]
+            np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
 
 
 if __name__ == "__main__":

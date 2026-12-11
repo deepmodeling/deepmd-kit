@@ -97,14 +97,8 @@ class BaseTabulate(ABC):
         if self.descrpt_type in ("Atten", "AEbdV2"):
             uu = np.max(upper)
             ll = np.min(lower)
-            xx = np.arange(ll, uu, stride0, dtype=self.data_type)
-            xx = np.append(
-                xx,
-                np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
-            )
-            xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
-            nspline = ((uu - ll) / stride0 + (extrapolate * uu - uu) / stride1).astype(
-                int
+            xx, nspline = self._build_one_sided_grid(
+                ll, uu, extrapolate, stride0, stride1
             )
             self._build_lower(
                 "filter_net", xx, 0, uu, ll, stride0, stride1, extrapolate, nspline
@@ -132,42 +126,23 @@ class BaseTabulate(ABC):
                         )
                         uu = upper[ielement]
                         ll = lower[ielement]
-                    xx = np.arange(ll, uu, stride0, dtype=self.data_type)
-                    xx = np.append(
-                        xx,
-                        np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
+                    xx, nspline = self._build_one_sided_grid(
+                        ll, uu, extrapolate, stride0, stride1
                     )
-                    xx = np.append(
-                        xx, np.array([extrapolate * uu], dtype=self.data_type)
-                    )
-                    nspline = (
-                        (uu - ll) / stride0 + (extrapolate * uu - uu) / stride1
-                    ).astype(int)
                     self._build_lower(
                         net, xx, ii, uu, ll, stride0, stride1, extrapolate, nspline
                     )
         elif self.descrpt_type == "T":
             xx_all = []
+            nspline_all = []
             for ii in range(self.ntypes):
                 ll = lower[ii]
                 uu = upper[ii]
-                xx = np.arange(extrapolate * ll, ll, stride1, dtype=self.data_type)
-                xx = np.append(xx, np.arange(ll, uu, stride0, dtype=self.data_type))
-                xx = np.append(
-                    xx,
-                    np.arange(
-                        uu,
-                        extrapolate * uu,
-                        stride1,
-                        dtype=self.data_type,
-                    ),
+                xx, nspline_ii = self._build_two_sided_grid(
+                    ll, uu, extrapolate, stride0, stride1
                 )
-                xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
                 xx_all.append(xx)
-            nspline = (
-                (upper - lower) / stride0
-                + 2 * ((extrapolate * upper - upper) / stride1)
-            ).astype(int)
+                nspline_all.append(nspline_ii)
             idx = 0
             for ii in range(self.ntypes):
                 ll = lower[ii]
@@ -183,7 +158,7 @@ class BaseTabulate(ABC):
                         stride0,
                         stride1,
                         extrapolate,
-                        nspline[ii],
+                        nspline_all[ii],
                     )
                     idx += 1
         elif self.descrpt_type == "T_TEBD":
@@ -191,31 +166,12 @@ class BaseTabulate(ABC):
             uu = np.max(upper)
             ll = np.min(lower)
 
-            # 2. Create a unique input grid xx for this shared geometric network based on the global range
-            xx = np.arange(extrapolate * ll, ll, stride1, dtype=self.data_type)
-            xx = np.append(
-                xx,
-                np.arange(ll, uu, stride0, dtype=self.data_type),
+            # 2. Create a unique input grid xx and exact spline interval count
+            xx, nspline = self._build_two_sided_grid(
+                ll, uu, extrapolate, stride0, stride1
             )
-            xx = np.append(
-                xx,
-                np.arange(
-                    uu,
-                    extrapolate * uu,
-                    stride1,
-                    dtype=self.data_type,
-                ),
-            )
-            xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
 
-            # 3. Calculate the number of spline points
-            nspline = (
-                (uu - ll) / stride0
-                + ((extrapolate * uu - uu) / stride1)
-                + ((ll - extrapolate * ll) / stride1)
-            ).astype(int)
-
-            # 4. Call _build_lower only once to generate the table for this shared network
+            # 3. Call _build_lower only once to generate the table for this shared network
             geometric_net_name = "filter_net"
             self._build_lower(
                 geometric_net_name,
@@ -251,17 +207,9 @@ class BaseTabulate(ABC):
                         )
                         uu = upper[ielement]
                         ll = lower[ielement]
-                    xx = np.arange(ll, uu, stride0, dtype=self.data_type)
-                    xx = np.append(
-                        xx,
-                        np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
+                    xx, nspline = self._build_one_sided_grid(
+                        ll, uu, extrapolate, stride0, stride1
                     )
-                    xx = np.append(
-                        xx, np.array([extrapolate * uu], dtype=self.data_type)
-                    )
-                    nspline = (
-                        (uu - ll) / stride0 + (extrapolate * uu - uu) / stride1
-                    ).astype(int)
                     self._build_lower(
                         net, xx, ii, uu, ll, stride0, stride1, extrapolate, nspline
                     )
@@ -271,6 +219,83 @@ class BaseTabulate(ABC):
         self._convert_numpy_to_tensor()
         return self.lower, self.upper
 
+    @staticmethod
+    def _validated_num_intervals(
+        span: float,
+        stride: float,
+        region: str,
+    ) -> int:
+        """Return exact integer interval count for ``span / stride`` or raise ``ValueError``."""
+        span_f = float(span)
+        stride_f = float(stride)
+        if stride_f <= 0.0:
+            raise ValueError(
+                f"Tabulation {region} stride must be positive, got {stride}."
+            )
+        if span_f < 0.0:
+            raise ValueError(
+                f"Tabulation {region} width must be non-negative, got {span}."
+            )
+        if span_f == 0.0:
+            return 0
+        ratio = span_f / stride_f
+        n_intervals = round(ratio)
+        if n_intervals <= 0 or not np.isclose(
+            n_intervals * stride_f,
+            span_f,
+            rtol=0.0,
+            atol=1e-9 * max(1.0, abs(span_f)),
+        ):
+            raise ValueError(
+                f"Tabulation {region} width ({span_f:g}) must be an integer "
+                f"multiple of stride ({stride_f:g}), got ratio {ratio:.12g}."
+            )
+        return n_intervals
+
+    def _build_one_sided_grid(
+        self,
+        ll: float,
+        uu: float,
+        extrapolate: float,
+        stride0: float,
+        stride1: float,
+    ) -> tuple[np.ndarray, int]:
+        """Build knot vector ``[ll, uu, extrapolate * uu]`` without float32 arange drift."""
+        n_fine = self._validated_num_intervals(uu - ll, stride0, "fine")
+        n_high = self._validated_num_intervals(
+            extrapolate * uu - uu, stride1, "extrapolation"
+        )
+        xx_fine = float(ll) + np.arange(n_fine, dtype=np.float64) * float(stride0)
+        xx_high = float(uu) + np.arange(n_high, dtype=np.float64) * float(stride1)
+        xx_end = np.array([float(extrapolate * uu)], dtype=np.float64)
+        xx = np.concatenate((xx_fine, xx_high, xx_end)).astype(self.data_type)
+        return xx, n_fine + n_high
+
+    def _build_two_sided_grid(
+        self,
+        ll: float,
+        uu: float,
+        extrapolate: float,
+        stride0: float,
+        stride1: float,
+    ) -> tuple[np.ndarray, int]:
+        """Build knot vector ``[extrapolate * ll, ll, uu, extrapolate * uu]``."""
+        n_low = self._validated_num_intervals(
+            ll - extrapolate * ll, stride1, "lower extrapolation"
+        )
+        n_fine = self._validated_num_intervals(uu - ll, stride0, "fine")
+        n_high = self._validated_num_intervals(
+            extrapolate * uu - uu, stride1, "upper extrapolation"
+        )
+        xx_low = float(extrapolate * ll) + np.arange(n_low, dtype=np.float64) * float(
+            stride1
+        )
+        xx_fine = float(ll) + np.arange(n_fine, dtype=np.float64) * float(stride0)
+        xx_high = float(uu) + np.arange(n_high, dtype=np.float64) * float(stride1)
+        xx_end = np.array([float(extrapolate * uu)], dtype=np.float64)
+        xx = np.concatenate((xx_low, xx_fine, xx_high, xx_end)).astype(self.data_type)
+        return xx, n_low + n_fine + n_high
+
     # generate_spline_table
     def _build_lower(
         self,
@@ -279,9 +304,9 @@ class BaseTabulate(ABC):
         idx: int,
         upper: float,
         lower: float,
-        stride0: int,
-        stride1: int,
-        extrapolate: bool,
+        stride0: float,
+        stride1: float,
+        extrapolate: float,
         nspline: int,
     ) -> None:
         vv, dd, d2 = self._make_data(xx, idx)
@@ -292,11 +317,16 @@ class BaseTabulate(ABC):
         # tt.shape: [nspline, self.last_layer_size]
         if self.descrpt_type in ("Atten", "A", "AEbdV2", "R"):
             tt = np.full((nspline, self.last_layer_size), stride1)  # pylint: disable=no-explicit-dtype
-            tt[: int((upper - lower) / stride0), :] = stride0
+            n_fine = self._validated_num_intervals(upper - lower, stride0, "fine")
+            tt[:n_fine, :] = stride0
         elif self.descrpt_type in ("T", "T_TEBD"):
             tt = np.full((nspline, self.last_layer_size), stride1)  # pylint: disable=no-explicit-dtype
-            start_index = int((lower - extrapolate * lower) / stride1) + 1
-            end_index = start_index + int((upper - lower) / stride0)
+            start_index = self._validated_num_intervals(
+                lower - extrapolate * lower, stride1, "lower extrapolation"
+            )
+            end_index = start_index + self._validated_num_intervals(
+                upper - lower, stride0, "fine"
+            )
             tt[start_index:end_index, :] = stride0
         else:
             raise RuntimeError("Unsupported descriptor")

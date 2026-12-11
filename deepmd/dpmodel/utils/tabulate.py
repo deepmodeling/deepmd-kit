@@ -34,7 +34,8 @@ def tabulate_fusion(
     zeros = xp.zeros(xx.shape, dtype=xp.int64, device=device)
     nspline = table.shape[0]
     last_idx = xp.full(xx.shape, nspline - 1, dtype=xp.int64, device=device)
-    first_stride = xp.astype(xp.floor((upper - lower) / stride0), xp.int64)
+    half = xp.asarray(0.5, dtype=reference.dtype, device=device)
+    first_stride = xp.astype(xp.floor((upper - lower) / stride0 + half), xp.int64)
     first_stride_value = xp.astype(first_stride, reference.dtype)
 
     first_idx = xp.astype(xp.floor((xx - lower) / stride0), xp.int64)
