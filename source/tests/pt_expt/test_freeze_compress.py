@@ -54,28 +54,41 @@ def cpu_export(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.mark.parametrize("no_comm", [None, "--single-rank", "--no-comm-artifact"])
 @pytest.mark.parametrize("compress", [False, True])
-def test_freeze_cli_compression_option(tmp_path: Path, compress: bool) -> None:
+def test_freeze_cli_compression_option(
+    tmp_path: Path, compress: bool, no_comm: str | None
+) -> None:
     checkpoint = tmp_path / "model.pt"
     checkpoint.touch()
     args = ["--pt-expt", "freeze", "-c", str(checkpoint)]
     if compress:
         args.append("--compress")
+    if no_comm:
+        args.append(no_comm)
     flags = parse_args(args)
-    with mock.patch.object(entrypoints, "freeze") as freeze:
+    with (
+        mock.patch("deepmd.loggers.loggers.set_log_handles"),
+        mock.patch.object(entrypoints, "freeze") as freeze,
+    ):
         entrypoints.main(flags)
     assert freeze.call_args.kwargs["compress"] is compress
+    assert freeze.call_args.kwargs["with_comm"] is (no_comm is None)
 
 
 @pytest.mark.parametrize("backend", ["pt", "tf", "pd", "jax"])
+@pytest.mark.parametrize(
+    "option", ["--compress", "--single-rank", "--no-comm-artifact"]
+)
 def test_freeze_cli_rejects_unsupported_compression(
-    backend: str, capsys: pytest.CaptureFixture[str]
+    backend: str, option: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Unsupported backends reject compression instead of ignoring the flag."""
     with pytest.raises(SystemExit) as error:
-        parse_args([f"--{backend}", "freeze", "--compress"])
+        parse_args([f"--{backend}", "freeze", option])
     assert error.value.code == 2
-    assert "freeze --compress requires --pt-expt" in capsys.readouterr().err
+    message = capsys.readouterr().err
+    assert option in message and "requires --pt-expt" in message
 
 
 def test_freeze_missing_neighbor_statistics_explains_compression_command(
