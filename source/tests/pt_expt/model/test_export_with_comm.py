@@ -329,9 +329,8 @@ def test_pte_with_comm_dict_traces_and_loads(tmp_path) -> None:
     model.eval()
     data = {"model": model.serialize()}
 
-    exported, metadata, _data_for_json, output_keys = _trace_and_export(
+    lower = _trace_and_export(
         data,
-        model_json_override=None,
         with_comm_dict=True,
     )
     # ``_trace_and_export(with_comm_dict=True)`` is the with-comm path
@@ -341,14 +340,15 @@ def test_pte_with_comm_dict_traces_and_loads(tmp_path) -> None:
     # that the trace produced energy outputs.
     # output_keys mirrors what the regular trace would produce; at
     # least one energy-related key must be present.
-    assert any(k.startswith("energy") for k in output_keys), (
-        f"expected an 'energy*' output key; got {output_keys}"
+    keys = lower.metadata["output_keys"]
+    assert any(k.startswith("energy") for k in keys), (
+        f"expected an 'energy*' output key; got {keys}"
     )
 
     # Save as .pte and reload — verifies the ExportedProgram is
     # structurally valid (no broken graph or missing constants).
     pte_path = str(tmp_path / "fl_with_comm.pte")
-    torch.export.save(exported, pte_path)
+    torch.export.save(lower.program, pte_path)
     assert os.path.exists(pte_path)
     loaded = torch.export.load(pte_path)
     # Sanity: the loaded program has the expected number of inputs

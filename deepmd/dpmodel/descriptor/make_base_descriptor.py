@@ -5,6 +5,7 @@ from abc import (
 )
 from collections.abc import (
     Callable,
+    Iterator,
 )
 from typing import (
     TYPE_CHECKING,
@@ -280,6 +281,10 @@ def make_base_descriptor(
             rows of the present types alone. Concrete default ``([], [])``.
             """
             return [], []
+
+        def iter_leaf_descriptors(self) -> Iterator["BD"]:
+            """Yield the constituent descriptors, or this descriptor if it is a leaf."""
+            yield self
 
         def uses_graph_lower(self) -> bool:
             """Returns whether the descriptor supports the graph-native (NeighborGraph) lower.

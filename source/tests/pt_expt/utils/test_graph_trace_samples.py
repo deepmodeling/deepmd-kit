@@ -106,13 +106,11 @@ def test_graph_export_high_type_sparse_runtime():
         "fitting_net": {"neuron": [8, 8], "seed": 42},
     }
     model = get_model(config).to(env.DEVICE).eval()
-    exported, metadata, _, _ = _trace_and_export(
-        {"model": model.serialize()}, model_json_override=None, lower_kind="graph"
-    )
+    lower = _trace_and_export({"model": model.serialize()}, lower_kind="graph")
     # Dense compatibility metadata remains available to existing C++ readers.
-    assert metadata["sel"] == model.get_sel()
-    assert metadata["nnei"] == sum(model.get_sel())
-    loaded = exported.module()
+    assert lower.metadata["sel"] == model.get_sel()
+    assert lower.metadata["nnei"] == sum(model.get_sel())
+    loaded = lower.program.module()
     for nframes, nloc in ((1, 1), (1, 4), (3, 8)):
         inputs = list(
             build_synthetic_graph_inputs(

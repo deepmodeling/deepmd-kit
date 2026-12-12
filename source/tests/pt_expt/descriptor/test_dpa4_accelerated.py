@@ -593,8 +593,8 @@ def test_grid_pair_eval_checks_actual_operand_dtype(
         model = PTGridNet(**kwargs, dtype=torch.float32).cuda().eval()
     else:
         model = SO3GridNet(**kwargs, precision="float32").cuda().eval()
-    original = model._grid_pair_fn
-    assert original is not None
+    assert model._grid_pair_fn is not None
+    original = grid_pair.grid_pair
     calls = []
 
     def fused(
@@ -608,7 +608,7 @@ def test_grid_pair_eval_checks_actual_operand_dtype(
         calls.append(left.dtype)
         return original(left, right, to_grid, from_grid, parity_order, even_count)
 
-    model._grid_pair_fn = fused
+    monkeypatch.setattr(grid_pair, "grid_pair", fused)
     generator = torch.Generator(device="cuda").manual_seed(731)
     shape = (2, model.projector.coeff_dim // model.n_frames, 1, model.query_channels)
     query = torch.randn(shape, device="cuda", generator=generator)

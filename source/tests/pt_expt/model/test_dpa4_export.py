@@ -63,6 +63,7 @@ from deepmd.pt_expt.utils.serialization import (
     _dpa4_kernel_level_defaults,
     _make_sample_inputs,
     _trace_and_export,
+    _trace_and_export_impl,
     build_synthetic_graph_inputs,
     deserialize_to_file,
 )
@@ -332,6 +333,40 @@ def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:
         torch.testing.assert_close(loaded(values)[0], module(values)[0])
 
 
+@pytest.mark.parametrize(("with_comm", "atoms_per_frame"), [(False, 127), (True, 7)])
+def test_dpa4_cuda_aoti_trace_sample(
+    monkeypatch: pytest.MonkeyPatch, with_comm: bool, atoms_per_frame: int
+) -> None:
+    """Inspect the real graph inputs at the trace boundary; no GPU compiler needed."""
+    config = copy.deepcopy(_DPA4_CONFIG)
+    config["descriptor"].update(kmax=0, precision="float32")
+    config["fitting_net"]["precision"] = "float32"
+    monkeypatch.setattr(_env, "DEVICE", torch.device("cpu"))
+    # The trace is intercepted before any border operator is used.
+    monkeypatch.setattr(
+        "deepmd.pt_expt.utils.comm.ensure_comm_registered", lambda: None
+    )
+    model = get_model(config)
+    method = "forward_lower_graph_exportable" + ("_with_comm" if with_comm else "")
+
+    class SampleCaptured(Exception):
+        pass
+
+    def inspect_sample(self, atype, n_node, *args, **kwargs):
+        assert atype.numel() == n_node.numel() * atoms_per_frame
+        raise SampleCaptured
+
+    monkeypatch.setattr(type(model), method, inspect_sample)
+    with pytest.raises(SampleCaptured):
+        _trace_and_export_impl(
+            {"model": model.serialize()},
+            lower_kind="graph",
+            aoti=True,
+            target_device=torch.device("cuda"),
+            with_comm_dict=with_comm,
+        )
+
+
 def test_dpa4_fp32_cpu_export_runs_without_cuda_only_ops(monkeypatch) -> None:
     """CPU tracing suppresses GPU-only DPA4 paths and preserves dynamic replay."""
     try:
@@ -349,12 +384,12 @@ def test_dpa4_fp32_cpu_export_runs_without_cuda_only_ops(monkeypatch) -> None:
     config["fitting_net"]["precision"] = "float32"
     model = get_model(config).to("cpu").eval()
 
-    exported, _, _, _ = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
         lower_kind="graph",
         do_atomic_virial=True,
     )
-    targets = {str(node.target) for node in exported.graph_module.graph.nodes}
+    targets = {str(node.target) for node in lower.program.graph_module.graph.nodes}
     assert all(not any(op in target for target in targets) for op in CUDA_ONLY_OPS)
 
     sample = build_synthetic_graph_inputs(
@@ -365,7 +400,7 @@ def test_dpa4_fp32_cpu_export_runs_without_cuda_only_ops(monkeypatch) -> None:
         dtype=torch.float64,
         device=torch.device("cpu"),
     )
-    output = exported.module()(*sample)
+    output = lower.program.module()(*sample)
     assert output
     assert all(
         value is None or bool(torch.isfinite(value).all()) for value in output.values()
@@ -419,12 +454,12 @@ def test_dpa4_fp32_cuda_export_runs_with_fast_ops(
     data["model"] = jitter_zero_arrays(data["model"], np.random.default_rng(103))
 
     monkeypatch.setattr(_env, "DEVICE", torch.device("cuda"))
-    exported, _, _, _ = _trace_and_export(
+    lower = _trace_and_export(
         data,
         lower_kind="graph",
         do_atomic_virial=True,
     )
-    targets = {str(node.target) for node in exported.graph_module.graph.nodes}
+    targets = {str(node.target) for node in lower.program.graph_module.graph.nodes}
     required_ops = (
         "dpa4_edge_radial",
         "dpa4_wigner_dense",
@@ -442,7 +477,7 @@ def test_dpa4_fp32_cuda_export_runs_with_fast_ops(
         dtype=torch.float64,
         device=torch.device("cuda"),
     )
-    output = exported.module()(*sample)
+    output = lower.program.module()(*sample)
     assert all(
         value is None or bool(torch.isfinite(value).all()) for value in output.values()
     )
@@ -469,12 +504,12 @@ def test_dpa4_triton_force_assembly_survives_cpu_trace(monkeypatch) -> None:
     data["model"] = jitter_zero_arrays(data["model"], np.random.default_rng(105))
 
     monkeypatch.setattr(_env, "DEVICE", torch.device("cuda"))
-    exported, _, _, _ = _trace_and_export(
+    lower = _trace_and_export(
         data,
         lower_kind="graph",
         do_atomic_virial=True,
     )
-    targets = {str(node.target) for node in exported.graph_module.graph.nodes}
+    targets = {str(node.target) for node in lower.program.graph_module.graph.nodes}
     assert any("sezm_triton.edge_force_assembly" in target for target in targets)
 
     sample = build_synthetic_graph_inputs(
@@ -485,7 +520,7 @@ def test_dpa4_triton_force_assembly_survives_cpu_trace(monkeypatch) -> None:
         dtype=torch.float64,
         device=torch.device("cuda"),
     )
-    output = exported.module()(*sample)
+    output = lower.program.module()(*sample)
     assert all(
         value is None or bool(torch.isfinite(value).all()) for value in output.values()
     )
@@ -566,12 +601,12 @@ def test_dpa4_fp32_aoti_package_runs_on_target(
     data = {"model": model.serialize()}
     data["model"] = jitter_zero_arrays(data["model"], np.random.default_rng(104))
 
-    exported, _, _, output_keys = _trace_and_export(
+    lower = _trace_and_export(
         data,
         lower_kind="graph",
         do_atomic_virial=True,
     )
-    targets = {str(node.target) for node in exported.graph_module.graph.nodes}
+    targets = {str(node.target) for node in lower.program.graph_module.graph.nodes}
     if target_device.type == "cuda":
         assert all(any(op in target for target in targets) for op in CUDA_ONLY_OPS)
     else:
@@ -584,7 +619,7 @@ def test_dpa4_fp32_aoti_package_runs_on_target(
         compile_options["realize_opcount_threshold"] = 0
     package_path = str(tmp_path / f"dpa4_fp32_{target_device.type}.pt2")
     aoti_compile_and_package(
-        exported,
+        lower.program,
         package_path=package_path,
         inductor_configs=compile_options,
     )
@@ -602,12 +637,12 @@ def test_dpa4_fp32_aoti_package_runs_on_target(
     output = (
         dict(result.items())
         if hasattr(result, "items")
-        else dict(zip(output_keys, result, strict=True))
+        else dict(zip(lower.metadata["output_keys"], result, strict=True))
     )
     assert output
     assert all(bool(torch.isfinite(value).all()) for value in output.values())
     assert torch.max(torch.abs(output["force"])).item() > 1e-6
-    expected = exported.module()(*sample)
+    expected = lower.program.module()(*sample)
     for key, value in output.items():
         torch.testing.assert_close(value, expected[key], rtol=1e-4, atol=1e-5)
 

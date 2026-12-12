@@ -1504,12 +1504,12 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
         self.device = original_device
         model = EnergyModel(des, fit, type_map=["A", "B"]).eval()
         with _CudaLevel("2"):
-            exported, _metadata, _model_json, _output_keys = _trace_and_export(
+            lower = _trace_and_export(
                 {"model": model.serialize()},
                 do_atomic_virial=True,
                 lower_kind="graph",
             )
-        self.assertIsInstance(exported, torch.export.ExportedProgram)
+        self.assertIsInstance(lower.program, torch.export.ExportedProgram)
 
     def test_missing_csr_declines_energy_force_fusion(self) -> None:
         """The caller can fall back when optional CSR views are absent."""
@@ -1955,25 +1955,25 @@ class TestDpa1GraphCompressEnergyForce(unittest.TestCase):
             type_map=["A", "B"],
         ).to(self.device)
         model.eval()
-        exported, metadata, _model_json, output_keys = _trace_and_export(
+        lower = _trace_and_export(
             {"model": model.serialize()},
             do_atomic_virial=True,
             lower_kind="dpa_canonical",
         )
 
-        self.assertEqual(metadata["lower_input_kind"], "dpa_canonical")
-        self.assertEqual(metadata["canonical_evaluator"], "dpa1")
-        self.assertEqual(metadata["graph_edge_dtype"], "float32")
-        self.assertEqual(metadata["canonical_index_dtype"], "auto")
-        self.assertEqual(metadata["canonical_index_storage"], "byte_words")
-        self.assertNotIn("graph_index_dtype", metadata)
+        self.assertEqual(lower.metadata["lower_input_kind"], "dpa_canonical")
+        self.assertEqual(lower.metadata["canonical_evaluator"], "dpa1")
+        self.assertEqual(lower.metadata["graph_edge_dtype"], "float32")
+        self.assertEqual(lower.metadata["canonical_index_dtype"], "auto")
+        self.assertEqual(lower.metadata["canonical_index_storage"], "byte_words")
+        self.assertNotIn("graph_index_dtype", lower.metadata)
         self.assertEqual(
-            output_keys,
+            lower.metadata["output_keys"],
             ["atom_energy", "energy", "force", "virial", "mask", "atom_virial"],
         )
         user_inputs = [
             spec
-            for spec in exported.graph_signature.input_specs
+            for spec in lower.program.graph_signature.input_specs
             if spec.kind.name == "USER_INPUT"
         ]
         self.assertEqual(len(user_inputs), 8)

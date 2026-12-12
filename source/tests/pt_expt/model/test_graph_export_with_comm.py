@@ -260,13 +260,12 @@ def test_graph_with_comm_n_local_is_separate_device_input(
         _trace_and_export,
     )
 
-    exported, _meta, _dj, _keys = _trace_and_export(
+    lower = _trace_and_export(
         copy.deepcopy(dpa2_dpmodel_data),
-        model_json_override=None,
         with_comm_dict=True,
         lower_kind="graph",
     )
-    loaded = exported.module()
+    loaded = lower.program.module()
     placeholders = loaded.graph.find_nodes(op="placeholder")
     assert len(placeholders) == 21, (
         f"graph with-comm program must accept 21 positional inputs "
@@ -440,18 +439,19 @@ def test_native_spin_graph_lower_takes_border_plan(
         "model": _get_dp_model(dp_cfg).serialize(),
         "model_def_script": copy.deepcopy(config),
     }
-    exported, metadata, _dj, keys = _trace_and_export(
+    lower = _trace_and_export(
         data,
-        model_json_override=None,
         lower_kind="graph",
     )
-    assert metadata["has_comm_artifact"] is False
-    assert metadata["has_message_passing"] is reads_border
-    placeholders = exported.module().graph.find_nodes(op="placeholder")
+    assert lower.metadata["has_comm_artifact"] is False
+    assert lower.metadata["has_message_passing"] is reads_border
+    placeholders = lower.program.module().graph.find_nodes(op="placeholder")
     expected = 17 if reads_border else 14
     assert len(placeholders) == expected, (
         f"graph-spin program must accept {expected} positional inputs; got "
         f"{len(placeholders)}"
     )
     for key in ("energy", "force", "force_mag", "mask_mag"):
-        assert key in keys, f"{key} missing from the graph-spin outputs"
+        assert key in lower.metadata["output_keys"], (
+            f"{key} missing from the graph-spin outputs"
+        )

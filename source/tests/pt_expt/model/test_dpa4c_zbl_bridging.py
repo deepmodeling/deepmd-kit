@@ -763,11 +763,11 @@ class TestCompressedDPA4CZBLBridging:
         data = {"model": self.model.to("cpu").serialize()}
         expected = "dpa_canonical" if env.DEVICE.type == "cuda" else "graph"
         assert _resolve_lower_kind("model.pt2", data, "auto") == expected
-        exported, metadata, _model_json, _output_keys = _trace_and_export(
+        lower = _trace_and_export(
             data,
             lower_kind="graph",
             do_atomic_virial=True,
         )
-        assert isinstance(exported, torch.export.ExportedProgram)
-        assert metadata["graph_edge_dtype"] == "float32"
-        assert metadata["has_comm_artifact"] is False
+        assert isinstance(lower.program, torch.export.ExportedProgram)
+        assert lower.metadata["graph_edge_dtype"] == "float32"
+        assert lower.metadata["has_comm_artifact"] is False
