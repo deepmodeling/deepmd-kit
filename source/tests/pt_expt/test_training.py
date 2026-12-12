@@ -93,7 +93,11 @@ def test_finalize_compiled_lower_indexing_and_tiling(monkeypatch) -> None:
         SIMDScheduling, "can_use_32bit_indexing", staticmethod(lambda *args: True)
     )
 
+    called = False
+
     def capture(module, *, options, **kwargs):
+        nonlocal called
+        called = True
         assert not SIMDScheduling.can_use_32bit_indexing(1, [])
         assert options["triton.max_tiles"] == 1
         return module
@@ -104,6 +108,7 @@ def test_finalize_compiled_lower_indexing_and_tiling(monkeypatch) -> None:
     training_module._finalize_compiled_lower(
         torch.fx.GraphModule(torch.nn.Module(), graph), compile_opts=None
     )
+    assert called
 
 
 def test_finalize_compiled_lower_relaxes_views(monkeypatch) -> None:
@@ -2051,15 +2056,15 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         self,
         enable_compile: bool,
         descriptor: dict | None = None,
+        neighbor_graph_method: str | None = None,
     ) -> dict:
         """Config with two systems of different natoms and auto batch size.
 
         ``descriptor`` overrides the default se_e2_a descriptor when given.
         """
         config = _make_config(self.data_dir)
-        if descriptor is _DESCRIPTOR_DPA1_NO_ATTN:
-            # Exercise the graph lower on CUDA without requiring a Warp-compatible GPU.
-            config["training"]["neighbor_graph_method"] = "dense"
+        if neighbor_graph_method is not None:
+            config["training"]["neighbor_graph_method"] = neighbor_graph_method
         config["training"]["training_data"]["systems"].append(self.small_data_dir)
         config["training"]["training_data"]["batch_size"] = "auto"
         # enable virial in loss so the model returns it (virial.npy exists in
@@ -2074,7 +2079,12 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         config = normalize(config)
         return config
 
-    def _check_varying_natoms(self, descriptor: dict | None = None) -> None:
+    def _check_varying_natoms(
+        self,
+        descriptor: dict | None = None,
+        *,
+        neighbor_graph_method: str | None = None,
+    ) -> None:
         """Per-step compiled-vs-uncompiled comparison for the given descriptor.
 
         The loss config has ``start_pref_f=1000`` and ``start_pref_v=1.0``,
@@ -2108,8 +2118,12 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
             old_cwd = os.getcwd()
             os.chdir(tmpdir)
             try:
-                trainer_uc = get_trainer(self._make_varying_config(False, descriptor))
-                trainer_c = get_trainer(self._make_varying_config(True, descriptor))
+                trainer_uc = get_trainer(
+                    self._make_varying_config(False, descriptor, neighbor_graph_method)
+                )
+                trainer_c = get_trainer(
+                    self._make_varying_config(True, descriptor, neighbor_graph_method)
+                )
                 compiled_model = trainer_c.wrapper.model["Default"]
                 self.assertIsInstance(compiled_model, _CompiledModel)
                 self.assertEqual(compiled_model._compiled_lower_by_mode, {})
@@ -2201,7 +2215,9 @@ class TestCompiledVaryingNatoms(unittest.TestCase):
         CPUs (parallel reduction order diverges from eager above the
         1e-10 tolerance).  ``_compile_model`` warns the user instead.
         """
-        self._check_varying_natoms(_DESCRIPTOR_DPA1_NO_ATTN)
+        self._check_varying_natoms(
+            _DESCRIPTOR_DPA1_NO_ATTN, neighbor_graph_method="dense"
+        )
 
     def test_compile_warns_dpa1_with_attention(self) -> None:
         """DPA1 (attn_layer>0) under compile must emit a warning.
