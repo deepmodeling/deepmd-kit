@@ -1,7 +1,7 @@
 # The temperature undulates violently during the early stages of MD
 
-If you use Kokkos, first compare the two pair styles on the same starting
-snapshot as described below. If they agree and the temperature still spikes,
+If you use Kokkos, first compare the two pair styles on the same snapshot
+just before or at the temperature spike, if one is available. If they agree and the temperature still spikes,
 or if you use only the ordinary pair style, compare the first suspect
 configuration with reference data. Model deviation can help you choose
 configurations to check.
@@ -29,6 +29,7 @@ model inference device separately.
 
 ```lammps
 thermo_style custom step temp pe pxx pyy pzz pxy pxz pyz
+thermo_modify format float %.16g
 run 0
 write_dump all custom forces.dump id type x y z fx fy fz modify sort id format float %.16g
 ```
