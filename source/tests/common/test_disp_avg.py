@@ -198,11 +198,17 @@ def test_display_matches_optimization_metrics(
         previous_step = step
 
 
+@pytest.mark.parametrize(
+    ("end", "frequency", "steps"), [(3, 3, [1, 2, 3]), (4, 2, [1, 2, 4])]
+)
 @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
 def test_restart_starts_a_fresh_metric_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
+    end: int,
+    frequency: int,
+    steps: list[int],
 ) -> None:
     """An unfinished pre-checkpoint window does not affect resumed averages."""
     if backend == "pt":
@@ -227,9 +233,9 @@ def test_restart_starts_a_fresh_metric_window(
     with sampling:
         initial.run()
 
-    config["training"]["numb_steps"] = 3
+    config["training"].update(numb_steps=end, disp_freq=frequency)
     resumed = get_trainer(config, restart_model=str(tmp_path / "model.ckpt.pt"))
-    assert resumed.start_step > 0
+    assert resumed.start_step == 2
     forward = resumed.wrapper.forward
     observed: list[dict[str, float]] = []
 
@@ -255,12 +261,12 @@ def test_restart_starts_a_fresh_metric_window(
         )
     with sampling, patch.object(resumed.wrapper, "forward", side_effect=record_forward):
         resumed.run()
-    assert len(observed) == config["training"]["numb_steps"] - resumed.start_step
+    assert len(observed) == end - 2
 
     lines = (tmp_path / "lcurve.out").read_text().splitlines()
     columns = lines[0].split()[1:]
     rows = [line.split() for line in lines if not line.startswith("#")]
-    assert [int(row[0]) for row in rows] == [1, 2, 3]
+    assert [int(row[0]) for row in rows] == steps
     assert len(rows[-1]) == len(columns)
     for index, column in enumerate(columns):
         if "_trn" not in column:

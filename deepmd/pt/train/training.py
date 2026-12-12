@@ -691,11 +691,18 @@ class Trainer:
                     state_dict.get("optimizer") if finetune_model is None else None
                 )
                 state_dict = state_dict["model"]
-            self.start_step = (
-                state_dict["_extra_state"]["train_infos"]["step"]
-                if self.restart_training
-                else 0
-            )
+            if self.restart_training:
+                info = state_dict["_extra_state"]["train_infos"]
+                # Older PT checkpoints store the last zero-based step. The
+                # initial checkpoint has zero learning rate and no optimizer state.
+                legacy_initial = (
+                    info["step"] == 0
+                    and info.get("lr") == 0.0
+                    and not (optimizer_state_dict or {}).get("state")
+                )
+                self.start_step = info.get(
+                    "completed_steps", 0 if legacy_initial else info["step"] + 1
+                )
             if self.rank == 0:
                 if force_load:
                     input_keys = list(state_dict.keys())
@@ -1969,6 +1976,7 @@ class Trainer:
         module = self._get_inner_module()
         module.train_infos["lr"] = float(lr)
         module.train_infos["step"] = step
+        module.train_infos["completed_steps"] = 0 if self.num_steps == 0 else step + 1
         model_state, optim_state = self._collect_checkpoint_states(
             use_ema_weights=use_ema_weights,
             include_optimizer=include_optimizer,
@@ -2036,6 +2044,7 @@ class Trainer:
         module = self._get_inner_module()
         module.train_infos["lr"] = float(lr)
         module.train_infos["step"] = step
+        module.train_infos["completed_steps"] = 0 if self.num_steps == 0 else step + 1
         model_state, _ = self._collect_checkpoint_states(
             use_ema_weights=use_ema_weights,
             include_optimizer=False,
