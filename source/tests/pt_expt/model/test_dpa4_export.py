@@ -68,6 +68,7 @@ from deepmd.pt_expt.utils.serialization import (
 )
 
 from ...dpa4_fixtures import (
+    dpa4_model_config,
     four_atom_spin_inputs,
     jitter_zero_arrays,
 )
@@ -99,28 +100,7 @@ def _to_artifact_device(*tensors: torch.Tensor | None) -> tuple:
 # n_blocks 2) — large enough to exercise the SO(2)/SO(3) + attention +
 # embedding paths that previously specialized ``nloc`` during export, but
 # small enough to keep the AOTInductor compile time bounded.
-_DPA4_CONFIG = {
-    "type": "dpa4",
-    "type_map": ["O", "H"],
-    "descriptor": {
-        "type": "dpa4",
-        "sel": 20,
-        "rcut": 4.0,
-        "channels": 16,
-        "n_radial": 8,
-        "lmax": 2,
-        "mmax": 1,
-        "n_blocks": 2,
-        "precision": "float64",
-        "seed": 1,
-    },
-    "fitting_net": {
-        "type": "dpa4_ener",
-        "neuron": [16],
-        "precision": "float64",
-        "seed": 1,
-    },
-}
+_DPA4_CONFIG = dpa4_model_config()
 
 
 # DPA4 operators that exist only as CUDA kernels, so a CPU graph must not

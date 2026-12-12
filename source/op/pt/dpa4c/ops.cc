@@ -16,13 +16,13 @@
 // deployment ABI: destination-major payload, identity permutation, no mask,
 // and source indices only.
 //
-// The two operators that close an energy-force evaluation, the generic
-// backward and the fused canonical energy-force, also evaluate an analytical
-// pair potential when `pair_table` is not empty. It has one row of 16 floats
-// per ordered type pair, as defined in pair_potential.h. The pair energy is
-// the cubic Taylor remainder below the end radius, and zero from it on.
-// Energy and radial slope need no saved state, so the edge scan
-// that differentiates the descriptor produces both: it adds
+// The operators that close an energy-force evaluation -- the generic backward,
+// the fused canonical energy-force, and the fused long-range energy-force --
+// also evaluate an analytical pair potential when `pair_table` is not empty. It
+// has one row of 16 floats per ordered type pair, as defined in
+// pair_potential.h. The pair energy is the cubic Taylor remainder below the end
+// radius, and zero from it on. Energy and radial slope need no saved state, so
+// the edge scan that differentiates the descriptor produces both: it adds
 // `pair_seed_i * dphi/dr / 2` to the radial cotangent of every edge of node
 // `i` and accumulates `phi / 2` into the node energy (`pair_energy`, or the
 // node energy of the fused operator, whose pair seed is its ownership mask).
@@ -60,7 +60,9 @@
 // the border plan of a node set with halo rows, as the fused operator takes
 // them, whose halo exchange travels on `communicator`. It returns the outputs
 // of the fused operator but the magnetic force: the descriptor carries no
-// spin condition and the model no pair potential.
+// spin condition. When `pair_table` is not empty, the operator also evaluates
+// the analytical pair potential of a bridged model, exactly as the fused
+// operator without a long-range module does.
 //
 // Every schema carries, next to the radial table, the low-rank table and the
 // expansion that a single-type scan reads instead of the scalar-only channels
@@ -179,7 +181,7 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "float prefactor, int order, float spacing, "
       "int[]? fitting_routes=None, int[]? charge_fitting_routes=None, "
       "Tensor? blocks=None, Tensor? halo_send=None, Tensor? halo_swaps=None, "
-      "float[]? block_rcut=None) "
+      "float[]? block_rcut=None, Tensor? pair_table=None) "
       "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
       "Tensor atom_virial, Tensor mask)");
 }

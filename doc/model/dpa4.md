@@ -331,6 +331,38 @@ the published coefficients. They use the
 functional form in [Phys. Rev. A 111, 032818 (2025)](https://doi.org/10.1103/PhysRevA.111.032818).
 Pairs containing elements heavier than uranium use normalized ZBL coefficients.
 
+## Long-range interactions
+
+The [long-range latent-charge module](./long-range.md) adds the electrostatic
+interaction between every pair of atoms of a frame, including the pairs beyond
+the cutoff that the short-range model cannot see. It is available with DPA4 in
+the pt-expt backend. Set `long_range` beside the descriptor and the fitting
+network:
+
+```json
+{
+  "model": {
+    "type": "dpa4",
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "descriptor": {
+      "rcut": 6.0
+    },
+    "fitting_net": {},
+    "long_range": {
+      "type": "latent_charge",
+      "periodic": true
+    }
+  }
+}
+```
+
+The module takes part in training, freezing and inference. See
+[long-range interactions](./long-range.md) for the kernels, the charge
+constraint and the deployment rules.
+
 ## Spin
 
 DPA4 can take the magnetic moment of every atom as an input. Use it for
