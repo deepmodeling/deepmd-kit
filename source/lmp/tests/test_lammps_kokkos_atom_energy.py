@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Per-atom energy tallies across LAMMPS atom-capacity growth."""
+"""Per-atom energy and virial tallies across changes in atom count and capacity."""
 
 import os
 import subprocess
@@ -59,8 +59,9 @@ def _check_growth(style: str, model: Path) -> None:
                 "compute esum all reduce sum c_eat",
                 "compute centroid all centroid/stress/atom NULL pair",
                 "compute vsum all reduce sum c_centroid[1]",
-                "thermo_style custom step pe c_esum c_vsum",
-                "thermo_modify norm no",
+                "compute pvir all pressure NULL pair",
+                "thermo_style custom step pe c_esum c_vsum pxx pyy pzz pxy pxz pyz",
+                "thermo_modify norm no press pvir",
             ]
         )
 
@@ -70,17 +71,39 @@ def _check_growth(style: str, model: Path) -> None:
             virial = lmp.numpy.extract_compute(
                 "centroid", LMP_STYLE_ATOM, LMP_TYPE_ARRAY
             )
-            ids = lmp.numpy.extract_atom("id")[:3]
-            rows = np.column_stack((energy[:3], virial[:3]))[np.argsort(ids)]
+            nlocal = int(lmp.get_natoms())
+            ids = lmp.numpy.extract_atom("id")[:nlocal]
+            rows = np.column_stack((energy[:nlocal], virial[:nlocal]))[np.argsort(ids)]
             assert np.max(np.abs(rows[:, 0])) > 1e-8
             np.testing.assert_allclose(
                 rows[:, 0].sum(), lmp.get_thermo("pe"), rtol=1e-5
+            )
+            # The first six centroid columns sum to the negative of the
+            # global pressure tensor times the volume (no kinetic term).
+            pressure = np.array(
+                [lmp.get_thermo("p" + k) for k in ("xx", "yy", "zz", "xy", "xz", "yz")]
+            )
+            assert np.any(np.abs(rows[:, 1:]) > 1e-8)
+            np.testing.assert_allclose(
+                rows[:, 1:7].sum(axis=0) / lmp.get_thermo("vol"),
+                -pressure,
+                rtol=5e-4,
+                atol=1e-5,
             )
             if spin:
                 np.testing.assert_array_equal(rows[1], 0.0)
             return rows
 
         before = tallies()
+        # Grow the number of active model rows, then reuse the larger
+        # staging buffer with the original system. Type 2 is omitted in spin.
+        lmp.command("create_atoms 1 single 4.4 4.3 5 units box")
+        grown = tallies()
+        np.testing.assert_allclose(tallies(), grown, rtol=1e-5, atol=1e-7)
+        lmp.command("group extra id 4")
+        lmp.command("delete_atoms group extra compress no")
+        np.testing.assert_allclose(tallies(), before, rtol=1e-5, atol=1e-7)
+
         capacity = lmp.extract_setting("nmax")
         # Grow the backing arrays while keeping the evaluated system unchanged.
         lmp.command("group transient empty")

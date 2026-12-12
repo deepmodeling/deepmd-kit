@@ -1261,6 +1261,62 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     d_model2loc = k_model2loc.template view<DeviceType>();
   }
 
+  // Scale the per-node virial into the host centroid tally in LAMMPS order.
+  // In the folded graph every model row already belongs to one local atom.
+  // Omitted types contribute nothing and other pair styles may have tallied
+  // into the same rows.
+  template <class Buffer, class PairKokkos>
+  void add_atom_virials(
+      const Kokkos::View<double*, DeviceType>& virial,
+      const double scale,
+      double** cvatom,
+      CompactCanonicalGhostFold<DeviceType, Buffer>& ghost_fold,
+      PairKokkos* pair) {
+    const int map9[9] = {0, 4, 8, 3, 6, 7, 1, 2, 5};
+    auto model2loc = k_model2loc.view_host();
+    if (!extended_nodes) {
+      if (nloc_model == 0) {
+        return;
+      }
+      // Stage only active rows. Keep the pinned allocation across steps
+      // and grow it only when a larger tally is requested.
+      const std::size_t count = static_cast<std::size_t>(nloc_model) * 9;
+      if (h_local_virial.extent(0) < count) {
+        h_local_virial =
+            decltype(h_local_virial)("compact_canonical:local_virial", count);
+      }
+      const auto rows = std::make_pair(std::size_t{0}, count);
+      auto host = Kokkos::subview(h_local_virial, rows);
+      Kokkos::deep_copy(host, Kokkos::subview(virial, rows));
+      for (int m = 0; m < nloc_model; ++m) {
+        double* row = cvatom[model2loc(m)];
+        for (int k = 0; k < 9; ++k) {
+          row[k] += scale * host(9 * m + map9[k]);
+        }
+      }
+      return;
+    }
+
+    // Extended ghosts contribute to their owners. With newton pair off,
+    // every rank must take part in the fold, even if it has no local rows.
+    auto host = Kokkos::create_mirror_view(virial);
+    Kokkos::deep_copy(host, virial);
+    const int nall = atom->nlocal + atom->nghost;
+    std::vector<double> values(static_cast<std::size_t>(9) * nall, 0.0);
+    for (int m = 0; m < nnode_model; ++m) {
+      const int i = model2loc(m);
+      for (int k = 0; k < 9; ++k) {
+        values[9 * i + k] = scale * host(9 * m + map9[k]);
+      }
+    }
+    ghost_fold.fold(comm, world, pair, values, 9);
+    for (int i = 0; i < atom->nlocal; ++i) {
+      for (int k = 0; k < 9; ++k) {
+        cvatom[i][k] += values[9 * i + k];
+      }
+    }
+  }
+
   // Pair owns the host tally and may reallocate it when atom capacity grows.
   // Model energies follow the owned-atom order with NULL types omitted.
   void copy_local_energies(const Kokkos::View<double*, DeviceType>& energy,
@@ -2004,6 +2060,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   ExecutionSpace execution_space;
   Kokkos::View<std::int64_t, Kokkos::SharedHostPinnedSpace> h_edge_count;
   Kokkos::View<double*, DeviceType> d_local_energy;
+  Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> h_local_virial;
   std::vector<int> host_type_map;
   bool extended_nodes;
   deepmd::CanonicalNodeBucket node_bucket;
