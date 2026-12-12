@@ -2466,6 +2466,8 @@ def dpa4c_graph_compress(
         Flat node types with shape ``(N,)``.
     spin
         Per-node magnetic moments with shape ``(N, 3)``, or ``None``.
+    portable
+        Use the reference implementation without registered custom operators.
 
     Returns
     -------

@@ -596,44 +596,7 @@ class TestDPA4CEmbedding:
         assert np.abs(plain[1][0, ~counted]).max() > 1e-3
 
 
-@pytest.mark.skipif(
-    os.environ.get("CI") == "true",
-    reason="AOTInductor compile is slow (minutes); run locally only by default.",
-)
-@pytest.mark.parametrize(
-    ("portable", "lower"), [(False, "auto"), (True, "auto"), (False, "graph")]
-)
-def test_compressed_charge_state(
-    tmp_path: "os.PathLike[str]",
-    monkeypatch: pytest.MonkeyPatch,
-    portable: bool,
-    lower: str,
-) -> None:
-    """A compressed archive serves every charge state to its embeddings.
-
-    Compression folds the default charge state into the tables of the
-    descriptor, which a runtime state rebuilds. The fused descriptor of the
-    frozen archive reads those tables, and its embeddings follow the
-    uncompressed checkpoint at both states, within the compression error,
-    which the separation of the two states exceeds.
-    """
-    from deepmd.pt_expt.kernels.dpa4c import (
-        canonical,
-    )
-    from deepmd.pt_expt.model.graph_lower import (
-        canonical_lower_evaluator,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        _resolve_lower_kind,
-    )
-
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
-    if portable:
-        monkeypatch.setattr(canonical, "op_available", lambda: False)
-        monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
-        monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
-    elif canonical.backend_device_type() != "cuda" or not graph_compress.op_available():
-        pytest.skip("requires CUDA and the compressed DPA4C operator")
+def _charge_model():
     config = {
         "type_map": ["O", "H"],
         "descriptor": {
@@ -661,9 +624,24 @@ def test_compressed_charge_state(
     # the two states indistinguishable; this opening separates them far beyond
     # the compression error.
     _perturb(model.atomic_model.descriptor.charge_spin_embedding, seed=5, scale=0.3)
-    reference = DeepPot(
-        _save_checkpoint(model, model_params, os.path.join(tmp_path, "ref.pt"))
+    return model, model_params
+
+
+def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
+    from deepmd.pt_expt.kernels.dpa4c import (
+        canonical,
     )
+    from deepmd.pt_expt.model.graph_lower import (
+        canonical_lower_evaluator,
+    )
+    from deepmd.pt_expt.utils.serialization import (
+        _charge_state_descriptor,
+        _match_charge_state_constants,
+        _resolve_lower_kind,
+        _trace_and_export,
+    )
+
+    model, _ = _charge_model()
     model.atomic_model.descriptor.enable_compression(1.4, table_stride_1=0.01)
     frozen_path = os.path.join(tmp_path, "compressed.pt2")
     data = {"model": model.serialize()}
@@ -678,6 +656,54 @@ def test_compressed_charge_state(
             assert _resolve_lower_kind(frozen_path, data, "auto") == (
                 "dpa_canonical" if available else "graph"
             )
+    monkeypatch.setattr(canonical, "op_available", lambda: False)
+    monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
+    monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
+    exported, metadata, _, _ = _trace_and_export(data, lower_kind="graph")
+    descriptor = _charge_state_descriptor(data, metadata)
+    names = _match_charge_state_constants(descriptor, exported)
+    assert any(names)
+
+
+@pytest.mark.skipif(
+    os.environ.get("CI") == "true",
+    reason="AOTInductor compile is slow (minutes); run locally only by default.",
+)
+@pytest.mark.parametrize(
+    ("portable", "lower"), [(False, "auto"), (True, "auto"), (False, "graph")]
+)
+def test_compressed_charge_state(
+    tmp_path: "os.PathLike[str]",
+    monkeypatch: pytest.MonkeyPatch,
+    portable: bool,
+    lower: str,
+) -> None:
+    """A compressed archive serves every charge state to its embeddings.
+
+    Compression folds the default charge state into the tables of the
+    descriptor, which a runtime state rebuilds. The fused descriptor of the
+    frozen archive reads those tables, and its embeddings follow the
+    uncompressed checkpoint at both states, within the compression error,
+    which the separation of the two states exceeds.
+    """
+    from deepmd.pt_expt.kernels.dpa4c import (
+        canonical,
+    )
+
+    monkeypatch.setenv("DP_CUDA_INFER", "1")
+    if portable:
+        monkeypatch.setattr(canonical, "op_available", lambda: False)
+        monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
+        monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
+    elif canonical.backend_device_type() != "cuda" or not graph_compress.op_available():
+        pytest.skip("requires CUDA and the compressed DPA4C operator")
+    model, model_params = _charge_model()
+    reference = DeepPot(
+        _save_checkpoint(model, model_params, os.path.join(tmp_path, "ref.pt"))
+    )
+    model.atomic_model.descriptor.enable_compression(1.4, table_stride_1=0.01)
+    frozen_path = os.path.join(tmp_path, "compressed.pt2")
+    data = {"model": model.serialize()}
     deserialize_to_file(frozen_path, data, lower_kind=lower)
     frozen = DeepPot(frozen_path)
 
