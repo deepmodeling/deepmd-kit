@@ -100,8 +100,7 @@ class DeepEval(DeepEvalBackend):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        This backend uses its native neighbor search and rejects external lists.
     **kwargs : dict
         Keyword arguments.
     """
@@ -117,6 +116,10 @@ class DeepEval(DeepEvalBackend):
         no_jit: bool = False,
         **kwargs: Any,
     ) -> None:
+        if neighbor_list is not None:
+            raise NotImplementedError(
+                "This backend does not support an external ASE neighbor_list."
+            )
         enable_prim(True)
         self.output_def = output_def
         self.model_path = model_file

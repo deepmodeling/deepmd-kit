@@ -47,7 +47,7 @@ if TYPE_CHECKING:
         Atoms,
     )
     from ase.neighborlist import (
-        NeighborList,
+        NewPrimitiveNeighborList,
     )
 
     from deepmd.infer.deep_eval import (
@@ -90,7 +90,11 @@ def _compress_dpa4c_for_ase(model: Any) -> bool:
 
 
 def _checkpoint_freezer(
-    evaluator: "DeepEvalBackend", head: str | None, *, freeze_requested: bool
+    evaluator: "DeepEvalBackend",
+    head: str | None,
+    *,
+    freeze_requested: bool,
+    neighbor_list: Optional["NewPrimitiveNeighborList"] = None,
 ) -> "Callable[..., None] | None":
     """Select an exporter for the loaded checkpoint's model and head."""
     from deepmd.pt.infer.deep_eval import DeepEval as PTDeepEval
@@ -115,6 +119,10 @@ def _checkpoint_freezer(
         isinstance(evaluator, PTExptDeepEval)
         and evaluator.metadata["lower_input_kind"] == "graph"
     ):
+        if neighbor_list is not None:
+            raise ValueError(
+                "neighbor_list cannot be used with this graph-routed model; use neighbor_graph_method='ase' instead."
+            )
         from deepmd.pt_expt.entrypoints.main import (
             freeze,
         )
@@ -149,8 +157,10 @@ class DP(Calculator):
     type_dict : dict[str, int], optional
         mapping of element types and their numbers, best left None and the calculator
         will infer this information from model, by default None
-    neighbor_list : ase.neighborlist.NeighborList, optional
-        The neighbor list object. If None, then build the native neighbor list.
+    neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
+        Supported for TensorFlow frozen graphs (.pb) and PyTorch Exportable
+        neighbor-list or edge-input models, including compatible checkpoints
+        frozen with ``freeze=True``. For graph models, use ``neighbor_graph_method='ase'``.
     head : Union[str, None], optional
         a specific model branch choosing from pretrained model, by default None
     nlist_backend : str, optional
@@ -219,7 +229,7 @@ class DP(Calculator):
         model: Union[str, "Path"],
         label: str = "DP",
         type_dict: dict[str, int] | None = None,
-        neighbor_list: Optional["NeighborList"] = None,
+        neighbor_list: Optional["NewPrimitiveNeighborList"] = None,
         head: str | None = None,
         nlist_backend: str = "auto",
         freeze: bool = False,
@@ -233,16 +243,23 @@ class DP(Calculator):
                 f"neighbor_skin must be finite and non-negative, got {neighbor_skin}"
             )
         model_path = Path(model).resolve()
-        self.dp = DeepPot(
+        probe = freeze and model_path.suffix == ".pt"
+        load_checkpoint = partial(
+            DeepPot,
             str(model_path),
-            neighbor_list=neighbor_list,
             head=head,
             nlist_backend=nlist_backend,
             neighbor_graph_method=neighbor_graph_method,
             neighbor_skin=neighbor_skin,
         )
+        self.dp = load_checkpoint(neighbor_list=None if probe else neighbor_list)
         freezer = (
-            _checkpoint_freezer(self.dp.deep_eval, head, freeze_requested=freeze)
+            _checkpoint_freezer(
+                self.dp.deep_eval,
+                head,
+                freeze_requested=freeze,
+                neighbor_list=neighbor_list,
+            )
             if model_path.suffix == ".pt"
             else None
         )
@@ -273,6 +290,10 @@ class DP(Calculator):
                 publication.replace(output)
                 weakref.finalize(self.dp.deep_eval, temporary.cleanup)
                 cleanup.pop_all()
+        elif probe and neighbor_list is not None:
+            self.dp.close()
+            del self.dp
+            self.dp = load_checkpoint(neighbor_list=neighbor_list)
         elif freezer is not None:
             log.warning(
                 "ASE inference directly from a .pt checkpoint can be SUBSTANTIALLY "

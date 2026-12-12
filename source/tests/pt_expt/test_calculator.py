@@ -228,6 +228,56 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     return freezer
 
 
+@pytest.mark.parametrize("exportable", [True, False])
+def test_external_list_reaches_only_the_final_evaluator(
+    tmp_path, file_freezer, monkeypatch, exportable
+):
+    if not exportable:
+        monkeypatch.setattr(
+            calculator_module, "_checkpoint_freezer", lambda *a, **kw: None
+        )
+    loader = mock.Mock(wraps=calculator_module.DeepPot)
+    monkeypatch.setattr(calculator_module, "DeepPot", loader)
+    neighbors = mock.sentinel.neighbors
+    DP(tmp_path / "model.pt", freeze=True, neighbor_list=neighbors)
+    assert [call.kwargs["neighbor_list"] for call in loader.call_args_list] == [
+        None,
+        neighbors,
+    ]
+
+
+@REQUIRES_SUPPORTED_COMPILE
+def test_periodic_checkpoint_freeze_with_primitive_neighbors(tmp_path):
+    from ase.neighborlist import (
+        NewPrimitiveNeighborList,
+    )
+
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", "pt")
+    atoms = Atoms(
+        "OH2", positions=[[0, 0, 0], [7.1, 0, 0], [0, 0.8, 0]], cell=[8, 8, 8], pbc=True
+    )
+    neighbors = NewPrimitiveNeighborList(cutoffs=5.0, bothways=True)
+    atoms.calc = DP(checkpoint, freeze=True, neighbor_list=neighbors)
+    actual = (atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress())
+    assert neighbors.nupdates > 0
+    atoms.calc = DP(tmp_path / "model-ase_single.pt2", nlist_backend="native")
+    for a, b in zip(
+        actual,
+        (atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress()),
+        strict=True,
+    ):
+        np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-8)
+
+
+def test_graph_checkpoint_rejects_external_list_before_export(tmp_path, monkeypatch):
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4c")
+    exporter = mock.Mock(side_effect=AssertionError("unexpected export"))
+    monkeypatch.setattr("deepmd.pt_expt.entrypoints.main.freeze", exporter)
+    with pytest.raises(ValueError, match="graph-routed"):
+        DP(checkpoint, freeze=True, neighbor_list=mock.sentinel.neighbors)
+    exporter.assert_not_called()
+
+
 def test_automatic_freeze_retains_owned_artifact(
     tmp_path: Path, file_freezer: mock.Mock
 ) -> None:
