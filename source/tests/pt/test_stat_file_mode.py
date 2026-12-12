@@ -656,3 +656,16 @@ def test_full_intensive_scan_masks_before_normalization(monkeypatch):
     np.testing.assert_allclose(bias.ravel(), [2, 0])
     assert result.stats["energy"].nframes == 1
     assert scanner.scan(2, ["energy"], True, type_mask=np.array([0, 1])) is not result
+
+    np.testing.assert_array_equal(result.natoms_total, [1, 2])
+    assert result.nframes == 2
+    sampled = Mock(return_value=[batch])
+    sampled.redu_stat_scanner = scanner
+    bias, _ = compute_output_stats(
+        sampled, 2, ["energy"], intensive=True, atom_exclude_types=[1]
+    )
+    np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [2, 0])
+    with pytest.raises(RuntimeError, match="Fail to compute stat"):
+        compute_output_stats(
+            sampled, 2, ["energy"], intensive=True, atom_exclude_types=[0, 1]
+        )

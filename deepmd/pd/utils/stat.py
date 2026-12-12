@@ -37,6 +37,7 @@ from deepmd.utils.out_stat import (
     compute_stats_from_atomic,
     compute_stats_from_redu,
     get_redu_stat_scanner,
+    retained_stat_frames,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -182,19 +183,15 @@ def scan_redu_stats(
             natoms = to_numpy_array(batch[natoms_key])[:, 2:]
             natoms_total += natoms.sum(axis=0).astype(np.int64)
             nframes += natoms.shape[0]
-            valid = None
-            if intensive and type_mask is not None:
-                natoms = natoms * type_mask
-                valid = natoms.sum(axis=1) > 0
-                natoms = natoms[valid]
-                if not len(natoms):
-                    continue
+            natoms, rows = retained_stat_frames(
+                natoms, type_mask if intensive else None
+            )
+            if not len(natoms):
+                continue
             for key in keys:
                 if key not in batch or float(batch.get(f"find_{key}", 0.0)) <= 0.0:
                     continue
-                label = to_numpy_array(batch[key])
-                if valid is not None:
-                    label = label[valid]
+                label = to_numpy_array(batch[key])[rows]
                 if key not in stats:
                     var_shape = list(label.shape[1:])
                     stats[key] = ReduStatAccumulator(

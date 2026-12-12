@@ -16,6 +16,19 @@ from deepmd.env import (
 )
 
 
+def retained_stat_frames(
+    natoms: np.ndarray, type_mask: np.ndarray | None
+) -> tuple[np.ndarray, slice | np.ndarray]:
+    """Return retained atom counts and the corresponding rows of intensive labels."""
+    if type_mask is None:
+        return natoms, slice(None)
+    counts = natoms * type_mask
+    keep = counts.sum(axis=1) > 0
+    if keep.all():
+        return counts, slice(None)
+    return counts[keep], keep
+
+
 def compute_stats_from_redu(
     output_redu: np.ndarray,
     natoms: np.ndarray,

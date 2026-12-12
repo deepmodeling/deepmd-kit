@@ -36,6 +36,7 @@ from deepmd.utils.out_stat import (
     compute_stats_from_atomic,
     compute_stats_from_redu,
     get_redu_stat_scanner,
+    retained_stat_frames,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -360,22 +361,24 @@ def scan_redu_stats(
                 natoms = to_numpy_array(batch[natoms_key])[:, 2:]
                 natoms_total += natoms.sum(axis=0).astype(np.int64)
                 nframes += natoms.shape[0]
-                if intensive and type_mask is not None:
-                    natoms = natoms * type_mask
-                    valid = natoms.sum(axis=1) > 0
-                    if not valid.any():
-                        continue
-                    if not valid.all():
-                        batch = select_batch_frames(batch, torch.from_numpy(valid))
-                        natoms = natoms[valid]
+                natoms, rows = retained_stat_frames(
+                    natoms, type_mask if intensive else None
+                )
+                if not len(natoms):
+                    continue
                 present = [
                     key
                     for key in keys
                     if key in batch and float(batch.get(f"find_{key}", 0.0)) > 0.0
                 ]
                 if present and model_forward is not None:
+                    selected = (
+                        batch
+                        if isinstance(rows, slice)
+                        else select_batch_frames(batch, torch.from_numpy(rows))
+                    )
                     inputs = {
-                        k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
+                        k: v for k, v in selected.items() if isinstance(v, torch.Tensor)
                     }
                     if float(batch.get("find_fparam", 1.0)) == 0.0:
                         inputs.pop("fparam", None)
@@ -387,7 +390,7 @@ def scan_redu_stats(
                             [inputs], present, model_forward
                         )
                 for key in present:
-                    label = to_numpy_array(batch[key])
+                    label = to_numpy_array(batch[key])[rows]
                     if model_forward is not None:
                         prediction = _reduce_model_prediction(
                             predictions[key][0], masks[0], intensive
