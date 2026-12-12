@@ -144,9 +144,7 @@ class DeepEval(DeepEvalBackend):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        Optional external ASE neighbor list for TensorFlow or a compatible PyTorch
-        Exportable neighbor-list model. Other backends use their native search
-        and reject an external list.
+        This backend uses its native neighbor search and rejects external lists.
     nlist_backend : str, default: "auto"
         Extended-coordinate neighbor search: ``"auto"``, ``"native"``,
         ``"vesin"``, or ``"nv"``. Auto prefers Vesin for a single frame and

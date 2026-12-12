@@ -158,11 +158,8 @@ class DP(Calculator):
         mapping of element types and their numbers, best left None and the calculator
         will infer this information from model, by default None
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The evaluator reads the neighbor arrays ``first_neigh``, ``pair_second``,
-        and ``offset_vec`` populated by ``NewPrimitiveNeighborList.update``.
-        External ASE neighbor lists are supported for TensorFlow frozen graphs (.pb) or PyTorch
-        Exportable neighbor-list models. Other evaluators, including graph-routed
-        exports and TensorFlow 2 SavedModels, raise an error if supplied a list.
+        Supported for TensorFlow frozen graphs (.pb) and PyTorch Exportable
+        neighbor-list models. For graph exports, use ``neighbor_graph_method='ase'``.
     head : Union[str, None], optional
         a specific model branch choosing from pretrained model, by default None
     nlist_backend : str, optional
