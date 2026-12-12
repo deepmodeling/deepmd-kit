@@ -12,7 +12,7 @@ and omit Newton and neighbor-list overrides from `-pk kokkos`. Ordinary
 runs use Newton on. GPU Kokkos runs with `-k on g N -sf kk` use Newton off
 and a full neighbor list. Overriding pair Newton can give incorrect forces
 across MPI domains even when the energy is unchanged.
-Multi-rank compact Kokkos pair styles check the aggregate Newton flag. Both pair and bond Newton must be off.
+With multiple MPI ranks, leave both pair and bond Newton off for `deepmd/kk` and `dpa4spin/kk`.
 
 ## CPU placement for a single GPU
 
