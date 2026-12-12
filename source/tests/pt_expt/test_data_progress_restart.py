@@ -1403,3 +1403,31 @@ def test_successful_training_reports_profiler_error_inside_except(
     except ValueError:
         with pytest.raises(OSError, match="export failed"):
             get_trainer(config).run()
+
+
+@pytest.mark.parametrize("training_fails", [False, True])
+def test_profiler_stops_when_learning_curve_close_fails(
+    tmp_path, monkeypatch, training_fails
+):
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(numb_steps=2, profiling=True)
+    trainer = get_trainer(config)
+    profiler = Mock()
+    monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
+    curve = Mock(wraps=trainer._open_learning_curve())
+    curve.close.side_effect = OSError("curve close failed")
+    monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
+    if training_fails:
+        monkeypatch.setattr(
+            trainer, "train_step", Mock(side_effect=RuntimeError("training failed"))
+        )
+    with pytest.raises(
+        RuntimeError if training_fails else OSError,
+        match="training failed" if training_fails else "curve close failed",
+    ):
+        trainer.run()
+    profiler.stop.assert_called_once()
+    assert trainer.profiler is None
