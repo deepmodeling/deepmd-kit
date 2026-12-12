@@ -29,9 +29,9 @@ model inference device separately.
 
 ```lammps
 thermo_style custom step temp pe pxx pyy pzz pxy pxz pyz
-thermo_modify format float %.16g
+thermo_modify format float %.17g
 run 0
-write_dump all custom forces.dump id type x y z fx fy fz modify sort id format float %.16g
+write_dump all custom forces.dump id type x y z fx fy fz modify sort id format float %.17g
 ```
 
 Compare the potential energy, pressure components and forces by atom ID.
