@@ -15,7 +15,9 @@ if(ENABLE_TENSORFLOW)
     TensorFlow::tensorflow_framework)
 endif()
 if(ENABLE_PYTORCH)
-  target_compile_definitions(runUnitTests_cc PRIVATE BUILD_PYTORCH)
+  target_compile_definitions(
+    runUnitTests_cc
+    PRIVATE BUILD_PYTORCH DEEPMD_TORCH_HAS_GPU=$<BOOL:${DEEPMD_TORCH_HAS_GPU}>)
   # Link torch so __has_include(<torch/csrc/inductor/...>) succeeds and
   # BUILD_PT_EXPT is set for the test binary; otherwise pt_expt tests all
   # GTEST_SKIP() with "PyTorch support is not enabled".
@@ -34,6 +36,10 @@ if(ENABLE_JAX)
 endif()
 if(ENABLE_PADDLE)
   target_compile_definitions(runUnitTests_cc PRIVATE BUILD_PADDLE)
+endif()
+
+if(UNIX)
+  target_link_libraries(runUnitTests_cc ${CMAKE_DL_LIBS})
 endif()
 
 if(UNIX AND NOT APPLE)
