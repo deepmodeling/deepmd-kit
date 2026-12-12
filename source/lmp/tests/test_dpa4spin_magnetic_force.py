@@ -260,7 +260,8 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
     assert "requires units metal" in run.stdout + run.stderr
 
 
-def test_host_spin_overlay_pressure(tmp_path):
+@pytest.mark.parametrize("style", ["dpa4spin", "deepspin"])
+def test_host_spin_overlay_pressure(tmp_path, style):
     model = Path(os.environ.get("DPA4SPIN_LMP_MODEL", _MODEL)).resolve()
     executable = shutil.which("lmp")
     if not executable or not model.is_file():
@@ -275,13 +276,13 @@ def test_host_spin_overlay_pressure(tmp_path):
         "create_atoms 2 single 0.7 6.3 6.1",
         "mass * 12",
         "set atom * spin/atom 1.2 0 0 1",
-        f'pair_style dpa4spin "{model}"',
+        f'pair_style {style} "{model}"',
         "pair_coeff * * Ni O",
         "thermo_style custom step pxx pyy pzz pxy pxz pyz",
         "thermo_modify format float %.16g",
         "run 0",
-        f'pair_style hybrid/overlay dpa4spin "{model}" zero 4.0',
-        "pair_coeff * * dpa4spin Ni O",
+        f'pair_style hybrid/overlay {style} "{model}" zero 4.0',
+        f"pair_coeff * * {style} Ni O",
         "pair_coeff * * zero",
         "run 0",
     ]
