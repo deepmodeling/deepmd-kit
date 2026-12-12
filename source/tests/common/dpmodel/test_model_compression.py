@@ -547,10 +547,26 @@ class TestDPModelCompression(unittest.TestCase):
                 np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-8)
 
     def test_tabulate_rejects_non_divisible_strides(self) -> None:
-        for bad_s0, bad_s1 in ((0.03, 0.3), (0.01, 0.3), (-0.01, 0.1), (0.0, 0.1)):
+        for bad_s0, bad_s1 in (
+            (0.03, 0.3),
+            (0.01, 0.3),
+            (-0.01, 0.1),
+            (0.0, 0.1),
+            (np.inf, 0.1),
+            (np.nan, 0.1),
+        ):
             compressed = DescrptSeA.deserialize(self._make_descriptor().serialize())
             with self.assertRaises(ValueError):
                 compressed.enable_compression(1.0, 5, bad_s0, bad_s1, -1)
+
+        for bad_extrapolate in (0.5, np.inf, np.nan):
+            compressed = DescrptSeA.deserialize(self._make_descriptor().serialize())
+            with self.assertRaises(ValueError):
+                compressed.enable_compression(1.0, bad_extrapolate, 0.01, 0.1, -1)
+
+        zero_extrap = DescrptSeA.deserialize(self._make_descriptor().serialize())
+        zero_extrap.enable_compression(1.0, 1.0, 0.01, 0.1, -1)
+        self.assertTrue(zero_extrap.compress)
 
     def test_float32_fine_stride_grid_and_coarse_lookup_alignment(self) -> None:
         descriptor = DescrptSeA(

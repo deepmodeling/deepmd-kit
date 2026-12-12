@@ -228,13 +228,13 @@ class BaseTabulate(ABC):
         """Return exact integer interval count for ``span / stride`` or raise ``ValueError``."""
         span_f = float(span)
         stride_f = float(stride)
-        if stride_f <= 0.0:
+        if not np.isfinite(stride_f) or stride_f <= 0.0:
             raise ValueError(
-                f"Tabulation {region} stride must be positive, got {stride}."
+                f"Tabulation {region} stride must be finite and positive, got {stride}."
             )
-        if span_f < 0.0:
+        if not np.isfinite(span_f) or span_f < 0.0:
             raise ValueError(
-                f"Tabulation {region} width must be non-negative, got {span}."
+                f"Tabulation {region} width must be finite and non-negative, got {span}."
             )
         if span_f == 0.0:
             return 0
