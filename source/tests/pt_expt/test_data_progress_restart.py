@@ -369,24 +369,43 @@ def test_restart_matches_uninterrupted_training(
             )
 
 
-def test_best_validation_checkpoint_resumes_training(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("explicit_best_dir", [False, True])
+def test_best_validation_checkpoint_resumes_training(
+    tmp_path, monkeypatch, explicit_best_dir
+) -> None:
     """The real full-validation callback writes a restartable snapshot."""
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
-    config["training"].update(numb_steps=6, save_freq=0)
+    config["training"].update(
+        numb_steps=6, save_freq=0, enable_ema=True, save_dir=str(tmp_path / "models")
+    )
     config["validating"] = {
         "full_validation": True,
+        "ema_full_validation": True,
         "full_val_start": 3,
         "validation_freq": 3,
         "save_best": True,
-        "save_best_dir": str(tmp_path / "best"),
         "max_best_ckpt": 2,
     }
+    directory = tmp_path / ("best" if explicit_best_dir else "models")
+    if not explicit_best_dir:
+        directory /= Path(config["training"]["save_ckpt"]).name + ".best"
+    if explicit_best_dir:
+        config["validating"]["save_best_dir"] = str(directory)
     original = get_trainer(deepcopy(config))
     expected = _record_training(original)
-    checkpoint = next((tmp_path / "best").glob("*-3.t-*.pt"))
+    if not explicit_best_dir:
+        retained = {p: p.read_bytes() for p in directory.glob("*.pt")}
+        assert any(p.name.startswith("best_ema") for p in retained)
+        other = deepcopy(config)
+        other["training"]["save_ckpt"] = "second.ckpt"
+        for save_best in (True, False):
+            other["validating"]["save_best"] = save_best
+            get_trainer(deepcopy(other))._close_data_systems()
+            assert all(p.read_bytes() == contents for p, contents in retained.items())
+    checkpoint = next(directory.glob("best.ckpt-3.t-*.pt"))
     restarted = get_trainer(deepcopy(config), restart_model=str(checkpoint))
     assert restarted.start_step == 3
     _assert_records_equal(expected[3:], _record_training(restarted))
@@ -1266,3 +1285,52 @@ def test_two_rank_restart_preserves_each_rank(
         nprocs=2,
         join=True,
     )
+
+
+def test_restart_preserves_legacy_best_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(numb_steps=3, save_freq=3)
+    config["validating"] = {
+        "full_validation": True,
+        "full_val_start": 3,
+        "validation_freq": 3,
+        "save_best": True,
+        "max_best_ckpt": 1,
+    }
+    get_trainer(deepcopy(config)).run()
+    best = next(tmp_path.glob("best.ckpt-3.t-*.pt"))
+    saved = best.read_bytes()
+    config["training"].update(numb_steps=4, save_dir=str(tmp_path / "new"))
+    config["validating"]["save_best_dir"] = str(tmp_path)
+    resumed = get_trainer(config, restart_model=str(best))
+    assert resumed.start_step == 3
+    resumed.run()
+    assert best.read_bytes() == saved
+
+
+def test_empty_save_dir_preserves_best_on_restart(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=3, save_freq=3, save_ckpt="runs/model.ckpt", save_dir=""
+    )
+    config["validating"] = {
+        "full_validation": True,
+        "full_val_start": 3,
+        "validation_freq": 3,
+        "save_best": True,
+        "max_best_ckpt": 1,
+    }
+    get_trainer(deepcopy(config)).run()
+    best = next(Path("runs").glob("best.ckpt-3.t-*.pt"))
+    config["training"]["numb_steps"] = 6
+    resumed = get_trainer(config, restart_model=str(best))
+    assert resumed.default_best_dir == Path("runs")
+    resumed.run()
+    assert len(list(Path("runs").glob("best.ckpt-*.pt"))) == 1
+    assert not Path("runs/model.ckpt.best").exists()

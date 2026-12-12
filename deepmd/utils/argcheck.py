@@ -7274,7 +7274,7 @@ def validating_args() -> Argument:
         "`best_ema.ckpt` prefix when EMA full validation is enabled). It is "
         "created recursively if it does not exist. If not set, the best "
         "checkpoints are written to the directory determined by "
-        "`training.save_ckpt`."
+        "`training.save_ckpt`. When a separate `training.save_dir` is used, PyTorch Exportable stores best files in a `<checkpoint basename>.best` subdirectory. To resume an older run with existing best records, set `validating.save_best_dir` to the original best directory."
     )
     doc_ema_full_validation = (
         "Whether to run the full validation flow on the EMA-smoothed model. "
