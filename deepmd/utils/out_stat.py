@@ -415,7 +415,7 @@ class ReduStatScanner:
         """Return the statistics for *keys*, scanning the data once per request."""
         mask = (
             tuple(bool(value) for value in type_mask)
-            if intensive and type_mask is not None
+            if intensive and type_mask is not None and not np.all(type_mask)
             else None
         )
         cache_key = (ntypes, tuple(keys), bool(intensive), mask)

@@ -49,6 +49,7 @@ from deepmd.utils.preset_out_bias import (
 from deepmd.utils.stat_file import (
     load_output_stat_full_scan,
     load_output_stats,
+    obsolete_intensive_scan,
     save_output_stat_full_scan,
     save_output_stats,
 )
@@ -305,6 +306,7 @@ def compute_output_stats(
     model_forward: Callable[..., paddle.Tensor] | None = None,
     stats_distinguish_types: bool = True,
     intensive: bool = False,
+    atom_exclude_types: list[int] | None = None,
 ) -> dict[str, Any]:
     """
     Compute the output statistics (e.g. energy bias) for the fitting net from packed data.
@@ -372,6 +374,10 @@ def compute_output_stats(
 
     # try to restore the bias from stat file
     bias_atom_e, std_atom_e = load_output_stats(stat_file_path, keys, assigned_bias)
+    if bias_atom_e is not None and obsolete_intensive_scan(
+        stat_file_path, intensive, atom_exclude_types
+    ):
+        bias_atom_e, std_atom_e = None, None
     if (
         bias_atom_e is not None
         and redu_scanner is not None
@@ -396,6 +402,11 @@ def compute_output_stats(
     if bias_atom_e is None:
         # only get data once, sampled is a list of dict[str, paddle.Tensor]
         sampled = merged() if callable(merged) else merged
+        if atom_exclude_types:
+            sampled = [
+                dict(system, atom_exclude_types=atom_exclude_types)
+                for system in sampled
+            ]
         if model_forward is not None:
             model_pred = _compute_model_predict(sampled, keys, model_forward)
         else:
