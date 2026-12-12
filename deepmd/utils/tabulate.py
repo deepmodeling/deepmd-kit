@@ -19,6 +19,69 @@ from scipy.special import (
 log = logging.getLogger(__name__)
 
 
+def _required_table_rows(
+    lower: float,
+    upper: float,
+    max_val: float,
+    stride0: float,
+    stride1: float,
+    symmetric_range: bool,
+    dtype: Any,
+) -> int:
+    """Compute the spline-row count matching ``tabulate_required_table_rows``.
+
+    Reproduces the native C++/CUDA locator's per-region truncation and
+    ``nextafter`` high-tail boundary in ``dtype`` precision so compressed
+    tables always contain every row index reachable by the native kernels.
+    """
+    fp = np.dtype(dtype).type
+    lower_val = fp(lower)
+    upper_val = fp(upper)
+    max_fp = fp(max_val)
+    stride0_val = fp(stride0)
+    stride1_val = fp(stride1)
+    min_val = fp(-max_fp) if symmetric_range else lower_val
+
+    lower_count = int(fp((lower_val - min_val) / stride1_val)) if symmetric_range else 0
+    middle_count = int(fp((upper_val - lower_val) / stride0_val))
+    first_upper = lower_count + middle_count
+
+    max_reachable_index = 0
+    if symmetric_range and lower_val > min_val:
+        boundary = np.nextafter(lower_val, min_val, dtype=fp)
+        offset = int(fp((boundary - min_val) / stride1_val))
+        max_reachable_index = max(max_reachable_index, offset)
+    if upper_val > lower_val:
+        boundary = np.nextafter(upper_val, lower_val, dtype=fp)
+        offset = int(fp((boundary - lower_val) / stride0_val))
+        max_reachable_index = max(max_reachable_index, lower_count + offset)
+    if max_fp > upper_val:
+        boundary = np.nextafter(max_fp, upper_val, dtype=fp)
+        offset = int(fp((boundary - upper_val) / stride1_val))
+        max_reachable_index = max(max_reachable_index, first_upper + offset)
+
+    high_tail_boundary = np.nextafter(max_fp, min_val, dtype=fp)
+    high_tail_offset = int(fp((high_tail_boundary - upper_val) / stride1_val))
+    high_tail_index = first_upper + high_tail_offset
+    max_reachable_index = max(max_reachable_index, high_tail_index)
+    return max_reachable_index + 1
+
+
+def _extend_tabulate_grid(
+    xx: np.ndarray,
+    nspline: int,
+    stride1: float,
+    dtype: Any,
+) -> np.ndarray:
+    """Ensure ``xx`` has at least ``nspline + 1`` knots for spline intervals."""
+    missing = (nspline + 1) - len(xx)
+    if missing <= 0:
+        return xx
+    step = np.dtype(dtype).type(stride1)
+    tail = xx[-1] + step * np.arange(1, missing + 1, dtype=dtype)
+    return np.append(xx, tail)
+
+
 class BaseTabulate(ABC):
     """A base class for pt and tf tabulation."""
 
@@ -97,15 +160,16 @@ class BaseTabulate(ABC):
         if self.descrpt_type in ("Atten", "AEbdV2"):
             uu = np.max(upper)
             ll = np.min(lower)
+            nspline = _required_table_rows(
+                ll, uu, extrapolate * uu, stride0, stride1, False, self.data_type
+            )
             xx = np.arange(ll, uu, stride0, dtype=self.data_type)
             xx = np.append(
                 xx,
                 np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
             )
             xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
-            nspline = ((uu - ll) / stride0 + (extrapolate * uu - uu) / stride1).astype(
-                int
-            )
+            xx = _extend_tabulate_grid(xx, nspline, stride1, self.data_type)
             self._build_lower(
                 "filter_net", xx, 0, uu, ll, stride0, stride1, extrapolate, nspline
             )
@@ -132,6 +196,15 @@ class BaseTabulate(ABC):
                         )
                         uu = upper[ielement]
                         ll = lower[ielement]
+                    nspline = _required_table_rows(
+                        ll,
+                        uu,
+                        extrapolate * uu,
+                        stride0,
+                        stride1,
+                        False,
+                        self.data_type,
+                    )
                     xx = np.arange(ll, uu, stride0, dtype=self.data_type)
                     xx = np.append(
                         xx,
@@ -140,17 +213,25 @@ class BaseTabulate(ABC):
                     xx = np.append(
                         xx, np.array([extrapolate * uu], dtype=self.data_type)
                     )
-                    nspline = (
-                        (uu - ll) / stride0 + (extrapolate * uu - uu) / stride1
-                    ).astype(int)
+                    xx = _extend_tabulate_grid(xx, nspline, stride1, self.data_type)
                     self._build_lower(
                         net, xx, ii, uu, ll, stride0, stride1, extrapolate, nspline
                     )
         elif self.descrpt_type == "T":
             xx_all = []
+            nspline_all = []
             for ii in range(self.ntypes):
                 ll = lower[ii]
                 uu = upper[ii]
+                nspline_ii = _required_table_rows(
+                    ll,
+                    uu,
+                    extrapolate * uu,
+                    stride0,
+                    stride1,
+                    True,
+                    self.data_type,
+                )
                 xx = np.arange(extrapolate * ll, ll, stride1, dtype=self.data_type)
                 xx = np.append(xx, np.arange(ll, uu, stride0, dtype=self.data_type))
                 xx = np.append(
@@ -163,11 +244,9 @@ class BaseTabulate(ABC):
                     ),
                 )
                 xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
+                xx = _extend_tabulate_grid(xx, nspline_ii, stride1, self.data_type)
                 xx_all.append(xx)
-            nspline = (
-                (upper - lower) / stride0
-                + 2 * ((extrapolate * upper - upper) / stride1)
-            ).astype(int)
+                nspline_all.append(nspline_ii)
             idx = 0
             for ii in range(self.ntypes):
                 ll = lower[ii]
@@ -183,7 +262,7 @@ class BaseTabulate(ABC):
                         stride0,
                         stride1,
                         extrapolate,
-                        nspline[ii],
+                        nspline_all[ii],
                     )
                     idx += 1
         elif self.descrpt_type == "T_TEBD":
@@ -191,7 +270,12 @@ class BaseTabulate(ABC):
             uu = np.max(upper)
             ll = np.min(lower)
 
-            # 2. Create a unique input grid xx for this shared geometric network based on the global range
+            # 2. Calculate the number of spline rows reachable by native locators
+            nspline = _required_table_rows(
+                ll, uu, extrapolate * uu, stride0, stride1, True, self.data_type
+            )
+
+            # 3. Create a unique input grid xx for this shared geometric network based on the global range
             xx = np.arange(extrapolate * ll, ll, stride1, dtype=self.data_type)
             xx = np.append(
                 xx,
@@ -207,13 +291,7 @@ class BaseTabulate(ABC):
                 ),
             )
             xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
-
-            # 3. Calculate the number of spline points
-            nspline = (
-                (uu - ll) / stride0
-                + ((extrapolate * uu - uu) / stride1)
-                + ((ll - extrapolate * ll) / stride1)
-            ).astype(int)
+            xx = _extend_tabulate_grid(xx, nspline, stride1, self.data_type)
 
             # 4. Call _build_lower only once to generate the table for this shared network
             geometric_net_name = "filter_net"
@@ -251,6 +329,15 @@ class BaseTabulate(ABC):
                         )
                         uu = upper[ielement]
                         ll = lower[ielement]
+                    nspline = _required_table_rows(
+                        ll,
+                        uu,
+                        extrapolate * uu,
+                        stride0,
+                        stride1,
+                        False,
+                        self.data_type,
+                    )
                     xx = np.arange(ll, uu, stride0, dtype=self.data_type)
                     xx = np.append(
                         xx,
@@ -259,9 +346,7 @@ class BaseTabulate(ABC):
                     xx = np.append(
                         xx, np.array([extrapolate * uu], dtype=self.data_type)
                     )
-                    nspline = (
-                        (uu - ll) / stride0 + (extrapolate * uu - uu) / stride1
-                    ).astype(int)
+                    xx = _extend_tabulate_grid(xx, nspline, stride1, self.data_type)
                     self._build_lower(
                         net, xx, ii, uu, ll, stride0, stride1, extrapolate, nspline
                     )
