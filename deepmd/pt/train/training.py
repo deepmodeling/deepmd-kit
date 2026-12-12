@@ -1017,6 +1017,23 @@ class Trainer:
         # author: iProzd
         # TODO add optimizers for multitask
         # author: iProzd
+        if self.change_bias_after_training and self.num_steps > self.start_step:
+            from deepmd.pt.model.model.spin_model import (
+                SpinModel,
+            )
+
+            tasks = (
+                (
+                    (self.model[key], self.get_sample_func[key])
+                    for key in self.model_keys
+                )
+                if self.multi_task
+                else [(self.model, self.get_sample_func)]
+            )
+            for model, sampler in tasks:
+                if isinstance(model, SpinModel):
+                    model.validate_stat_sampler(sampler)
+
         initial_lr = self.lr_schedule.value(self.start_step)
         if self.opt_type == "LKF":
             self.optimizer = LKFOptimizer(
