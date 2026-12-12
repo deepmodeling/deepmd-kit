@@ -198,11 +198,17 @@ def test_display_matches_optimization_metrics(
         previous_step = step
 
 
+@pytest.mark.parametrize(
+    ("end", "frequency", "steps"), [(3, 3, [1, 2, 3]), (4, 2, [1, 2, 4])]
+)
 @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
 def test_restart_starts_a_fresh_metric_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
+    end: int,
+    frequency: int,
+    steps: list[int],
 ) -> None:
     """An unfinished pre-checkpoint window does not affect resumed averages."""
     if backend == "pt":
@@ -227,9 +233,9 @@ def test_restart_starts_a_fresh_metric_window(
     with sampling:
         initial.run()
 
-    config["training"]["numb_steps"] = 3
+    config["training"].update(numb_steps=end, disp_freq=frequency, save_freq=3)
     resumed = get_trainer(config, restart_model=str(tmp_path / "model.ckpt.pt"))
-    assert resumed.start_step > 0
+    assert resumed.start_step == 2
     forward = resumed.wrapper.forward
     observed: list[dict[str, float]] = []
 
@@ -255,12 +261,14 @@ def test_restart_starts_a_fresh_metric_window(
         )
     with sampling, patch.object(resumed.wrapper, "forward", side_effect=record_forward):
         resumed.run()
-    assert len(observed) == config["training"]["numb_steps"] - resumed.start_step
+    assert len(observed) == end - 2
+    if end == 4:
+        assert (tmp_path / "model.ckpt-3.pt").is_file()
 
     lines = (tmp_path / "lcurve.out").read_text().splitlines()
     columns = lines[0].split()[1:]
     rows = [line.split() for line in lines if not line.startswith("#")]
-    assert [int(row[0]) for row in rows] == [1, 3]
+    assert [int(row[0]) for row in rows] == steps
     assert len(rows[-1]) == len(columns)
     for index, column in enumerate(columns):
         if "_trn" not in column:
@@ -271,3 +279,13 @@ def test_restart_starts_a_fresh_metric_window(
         else:
             expected = sum(metrics[metric] for metrics in observed) / len(observed)
             assert float(rows[-1][index]) == pytest.approx(expected, rel=5e-3)
+
+
+def test_instantaneous_display_omits_final_partial_interval():
+    from deepmd.dpmodel.train.trainer import (
+        should_display_step,
+    )
+
+    assert [
+        step for step in range(1, 6) if should_display_step(step, 3, 5, average=False)
+    ] == [1, 3]
