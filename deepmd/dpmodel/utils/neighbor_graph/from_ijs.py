@@ -24,6 +24,10 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.dpmodel.array_api import (
+    xp_asarray_nodetach,
+)
+
 from .csr import (
     build_edge_csr,
 )
@@ -120,7 +124,7 @@ def neighbor_graph_from_ijs(
     r_j = xp.take(coord_flat, j_flat, axis=0)
     edge_vec = r_j - r_i
     if box is not None:
-        box = xp.asarray(box, device=dev)
+        box = xp_asarray_nodetach(xp, box, device=dev)
         box = xp.reshape(box, (nf, 3, 3))
         box_per_edge = box[0] if nf == 1 else xp.take(box, nframe_id, axis=0)
         S = xp.astype(xp.asarray(S, device=dev), box.dtype)

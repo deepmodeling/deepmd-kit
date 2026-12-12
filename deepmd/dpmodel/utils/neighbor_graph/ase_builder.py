@@ -50,6 +50,7 @@ def build_neighbor_graph_ase(
     rcut: float,
     layout: GraphLayout | None = None,
     *,
+    n_node: Array | None = None,
     with_csr: bool = False,
     canonicalize: bool = False,
     pair_excl: PairExcludeMask | None = None,
@@ -68,9 +69,9 @@ def build_neighbor_graph_ase(
     Parameters
     ----------
     coord
-        (nf, nloc, 3) local coordinates.
+        Rectangular (nf, nloc, 3) or frame-major packed (N, 3) coordinates.
     atype
-        (nf, nloc) local atom types; ``type < 0`` marks a virtual atom, excluded
+        (nf, nloc) or packed (N,) local atom types; ``type < 0`` marks a virtual atom, excluded
         as center and neighbor (the search itself is type-blind).
     box
         (nf, 3, 3) simulation cell, or ``None`` for non-periodic.
@@ -78,6 +79,8 @@ def build_neighbor_graph_ase(
         cutoff radius.
     layout
         edge-axis length policy; ``None`` => dynamic (torch) with ``min_edges`` guards.
+    n_node
+        For packed coordinates and flat atom types, the number of nodes in each frame.
     with_csr
         Whether to construct destination/source CSR views for a consumer that
         requires edge-grouped reductions.
@@ -97,7 +100,7 @@ def build_neighbor_graph_ase(
     -------
     graph
         The carry-all :class:`NeighborGraph` over the LOCAL atoms
-        (``n_node = nloc`` per frame), with ``edge_vec`` recomputed
+        (one contiguous block per frame), with ``edge_vec`` recomputed
         differentiably from ``coord``/``box``.
 
     Raises
@@ -126,8 +129,34 @@ def build_neighbor_graph_ase(
         return np.asarray(x.detach().cpu()) if hasattr(x, "detach") else np.asarray(x)
 
     coord_np = _to_cpu_numpy(coord)
-    nf, nloc = coord_np.shape[:2]
-    coord_np = coord_np.reshape(nf, nloc, 3)
+    atype_np = _to_cpu_numpy(atype)
+    if n_node is None:
+        if (
+            coord_np.ndim != 3
+            or coord_np.shape[-1] != 3
+            or atype_np.shape != coord_np.shape[:2]
+        ):
+            raise ValueError(
+                "rectangular coord and atype must match; packed coordinates require n_node"
+            )
+        nf, nloc = coord_np.shape[:2]
+        counts = np.full(nf, nloc, dtype=np.int64)
+    else:
+        counts = _to_cpu_numpy(n_node)
+        if (
+            counts.ndim != 1
+            or counts.dtype.kind not in "iu"
+            or np.any(counts < 0)
+            or coord_np.shape != (int(counts.sum()), 3)
+            or atype_np.shape != (coord_np.shape[0],)
+        ):
+            raise ValueError(
+                "packed coord and atype must match the per-frame n_node counts"
+            )
+        counts = counts.astype(np.int64, copy=False)
+        nf = len(counts)
+    coord_np = coord_np.reshape(-1, 3)
+    offsets = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
     box_np = _to_cpu_numpy(box).reshape(nf, 3, 3) if box is not None else None
     periodic = box is not None
 
@@ -137,7 +166,7 @@ def build_neighbor_graph_ase(
     nframe_parts = []
     for f in range(nf):
         atoms = Atoms(
-            positions=coord_np[f],
+            positions=coord_np[offsets[f] : offsets[f + 1]],
             cell=(box_np[f] if periodic else None),
             pbc=periodic,
         )
@@ -157,8 +186,10 @@ def build_neighbor_graph_ase(
     # virtual atoms (atype < 0) are excluded as centers AND neighbors -- the
     # World-2 builder contract shared with the dense reference builder; the
     # geometric search above cannot know about them.
-    atype_np = _to_cpu_numpy(atype).reshape(nf, nloc)
-    keep = (atype_np[nframe_all, i_all] >= 0) & (atype_np[nframe_all, j_all] >= 0)
+    atype_np = atype_np.reshape(-1)
+    keep = (atype_np[offsets[nframe_all] + i_all] >= 0) & (
+        atype_np[offsets[nframe_all] + j_all] >= 0
+    )
     i_all, j_all = i_all[keep], j_all[keep]
     S_all, nframe_all = S_all[keep], nframe_all[keep]
 
@@ -169,7 +200,7 @@ def build_neighbor_graph_ase(
         coord,
         box,
         nframe_all,
-        np.full(nf, nloc, dtype=np.int64),
+        counts,
         layout=layout,
     )
     if pair_excl is not None:
@@ -179,5 +210,5 @@ def build_neighbor_graph_ase(
         atype_flat = xp.reshape(xp.asarray(atype), (-1,))
         graph = apply_pair_exclusion(graph, atype_flat, pair_excl, compact=compact)
     if with_csr or canonicalize:
-        graph = attach_edge_csr(graph, nf * nloc, canonicalize=canonicalize)
+        graph = attach_edge_csr(graph, len(coord_np), canonicalize=canonicalize)
     return graph

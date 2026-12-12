@@ -386,7 +386,13 @@ def apply_pair_exclusion(
     if pair_excl is None or len(pair_excl.get_exclude_types()) == 0:
         return graph
     xp = array_api_compat.array_namespace(graph.edge_mask)
-    keep = pair_excl.build_edge_exclude_mask(graph.edge_index, atype)
+    keep = (
+        pair_excl.build_edge_exclude_mask(
+            graph.edge_index, xp.maximum(atype, xp.zeros_like(atype))
+        )
+        if atype.shape[0]
+        else xp.zeros_like(graph.edge_mask)
+    )
     out = dataclasses.replace(
         graph,
         edge_mask=xp.logical_and(graph.edge_mask, xp.astype(keep, xp.bool)),
@@ -509,6 +515,10 @@ def compact_nodes(
     n_total = node_mask.shape[0]
 
     keep_index = xp.reshape(xp.nonzero(node_mask)[0], (-1,))
+    if n_total == 0:
+        if bool(xp.any(graph.edge_mask)):
+            raise ValueError("a graph with no nodes cannot carry an active edge")
+        return graph, keep_index
     # Position of each retained node on the compacted axis, and -1 for the
     # nodes that go away. Renumbering by a prefix sum keeps the frame blocks
     # contiguous and in order.
