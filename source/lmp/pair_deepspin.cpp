@@ -206,6 +206,9 @@ void PairDeepSpin::compute(int eflag, int vflag) {
     }
   }
 
+  if (do_compute_aparam || do_compute_fparam) {
+    prepare_parameter_computes(lmp);
+  }
   if (do_compute_aparam) {
     make_aparam_from_compute(daparam);
   } else if (aparam.size() > 0) {
