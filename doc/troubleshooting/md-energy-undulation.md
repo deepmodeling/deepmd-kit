@@ -1,14 +1,15 @@
 # The temperature undulates violently during the early stages of MD
 
-If the temperature spikes while using Kokkos, compare the ordinary and
-Kokkos pair styles on the same starting snapshot. If they agree but the run
-is still unstable, compare the first suspect configuration with reference
-data. Model deviation can help you choose configurations to check.
+If you use Kokkos, first compare the two pair styles on the same starting
+snapshot as described below. If they agree and the temperature still spikes,
+or if you use only the ordinary pair style, compare the first suspect
+configuration with reference data. Model deviation can help you choose
+configurations to check.
 
 For the comparison, use an edge- or graph-input `.pt2` model on one MPI rank.
 Models with dense neighbor-list input require the ordinary pair style.
 For periodic systems with a [long-range module](../model/long-range.md),
-the Kokkos style requires a compressed DPA4C model.
+the Kokkos style requires a compressed DPA4C model frozen for a CUDA device.
 
 Set `atom_modify map yes` before `read_restart` or `read_data`. Start both runs from the same restart,
 or use the same initial data, cell and velocities if no restart was written.
