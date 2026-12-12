@@ -34,6 +34,17 @@
 
 namespace LAMMPS_NS {
 
+// DeePMD Kokkos models require device pointers from the CUDA execution space.
+template <class DeviceType>
+inline int kokkos_model_device(Error* error) {
+#ifdef KOKKOS_ENABLE_CUDA
+  if (std::is_same<DeviceType, LMPDeviceType>::value) {
+    return Kokkos::Cuda().cuda_device();
+  }
+#endif
+  error->all(FLERR, "DeePMD Kokkos pair styles require a CUDA execution space");
+}
+
 #if defined(KOKKOS_ENABLE_CUDA)
 /// Arrangement of the 32 * K elements a warp holds K per lane in registers:
 /// element ``k * 32 + lane`` in register ``k`` of ``lane`` (register-major),
