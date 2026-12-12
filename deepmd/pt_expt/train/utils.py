@@ -8,12 +8,8 @@ from __future__ import (
 from contextlib import (
     contextmanager,
 )
-from pathlib import (
-    Path,
-)
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 import torch
@@ -113,28 +109,3 @@ class MatmulPrecisionPolicy:
             yield
         finally:
             torch.set_float32_matmul_precision(previous)
-
-
-def resolve_best_checkpoint_dir(
-    validating_params: dict[str, Any], save_ckpt: str
-) -> Path:
-    """
-    Resolve the directory for full-validation best checkpoints.
-
-    Parameters
-    ----------
-    validating_params : dict
-        The ``validating`` section of the training configuration.
-    save_ckpt : str
-        The regular checkpoint prefix from ``training.save_ckpt``.
-
-    Returns
-    -------
-    Path
-        ``validating.save_best_dir`` when set, otherwise the directory derived
-        from ``save_ckpt``.
-    """
-    save_best_dir = validating_params.get("save_best_dir")
-    if save_best_dir:
-        return Path(save_best_dir)
-    return Path(save_ckpt).parent

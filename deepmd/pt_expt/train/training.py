@@ -2241,7 +2241,7 @@ class Trainer(AbstractTrainer):
 
         self.default_best_dir = (
             self.ckpt_store.directory / (self.ckpt_store.prefix.name + ".best")
-            if training_params.get("save_dir") is not None
+            if training_params.get("save_dir")
             else self.ckpt_store.prefix.parent
         )
 

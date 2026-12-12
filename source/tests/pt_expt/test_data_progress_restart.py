@@ -1309,3 +1309,28 @@ def test_restart_preserves_legacy_best_directory(tmp_path, monkeypatch):
     assert resumed.start_step == 3
     resumed.run()
     assert best.read_bytes() == saved
+
+
+def test_empty_save_dir_preserves_best_on_restart(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=3, save_freq=3, save_ckpt="runs/model.ckpt", save_dir=""
+    )
+    config["validating"] = {
+        "full_validation": True,
+        "full_val_start": 3,
+        "validation_freq": 3,
+        "save_best": True,
+        "max_best_ckpt": 1,
+    }
+    get_trainer(deepcopy(config)).run()
+    best = next(Path("runs").glob("best.ckpt-3.t-*.pt"))
+    config["training"]["numb_steps"] = 6
+    resumed = get_trainer(config, restart_model=str(best))
+    assert resumed.default_best_dir == Path("runs")
+    resumed.run()
+    assert len(list(Path("runs").glob("best.ckpt-*.pt"))) == 1
+    assert not Path("runs/model.ckpt.best").exists()
