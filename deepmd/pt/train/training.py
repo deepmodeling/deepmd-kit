@@ -38,6 +38,9 @@ from deepmd.dpmodel.train import (
 from deepmd.dpmodel.train.data import (
     add_training_data_requirements,
 )
+from deepmd.dpmodel.train.validation import (
+    resolve_best_checkpoint_dir,
+)
 from deepmd.dpmodel.utils.multi_task import (
     get_case_embd_config,
 )
@@ -122,7 +125,6 @@ from deepmd.pt_expt.train.gradient import (
 from deepmd.pt_expt.train.utils import (
     count_parameters,
     infer_env_defaults,
-    resolve_best_checkpoint_dir,
     scoped_env_defaults,
 )
 from deepmd.pt_expt.train.validation import (
