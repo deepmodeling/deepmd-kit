@@ -1290,10 +1290,19 @@ def test_training_tensorboard_frequency(tmp_path, monkeypatch):
     assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
     validation_tag = next(tag for tag in log.Tags()["scalars"] if "/validation/" in tag)
     assert [e.step for e in log.Scalars(validation_tag)] == [1, 3]
+    from torch.utils.tensorboard import (
+        SummaryWriter,
+    )
+
+    with SummaryWriter("events") as writer:
+        writer.add_scalar("train/learning_rate", -1.0, 4)
     config["training"]["numb_steps"] = 6
     restart = get_trainer(config, restart_model="model.ckpt.pt")
     restart.run()
     log.Reload()
+    rates = log.Scalars("train/learning_rate")
+    assert [e.step for e in rates] == [1, 2, 4, 6]
+    assert all(e.value >= 0 for e in rates)
     assert [e.step for e in log.Scalars(validation_tag)] == [1, 3, 6]
 
 

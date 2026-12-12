@@ -677,9 +677,16 @@ class AbstractTrainer(ABC):
             self._training_failed = True
             raise
         finally:
-            if fout is not None:
-                fout.close()
-            self.on_train_end(tasks)
+            try:
+                if fout is not None:
+                    fout.close()
+            except Exception:
+                if not self._training_failed:
+                    self._training_failed = True
+                    raise
+                log.exception("Could not close the learning curve")
+            finally:
+                self.on_train_end(tasks)
 
     def select_task(self, tasks: TrainingTaskCollection) -> TrainingTask:
         """Select the task for the next optimizer step."""
