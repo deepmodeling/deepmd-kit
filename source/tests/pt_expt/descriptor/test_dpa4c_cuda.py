@@ -2477,7 +2477,9 @@ def test_fused_canonical_cpu_reference_matches_the_kernel(
 @pytest.mark.parametrize(
     ("channels", "lmax", "radial_modes", "bridged"),
     [
+        (8, 2, 0, False),
         (32, 2, 0, False),
+        (64, 2, 0, False),
         (64, 2, 0, True),
         (64, 3, 4, False),
         (128, 3, 4, True),
