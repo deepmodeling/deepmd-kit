@@ -175,12 +175,18 @@ For a PyTorch-only CUDA build on Linux, install a CUDA toolkit matching the vers
 
 ```sh
 export CUDA_HOME=/path/to/cuda
+export CUDA_PATH="$CUDA_HOME"
 export CUDAToolkit_ROOT="$CUDA_HOME"
 export CUDACXX="$CUDA_HOME/bin/nvcc"
 export PATH="$CUDA_HOME/bin:$PATH"
 export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
 nvcc --version
 python -c 'import torch; print(torch.version.cuda)'
+```
+
+Remove any conflicting CUDA paths (such as `-DCUDAToolkit_ROOT=...`) from `CMAKE_ARGS`. Once the versions match, install DeePMD-kit:
+
+```sh
 CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_CUDA_COMPILER=\"$CUDACXX\"" SKBUILD_BUILD_DIR="" \
   DP_VARIANT=cuda DP_ENABLE_PYTORCH=1 DP_ENABLE_TENSORFLOW=0 python -m pip install -Cbuild-dir= .
 ```
