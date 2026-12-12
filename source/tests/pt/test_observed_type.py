@@ -14,13 +14,35 @@ from unittest.mock import (
     patch,
 )
 
+import lmdb
+import msgpack
 import numpy as np
 import torch
 
+from deepmd.pt.utils.dataloader import (
+    DpLoaderSet,
+    collate_batch,
+)
+from deepmd.pt.utils.dataset import (
+    DeepmdDataSetForLoader,
+)
+from deepmd.pt.utils.dataset import collate_batch as dataset_collate_batch
+from deepmd.pt.utils.lmdb_dataset import (
+    LmdbDataset,
+)
 from deepmd.pt.utils.stat import (
+    _append_missing_type_frames,
     _restore_observed_type_from_file,
     _save_observed_type_to_file,
     collect_observed_types,
+    compute_output_stats,
+    make_stat_input,
+)
+from deepmd.utils.data import (
+    DataRequirementItem,
+)
+from deepmd.utils.data_group import (
+    GroupedDataset,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -70,6 +92,449 @@ class TestCollectObservedTypes(unittest.TestCase):
         type_map = ["O", "H"]
         result = collect_observed_types(sampled, type_map)
         self.assertEqual(result, ["O"])
+
+
+class _FakeMixedDataset:
+    """Minimal PyTorch dataset wrapper exposing stat coverage hooks."""
+
+    def __init__(self, min_pair_distances: tuple[float, ...] = (1.0, 1.0, 1.0)) -> None:
+        self.min_pair_distances = min_pair_distances
+
+    def __getitem__(self, index: int) -> dict:
+        """Return the representative frame containing the missing type."""
+        atom_type = 0 if index == 0 else 1
+        return {
+            "coord": np.full((6,), index, dtype=np.float32),
+            "atype": np.array([atom_type, -1], dtype=np.int32),
+            "box": np.eye(3, dtype=np.float32).reshape(-1),
+            "real_natoms_vec": np.array(
+                [2, 2, int(atom_type == 0), int(atom_type == 1)], dtype=np.int32
+            ),
+            "pair_margin": np.array(
+                [self.min_pair_distances[index] / 0.5], dtype=np.float64
+            ),
+            "find_pair_margin": np.float32(1.0),
+        }
+
+    def get_stat_type_coverage(
+        self, dataloader: object = None
+    ) -> tuple[np.ndarray, list[list[int]]]:
+        """Return per-type counts and candidate frame indices."""
+        del dataloader
+        return np.array([1, 2], dtype=np.int64), [[0], [1, 2]]
+
+    def get_stat_frame_batch(self, token: int, dataloader: object = None) -> dict:
+        """Collate one candidate frame on CPU."""
+        del dataloader
+        with torch.device("cpu"):
+            return collate_batch([self[int(token)]])
+
+
+def _write_pt_mixed_npy_system(
+    root: Path,
+    sets: list[dict],
+    *,
+    type_map: list[str],
+    type_raw: list[int] | None = None,
+) -> Path:
+    """Create a real mixed-type NumPy system directory on disk."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "type_map.raw").write_text("\n".join(type_map) + "\n")
+    first_types = np.asarray(sets[0]["real_atom_types"])
+    natoms = first_types.shape[1]
+    if type_raw is None:
+        type_raw = [0] * natoms
+    (root / "type.raw").write_text("\n".join(str(t) for t in type_raw) + "\n")
+    for idx, spec in enumerate(sets):
+        set_dir = root / f"set.{idx:03d}"
+        set_dir.mkdir(parents=True, exist_ok=True)
+        real_types = np.asarray(spec["real_atom_types"])
+        nframes = real_types.shape[0]
+        coords = np.asarray(spec["coord"], dtype=np.float64).reshape(nframes, -1)
+        boxes = np.tile((np.eye(3) * 10.0).reshape(-1), (nframes, 1)).astype(np.float64)
+        np.save(set_dir / "coord.npy", coords)
+        np.save(set_dir / "box.npy", boxes)
+        np.save(set_dir / "real_atom_types.npy", real_types)
+        if "energy" in spec and spec["energy"] is not None:
+            np.save(
+                set_dir / "energy.npy",
+                np.asarray(spec["energy"], dtype=np.float64).reshape(nframes, 1),
+            )
+    return root
+
+
+def _create_pt_mixed_lmdb(
+    path: Path,
+    frames: list[dict],
+    *,
+    type_map: list[str],
+) -> Path:
+    """Create a real LMDB dataset on disk for PyTorch stat tests."""
+    env = lmdb.open(str(path), map_size=10 * 1024 * 1024)
+    with env.begin(write=True) as txn:
+        meta = {
+            "nframes": len(frames),
+            "frame_idx_fmt": "012d",
+            "type_map": list(type_map),
+            "frame_nlocs": [len(frame["atom_types"]) for frame in frames],
+            "system_info": {
+                "natoms": [len(frames[0]["atom_types"])] + [0] * (len(type_map) - 1),
+                "formula": "test",
+            },
+        }
+        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+        for idx, spec in enumerate(frames):
+            atype = np.asarray(spec["atom_types"], dtype=np.int64)
+            coord = np.asarray(spec["coord"], dtype=np.float64).reshape(-1, 3)
+            box = (np.eye(3) * 10.0).astype(np.float64)
+            ener = np.asarray([spec["energy"]], dtype=np.float64)
+            record = {
+                "atom_types": {
+                    "type": "<i8",
+                    "shape": atype.shape,
+                    "data": atype.tobytes(),
+                },
+                "coords": {
+                    "type": "<f8",
+                    "shape": coord.shape,
+                    "data": coord.tobytes(),
+                },
+                "cells": {
+                    "type": "<f8",
+                    "shape": box.shape,
+                    "data": box.tobytes(),
+                },
+                "energies": {
+                    "type": "<f8",
+                    "shape": ener.shape,
+                    "data": ener.tobytes(),
+                },
+            }
+            txn.put(
+                format(idx, "012d").encode(),
+                msgpack.packb(record, use_bin_type=True),
+            )
+    env.close()
+    return path
+
+
+class TestStatSamplingCoverage(unittest.TestCase):
+    """Mixed-type statistics samples should cover all dataset types."""
+
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp())
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir)
+
+    def test_make_stat_input_covers_later_valid_rare_type(self) -> None:
+        """The public caller supplements its bounded sample after filtering."""
+        dataset = _FakeMixedDataset((1.0, 0.1, 0.8))
+        with torch.device("cpu"):
+            # The one-batch budget initially observes only type 0. Type 1's
+            # first representative is rejected; its later frame must survive
+            # supplementation, concatenation, and final device conversion.
+            dataloader = [collate_batch([dataset[index]]) for index in range(3)]
+            for options in (
+                {"min_pair_dist": 0.5},
+                {"filter_enabled_by_system": [True]},
+            ):
+                with self.subTest(options=options):
+                    sampled = make_stat_input(
+                        [dataset], [dataloader], nbatches=1, **options
+                    )
+                    self.assertEqual(len(sampled), 1)
+                    result = sampled[0]
+                    torch.testing.assert_close(
+                        result["atype"].cpu(),
+                        torch.tensor([[0, -1], [1, -1]], dtype=torch.int32),
+                    )
+                    torch.testing.assert_close(
+                        result["coord"].cpu(),
+                        torch.stack([torch.zeros(6), torch.full((6,), 2.0)]),
+                    )
+                    self.assertTrue(torch.all(result["pair_margin"] >= 1.0))
+                    self.assertTrue(
+                        torch.all(result["real_natoms_vec"][:, 2:].sum(dim=0) > 0)
+                    )
+
+    def test_append_missing_mixed_type_frame(self) -> None:
+        """Append a representative frame under an explicit CPU device."""
+        with torch.device("cpu"):
+            sys_stat = {
+                "coord": [torch.zeros((1, 6), dtype=torch.float32)],
+                "atype": [torch.tensor([[0, -1]], dtype=torch.int32)],
+                "box": [torch.eye(3, dtype=torch.float32).reshape(1, 9)],
+                "real_natoms_vec": [torch.tensor([[2, 2, 1, 0]], dtype=torch.int32)],
+            }
+
+            _append_missing_type_frames(sys_stat, _FakeMixedDataset())
+
+            self.assertEqual(len(sys_stat["real_natoms_vec"]), 2)
+            sampled_counts = torch.cat(sys_stat["real_natoms_vec"], dim=0)[:, 2:].sum(
+                dim=0
+            )
+            self.assertTrue(torch.all(sampled_counts > 0))
+
+    def test_append_missing_type_uses_later_valid_distance_frame(self) -> None:
+        """Skip a too-close rare-type frame and append a later valid one."""
+        with torch.device("cpu"):
+            sys_stat = {
+                "coord": [torch.zeros((1, 6), dtype=torch.float32)],
+                "atype": [torch.tensor([[0, -1]], dtype=torch.int32)],
+                "box": [torch.eye(3, dtype=torch.float32).reshape(1, 9)],
+                "real_natoms_vec": [torch.tensor([[2, 2, 1, 0]], dtype=torch.int32)],
+            }
+
+            _append_missing_type_frames(
+                sys_stat,
+                _FakeMixedDataset((1.0, 0.1, 0.8)),
+                filter_enabled=True,
+            )
+
+            self.assertEqual(len(sys_stat["real_natoms_vec"]), 2)
+            torch.testing.assert_close(sys_stat["coord"][-1], torch.full((1, 6), 2.0))
+
+    def test_append_missing_type_warns_when_all_frames_are_too_close(self) -> None:
+        """Leave a type uncovered when no representative passes the threshold."""
+        with torch.device("cpu"):
+            sys_stat = {
+                "coord": [torch.zeros((1, 6), dtype=torch.float32)],
+                "atype": [torch.tensor([[0, -1]], dtype=torch.int32)],
+                "box": [torch.eye(3, dtype=torch.float32).reshape(1, 9)],
+                "real_natoms_vec": [torch.tensor([[2, 2, 1, 0]], dtype=torch.int32)],
+            }
+
+            with self.assertLogs("deepmd.pt.utils.stat", level="WARNING"):
+                _append_missing_type_frames(
+                    sys_stat,
+                    _FakeMixedDataset((1.0, 0.1, 0.2)),
+                    filter_enabled=True,
+                )
+
+            self.assertEqual(len(sys_stat["real_natoms_vec"]), 1)
+
+    def test_real_npy_label_availability_preserved_in_pt_bias_fit(self) -> None:
+        """Preserve find_energy through PT supplementation without corrupting bias."""
+        energy_req = [
+            DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True)
+        ]
+
+        # Case 1: energy 7 only on C-C; rare C-O is unlabeled.
+        sys_labeled_cc = _write_pt_mixed_npy_system(
+            self.tmpdir / "pt_labeled_cc",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": None,
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        loader = DpLoaderSet(
+            [str(sys_labeled_cc)], batch_size=1, type_map=["C", "O"], shuffle=False
+        )
+        loader.add_data_requirement(energy_req)
+        sampled = make_stat_input(loader.systems, loader.dataloaders, nbatches=1)
+        self.assertEqual(len(sampled), 2)
+        self.assertEqual(float(sampled[0]["find_energy"]), 1.0)
+        self.assertEqual(float(sampled[1]["find_energy"]), 0.0)
+        self.assertEqual(collect_observed_types(sampled, ["C", "O"]), ["C", "O"])
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 0.0])
+
+        # Case 2: energy 7 only on rare C-O; C-C is unlabeled (placeholder 0).
+        sys_labeled_co = _write_pt_mixed_npy_system(
+            self.tmpdir / "pt_labeled_co",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": None,
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        loader = DpLoaderSet(
+            [str(sys_labeled_co)], batch_size=1, type_map=["C", "O"], shuffle=False
+        )
+        loader.add_data_requirement(energy_req)
+        sampled = make_stat_input(loader.systems, loader.dataloaders, nbatches=1)
+        self.assertEqual(len(sampled), 2)
+        self.assertEqual(float(sampled[0]["find_energy"]), 0.0)
+        self.assertEqual(float(sampled[1]["find_energy"]), 1.0)
+        self.assertEqual(collect_observed_types(sampled, ["C", "O"]), ["C", "O"])
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 3.5])
+
+        # Case 3: unlabeled C-O followed by labeled C-O -> prefer labeled C-O.
+        sys_later_labeled = _write_pt_mixed_npy_system(
+            self.tmpdir / "pt_later_labeled",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": None,
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        loader = DpLoaderSet(
+            [str(sys_later_labeled)], batch_size=1, type_map=["C", "O"], shuffle=False
+        )
+        loader.add_data_requirement(energy_req)
+        sampled = make_stat_input(loader.systems, loader.dataloaders, nbatches=1)
+        self.assertEqual(len(sampled), 1)
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 6.5])
+
+    def test_real_npy_integral_float_atom_types_in_pt(self) -> None:
+        """Integral float real_atom_types.npy works with PT type_map remapping."""
+        sys_dir = _write_pt_mixed_npy_system(
+            self.tmpdir / "pt_float_types",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[1.0, 1.0, -1.0]], dtype=np.float64),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 5.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[1.0, 0.0, -1.0]], dtype=np.float64),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["O", "C"],
+            type_raw=[0, 0, 0],
+        )
+        loader = DpLoaderSet(
+            [str(sys_dir)], batch_size=1, type_map=["C", "O"], shuffle=False
+        )
+        loader.add_data_requirement(
+            [DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True)]
+        )
+        sampled = make_stat_input(loader.systems, loader.dataloaders, nbatches=1)
+        self.assertEqual(len(sampled), 1)
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 6.5])
+
+    def test_dataset_get_stat_frame_batch_without_dataloader_uses_collate_batch(
+        self,
+    ) -> None:
+        """Dataset fallback collation shares collate_batch without cyclic imports."""
+        self.assertIs(dataset_collate_batch, collate_batch)
+        sys_dir = _write_pt_mixed_npy_system(
+            self.tmpdir / "pt_dataset_collate",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        dataset = DeepmdDataSetForLoader(str(sys_dir), type_map=["C", "O"])
+        dataset.add_data_requirement(
+            [DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True)]
+        )
+        batch = dataset.get_stat_frame_batch(0, dataloader=None)
+        self.assertEqual(tuple(batch["coord"].shape), (1, 2, 3))
+        self.assertEqual(float(batch["find_energy"]), 1.0)
+
+    def test_real_lmdb_and_grouped_pt_datasets_cover_rare_types(self) -> None:
+        """PT LMDB and grouped NPY+LMDB datasets cover rare types with 1-batch budget."""
+        lmdb_frames = [
+            {
+                "atom_types": [0, 0],
+                "coord": [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                "energy": 7.0,
+            }
+            for _ in range(10)
+        ] + [
+            {
+                "atom_types": [0, 1],
+                "coord": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+                "energy": 10.0,
+            },
+        ]
+        lmdb_path = _create_pt_mixed_lmdb(
+            self.tmpdir / "pt_rare.lmdb", lmdb_frames, type_map=["C", "O"]
+        )
+        lmdb_ds = LmdbDataset(str(lmdb_path), ["C", "O"], batch_size=1)
+        lmdb_ds.add_data_requirement(
+            [DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True)]
+        )
+        try:
+            sampled = make_stat_input(lmdb_ds.systems, lmdb_ds.dataloaders, nbatches=1)
+            self.assertEqual(len(sampled), 1)
+            counts = sampled[0]["real_natoms_vec"][:, 2:].sum(dim=0).cpu().numpy()
+            self.assertTrue(np.all(counts > 0))
+            bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+            np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 6.5])
+        finally:
+            lmdb_ds.close()
+
+        # Grouped NPY + LMDB dataset in PT.
+        npy_dir = _write_pt_mixed_npy_system(
+            self.tmpdir / "pt_grouped_npy",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        npy_loader = DpLoaderSet(
+            [str(npy_dir)], batch_size=1, type_map=["C", "O"], shuffle=False
+        )
+        lmdb_child = LmdbDataset(str(lmdb_path), ["C", "O"], batch_size=1)
+        grouped = GroupedDataset(
+            [npy_loader, lmdb_child],
+            [{"systems": [str(npy_dir)]}, {"systems": str(lmdb_path)}],
+            [0.5, 0.5],
+        )
+        grouped.add_data_requirement(
+            [DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True)]
+        )
+        try:
+            sampled = make_stat_input(grouped.systems, grouped.dataloaders, nbatches=1)
+            self.assertEqual(len(sampled), 2)
+            for sys_sample in sampled:
+                counts = sys_sample["real_natoms_vec"][:, 2:].sum(dim=0).cpu().numpy()
+                self.assertTrue(np.all(counts > 0))
+            bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+            np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 6.5])
+        finally:
+            grouped.close()
 
 
 class TestObservedTypeStatFile(unittest.TestCase):

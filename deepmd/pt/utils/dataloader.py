@@ -24,9 +24,6 @@ from torch.utils.data import (
     Dataset,
     WeightedRandomSampler,
 )
-from torch.utils.data._utils.collate import (
-    collate_tensor_fn,
-)
 from torch.utils.data.distributed import (
     DistributedSampler,
 )
@@ -40,6 +37,7 @@ from deepmd.pt.utils import (
 )
 from deepmd.pt.utils.dataset import (
     DeepmdDataSetForLoader,
+    collate_batch,
 )
 from deepmd.pt.utils.env import (
     DEVICE,
@@ -276,26 +274,6 @@ class DpLoaderSet(Dataset):
     def preload_and_modify_all_data_torch(self) -> None:
         for system in self.systems:
             system.preload_and_modify_all_data_torch()
-
-
-def collate_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
-    example = batch[0]
-    result = {}
-    for key in example.keys():
-        if "find_" in key:
-            result[key] = batch[0][key]
-        else:
-            if batch[0][key] is None:
-                result[key] = None
-            elif key == "fid":
-                result[key] = [d[key] for d in batch]
-            elif key == "type":
-                continue
-            else:
-                result[key] = collate_tensor_fn(
-                    [torch.as_tensor(d[key]) for d in batch]
-                )
-    return result
 
 
 class DpDataLoader(DataLoader):

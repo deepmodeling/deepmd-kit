@@ -5,8 +5,13 @@ from typing import (
     Any,
 )
 
+import numpy as np
+import torch
 from torch.utils.data import (
     Dataset,
+)
+from torch.utils.data._utils.collate import (
+    collate_tensor_fn,
 )
 
 from deepmd.pt.modifier import (
@@ -19,6 +24,27 @@ from deepmd.utils.data import (
     DataRequirementItem,
     DeepmdData,
 )
+
+
+def collate_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
+    """Collate per-frame dataset dictionaries into one PyTorch batch."""
+    example = batch[0]
+    result = {}
+    for key in example.keys():
+        if "find_" in key:
+            result[key] = batch[0][key]
+        else:
+            if batch[0][key] is None:
+                result[key] = None
+            elif key == "fid":
+                result[key] = [d[key] for d in batch]
+            elif key == "type":
+                continue
+            else:
+                result[key] = collate_tensor_fn(
+                    [torch.as_tensor(d[key]) for d in batch]
+                )
+    return result
 
 
 class DeepmdDataSetForLoader(Dataset):
@@ -79,3 +105,23 @@ class DeepmdDataSetForLoader(Dataset):
 
     def preload_and_modify_all_data_torch(self) -> None:
         self._data_system.preload_and_modify_all_data_torch(max(1, NUM_WORKERS))
+
+    def get_stat_possible_types(self, dataloader: Any = None) -> np.ndarray | None:
+        """Return model type indices that can occur in this dataset."""
+        del dataloader
+        return self._data_system.get_mixed_type_possible_types()
+
+    def get_stat_type_coverage(
+        self, dataloader: Any = None
+    ) -> tuple[np.ndarray | None, list[list[int]] | None]:
+        """Return full-system type counts and candidate frame indices."""
+        del dataloader
+        return self._data_system.get_mixed_type_coverage()
+
+    def get_stat_frame_batch(
+        self, token: int, dataloader: Any = None
+    ) -> dict[str, Any]:
+        """Load and collate one candidate frame through the dataset's loader path."""
+        collate_fn = getattr(dataloader, "collate_fn", None) or collate_batch
+        with torch.device("cpu"):
+            return collate_fn([self[int(token)]])
