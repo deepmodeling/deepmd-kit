@@ -159,7 +159,8 @@ class DP(Calculator):
         will infer this information from model, by default None
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
         Supported for TensorFlow frozen graphs (.pb) and PyTorch Exportable
-        neighbor-list models. For graph exports, use ``neighbor_graph_method='ase'``.
+        neighbor-list or edge-input models, including compatible checkpoints
+        frozen with ``freeze=True``. For graph models, use ``neighbor_graph_method='ase'``.
     head : Union[str, None], optional
         a specific model branch choosing from pretrained model, by default None
     nlist_backend : str, optional
