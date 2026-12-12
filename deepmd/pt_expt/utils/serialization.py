@@ -3500,6 +3500,14 @@ def _deserialize_to_file_pt2(
     # shared options.
     lower_configs = dict(aoti_configs)
     fused = metadata.get("canonical_evaluator") in ("dpa1", "dpa4c")
+    # The PyTorch 2.10 CPU vectorized lower gives incorrect forces for
+    # compressed charge-conditioned exports. Keep the workaround local to them.
+    if (
+        _env.DEVICE.type == "cpu"
+        and _torch_release() == (2, 10)
+        and charge_state_descriptor is not None
+    ):
+        lower_configs["cpp.simdlen"] = 1
     if fused:
         lower_configs["aot_inductor.use_runtime_constant_folding"] = True
     if charge_state_descriptor is not None:

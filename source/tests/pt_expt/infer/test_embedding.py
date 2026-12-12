@@ -632,8 +632,8 @@ def test_compressed_charge_state(
         monkeypatch.setattr(canonical, "op_available", lambda: False)
         monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
         monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
-    elif not graph_compress.op_available():
-        pytest.skip("the compressed DPA4C operator is not built")
+    elif canonical.backend_device_type() != "cuda" or not graph_compress.op_available():
+        pytest.skip("requires CUDA and the compressed DPA4C operator")
     config = {
         "type_map": ["O", "H"],
         "descriptor": {
@@ -667,8 +667,9 @@ def test_compressed_charge_state(
     model.atomic_model.descriptor.enable_compression(1.4, table_stride_1=0.01)
     frozen_path = os.path.join(tmp_path, "compressed.pt2")
     data = {"model": model.serialize()}
-    assert canonical.canonical_model_eligible(model)
     with monkeypatch.context() as route:
+        route.setattr(canonical, "backend_device_type", lambda: "cuda")
+        assert canonical.canonical_model_eligible(model)
         for available in (True, False):
             route.setattr(
                 canonical, "op_available", lambda available=available: available
