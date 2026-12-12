@@ -23,6 +23,7 @@
 #include "commonPTExpt.h"
 #include "device.h"
 #include "errors.h"
+#include "local_node_extent.h"
 #include "longRangePTExpt.h"
 #include "neighbor_list.h"
 
@@ -36,9 +37,8 @@ using deepmd::ptexpt::read_zip_entry;
 using namespace deepmd;
 
 namespace {
-// ``extend_graph_aparam`` and ``check_graph_aparam_flat`` moved to
-// commonPT.h (deepmd namespace) so DeepSpinPTExpt.cc can share them for its
-// native-spin graph route.
+// ``extend_graph_aparam`` and ``check_graph_aparam_flat`` live in commonPT.h
+// (deepmd namespace), which NativeSpinPTExpt.cc shares for its graph route.
 
 // Wait for the evaluation that the calling thread enqueued on its current
 // stream of ``device``, on which the device-resident entry points without a
@@ -208,7 +208,7 @@ void DeepPotPTExpt::init(const std::string& model,
 
   int gpu_num = torch::cuda::device_count();
   gpu_id = (gpu_num > 0) ? (gpu_rank % gpu_num) : 0;
-  gpu_enabled = torch::cuda::is_available();
+  gpu_enabled = ptexpt::package_runs_on_cuda(model);
 
   std::string device_str;
   if (!gpu_enabled) {
@@ -292,21 +292,22 @@ void DeepPotPTExpt::init(const std::string& model,
         metadata["lower_input_kind"].as_string();
     lower_input_is_edge_ = lower_input_kind == "edge_vec";
     lower_input_is_graph_ = lower_input_kind == "graph";
-    lower_input_is_canonical_ = lower_input_kind == "dpa1_canonical" ||
-                                lower_input_kind == "dpa4c_canonical";
-    // Whether the force assembly of the compact lower reads the source CSR on
-    // every call, as the archive records it; an archive without the record
-    // reads it for compressed DPA1 and for a long-range module.
+    lower_input_is_canonical_ = lower_input_kind == ptexpt::kCanonicalLowerKind;
+    // What the compact lower reads beyond the destination-major graph, as the
+    // archive records it: the source CSR on every call, and the reverse of
+    // every edge.
     canonical_requires_source_csr_ =
-        metadata.obj_val.count("canonical_requires_source_csr")
-            ? metadata["canonical_requires_source_csr"].as_bool()
-            : lower_input_kind == "dpa1_canonical" ||
-                  (lower_input_is_canonical_ && long_range_);
+        lower_input_is_canonical_ &&
+        metadata["canonical_requires_source_csr"].as_bool();
+    canonical_requires_reciprocal_ =
+        lower_input_is_canonical_ &&
+        metadata["canonical_requires_reciprocal"].as_bool();
   } else {
     lower_input_is_edge_ = false;
     lower_input_is_graph_ = false;
     lower_input_is_canonical_ = false;
     canonical_requires_source_csr_ = false;
+    canonical_requires_reciprocal_ = false;
   }
   // A model with a long-range module reads the all-pairs topology of the
   // frame after its other inputs, and, when the module serves periodic
@@ -490,6 +491,16 @@ void DeepPotPTExpt::init(const std::string& model,
     check_charge_spin_domain(default_chg_spin_, chg_spin_table_ranges_);
   }
 
+  // The compact lower of a model that reads its charge/spin condition as an
+  // input takes it from memory of the model, which a replay reads again and
+  // ``set_charge_spin`` rewrites in place.
+  if (lower_input_is_canonical_ && dchgspin > 0) {
+    canonical_charge_spin_ = ptexpt::make_chg_spin_tensor(
+        default_chg_spin_, dchgspin,
+        gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
+                    : torch::Device(torch::kCPU));
+  }
+
   int num_intra_nthreads, num_inter_nthreads;
   get_env_nthreads(num_intra_nthreads, num_inter_nthreads);
   if (num_inter_nthreads) {
@@ -537,8 +548,8 @@ void DeepPotPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
       if (gpu_enabled) {
         ptexpt::synchronize_device(gpu_id);
       }
-      if (canonical_replay_) {
-        canonical_replay_->invalidate();
+      if (canonical_execution_) {
+        canonical_execution_->invalidate();
       }
       charge_state_fold_->apply(charge_spin,
                                 gpu_enabled
@@ -548,6 +559,19 @@ void DeepPotPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
       if (gpu_enabled) {
         ptexpt::synchronize_device(gpu_id);
       }
+    });
+  }
+  if (canonical_charge_spin_.defined()) {
+    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
+    translate_error([&] {
+      // Evaluations still in flight, and a captured evaluation, read the
+      // condition in place, so it changes once the device has finished them;
+      // the copy from host memory returns once the condition is written.
+      if (gpu_enabled) {
+        ptexpt::synchronize_device(gpu_id);
+      }
+      canonical_charge_spin_.copy_(ptexpt::make_chg_spin_tensor(
+          charge_spin, dchgspin, torch::Device(torch::kCPU)));
     });
   }
   default_chg_spin_.swap(next_charge_spin);
@@ -661,19 +685,24 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_canonical_graph(
     const torch::Tensor& destination_row_ptr,
     const torch::Tensor& source_row_ptr,
     const torch::Tensor& source_order,
+    const torch::Tensor& charge_spin,
     const torch::Tensor& coord,
     const void* world,
     const torch::Tensor& cell,
     const ptexpt::HaloTensors& halo) {
   // The inputs that follow the graph come in the order of the compact lower:
-  // the positions, the communicator and the cell of a long-range module, and
-  // the communicator and the halo exchange of further message-passing blocks.
+  // the charge/spin condition of a model that reads it, the positions, the
+  // communicator and the cell of a long-range module, and the communicator
+  // and the halo exchange of further message-passing blocks.
   const bool reads_halo = canonical_graph_requires_halo();
   std::vector<torch::Tensor> inputs = {
       atype,          n_node,
       n_local,        canonicalIndexBytes(source),
       edge_vec,       destination_row_ptr,
       source_row_ptr, source_order};
+  if (dchgspin > 0) {
+    inputs.push_back(charge_spin);
+  }
   if (long_range_) {
     inputs.push_back(coord);
   }
@@ -736,7 +765,7 @@ void DeepPotPTExpt::join_long_range_exchange(const void* world,
       torch::zeros({1}, i64), torch::ones({1}, i64), torch::zeros({1}, i64),
       torch::zeros({2}, i64.dtype(torch::kInt32)),
       torch::zeros({2, 3}, i64.dtype(torch::kFloat32)), torch::zeros({2}, i64),
-      torch::zeros({2}, i64), torch::arange(2, i64),
+      torch::zeros({2}, i64), torch::arange(2, i64), canonical_charge_spin_,
       torch::zeros({1, 3}, i64.dtype(torch::kFloat64)), world, cell_tensor(box),
       ptexpt::empty_halo(device));
 }
@@ -1174,7 +1203,7 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
           nlist_data.jlist, mapping_, nloc, nall_real,
           /*node_count=*/multi_rank ? nall_real : nloc,
           /*row_centers=*/&nlist_data.ilist, fold_to_local);
-      if (lower_input_is_canonical_ && has_message_passing_ && !multi_rank) {
+      if (canonical_requires_reciprocal_ && !multi_rank) {
         ptexpt::check_reciprocal_nlist(nlist_data.jlist, nlist_data.ilist,
                                        mapping_, dcoord, nloc, nall_real);
       }
@@ -1425,7 +1454,7 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
           host_atype.const_data_ptr<std::int64_t>(),
           pair_exclude_host_.empty() ? nullptr : pair_exclude_host_.data(),
           ntypes, static_cast<double>(rcut), graph_edge_fp32_,
-          /*with_source_csr=*/true, device, graph_scratch_);
+          /*with_source_csr=*/true, device);
       graph_pack.atype = node_atype;
       graph_pack.n_node = n_node_tensor;
       graph_pack.n_local = n_local_tensor;
@@ -1510,8 +1539,7 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
           host_atype.const_data_ptr<std::int64_t>(),
           pair_exclude_host_.empty() ? nullptr : pair_exclude_host_.data(),
           ntypes, static_cast<double>(rcut), graph_edge_fp32_,
-          graph_reads_source_csr_ || lower_input_is_canonical_, device,
-          graph_scratch_);
+          graph_reads_source_csr_ || lower_input_is_canonical_, device);
       graph_pack.atype = node_atype;
       graph_pack.n_node = n_node_tensor;
       graph_pack.n_local = n_local_tensor;
@@ -1529,7 +1557,8 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
         flat_outputs = run_model_canonical_graph(
             compact.atype, compact.n_node, compact.n_local, compact.source,
             compact.edge_vec, compact.destination_row_ptr,
-            compact.source_row_ptr, compact.source_order, node_coord, world,
+            compact.source_row_ptr, compact.source_order, charge_spin_tensor,
+            node_coord, world,
             long_range_ ? cell_tensor(long_range_box) : torch::Tensor(), halo);
       } else {
         flat_outputs = run_model_graph(
@@ -1918,7 +1947,8 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
       flat_outputs = run_model_canonical_graph(
           compact.atype, compact.n_node, compact.n_local, compact.source,
           compact.edge_vec, compact.destination_row_ptr, compact.source_row_ptr,
-          compact.source_order, node_coord, /*world=*/nullptr,
+          compact.source_order, charge_spin_tensor, node_coord,
+          /*world=*/nullptr,
           long_range_ ? cell_tensor(long_range_box) : torch::Tensor(),
           ptexpt::empty_halo(compact.atype.device()));
     } else {
@@ -2953,6 +2983,13 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
         long_range ? long_range_cell_->hold(long_range_box, gpu_id)
                    : torch::Tensor();
 
+    if (!canonical_execution_) {
+      canonical_execution_ = std::make_unique<ptexpt::CanonicalExecution>();
+    }
+    auto& execution = *canonical_execution_;
+    execution.prepare(!reads_halo && !long_range, nloc, nall_nodes, stream,
+                      opt_i64);
+    const auto rows = execution.rows;
     // The tensors over the caller's buffers are built inside the evaluation,
     // which a replay skips: wrapping a device buffer queries the driver for
     // the device that holds it.
@@ -2983,23 +3020,25 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       // The node counts are allocated inside the evaluation, so that a
       // captured graph owns them.
       auto n_node = torch::full({1}, nall_nodes, opt_i64);
-      auto n_local = torch::full({1}, nloc, opt_i64);
+      auto n_local = execution.count(nloc, opt_i64);
+      const deepmd::LocalNodeExtent local_extent(
+          n_local.data_ptr(), execution.domain() ? rows : nall_nodes);
       const auto coord = d_coord != nullptr
                              ? torch::from_blob(const_cast<double*>(d_coord),
                                                 {nall_nodes, 3}, opt_f64)
                              : torch::Tensor();
       std::map<std::string, torch::Tensor> output;
       extract_outputs(
-          output,
-          run_model_canonical_graph(
-              atype, n_node, n_local, source, edge_vec, destination_row_ptr,
-              source_row_ptr, source_order, coord, world, cell,
-              halo != nullptr
-                  ? ptexpt::halo_tensors(*halo, device, nloc, nall_nodes)
-                  : ptexpt::empty_halo(device)));
+          output, run_model_canonical_graph(
+                      atype, n_node, n_local, source, edge_vec,
+                      destination_row_ptr, source_row_ptr, source_order,
+                      canonical_charge_spin_, coord, world, cell,
+                      halo != nullptr ? ptexpt::halo_tensors(*halo, device,
+                                                             nloc, nall_nodes)
+                                      : ptexpt::empty_halo(device)));
       auto atom_energy = output["atom_energy"]
                              .reshape({nall_nodes})
-                             .slice(0, 0, nloc)
+                             .slice(0, 0, rows)
                              .contiguous();
       auto force = output["force"].reshape({nall_nodes, 3}).contiguous();
       // The results reach the fp64 outputs through ptexpt::copy_results. The
@@ -3014,8 +3053,9 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
         targets.push_back(torch::from_blob(d_virial, {9}, opt_f64));
         results.push_back(output["virial"].reshape({9}));
       }
-      if (nloc > 0) {
-        targets.push_back(torch::from_blob(d_atom_energy, {nloc}, opt_f64));
+      if (rows > 0) {
+        targets.push_back(
+            torch::from_blob(execution.energy(d_atom_energy), {rows}, opt_f64));
         results.push_back(atom_energy);
       }
       ptexpt::copy_results(targets, results, nall_nodes);
@@ -3024,16 +3064,11 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
             .copy_(output["atom_virial"].reshape({nall_nodes, 9}));
       }
     };
-    // A graph without halo nodes keeps its extents from step to step, so its
-    // evaluation is replayed; a domain's halo changes its extent at every
-    // neighbor rebuild, so a graph with halo nodes is evaluated eagerly, as
-    // is one whose halo exchange communicates between the kernels. A model
-    // with a long-range module reads the node positions, whose address is
-    // then part of the key, and is evaluated eagerly over several ranks,
-    // where it may communicate between its kernels. A replay reads the cell
-    // of its call, while the mesh size of the cell fixes the buffers and the
-    // launches of the evaluation, so the size joins the key.
-    bool replay = nloc == nall_nodes && halo == nullptr &&
+    // Independent short-range domains may replay while their buffers, total
+    // node extent, and owned bucket stay stable. Their exact ownership mask
+    // and final copy length are updated outside capture. Models that exchange
+    // halo features or long-range messages between kernels still run eagerly.
+    bool replay = execution.can_replay(nloc, nall_nodes, halo) &&
                   !(long_range && world != nullptr);
     std::array<std::int64_t, 3> mesh = {};
     if (long_range) {
@@ -3047,9 +3082,7 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
         long_range_mesh_calls_ =
             long_range_mesh_.has_value() ? 0 : kStableMeshCalls;
         long_range_mesh_ = mesh;
-        if (canonical_replay_) {
-          canonical_replay_->invalidate();
-        }
+        execution.invalidate();
       }
       if (long_range_mesh_calls_ < kStableMeshCalls) {
         ++long_range_mesh_calls_;
@@ -3059,31 +3092,19 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
     if (!replay) {
       evaluate();
     } else {
-      if (!canonical_replay_) {
-        canonical_replay_ = std::make_unique<ptexpt::GraphReplay>();
-      }
-      ptexpt::GraphReplay::Key key = {
-          ptexpt::address_key(d_atom_energy),
-          ptexpt::address_key(d_force),
-          ptexpt::address_key(d_virial),
-          ptexpt::address_key(d_atom_virial),
-          ptexpt::address_key(d_atype),
-          ptexpt::address_key(d_source),
-          ptexpt::address_key(d_edge_vec),
-          ptexpt::address_key(d_destination_row_ptr),
-          ptexpt::address_key(source_row_data),
-          ptexpt::address_key(source_order_data),
-          ptexpt::address_key(long_range ? d_coord : nullptr),
-          nloc,
-          nall_nodes,
-          edge_storage,
-          index_width};
+      auto key =
+          execution.key(d_atom_energy, d_force, d_virial, d_atom_virial,
+                        d_atype, d_source, d_edge_vec, d_destination_row_ptr,
+                        source_row_data, source_order_data);
       if (long_range) {
+        key.push_back(ptexpt::address_key(d_coord));
         key.push_back(ptexpt::address_key(cell.data_ptr()));
         key.insert(key.end(), mesh.begin(), mesh.end());
       }
-      canonical_replay_->run(key, gpu_id, evaluate);
+      execution.run(std::move(key), nall_nodes, edge_storage, index_width,
+                    gpu_id, evaluate);
     }
+    execution.copy_energy(d_atom_energy, nloc);
     if (long_range_periodic_) {
       long_range_cell_->record();
     }

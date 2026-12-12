@@ -82,6 +82,8 @@ def _update_changed_model_tensors(
             continue
         target_value = target_state_dict[key]
         if torch.is_tensor(target_value) and torch.is_tensor(source_value):
+            # The checkpoint keeps the device it was loaded to.
+            source_value = source_value.to(target_value.device)
             if (
                 target_value.shape == source_value.shape
                 and target_value.dtype == source_value.dtype
@@ -92,6 +94,57 @@ def _update_changed_model_tensors(
                 target_state_dict[key] = source_value.detach().clone()
         elif target_value != source_value:
             target_state_dict[key] = source_value
+
+
+def load_checkpoint_model(
+    state_dict: dict[str, Any], branch: str | None = None
+) -> tuple[Any, dict[str, Any]]:
+    """Build the model of a training checkpoint with its weights.
+
+    Parameters
+    ----------
+    state_dict : dict[str, Any]
+        Model state of the checkpoint, which holds the model parameters in
+        ``_extra_state``.
+    branch : str or None
+        Branch of a multi-task checkpoint; None for a single-task checkpoint.
+
+    Returns
+    -------
+    model : torch.nn.Module
+        The model of the checkpoint, or of its branch.
+    model_params : dict[str, Any]
+        The parameters that build this model.
+    """
+    from copy import (
+        deepcopy,
+    )
+
+    from deepmd.pt_expt.model.get_model import (
+        get_model,
+    )
+    from deepmd.pt_expt.train.wrapper import (
+        ModelWrapper,
+    )
+
+    model_params = state_dict["_extra_state"]["model_params"]
+    if branch is None:
+        model = get_model(deepcopy(model_params))
+        ModelWrapper(model).load_state_dict(state_dict)
+        return model, model_params
+    # A branch holds every weight it uses under its own prefix, the weights
+    # it shares with other branches included.
+    model_params = model_params["model_dict"][branch]
+    model = get_model(deepcopy(model_params))
+    prefix = f"model.{branch}."
+    ModelWrapper({branch: model}).load_state_dict(
+        {
+            key: value
+            for key, value in state_dict.items()
+            if key == "_extra_state" or key.startswith(prefix)
+        }
+    )
+    return model, model_params
 
 
 def _build_data_system(
@@ -335,9 +388,34 @@ class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
             train_data = get_neighbor_stat_data(
                 task_config.training_data_params, type_map
             )
-            updated_model_params, task_min_nbor_dist = BaseModel.update_sel(
-                train_data, type_map, dict(task_config.model_params)
-            )
+            model_params = dict(task_config.model_params)
+            # Match BaseModel dispatch, including normalized standard models.
+            model_type = model_params.get("type", "standard")
+            if model_type == "standard":
+                model_type = model_params.get("fitting", {}).get("type", "ener")
+            if (
+                model_type == "ener"
+                and model_params.get("descriptor", {}).get("type") == "dpa4c"
+            ):
+                # The common model implementation uses the dpmodel registry.
+                # DPA4C already supplies a device-aware pt_expt UpdateSel.
+                from deepmd.pt_expt.descriptor.dpa4c import (
+                    DescrptDPA4C,
+                )
+                from deepmd.pt_expt.utils.env import (
+                    DEVICE,
+                )
+
+                log.info("DPA4C neighbor statistics device: %s", DEVICE)
+                descriptor, task_min_nbor_dist = DescrptDPA4C.update_sel(
+                    train_data, type_map, dict(model_params["descriptor"])
+                )
+                model_params["descriptor"] = descriptor
+                updated_model_params = model_params
+            else:
+                updated_model_params, task_min_nbor_dist = BaseModel.update_sel(
+                    train_data, type_map, model_params
+                )
             min_nbor_dist[task_config.key] = task_min_nbor_dist
             if multi_task:
                 config["model"]["model_dict"][task_config.key] = updated_model_params
@@ -480,7 +558,7 @@ def freeze(
     model: str,
     output: str = "frozen_model",
     head: str | None = None,
-    lower_kind: str = "nlist",
+    lower_kind: str = "auto",
     *,
     with_comm: bool = True,
     compress: bool = False,
@@ -499,8 +577,11 @@ def freeze(
     head : str or None
         Head to freeze in multi-task mode.
     lower_kind : str
-        Lower-level export form: ``"nlist"`` (default, dense neighbor-list lower)
-        or ``"graph"`` (NeighborGraph edge-list lower). ``"graph"`` is only valid
+        Lower-level export form: ``"auto"`` (default) resolves to ``"graph"``
+        for a graph-capable model and to ``"nlist"`` otherwise; ``"nlist"``
+        (dense neighbor-list lower) or ``"graph"`` (NeighborGraph edge-list
+        lower) request one, and a requested ``"nlist"`` for a graph-capable
+        model is overridden with a warning. ``"graph"`` is only valid
         for graph-eligible models (``mixed_types`` and ``uses_graph_lower``:
         dpa1/se_atten with concat type embedding) and selects the C++ graph inference path;
         the per-atom virial is enabled for it (near-free in the graph path:
@@ -514,6 +595,9 @@ def freeze(
         graph lower, so ``lower_kind`` is resolved to ``"graph"`` for it
         regardless of the requested value -- before the export ABI and the
         default output suffix are selected.
+        On a CUDA device, the ``.pt2`` graph lower of a single-precision DPA4
+        model takes the compact canonical schema, which the LAMMPS Kokkos
+        pair styles feed from their device-resident neighbor lists.
     with_comm : bool, optional
         Include a communication artifact for models with cross-rank message
         passing, by default True. Disable for single-process inference.
@@ -525,12 +609,6 @@ def freeze(
     """
     import torch
 
-    from deepmd.pt_expt.model.get_model import (
-        get_model,
-    )
-    from deepmd.pt_expt.train.wrapper import (
-        ModelWrapper,
-    )
     from deepmd.pt_expt.utils.env import (
         DEVICE,
     )
@@ -554,27 +632,17 @@ def freeze(
     if multi_task:
         if head is None:
             raise ValueError(
-                "Multi-task model requires --head to specify which model to freeze. "
-                f"Available heads: {list(model_params['model_dict'].keys())}"
+                "Multi-task model requires --task to specify which model to freeze. "
+                f"Available tasks: {list(model_params['model_dict'].keys())}"
             )
         if head not in model_params["model_dict"]:
             raise ValueError(
                 f"Head '{head}' not found. "
                 f"Available: {list(model_params['model_dict'].keys())}"
             )
-        single_model_params = model_params["model_dict"][head]
-        prefix = f"model.{head}."
-        state_dict = {
-            key: value
-            for key, value in state_dict.items()
-            if key == "_extra_state" or key.startswith(prefix)
-        }
-    else:
-        single_model_params = model_params
-    m = get_model(single_model_params)
-    wrapper = ModelWrapper({head: m} if multi_task else m)
-    wrapper.load_state_dict(state_dict)
-
+    m, single_model_params = load_checkpoint_model(
+        state_dict, head if multi_task else None
+    )
     m.eval()
 
     # A graph-capable model ALWAYS freezes through the NeighborGraph lower.
@@ -582,14 +650,17 @@ def freeze(
     # graph-capable, so "can use graph" is deliberately the whole condition --
     # a separate "graph-required" capability would encode a distinction that
     # stops existing. It is also load-bearing: for native spin and for an
-    # analytical bridging term no dense lower exists at all, so the public
-    # default would otherwise fail deep inside the dense trace. Resolved HERE,
-    # before the export ABI and the default output suffix are chosen.
+    # analytical bridging term no dense lower exists at all. The default
+    # resolves to it silently; only a dense lower the caller requested is
+    # overridden with a warning. Resolved HERE, before the export ABI and
+    # the default output suffix are chosen.
     from deepmd.pt_expt.model.graph_lower import (
         model_uses_graph_lower,
     )
 
-    if lower_kind != "graph" and model_uses_graph_lower(m):
+    if lower_kind == "auto":
+        lower_kind = "graph" if model_uses_graph_lower(m) else "nlist"
+    elif lower_kind == "nlist" and model_uses_graph_lower(m):
         # WARNING, not info: this overrides what the caller asked for, and
         # the two lowers are not numerically identical (dpa1's graph and
         # dense attention semantics differ by ~1e-4), so the override must
@@ -597,8 +668,9 @@ def freeze(
         log.warning(
             "Requested lower_kind=%r is being OVERRIDDEN to 'graph': the "
             "dense (nlist) lower is deprecated in the pt_expt backend and "
-            "this model is graph-lower capable. The frozen artifact will be "
-            "a graph-kind .pt2, and its outputs may differ slightly from the "
+            "this model is graph-lower capable. The frozen artifact will take "
+            "the graph lower or, where it serves the model, the compact "
+            "canonical lower, and its outputs may differ slightly from the "
             "dense lower.",
             lower_kind,
         )
@@ -640,14 +712,18 @@ def freeze(
         return
 
     model_dict_serialized = m.serialize()
+    # A .pt2 archive of the graph lower takes the compact canonical schema
+    # where that serves the model on the target, as compression selects it.
     deserialize_to_file(
         output,
         {"model": model_dict_serialized, "model_def_script": single_model_params},
         do_atomic_virial=do_atomic_virial,
-        lower_kind=lower_kind,
+        lower_kind=(
+            "auto" if lower_kind == "graph" and output.endswith(".pt2") else lower_kind
+        ),
         with_comm=with_comm,
     )
-    log.info("Saved frozen model to %s (lower_kind=%s)", output, lower_kind)
+    log.info("Saved frozen model to %s", output)
 
 
 def change_bias(
@@ -665,7 +741,7 @@ def change_bias(
     Parameters
     ----------
     input_file : str
-        Path to the model file (.pt checkpoint or .pte frozen model).
+        Path to the model file (.pt training checkpoint).
     mode : str
         ``"change"`` or ``"set"``.
     bias_value : list or None
@@ -681,6 +757,20 @@ def change_bias(
     output : str or None
         Output file path.
     """
+    if not input_file.endswith(".pt"):
+        raise ValueError(
+            "dp --pt-expt change-bias requires a .pt training checkpoint. "
+            "Frozen .pte and .pt2 inputs are unsupported. Run dp --pt-expt "
+            "change-bias on the original .pt checkpoint, then run "
+            "dp --pt-expt freeze on the updated checkpoint."
+        )
+
+    if output is not None and output.endswith((".pte", ".pt2")):
+        raise ValueError(
+            "change-bias writes a training checkpoint. Use a .pt output, "
+            "then run dp --pt-expt freeze to create a .pte or .pt2 model."
+        )
+
     import torch
 
     from deepmd.common import (
@@ -688,9 +778,6 @@ def change_bias(
     )
     from deepmd.dpmodel.common import (
         to_numpy_array,
-    )
-    from deepmd.pt_expt.model.get_model import (
-        get_model,
     )
     from deepmd.pt_expt.train.training import (
         get_additional_data_requirement,
@@ -703,40 +790,22 @@ def change_bias(
     from deepmd.pt_expt.utils.env import (
         DEVICE,
     )
-    from deepmd.pt_expt.utils.serialization import (
-        deserialize_to_file,
-        serialize_from_file,
-    )
     from deepmd.pt_expt.utils.stat import (
         make_stat_input,
     )
 
-    if input_file.endswith(".pt"):
-        old_state_dict = torch.load(input_file, map_location=DEVICE, weights_only=True)
-        if "model" in old_state_dict:
-            model_state_dict = old_state_dict["model"]
-        else:
-            model_state_dict = old_state_dict
-        extra_state = model_state_dict.get("_extra_state")
-        if not isinstance(extra_state, dict) or "model_params" not in extra_state:
-            raise ValueError(
-                f"Unsupported checkpoint format at '{input_file}': missing "
-                "'_extra_state.model_params' in model state dict."
-            )
-        model_params = extra_state["model_params"]
-    elif input_file.endswith((".pte", ".pt2")):
-        pte_data = serialize_from_file(input_file)
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
-        )
-
-        model_to_change = BaseModel.deserialize(pte_data["model"])
-        model_params = pte_data.get("model_def_script")
+    old_state_dict = torch.load(input_file, map_location=DEVICE, weights_only=True)
+    if "model" in old_state_dict:
+        model_state_dict = old_state_dict["model"]
     else:
-        raise RuntimeError(
-            "The model provided must be a checkpoint file with a .pt extension "
-            "or a frozen model with a .pte/.pt2 extension"
+        model_state_dict = old_state_dict
+    extra_state = model_state_dict.get("_extra_state")
+    if not isinstance(extra_state, dict) or "model_params" not in extra_state:
+        raise ValueError(
+            f"Unsupported checkpoint format at '{input_file}': missing "
+            "'_extra_state.model_params' in model state dict."
         )
+    model_params = extra_state["model_params"]
 
     if mode == "change":
         bias_adjust_mode = "change-by-statistic"
@@ -745,20 +814,18 @@ def change_bias(
     else:
         raise ValueError(f"Unsupported mode '{mode}'. Expected 'change' or 'set'.")
 
-    if input_file.endswith(".pt"):
-        multi_task = "model_dict" in model_params
-        if multi_task:
-            raise NotImplementedError(
-                "Multi-task change-bias is not yet supported for the pt_expt backend."
-            )
-        type_map = model_params["type_map"]
-        model = get_model(model_params)
-        wrapper = ModelWrapper(model)
-        wrapper.load_state_dict(model_state_dict)
-        model_to_change = model
-
-    if input_file.endswith((".pte", ".pt2")):
-        type_map = model_to_change.get_type_map()
+    branches = model_params.get("model_dict")
+    if branches is not None and model_branch not in branches:
+        raise ValueError(
+            "A multi-task checkpoint requires --task to select the model to "
+            f"change. Available tasks: {list(branches)}"
+        )
+    # The branch of a multi-task checkpoint; a single-task one has none.
+    branch = model_branch if branches is not None else None
+    if branch is not None:
+        log.info(f"Changing out bias for model {branch}.")
+    model_to_change, branch_params = load_checkpoint_model(model_state_dict, branch)
+    type_map = branch_params["type_map"]
 
     if bias_value is not None:
         if "energy" not in model_to_change.model_output_type():
@@ -798,10 +865,12 @@ def change_bias(
         if numb_batch != 0:
             nbatches = numb_batch
         else:
-            # Cap at the minimum across systems so no system wraps and
-            # overweights short systems (matching PT behavior).
-            nbatches = min(data.get_nbatches())
-        sampled_data = make_stat_input(data, nbatches)
+            # Zero means every frame of every system. Each system is capped
+            # separately at its own pass length, so a short system does not
+            # wrap around and overweight its frames while a long one keeps
+            # contributing all of its frames.
+            nbatches = max(data.get_nbatches())
+        sampled_data = make_stat_input(data, nbatches, one_pass=True)
         model_to_change = model_change_out_bias(
             model_to_change,
             sampled_data,
@@ -809,36 +878,16 @@ def change_bias(
             preset_out_bias={},
         )
 
-    if input_file.endswith(".pt"):
-        output_path = (
-            output if output is not None else input_file.replace(".pt", "_updated.pt")
-        )
-        wrapper = ModelWrapper(model_to_change)
-        _update_changed_model_tensors(model_state_dict, wrapper.state_dict())
-        torch.save(old_state_dict, output_path)
-    elif input_file.endswith((".pte", ".pt2")):
-        output_path = (
-            output
-            if output is not None
-            else input_file.replace(".pte", "_updated.pte").replace(
-                ".pt2", "_updated.pt2"
-            )
-        )
-        model_dict = model_to_change.serialize()
-        # The updated archive keeps the lower and the per-atom virial of the
-        # input archive, so that only the bias changes. A compact canonical
-        # lower serves CUDA devices alone and is selected anew for the host,
-        # as compression selects it: it stays on a CUDA device, and a host
-        # without one exports the graph lower.
-        lower_kind = pte_data["lower_input_kind"]
-        if lower_kind in ("dpa1_canonical", "dpa4c_canonical"):
-            lower_kind = "auto"
-        deserialize_to_file(
-            output_path,
-            {"model": model_dict, "model_def_script": model_params},
-            do_atomic_virial=pte_data["do_atomic_virial"],
-            lower_kind=lower_kind,
-        )
+    output_path = (
+        output if output is not None else input_file.replace(".pt", "_updated.pt")
+    )
+    # The wrapper names the tensors of the model as the checkpoint does,
+    # so the other branches of a multi-task checkpoint stay as they are.
+    wrapper = ModelWrapper(
+        model_to_change if branch is None else {branch: model_to_change}
+    )
+    _update_changed_model_tensors(model_state_dict, wrapper.state_dict())
+    torch.save(old_state_dict, output_path)
     log.info(f"Saved model to {output_path}")
 
 
@@ -906,8 +955,9 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             model=FLAGS.model,
             output=FLAGS.output,
             head=FLAGS.head,
-            lower_kind=getattr(FLAGS, "lower_kind", "nlist"),
+            lower_kind=getattr(FLAGS, "lower_kind", "auto"),
             compress=getattr(FLAGS, "compress", False),
+            with_comm=not getattr(FLAGS, "no_comm_artifact", False),
         )
     elif FLAGS.command == "change-bias":
         change_bias(
@@ -919,6 +969,18 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             numb_batch=FLAGS.numb_batch,
             model_branch=FLAGS.model_branch,
             output=FLAGS.output,
+        )
+    elif FLAGS.command == "moe-merge":
+        from deepmd.pt_expt.entrypoints.moe_merge import (
+            moe_merge,
+        )
+
+        moe_merge(
+            input_file=FLAGS.INPUT,
+            output=FLAGS.output,
+            elements=FLAGS.elements,
+            charge_spin=FLAGS.charge_spin,
+            head=FLAGS.head,
         )
     elif FLAGS.command == "compress":
         from deepmd.pt_expt.entrypoints.compress import (

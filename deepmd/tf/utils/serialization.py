@@ -18,6 +18,7 @@ from deepmd.tf.utils.errors import (
 )
 from deepmd.tf.utils.graph import (
     get_tensor_by_name_from_graph,
+    is_compressed_model,
     load_graph_def,
 )
 from deepmd.tf.utils.sess import (
@@ -39,6 +40,11 @@ def serialize_from_file(model_file: str) -> dict:
         The serialized model data.
     """
     graph, graph_def = load_graph_def(model_file)
+    if is_compressed_model(graph):
+        raise ValueError(
+            "Cannot convert a compressed TensorFlow model. Convert the uncompressed model "
+            "first, then compress it with the target backend (e.g. dp --pt compress)."
+        )
     t_jdata = get_tensor_by_name_from_graph(graph, "train_attr/training_script")
     jdata = json.loads(t_jdata)
     model = Model(**jdata["model"])

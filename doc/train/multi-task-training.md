@@ -40,6 +40,7 @@ Specifically, there are several parts that need to be modified:
 - {ref}`model/shared_dict <model/shared_dict>`: The parameter definition of the shared part, including various descriptors,
   type maps (or even fitting nets can be shared). Each module can be defined with a user-defined `part_key`, such as `my_descriptor`.
   The content needs to align with the corresponding definition in the single-task training model component, such as the definition of the descriptor.
+  The {ref}`spin <model/spin>` and `preset_out_bias` settings can be defined here as well, so that branches with the same magnetic elements or the same reference energies write them once.
 
 - {ref}`model/model_dict <model/model_dict>`: The core definition of the model part and the explanation of sharing rules,
   starting with user-defined model name keys `model_key`, such as `my_model_1`.
@@ -58,6 +59,7 @@ Specifically, there are several parts that need to be modified:
       - Level 1: Shares type embedding only
     - Not all descriptors support all levels (e.g., se_a only supports level 0)
   - For fitting nets, we only support the default `shared_level`=0, where all parameters will be shared except for `bias_atom_e` and `case_embd`.
+  - `spin` and `preset_out_bias` are filled in the same way, such as `"spin": "my_spin"`. Each branch that names the entry uses it as if it were written in the branch; a branch that does not name it is unaffected.
   - To conduct multitask training, there are two typical approaches:
     1. **Descriptor sharing only**: Share the descriptor with `shared_level`=0. See [here](../../examples/water_multi_task/pytorch_example/input_torch.json) for an example.
     1. **Descriptor and fitting network sharing with data identification**:
@@ -73,6 +75,8 @@ Specifically, there are several parts that need to be modified:
 - {ref}`training/data_dict <training/data_dict>`: The data settings corresponding to each task model, specified by the `model_key`.
   Each `training/data_dict/model_key` contains the corresponding `training_data` and `validation_data` settings,
   which are the same as the definition in single-task training {ref}`training_data <training/training_data>` and {ref}`validation_data <training/validation_data>`.
+
+- On PyTorch and PyTorch Exportable, set {ref}`training/model_prob_policy <training/model_prob_policy>` to `epoch_length` with a fixed step budget to give each task the same expected number of nominal epochs. The trainers use their per-rank epoch batch counts, including filtering, batching and group probabilities, and agree on rank zero's counts. Changing a system or group probability can therefore change task weights even at fixed frame counts. Set explicit `model_prob` to hold them fixed. This selects the task; sampling groups and systems within that task follows the data configuration. Omit the option to keep native-size weighting. Explicit `model_prob` or `num_epoch_dict` retains precedence.
 
 - (Optional) {ref}`training/model_prob <training/model_prob>`: The sampling weight settings corresponding to each `model_key`, i.e., the probability weight in the training step.
   You can specify any positive real number weight for each task. The higher the weight, the higher the probability of being sampled in each training.

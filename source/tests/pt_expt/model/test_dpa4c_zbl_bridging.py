@@ -199,12 +199,21 @@ def _perturb(model: torch.nn.Module) -> None:
                 parameter.add_(0.3 * noise.to(parameter.device))
 
 
+@pytest.mark.parametrize("native_spin", [False, True], ids=["spin-free", "native-spin"])
 @pytest.mark.parametrize("methods", [("none", "zbl"), ("zbl", "none"), ("zbl", "zbl")])
-def test_multitask_shared_descriptor(methods: tuple[str, str]) -> None:
+def test_multitask_shared_descriptor(
+    methods: tuple[str, str], native_spin: bool
+) -> None:
     heads = {
         key: {**ZBL_CONFIG, "descriptor": "rep", "bridging_method": method}
         for key, method in zip(("first", "second"), methods, strict=True)
     }
+    for head in heads.values():
+        if head["bridging_method"] == "zbl":
+            head["bridging_support"] = 1
+    if native_spin:
+        heads = {key: _native_spin(head) for key, head in heads.items()}
+    evaluate = _evaluate_spin if native_spin else _evaluate
     config, links = preprocess_shared_params(
         {"shared_dict": {"rep": PLAIN_CONFIG["descriptor"]}, "model_dict": heads}
     )
@@ -229,8 +238,8 @@ def test_multitask_shared_descriptor(methods: tuple[str, str]) -> None:
         with torch.no_grad():
             for name, p in ref_params.items():
                 p.copy_(shared[name])
-        outputs = _evaluate(models[key], _cluster(distance))
-        expected = _evaluate(ref, _cluster(distance))
+        outputs = evaluate(models[key], _cluster(distance))
+        expected = evaluate(ref, _cluster(distance))
         for field in ("energy", "force"):
             torch.testing.assert_close(outputs[field], expected[field])
         outputs["energy"].sum().backward()
@@ -246,6 +255,17 @@ def test_multitask_shared_descriptor(methods: tuple[str, str]) -> None:
         else:
             torch.testing.assert_close(p.grad, sum(g for g in grads if g is not None))
 
+    if methods == ("zbl", "zbl"):
+        clamp_a, clamp_b = first.contact_clamp, second.contact_clamp
+        assert clamp_a is not clamp_b
+        contacts_a, edges_a = clamp_a.contacts.clone(), clamp_a.edges.clone()
+        contacts_b, edges_b = clamp_b.contacts.clone(), clamp_b.edges.clone()
+        evaluate(models["first"], _cluster(0.2))
+        assert not torch.equal(clamp_a.contacts, contacts_a)
+        assert not torch.equal(clamp_a.edges, edges_a)
+        torch.testing.assert_close(clamp_b.contacts, contacts_b, atol=0, rtol=0)
+        torch.testing.assert_close(clamp_b.edges, edges_b, atol=0, rtol=0)
+
 
 def test_linear_descriptor_selection() -> None:
     config = expand_bridging_method(copy.deepcopy(ZBL_CONFIG))
@@ -254,7 +274,7 @@ def test_linear_descriptor_selection() -> None:
     assert model.get_descriptor() is model.atomic_model.models[1].descriptor
 
     config["models"][0] = copy.deepcopy(config["models"][1])
-    with pytest.raises(AttributeError, match="no unique learned descriptor"):
+    with pytest.raises(ValueError, match="ambiguous"):
         get_model(config).get_descriptor()
 
 
@@ -809,7 +829,7 @@ class TestCompressedDPA4CZBLBridging:
 
     def test_compressed_model_exports_like_its_learned_part(self) -> None:
         data = {"model": self.model.to("cpu").serialize()}
-        expected = "dpa4c_canonical" if env.DEVICE.type == "cuda" else "graph"
+        expected = "dpa_canonical" if env.DEVICE.type == "cuda" else "graph"
         assert _resolve_lower_kind("model.pt2", data, "auto") == expected
         exported, metadata, _model_json, _output_keys = _trace_and_export(
             data,

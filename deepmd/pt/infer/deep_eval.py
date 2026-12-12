@@ -32,6 +32,7 @@ from deepmd.infer.deep_dos import (
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
+    _standardize_fparam_aparam,
 )
 from deepmd.infer.deep_polar import (
     DeepGlobalPolar,
@@ -91,6 +92,9 @@ from deepmd.utils.econf_embd import (
 )
 from deepmd.utils.model_branch_dict import (
     get_model_dict,
+)
+from deepmd.utils.pt_checkpoint import (
+    select_checkpoint_head,
 )
 
 if TYPE_CHECKING:
@@ -216,14 +220,8 @@ class DeepEval(DeepEvalBackend):
                 )
                 head = model_alias_dict[head]
 
-                self.input_param = self.input_param["model_dict"][head]
-                state_dict_head = {"_extra_state": state_dict["_extra_state"]}
-                for item in state_dict:
-                    if f"model.{head}." in item:
-                        state_dict_head[
-                            item.replace(f"model.{head}.", "model.Default.")
-                        ] = state_dict[item].clone()
-                state_dict = state_dict_head
+                state_dict = select_checkpoint_head(state_dict, head)
+                self.input_param = state_dict["_extra_state"]["model_params"]
             model = get_model(self.input_param).to(DEVICE)
             disable_jit = no_jit or _is_sezm_model_params(self.input_param)
             if not self.input_param.get("hessian_mode") and not disable_jit:
@@ -583,6 +581,14 @@ class DeepEval(DeepEvalBackend):
             cells = np.array(cells)
         natoms, numb_test = self._get_natoms_and_nframes(
             coords, atom_types, len(atom_types.shape) > 1
+        )
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            numb_test,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
         )
         if "grid" in kwargs and kwargs["grid"] is not None:
             grid_input = np.array(kwargs["grid"])
@@ -1469,6 +1475,17 @@ class DeepEval(DeepEvalBackend):
             cells = np.array(cells)
         natoms, numb_test = self._get_natoms_and_nframes(
             coords, atom_types, len(atom_types.shape) > 1
+        )
+        # Normalize shared parameter shorthand before auto batching. Otherwise
+        # a one-dimensional fparam/aparam is passed unchanged to every split,
+        # and _eval_embedding cannot reshape it to the split frame count.
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            numb_test,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
         )
         return self._eval_func(self._eval_embedding, numb_test, natoms)(
             coords, cells, atom_types, fparam, aparam, charge_spin, dtype

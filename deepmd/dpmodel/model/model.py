@@ -4,6 +4,12 @@ import copy
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
+from deepmd.dpmodel.atomic_model.inner_potential import (
+    InnerPotentialAtomicModel,
+)
+from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+    LinearEnergyAtomicModel,
+)
 from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
     PairTabAtomicModel,
 )
@@ -50,7 +56,9 @@ _model_factory = BackendModelFactory(
     backend_name="DP",
     atomic_model=DPAtomicModel,
     pairtab_model=PairTabAtomicModel,
+    linear_atomic_model=LinearEnergyAtomicModel,
     zbl_model=DPZBLModel,
+    inner_potential_model=InnerPotentialAtomicModel,
     long_range_base=BaseLongRange,
 )
 get_zbl_model = _model_factory.get_zbl_model

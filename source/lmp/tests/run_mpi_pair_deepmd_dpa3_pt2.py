@@ -25,6 +25,59 @@ from mpi4py import (
     MPI,
 )
 
+
+def check_padded_rows(lmp, model):
+    """Observe the extended node axis seen by the fused operator on this rank."""
+    from pathlib import (
+        Path,
+    )
+
+    import constants
+    import torch
+    from expected_ref import (
+        read_expected_ref,
+    )
+
+    ref = read_expected_ref(Path(model).with_suffix(".expected"))["default_state"]
+    lmp.command("unfix 1")  # Keep the reference coordinates through the rebuild.
+    lmp.command("compute p all pressure NULL pair")
+    lmp.command("thermo_style custom step pe c_p[1] c_p[2] c_p[3] c_p[4] c_p[5] c_p[6]")
+    lmp.command("thermo 1")
+    for step, command in enumerate(("run 0", "run 1 pre no post no")):
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True
+        ) as prof:
+            lmp.command(command)
+        assert lmp.extract_setting("neigh_ago") == 0
+        if step == 1:
+            assert lmp.get_thermo("nbuild") == 1
+        nodes = lmp.extract_setting("nlocal") + lmp.extract_setting("nghost")
+        expected = (nodes + 255) // 256 * 256
+        assert expected > nodes and lmp.extract_setting("nghost") > 0
+        # The atype tensor has one entry for each model row supplied by deepmd/kk.
+        rows = [
+            event.input_shapes[7][0]
+            for event in prof.events()
+            if event.name == "deepmd::dpa4c_canonical_compress_energy_force"
+        ]
+        assert rows == [expected], (rows, expected, nodes)
+        np.testing.assert_allclose(
+            lmp.get_thermo("pe"), ref["expected_e"].sum(), rtol=1e-5, atol=1e-5
+        )
+        forces = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
+        np.testing.assert_allclose(
+            forces, ref["expected_f"].reshape(-1, 3), rtol=1e-4, atol=1e-5
+        )
+        virial = (
+            lmp.numpy.extract_compute("p", 0, 1)[:6]
+            * lmp.get_thermo("vol")
+            / constants.nktv2p
+        )
+        np.testing.assert_allclose(
+            virial, ref["expected_tot_v"][[0, 4, 8, 1, 2, 5]], rtol=1e-4, atol=1e-5
+        )
+
+
 comm = MPI.COMM_WORLD
 rank = comm.Get_rank()
 
@@ -145,6 +198,11 @@ parser.add_argument(
     help="Check owned/ghost participation and the rebuild/reuse sequence of "
     "three Kokkos steps with --neigh-every 2.",
 )
+parser.add_argument(
+    "--check-padded-rows",
+    action="store_true",
+    help="Check the fused node extent and static reference outputs through a forced rebuild.",
+)
 args = parser.parse_args()
 if args.check_halo_cadence:
     assert args.kokkos and args.nsteps == 3 and args.neigh_every == 2
@@ -217,6 +275,14 @@ if args.pair_extra:
     pair_style_line += f" {args.pair_extra}"
 lmp.command(f"pair_style {pair_style_line}")
 lmp.command(f"pair_coeff {args.pair_coeff}")
+if args.check_padded_rows:
+    check_padded_rows(lmp, args.PB_FILE)
+    library = lmp.lib
+    lmp.close()
+    library.lammps_kokkos_finalize()
+    MPI.Finalize()
+    raise SystemExit(0)
+
 # Per-atom virial from the pair contribution. ``centroid/stress/atom``
 # is parallel-safe (rank-local data, gathered below). LAMMPS computes
 # stress*volume per atom in internal units; the parent test reverses
