@@ -37,6 +37,7 @@ from deepmd.utils.out_stat import (
     compute_stats_from_atomic,
     compute_stats_from_redu,
     get_redu_stat_scanner,
+    retained_stat_frames,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -48,6 +49,7 @@ from deepmd.utils.preset_out_bias import (
 from deepmd.utils.stat_file import (
     load_output_stat_full_scan,
     load_output_stats,
+    obsolete_intensive_scan,
     save_output_stat_full_scan,
     save_output_stats,
 )
@@ -139,6 +141,8 @@ def scan_redu_stats(
     ntypes: int,
     keys: Sequence[str],
     intensive: bool = False,
+    *,
+    type_mask: np.ndarray | None = None,
 ) -> ReduScanResult:
     """Accumulate exact reduced-label statistics over every training frame.
 
@@ -180,10 +184,15 @@ def scan_redu_stats(
             natoms = to_numpy_array(batch[natoms_key])[:, 2:]
             natoms_total += natoms.sum(axis=0).astype(np.int64)
             nframes += natoms.shape[0]
+            natoms, rows = retained_stat_frames(
+                natoms, type_mask if intensive else None
+            )
+            if not len(natoms):
+                continue
             for key in keys:
                 if key not in batch or float(batch.get(f"find_{key}", 0.0)) <= 0.0:
                     continue
-                label = to_numpy_array(batch[key])
+                label = to_numpy_array(batch[key])[rows]
                 if key not in stats:
                     var_shape = list(label.shape[1:])
                     stats[key] = ReduStatAccumulator(
@@ -297,6 +306,7 @@ def compute_output_stats(
     model_forward: Callable[..., paddle.Tensor] | None = None,
     stats_distinguish_types: bool = True,
     intensive: bool = False,
+    atom_exclude_types: list[int] | None = None,
 ) -> dict[str, Any]:
     """
     Compute the output statistics (e.g. energy bias) for the fitting net from packed data.
@@ -364,6 +374,10 @@ def compute_output_stats(
 
     # try to restore the bias from stat file
     bias_atom_e, std_atom_e = load_output_stats(stat_file_path, keys, assigned_bias)
+    if bias_atom_e is not None and obsolete_intensive_scan(
+        stat_file_path, intensive, atom_exclude_types
+    ):
+        bias_atom_e, std_atom_e = None, None
     if (
         bias_atom_e is not None
         and redu_scanner is not None
@@ -388,6 +402,11 @@ def compute_output_stats(
     if bias_atom_e is None:
         # only get data once, sampled is a list of dict[str, paddle.Tensor]
         sampled = merged() if callable(merged) else merged
+        if atom_exclude_types:
+            sampled = [
+                dict(system, atom_exclude_types=atom_exclude_types)
+                for system in sampled
+            ]
         if model_forward is not None:
             model_pred = _compute_model_predict(sampled, keys, model_forward)
         else:
@@ -583,18 +602,18 @@ def _compute_output_stats_global(
             if kk in merged_output
         }
 
-    scan = (
-        redu_scanner.scan(ntypes, keys, intensive)
-        if redu_scanner is not None and model_pred is None and stats_distinguish_types
-        else None
-    )
     # one model-level source writes atom_exclude_types onto every sample, so
     # the first one carries the mask the whole scan needs
     type_mask = (
         to_numpy_array(
             AtomExcludeMask(ntypes, sampled[0]["atom_exclude_types"]).get_type_mask()
         )
-        if scan is not None and "atom_exclude_types" in sampled[0]
+        if redu_scanner is not None and sampled and "atom_exclude_types" in sampled[0]
+        else None
+    )
+    scan = (
+        redu_scanner.scan(ntypes, keys, intensive, type_mask=type_mask)
+        if redu_scanner is not None and model_pred is None and stats_distinguish_types
         else None
     )
 
@@ -609,7 +628,9 @@ def _compute_output_stats_global(
                 type_mask=type_mask,
             )
             scanned_keys.add(kk)
-        elif kk in stats_input:
+        elif kk in stats_input and not (
+            scan is not None and intensive and type_mask is not None
+        ):
             if not stats_distinguish_types:
                 bias_atom_e[kk], std_atom_e[kk] = (
                     compute_stats_do_not_distinguish_types(

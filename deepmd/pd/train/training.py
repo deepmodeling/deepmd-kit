@@ -240,8 +240,12 @@ class Trainer:
                 # sampling a few batches per system can miss rare elements
                 # entirely; scan every frame for the output statistics instead
                 get_sample.redu_stat_scanner = ReduStatScanner(
-                    lambda ntypes, keys, intensive: scan_redu_stats(
-                        _training_data.dataloaders, ntypes, keys, intensive=intensive
+                    lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
+                        _training_data.dataloaders,
+                        ntypes,
+                        keys,
+                        intensive=intensive,
+                        **kwargs,
                     )
                 )
 

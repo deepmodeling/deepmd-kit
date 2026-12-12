@@ -203,6 +203,29 @@ def open_stat_file(
 
 
 _FULL_SCAN_ITEM = "output_stat_full_scan"
+# Version 1 was a boolean and normalized intensive labels before exclusions.
+_FULL_SCAN_VERSION = 2
+
+
+def obsolete_intensive_scan(
+    path: DPPath | None, intensive: bool, excluded: list[int] | None
+) -> bool:
+    """Reject read-only legacy fits and request a refit for writable caches."""
+    if (
+        not intensive
+        or not excluded
+        or path is None
+        or not load_output_stat_full_scan(path)
+    ):
+        return False
+    version = int(np.asarray((path / _FULL_SCAN_ITEM).load_numpy()).item())
+    if version >= _FULL_SCAN_VERSION:
+        return False
+    if getattr(path, "mode", None) == "r":
+        raise ValueError(
+            "Rebuild the read-only statistics cache for intensive outputs with excluded atom types."
+        )
+    return True
 
 
 def load_output_stat_full_scan(path: DPPath | None) -> bool:
@@ -245,7 +268,9 @@ def save_output_stat_full_scan(path: DPPath | None, full_scan: bool) -> None:
         return
     path.mkdir(exist_ok=True, parents=True)
     # a one-element array: the cache readers slice what they load
-    (path / _FULL_SCAN_ITEM).save_numpy(np.array([bool(full_scan)]))
+    (path / _FULL_SCAN_ITEM).save_numpy(
+        np.array([_FULL_SCAN_VERSION if full_scan else 0])
+    )
 
 
 def load_required_items(

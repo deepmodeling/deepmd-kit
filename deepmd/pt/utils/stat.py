@@ -36,6 +36,7 @@ from deepmd.utils.out_stat import (
     compute_stats_from_atomic,
     compute_stats_from_redu,
     get_redu_stat_scanner,
+    retained_stat_frames,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -47,6 +48,7 @@ from deepmd.utils.preset_out_bias import (
 from deepmd.utils.stat_file import (
     load_output_stat_full_scan,
     load_output_stats,
+    obsolete_intensive_scan,
     save_output_stat_full_scan,
     save_output_stats,
 )
@@ -360,22 +362,24 @@ def scan_redu_stats(
                 natoms = to_numpy_array(batch[natoms_key])[:, 2:]
                 natoms_total += natoms.sum(axis=0).astype(np.int64)
                 nframes += natoms.shape[0]
-                if intensive and type_mask is not None:
-                    natoms = natoms * type_mask
-                    valid = natoms.sum(axis=1) > 0
-                    if not valid.any():
-                        continue
-                    if not valid.all():
-                        batch = select_batch_frames(batch, torch.from_numpy(valid))
-                        natoms = natoms[valid]
+                natoms, rows = retained_stat_frames(
+                    natoms, type_mask if intensive else None
+                )
+                if not len(natoms):
+                    continue
                 present = [
                     key
                     for key in keys
                     if key in batch and float(batch.get(f"find_{key}", 0.0)) > 0.0
                 ]
                 if present and model_forward is not None:
+                    selected = (
+                        batch
+                        if isinstance(rows, slice)
+                        else select_batch_frames(batch, torch.from_numpy(rows))
+                    )
                     inputs = {
-                        k: v for k, v in batch.items() if isinstance(v, torch.Tensor)
+                        k: v for k, v in selected.items() if isinstance(v, torch.Tensor)
                     }
                     if float(batch.get("find_fparam", 1.0)) == 0.0:
                         inputs.pop("fparam", None)
@@ -387,7 +391,7 @@ def scan_redu_stats(
                             [inputs], present, model_forward
                         )
                 for key in present:
-                    label = to_numpy_array(batch[key])
+                    label = to_numpy_array(batch[key])[rows]
                     if model_forward is not None:
                         prediction = _reduce_model_prediction(
                             predictions[key][0], masks[0], intensive
@@ -642,6 +646,10 @@ def compute_output_stats(
 
     # try to restore the bias from stat file
     bias_atom_e, std_atom_e = load_output_stats(stat_file_path, keys, assigned_bias)
+    if bias_atom_e is not None and obsolete_intensive_scan(
+        stat_file_path, intensive, atom_exclude_types
+    ):
+        bias_atom_e, std_atom_e = None, None
     if (
         bias_atom_e is not None
         and redu_scanner is not None
@@ -904,6 +912,17 @@ def _compute_output_stats_global(
             if kk in merged_output
         }
 
+    # one model-level source writes atom_exclude_types onto every sample, so
+    # the first one carries the mask the whole scan needs
+    type_mask = (
+        to_numpy_array(
+            AtomExcludeMask(ntypes, sampled[0]["atom_exclude_types"]).get_type_mask()
+        )
+        if (residual_scan is not None or redu_scanner is not None)
+        and "atom_exclude_types" in sampled[0]
+        else None
+    )
+
     scan = residual_scan
     if (
         scan is None
@@ -911,16 +930,7 @@ def _compute_output_stats_global(
         and model_pred is None
         and stats_distinguish_types
     ):
-        scan = redu_scanner.scan(ntypes, keys, intensive)
-    # one model-level source writes atom_exclude_types onto every sample, so
-    # the first one carries the mask the whole scan needs
-    type_mask = (
-        to_numpy_array(
-            AtomExcludeMask(ntypes, sampled[0]["atom_exclude_types"]).get_type_mask()
-        )
-        if scan is not None and "atom_exclude_types" in sampled[0]
-        else None
-    )
+        scan = redu_scanner.scan(ntypes, keys, intensive, type_mask=type_mask)
 
     bias_atom_e = {}
     std_atom_e = {}
@@ -933,7 +943,11 @@ def _compute_output_stats_global(
                 type_mask=type_mask,
             )
             scanned_keys.add(kk)
-        elif residual_scan is None and kk in stats_input:
+        elif (
+            residual_scan is None
+            and kk in stats_input
+            and not (scan is not None and intensive and type_mask is not None)
+        ):
             if not stats_distinguish_types:
                 bias_atom_e[kk], std_atom_e[kk] = (
                     compute_stats_do_not_distinguish_types(

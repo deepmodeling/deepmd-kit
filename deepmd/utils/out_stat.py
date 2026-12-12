@@ -16,6 +16,19 @@ from deepmd.env import (
 )
 
 
+def retained_stat_frames(
+    natoms: np.ndarray, type_mask: np.ndarray | None
+) -> tuple[np.ndarray, slice | np.ndarray]:
+    """Return retained atom counts and the corresponding rows of intensive labels."""
+    if type_mask is None:
+        return natoms, slice(None)
+    counts = natoms * type_mask
+    keep = counts.sum(axis=1) > 0
+    if keep.all():
+        return counts, slice(None)
+    return counts[keep], keep
+
+
 def compute_stats_from_redu(
     output_redu: np.ndarray,
     natoms: np.ndarray,
@@ -392,12 +405,27 @@ class ReduStatScanner:
         self._cache: dict[tuple, ReduScanResult] = {}
 
     def scan(
-        self, ntypes: int, keys: Sequence[str], intensive: bool = False
+        self,
+        ntypes: int,
+        keys: Sequence[str],
+        intensive: bool = False,
+        *,
+        type_mask: np.ndarray | None = None,
     ) -> ReduScanResult:
         """Return the statistics for *keys*, scanning the data once per request."""
-        cache_key = (ntypes, tuple(keys), bool(intensive))
+        mask = (
+            tuple(bool(value) for value in type_mask)
+            if intensive and type_mask is not None and not np.all(type_mask)
+            else None
+        )
+        cache_key = (ntypes, tuple(keys), bool(intensive), mask)
         if cache_key not in self._cache:
-            self._cache[cache_key] = self._scan_fn(ntypes, tuple(keys), bool(intensive))
+            self._cache[cache_key] = self._scan_fn(
+                ntypes,
+                tuple(keys),
+                bool(intensive),
+                **({"type_mask": type_mask} if mask is not None else {}),
+            )
         return self._cache[cache_key]
 
     def scan_residual(

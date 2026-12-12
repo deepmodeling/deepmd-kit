@@ -630,3 +630,86 @@ def test_intensive_delta_bias_excludes_masked_atoms() -> None:
     with pytest.raises(RuntimeError, match="Fail to compute stat"):
         model.change_out_bias(sampled)
     torch.testing.assert_close(model.get_out_bias(), before)
+
+
+def test_full_intensive_scan_masks_before_normalization(monkeypatch):
+    from deepmd.pt.utils import (
+        stat,
+    )
+    from deepmd.utils.out_stat import (
+        ReduStatScanner,
+    )
+
+    batch = {
+        "find_energy": 1.0,
+        "natoms": torch.tensor([[2, 2, 1, 1], [1, 1, 0, 1]], device="cpu"),
+        "energy": torch.tensor([[2.0], [99.0]], device="cpu"),
+    }
+    monkeypatch.setattr(stat, "_full_pass_loader", lambda loader: loader)
+    scanner = ReduStatScanner(
+        lambda n, keys, intensive, **kwargs: stat.scan_redu_stats(
+            [[batch]], n, keys, intensive, **kwargs
+        )
+    )
+    result = scanner.scan(2, ["energy"], True, type_mask=np.array([1, 0]))
+    bias, _ = result.stats["energy"].solve()
+    np.testing.assert_allclose(bias.ravel(), [2, 0])
+    assert result.stats["energy"].nframes == 1
+    assert scanner.scan(2, ["energy"], True, type_mask=np.array([0, 1])) is not result
+
+    np.testing.assert_array_equal(result.natoms_total, [1, 2])
+    assert result.nframes == 2
+    sampled = Mock(return_value=[batch])
+    sampled.redu_stat_scanner = scanner
+    bias, _ = compute_output_stats(
+        sampled, 2, ["energy"], intensive=True, atom_exclude_types=[1]
+    )
+    np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [2, 0])
+    with pytest.raises(RuntimeError, match="Fail to compute stat"):
+        compute_output_stats(
+            sampled, 2, ["energy"], intensive=True, atom_exclude_types=[0, 1]
+        )
+
+
+def test_legacy_intensive_scan_refits_excluded_types(tmp_path, monkeypatch):
+    from deepmd.pt.utils import (
+        stat,
+    )
+
+    batch = {
+        "find_energy": 1.0,
+        "natoms": torch.tensor([[2, 2, 1, 1]], device="cpu"),
+        "energy": torch.tensor([[2.0]], device="cpu"),
+    }
+    monkeypatch.setattr(stat, "_full_pass_loader", lambda loader: loader)
+    cache = tmp_path / "stat.hdf5"
+
+    def fit(path):
+        sample = Mock(return_value=[batch])
+        sample.redu_stat_scanner = ReduStatScanner(
+            lambda n, keys, intensive, **kwargs: scan_redu_stats(
+                [[batch]], n, keys, intensive, **kwargs
+            )
+        )
+        bias, _ = compute_output_stats(
+            sample,
+            2,
+            ["energy"],
+            stat_file_path=path,
+            intensive=True,
+            atom_exclude_types=[1],
+        )
+        return bias["energy"].cpu().numpy()
+
+    cold = fit(None)
+    np.testing.assert_allclose(cold.ravel(), [2, 0])
+    _compute_energy_stats(cache, _energy_scan_sampler(4.0))
+    with open_stat_file(StatFileSpec(str(cache))) as path:
+        (path / "output_stat_full_scan").save_numpy(np.array([True]))
+    with open_stat_file(StatFileSpec(str(cache), "read")) as path:
+        with pytest.raises(ValueError, match="Rebuild"):
+            fit(path)
+    with open_stat_file(StatFileSpec(str(cache))) as path:
+        np.testing.assert_allclose(fit(path), cold)
+    with open_stat_file(StatFileSpec(str(cache), "read")) as path:
+        np.testing.assert_allclose(fit(path), cold)
