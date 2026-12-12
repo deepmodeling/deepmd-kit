@@ -23,6 +23,10 @@ from deepmd.pt.utils.dataloader import (
     DpLoaderSet,
     collate_batch,
 )
+from deepmd.pt.utils.dataset import (
+    DeepmdDataSetForLoader,
+)
+from deepmd.pt.utils.dataset import collate_batch as dataset_collate_batch
 from deepmd.pt.utils.lmdb_dataset import (
     LmdbDataset,
 )
@@ -434,6 +438,30 @@ class TestStatSamplingCoverage(unittest.TestCase):
         self.assertEqual(len(sampled), 1)
         bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
         np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 6.5])
+
+    def test_dataset_get_stat_frame_batch_without_dataloader_uses_collate_batch(
+        self,
+    ) -> None:
+        """Dataset fallback collation shares collate_batch without cyclic imports."""
+        self.assertIs(dataset_collate_batch, collate_batch)
+        sys_dir = _write_pt_mixed_npy_system(
+            self.tmpdir / "pt_dataset_collate",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+                    "energy": [10.0],
+                },
+            ],
+            type_map=["C", "O"],
+        )
+        dataset = DeepmdDataSetForLoader(str(sys_dir), type_map=["C", "O"])
+        dataset.add_data_requirement(
+            [DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True)]
+        )
+        batch = dataset.get_stat_frame_batch(0, dataloader=None)
+        self.assertEqual(tuple(batch["coord"].shape), (1, 2, 3))
+        self.assertEqual(float(batch["find_energy"]), 1.0)
 
     def test_real_lmdb_and_grouped_pt_datasets_cover_rare_types(self) -> None:
         """PT LMDB and grouped NPY+LMDB datasets cover rare types with 1-batch budget."""

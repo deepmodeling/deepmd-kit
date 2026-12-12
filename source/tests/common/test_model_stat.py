@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tests for backend-agnostic statistics sampling helpers."""
 
+import gc
 import shutil
 import tempfile
 import unittest
+import weakref
 from pathlib import (
     Path,
 )
@@ -32,6 +34,7 @@ from deepmd.utils.data_system import (
 from deepmd.utils.model_stat import (
     collect_batches,
     make_stat_input,
+    select_missing_type_batches,
 )
 
 
@@ -635,6 +638,162 @@ class TestModelStatSamplingCoverage(unittest.TestCase):
         data.add("energy", 1, atomic=False, must=False, high_prec=True)
 
         sampled = make_stat_input(data, nbatches=1)
+        self.assertEqual(collect_observed_types(sampled, ["C", "O"]), ["C", "O"])
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])
+
+    def test_select_missing_type_batches_bounds_incompatible_fallback_retention(
+        self,
+    ) -> None:
+        """All-incompatible fallback scans retain at most one batch per missing type."""
+
+        class _TrackedBatch(dict):
+            """Weak-referenceable batch dict for tracking live retention."""
+
+        # Candidate layout: 2 missing types (1 and 2); type 0 is already covered.
+        # Every candidate is layout-incompatible with the base batch.
+        specs: list[tuple[list[int], float, float]] = []
+        # 20 unlabeled type-1 frames, then earliest labeled winner (energy=11.0),
+        # then 15 later labeled type-1 frames that should neither replace the
+        # winner nor stay retained in memory.
+        specs.extend(([0, 1, 0], 0.0, 0.0) for _ in range(20))
+        specs.append(([0, 1, 0], 1.0, 11.0))
+        specs.extend(([0, 1, 0], 1.0, 99.0) for _ in range(15))
+        # 10 unlabeled frames covering both type 1 and type 2, followed by a
+        # labeled type-2 winner (energy=22.0) and 10 more unlabeled type-2 frames.
+        specs.extend(([0, 1, 1], 0.0, 0.0) for _ in range(10))
+        specs.append(([0, 0, 1], 1.0, 22.0))
+        specs.extend(([0, 0, 1], 0.0, 0.0) for _ in range(10))
+
+        candidate_frames = [
+            [],
+            [idx for idx, (counts, _, _) in enumerate(specs) if counts[1] > 0],
+            [idx for idx, (counts, _, _) in enumerate(specs) if counts[2] > 0],
+        ]
+        batch_refs: list[weakref.ReferenceType[_TrackedBatch]] = []
+        peak_live = 0
+        append_calls = 0
+
+        def _load_candidate(token: int) -> tuple[_TrackedBatch, np.ndarray]:
+            nonlocal peak_live
+            gc.collect()
+            live_now = sum(ref() is not None for ref in batch_refs)
+            peak_live = max(peak_live, live_now)
+            counts_list, find_energy, energy = specs[token]
+            counts = np.asarray(counts_list, dtype=np.int64)
+            batch = _TrackedBatch(
+                coord=np.zeros((1, 12), dtype=np.float64),
+                find_energy=np.float32(find_energy),
+                energy=np.array([[energy]], dtype=np.float64),
+                real_natoms_vec=np.array([[2, 2, *counts_list]], dtype=np.int32),
+            )
+            batch_refs.append(weakref.ref(batch))
+            return batch, counts
+
+        def _append_to_base(_batch: dict) -> None:
+            nonlocal append_calls
+            append_calls += 1
+
+        extra_batches = select_missing_type_batches(
+            np.array([2, 0, 0], dtype=np.int64),
+            np.array([2, 46, 21], dtype=np.int64),
+            candidate_frames,
+            load_candidate=_load_candidate,
+            is_compatible=lambda _batch: False,
+            append_to_base=_append_to_base,
+        )
+
+        self.assertEqual(append_calls, 0)
+        self.assertEqual(len(batch_refs), len(specs))
+        # Bounded by len(missing_types) == 2, never growing with len(specs) == 57.
+        self.assertLessEqual(peak_live, 2)
+        self.assertEqual(len(extra_batches), 2)
+        self.assertTrue(all(bool(b["find_energy"]) for b in extra_batches))
+        np.testing.assert_allclose(
+            sorted(float(b["energy"].item()) for b in extra_batches),
+            [11.0, 22.0],
+        )
+        covered = sum(b["real_natoms_vec"][:, 2:].sum(axis=0) for b in extra_batches)
+        self.assertTrue(np.all(covered[1:] > 0))
+
+    def test_real_npy_mixed_all_incompatible_bounds_retention_and_preserves_labels(
+        self,
+    ) -> None:
+        """Mixed-layout NPY fallback bounds retained arrays while keeping labels."""
+        # Sampled system has 2 atoms (C-C); rare-type system has 4 atoms
+        # (C-C-C-O) so every singleton from get_stat_frame_batch() has width 4
+        # and is layout-incompatible with the 2-atom base batch.
+        sys_small = _write_mixed_npy_system(
+            self.tmpdir / "mixed_incompat_small",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+            ],
+            type_map=["C", "O"],
+            type_raw=[0, 0],
+        )
+        coord_4 = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 0.0, 6.0, 0.0, 0.0]
+        sys_large = _write_mixed_npy_system(
+            self.tmpdir / "mixed_incompat_large",
+            [
+                {
+                    "coord": [coord_4 for _ in range(10)],
+                    "real_atom_types": np.tile([0, 0, 0, 1], (10, 1)).astype(np.int32),
+                    "energy": None,
+                },
+                {
+                    "coord": [coord_4 for _ in range(10)],
+                    "real_atom_types": np.tile([0, 0, 0, 1], (10, 1)).astype(np.int32),
+                    "energy": [17.0] * 10,
+                },
+                {
+                    "coord": [coord_4 for _ in range(10)],
+                    "real_atom_types": np.tile([0, 0, 0, 1], (10, 1)).astype(np.int32),
+                    "energy": None,
+                },
+            ],
+            type_map=["C", "O"],
+            type_raw=[0, 0, 0, 0],
+        )
+        data = DeepmdDataSystem(
+            [str(sys_small), str(sys_large)],
+            batch_size="mixed:1",
+            test_size=1,
+            type_map=["C", "O"],
+            sys_probs=[1.0, 0.0],
+        )
+        data.add("energy", 1, atomic=False, must=False, high_prec=True)
+
+        orig_get_frame_batch = data.get_stat_frame_batch
+        refs_by_sys: dict[int, list[weakref.ReferenceType[np.ndarray]]] = {}
+        peak_live_by_sys: dict[int, int] = {}
+
+        def _tracked_get_stat_frame_batch(sys_idx: int, token: tuple[int, int]) -> dict:
+            gc.collect()
+            sys_refs = refs_by_sys.setdefault(sys_idx, [])
+            peak_live_by_sys[sys_idx] = max(
+                peak_live_by_sys.get(sys_idx, 0),
+                sum(ref() is not None for ref in sys_refs),
+            )
+            batch = orig_get_frame_batch(sys_idx, token)
+            sys_refs.append(weakref.ref(batch["coord"]))
+            return batch
+
+        data.get_stat_frame_batch = _tracked_get_stat_frame_batch  # type: ignore[method-assign]
+        sampled = make_stat_input(data, nbatches=1)
+
+        self.assertEqual(set(refs_by_sys.keys()), {0, 1})
+        for sys_idx, sys_refs in refs_by_sys.items():
+            # Each statistical pass inspects all 30 incompatible 4-atom frames,
+            # yet retains at most 1 decoded fallback batch for the 1 missing type.
+            self.assertEqual(len(sys_refs), 30)
+            self.assertLessEqual(peak_live_by_sys[sys_idx], 1)
+        large_fallbacks = [s for s in sampled if s["atype"].shape[1] == 4]
+        self.assertEqual(len(large_fallbacks), 2)
+        self.assertTrue(all(bool(s["find_energy"]) for s in large_fallbacks))
         self.assertEqual(collect_observed_types(sampled, ["C", "O"]), ["C", "O"])
         bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
         np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])

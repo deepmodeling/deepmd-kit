@@ -222,12 +222,14 @@ def select_missing_type_batches(
     1. Prefer valid (pair-filter passing) candidates whose array layout and
        ``find_*`` label availability match the base sample, appending them
        directly into the base accumulator.
-    2. Retain valid candidates that differ in layout or label availability as
-       fallbacks rather than merging them into the base sample (which would
-       corrupt label flags or raise shape errors).
+    2. For valid candidates that differ in layout or label availability, retain
+       at most one highest-scoring decoded fallback per currently-missing type
+       rather than merging them into the base sample (which would corrupt label
+       flags or raise shape errors) or buffering every incompatible frame in
+       memory.
     3. For any types still uncovered after the compatible pass, emit minimal
-       separate single-frame batches from the retained fallbacks, preferring
-       frames with available labels.
+       separate single-frame batches from the bounded per-type fallbacks,
+       preferring frames with available labels.
     4. If any observed type still has no valid candidate, log a warning and
        leave coverage incomplete.
     """
@@ -238,7 +240,12 @@ def select_missing_type_batches(
         return []
 
     used_tokens: set[_TokenT] = set()
-    fallback_candidates: list[tuple[dict[str, Any], np.ndarray]] = []
+    # Keep at most one best decoded fallback per currently-missing type so
+    # all-incompatible scans (e.g. mixed:N sampling a small system while rare
+    # types only exist in a larger system) hold O(|missing_types|) decoded
+    # batches in memory instead of O(N_frames).
+    best_fallback_by_type: dict[int, tuple[int, dict[str, Any], np.ndarray]] = {}
+    missing_set = {int(t) for t in missing_types}
     while len(missing_types) > 0:
         appended = False
         for type_i in missing_types:
@@ -254,42 +261,48 @@ def select_missing_type_batches(
                     counts += frame_counts
                     appended = True
                     break
-                fallback_candidates.append((candidate_batch, frame_counts))
+                score = _label_availability_score(candidate_batch)
+                for missing_type in missing_set:
+                    if frame_counts[missing_type] <= 0:
+                        continue
+                    if (
+                        missing_type not in best_fallback_by_type
+                        or score > best_fallback_by_type[missing_type][0]
+                    ):
+                        best_fallback_by_type[missing_type] = (
+                            score,
+                            candidate_batch,
+                            frame_counts,
+                        )
+                # Drop loop-local references immediately so non-winning
+                # incompatible batches can be reclaimed before the next decode.
+                candidate_batch = None
+                frame_counts = None
             if appended:
                 break
         if not appended:
             break
         missing_types = np.flatnonzero((ds_counts > 0) & (counts == 0))
+        missing_set = {int(t) for t in missing_types}
+        for covered_type in list(best_fallback_by_type):
+            if covered_type not in missing_set:
+                del best_fallback_by_type[covered_type]
 
     extra_batches: list[dict[str, Any]] = []
-    if len(missing_types) > 0 and fallback_candidates:
-        used_fallbacks: set[int] = set()
-        uncoverable: set[int] = set()
-        remaining_types = [int(t) for t in missing_types]
-        while remaining_types:
-            type_i = remaining_types[0]
-            best_idx: int | None = None
-            best_score = -1
-            for idx, (cand_batch, cand_counts) in enumerate(fallback_candidates):
-                if idx in used_fallbacks or cand_counts[type_i] <= 0:
-                    continue
-                score = _label_availability_score(cand_batch)
-                if score > best_score:
-                    best_score = score
-                    best_idx = idx
-            if best_idx is None:
-                uncoverable.add(type_i)
-                remaining_types = remaining_types[1:]
+    if len(missing_types) > 0 and best_fallback_by_type:
+        # Emit higher-scoring fallbacks first so an unlabeled multi-type
+        # fallback does not shadow a labeled fallback for one of those types.
+        ordered_missing = sorted(
+            (int(t) for t in missing_types if int(t) in best_fallback_by_type),
+            key=lambda t: (-best_fallback_by_type[t][0], t),
+        )
+        for type_i in ordered_missing:
+            if counts[type_i] > 0:
                 continue
-            used_fallbacks.add(best_idx)
-            chosen_batch, chosen_counts = fallback_candidates[best_idx]
+            _, chosen_batch, chosen_counts = best_fallback_by_type[type_i]
             extra_batches.append(chosen_batch)
             counts += chosen_counts
-            remaining_types = [
-                int(t)
-                for t in np.flatnonzero((ds_counts > 0) & (counts == 0))
-                if int(t) not in uncoverable
-            ]
+        best_fallback_by_type.clear()
 
     remaining = np.flatnonzero((ds_counts > 0) & (counts == 0))
     if len(remaining) > 0:
