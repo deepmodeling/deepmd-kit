@@ -44,8 +44,9 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("edge_count", [0, 1, 7])
 @pytest.mark.parametrize("frames", [1, 2])
 @pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("with_source_csr", [False, True])
 def test_canonical_search_geometry_is_narrowed_before_sort(
-    edge_count: int, frames: int, masked: bool
+    edge_count: int, frames: int, masked: bool, with_source_csr: bool
 ) -> None:
     """The same deployed FP32 values need not keep search FP64 storage alive."""
     nloc = 4
@@ -84,17 +85,24 @@ def test_canonical_search_geometry_is_narrowed_before_sort(
         torch.cat(vectors),
         torch.full((frames,), nloc),
         frames * nloc,
+        with_source_csr=with_source_csr,
     )
     original = vesin_builder.canonical_graph_from_pairs
 
-    def inspect(center, source, vector, *args):
+    def inspect(center, source, vector, *args, **kwargs):
         assert vector.dtype == torch.float32
         assert all(reference() is None for reference in old_geometry)
-        return original(center, source, vector, *args)
+        assert kwargs["with_source_csr"] is with_source_csr
+        return original(center, source, vector, *args, **kwargs)
 
     with mock.patch.object(vesin_builder, "canonical_graph_from_pairs", inspect):
         actual = vesin_builder.build_canonical_graph_vesin(
-            coord, None, 3.0, FreshSearch(), node_mask=mask
+            coord,
+            None,
+            3.0,
+            FreshSearch(),
+            node_mask=mask,
+            with_source_csr=with_source_csr,
         )
     for field in expected.__dataclass_fields__:
         before, after = getattr(expected, field), getattr(actual, field)
