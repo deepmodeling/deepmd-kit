@@ -542,6 +542,8 @@ def canonical_graph_from_pairs(
     edge_vec: torch.Tensor,
     n_node: torch.Tensor,
     node_count: int,
+    *,
+    with_source_csr: bool = True,
 ) -> CanonicalGraph:
     """Build a local canonical graph from active, unpadded neighbor pairs.
 
@@ -556,12 +558,17 @@ def canonical_graph_from_pairs(
         Per-frame local node counts with shape (nf,), int64, on the same device.
     node_count : int
         Total number of local nodes across frames, equal to ``n_node.sum()``.
+    with_source_csr : bool
+        Whether to build the source CSR. ``False`` skips the source sort and
+        leaves two-entry zero placeholders for consumers that decline the
+        per-atom virial.
 
     Returns
     -------
     CanonicalGraph
-        Destination-major graph with dual CSR and at least two storage slots.
-        All nodes are local; no coordinate differentiation is required.
+        Destination-major graph with destination CSR, optional source CSR, and
+        at least two storage slots. All nodes are local; no coordinate
+        differentiation is required.
     """
     edge_count = source.shape[0]
     # Valid node ids fit signed int32 up through node_count == 2**31.
@@ -574,24 +581,35 @@ def canonical_graph_from_pairs(
     edge_vec = edge_vec.index_select(0, destination_order).to(torch.float32)
     boundaries = torch.arange(node_count + 1, dtype=torch.int64, device=source.device)
     destination_row_ptr = torch.searchsorted(center, boundaries)
-    source_key = source.to(torch.int32) if node_count <= 2**31 else source
-    source_order = torch.argsort(source_key, stable=True)
-    del source_key
-    source_row_ptr = torch.searchsorted(
-        source.index_select(0, source_order), boundaries
-    )
+    if with_source_csr:
+        source_key = source.to(torch.int32) if node_count <= 2**31 else source
+        source_order = torch.argsort(source_key, stable=True)
+        del source_key
+        source_row_ptr = torch.searchsorted(
+            source.index_select(0, source_order), boundaries
+        )
+    else:
+        # Two-entry zero placeholders decline the per-atom virial without
+        # building a source ordering.
+        source_row_ptr = torch.zeros(2, dtype=torch.int64, device=source.device)
+        source_order = torch.zeros(2, dtype=torch.int64, device=source.device)
     # Guard slots keep the exported edge axis dynamic even for zero or one
     # physical edge. CSR offsets exclude these slots from every node row.
     if edge_count < 2:
         padding = 2 - edge_count
         source = torch.cat((source, source.new_zeros(padding)))
         edge_vec = torch.cat((edge_vec, edge_vec.new_zeros((padding, 3))))
-        source_order = torch.cat(
-            (
-                source_order,
-                torch.arange(edge_count, 2, dtype=torch.int64, device=source.device),
+        # The placeholder already has its final two slots; only real source
+        # ordering grows to cover the guard slots.
+        if with_source_csr:
+            source_order = torch.cat(
+                (
+                    source_order,
+                    torch.arange(
+                        edge_count, 2, dtype=torch.int64, device=source.device
+                    ),
+                )
             )
-        )
     n_node = n_node.contiguous()
     return CanonicalGraph(
         n_node=n_node,

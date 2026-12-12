@@ -27,7 +27,7 @@
 namespace deepmd::ptexpt {
 class TempFile;
 class ChargeStateFold;
-class GraphReplay;
+class CanonicalExecution;
 class PinnedCell;
 struct HaloTensors;
 }  // namespace deepmd::ptexpt
@@ -540,7 +540,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   // CUDA-graph replay of repeated device-resident canonical evaluations,
   // declared after the loader, the cell and the condition so that the graph
   // is released before the constants, the cell and the condition it reads.
-  std::unique_ptr<deepmd::ptexpt::GraphReplay> canonical_replay_;
+  std::unique_ptr<deepmd::ptexpt::CanonicalExecution> canonical_execution_;
   // Serializes the runs of the model, which runs on a single-threaded runner,
   // the device-resident entry points, whose replay of canonical evaluations
   // keeps its graph across calls, and the replacement of the constants. The
@@ -582,9 +582,8 @@ class DeepPotPTExpt : public DeepPotBackend {
   // predicate runs on the host, before the payload reaches the model device.
   std::vector<int> pair_exclude_host_;
   // Destination-grouped skin topology, rebuilt only when the host rebuilds its
-  // neighbor list, and the row-pointer scratch the per-step assembly reuses.
+  // neighbor list.
   deepmd::SkinTopology skin_topology_;
-  deepmd::GraphAssemblyScratch graph_scratch_;
   // Whether the compiled graph lower reads the source-major permutation.
   // Recorded by the artifact (``graph_source_csr``); absent metadata means the
   // permutation is built, which is always correct.

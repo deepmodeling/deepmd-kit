@@ -15,7 +15,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
   cancel-in-progress: true
 jobs:
+  changes:
+    uses: ./.github/workflows/docs_only.yml
+    permissions:
+      contents: read
+
   build_c:
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     name: Build C library
     runs-on: ubuntu-22.04
     strategy:
@@ -100,7 +107,7 @@ jobs:
           DEEPMD_C_ROOT: ${{ github.workspace }}/libdeepmd_c
   pass:
     name: Pass building c library
-    needs: [build_c, test_c]
+    needs: [changes, build_c, test_c]
     runs-on: ubuntu-slim
     if: always()
     steps:
@@ -108,3 +115,4 @@ jobs:
         uses: re-actors/alls-green@release/v1
         with:
           jobs: ${{ toJSON(needs) }}
+          allowed-skips: ${{ needs.changes.outputs.docs_only == 'true' && 'build_c, test_c' || '' }}

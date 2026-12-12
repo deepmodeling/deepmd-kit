@@ -230,7 +230,8 @@ def get_linear_atomic_model(
     backend_name: str,
     atomic_model: type,
     pairtab_model: type,
-    linear_atomic_model: type | None = None,
+    linear_atomic_model: type,
+    inner_potential_model: type,
     descriptor_child_builder: "Callable[[dict], Any | None] | None" = None,
     long_range_base: type | None = None,
 ) -> Any:
@@ -258,13 +259,10 @@ def get_linear_atomic_model(
         Backend learned atomic-model class.
     pairtab_model : type
         Backend pair-tabulation atomic-model class.
-    linear_atomic_model : type, optional
-        Backend linear composition atomic-model class. Defaults to the
-        dpmodel class. A backend that wraps dpmodel classes must pass its
-        own wrapper: otherwise the composition it gets back is a dpmodel
-        instance that its model wrapper has to convert, and conversion
-        keeps only what the portable record carries -- dropping any
-        runtime state the children hold (e.g. ``use_amp``).
+    linear_atomic_model : type
+        Backend linear composition class.
+    inner_potential_model : type
+        Backend analytical inner-potential class.
     descriptor_child_builder : callable, optional
         Backend hook for descriptor-bearing children: called with the
         child config (``type_map`` and the derived contact clamp already
@@ -288,15 +286,6 @@ def get_linear_atomic_model(
     NotImplementedError
         If a child with a long-range module carries ``atom_exclude_types``.
     """
-    from deepmd.dpmodel.atomic_model.inner_potential import (
-        InnerPotentialAtomicModel,
-    )
-    from deepmd.dpmodel.atomic_model.linear_atomic_model import (
-        LinearEnergyAtomicModel as LinearEnergyAtomicModelDP,
-    )
-
-    LinearEnergyAtomicModel = linear_atomic_model or LinearEnergyAtomicModelDP
-
     data = copy.deepcopy(data)
     type_map = data["type_map"]
     children = data["models"]
@@ -405,28 +394,24 @@ def get_linear_atomic_model(
                 "child's type_map to match the composition type_map."
             )
         if "descriptor" in sub:
+            if sub.get("long_range") is not None:
+                if sub.get("pair_exclude_types"):
+                    raise ValueError(
+                        "a linear_ener sub-model with a long-range module "
+                        "takes `pair_exclude_types` from the composition, "
+                        "whose sub-models share one neighbor graph and one "
+                        "pair topology; set it on the composition"
+                    )
+                if sub.get("atom_exclude_types"):
+                    raise NotImplementedError(
+                        "`atom_exclude_types` is not supported with a "
+                        "long-range module, which attributes each pair "
+                        "energy to both atoms of the pair"
+                    )
             child = None
             if descriptor_child_builder is not None:
                 child = descriptor_child_builder(sub)
             if child is None:
-                # A long-range child is checked as the same model alone: the
-                # pair exclusion of the composition shapes the graph and the
-                # pair topology the children share, and atom exclusion is
-                # unsupported with a long-range module.
-                if sub.get("long_range") is not None:
-                    if sub.get("pair_exclude_types"):
-                        raise ValueError(
-                            "a linear_ener sub-model with a long-range module "
-                            "takes `pair_exclude_types` from the composition, "
-                            "whose sub-models share one neighbor graph and one "
-                            "pair topology; set it on the composition"
-                        )
-                    if sub.get("atom_exclude_types"):
-                        raise NotImplementedError(
-                            "`atom_exclude_types` is not supported with a "
-                            "long-range module, which attributes each pair "
-                            "energy to both atoms of the pair"
-                        )
                 descriptor, fitting, _ = get_model_components(
                     sub,
                     descriptor_base=descriptor_base,
@@ -465,7 +450,7 @@ def get_linear_atomic_model(
             )
     for i in inner_indices:
         learned_descriptor_obj = built[learned_indices[0]].descriptor
-        built[i] = InnerPotentialAtomicModel(
+        built[i] = inner_potential_model(
             type_map=copy.deepcopy(type_map),
             mode=children[i].get("mode", "zbl"),
             precision=learned_descriptor_obj.precision,
@@ -479,7 +464,7 @@ def get_linear_atomic_model(
             sel=learned_descriptor_obj.get_sel(),
             truncation=resolve_bridging_options(children[i])["truncation"],
         )
-    return LinearEnergyAtomicModel(
+    return linear_atomic_model(
         models=[built[i] for i in range(len(children))],
         type_map=type_map,
         weights=data.get("weights", "mean"),
@@ -594,10 +579,11 @@ class BackendModelFactory:
         fitting_base: type,
         model_base: type,
         backend_name: str,
-        atomic_model: type | None = None,
-        pairtab_model: type | None = None,
-        zbl_model: type | None = None,
-        linear_atomic_model: type | None = None,
+        atomic_model: type,
+        pairtab_model: type,
+        zbl_model: type,
+        linear_atomic_model: type,
+        inner_potential_model: type,
         long_range_base: type | None = None,
     ) -> None:
         """Store backend-native classes used by all model construction paths."""
@@ -608,6 +594,7 @@ class BackendModelFactory:
         self.atomic_model = atomic_model
         self.pairtab_model = pairtab_model
         self.zbl_model = zbl_model
+        self.inner_potential_model = inner_potential_model
         self.linear_atomic_model = linear_atomic_model
         self.long_range_base = long_range_base
 
@@ -648,8 +635,6 @@ class BackendModelFactory:
         descriptor_child_builder: "Callable[[dict], Any | None] | None" = None,
     ) -> Any:
         """Construct the linear atomic-model composition for this backend."""
-        if self.atomic_model is None or self.pairtab_model is None:
-            raise NotImplementedError("Linear model is not implemented yet.")
         return get_linear_atomic_model(
             data,
             descriptor_base=self.descriptor_base,
@@ -658,18 +643,13 @@ class BackendModelFactory:
             atomic_model=self.atomic_model,
             pairtab_model=self.pairtab_model,
             linear_atomic_model=self.linear_atomic_model,
+            inner_potential_model=self.inner_potential_model,
             descriptor_child_builder=descriptor_child_builder,
             long_range_base=self.long_range_base,
         )
 
     def get_zbl_model(self, data: dict) -> Any:
         """Construct a ZBL model for this backend."""
-        if (
-            self.atomic_model is None
-            or self.pairtab_model is None
-            or self.zbl_model is None
-        ):
-            raise NotImplementedError("ZBL model is not implemented yet.")
         return get_zbl_model(
             data,
             descriptor_base=self.descriptor_base,

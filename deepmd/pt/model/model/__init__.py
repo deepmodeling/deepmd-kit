@@ -508,6 +508,7 @@ def _reconcile_sezm_pair_exclude_types(model_params: dict) -> list[list[int]]:
 
 
 def get_sezm_model(model_params: dict) -> BaseModel:
+    _reject_long_range(model_params)
     model_params_old = model_params
     model_params = copy.deepcopy(model_params)
     model_params.setdefault("descriptor", {})
@@ -593,6 +594,7 @@ def get_sezm_spin_model(model_params: dict) -> BaseModel:
     only the descriptor gains the spin-embedding branch.
     """
     scheme = model_params.get("spin", {}).get("scheme", "deepspin")
+    _reject_long_range(model_params)
     if not is_native_spin_scheme(scheme):
         raise ValueError(
             "DPA4/SeZM spin models require model.spin.scheme='native' "

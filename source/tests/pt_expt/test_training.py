@@ -648,6 +648,20 @@ class TestTraining(unittest.TestCase):
         self.assertIsNone(trainer.full_validator)
         self.assertIsNone(trainer.ema_full_validator)
 
+    def _train_with_npy_force_norm(self, compiled: bool) -> None:
+        config = _make_config(self.data_dir, numb_steps=1)
+        config["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
+        config["loss"].update(loss_func="mae", f_use_norm=True)
+        config["training"]["enable_compile"] = compiled
+        self._run_training(normalize(update_deepmd_input(config, warning=False)))
+
+    def test_graph_training_with_npy_force_norm(self) -> None:
+        self._train_with_npy_force_norm(False)
+
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_compiled_graph_training_with_npy_force_norm(self) -> None:
+        self._train_with_npy_force_norm(True)
+
     def test_training_loop_dpa4(self) -> None:
         """Run a few DPA4/SeZM training steps (model type "dpa4" dispatch)."""
         config = _make_config(self.data_dir, numb_steps=5)
@@ -655,6 +669,27 @@ class TestTraining(unittest.TestCase):
         config = update_deepmd_input(config, warning=False)
         config = normalize(config)
         self.assertEqual(config["model"]["type"], "dpa4")
+        self._run_training(config)
+
+    def test_training_loop_dpa4_long_range(self) -> None:
+        """Train DPA4/SeZM with a periodic latent-charge long-range module.
+
+        The module is registered in the DPA4 input schema and evaluated on the
+        graph lower the model already trains through, so its energy takes part
+        in the loss without a separate training route.
+        """
+        config = _make_config(self.data_dir, numb_steps=5)
+        config["model"] = copy.deepcopy(_MODEL_DPA4)
+        config["model"]["long_range"] = {
+            "type": "latent_charge",
+            "channels": 1,
+            "periodic": True,
+            "charge_net": {"neuron": [8, 8], "seed": 1},
+            "kernel": {"type": "les", "alpha": 0.8},
+            "charge_constraint": {"source": "neutral"},
+        }
+        config = update_deepmd_input(config, warning=False)
+        config = normalize(config)
         self._run_training(config)
 
     @REQUIRES_SUPPORTED_COMPILE

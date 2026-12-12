@@ -151,18 +151,20 @@ class TestInferDeepPotDpa4cLongRangePtExpt : public ::testing::Test {
 
   // Computes through the LAMMPS-style entry point, with the full neighbor
   // list of the system and no ghost atom.
-  void compute_lmp(double& ener,
+  void compute_lmp(deepmd::DeepPot& model,
+                   double& ener,
                    std::vector<VALUETYPE>& force,
                    std::vector<VALUETYPE>& virial,
                    const std::vector<double>& charge_spin) {
-    std::vector<std::vector<int>> nlist_data = nopbc_nlist(coord, dp.cutoff());
+    std::vector<std::vector<int>> nlist_data =
+        nopbc_nlist(coord, model.cutoff());
     const int nloc = static_cast<int>(atype.size());
     std::vector<int> ilist(nloc), numneigh(nloc);
     std::vector<int*> firstneigh(nloc);
     deepmd::InputNlist inlist(nloc, &ilist[0], &numneigh[0], &firstneigh[0]);
     convert_nlist(inlist, nlist_data);
-    dp.compute(ener, force, virial, coord, atype, std::vector<VALUETYPE>(), 0,
-               inlist, 0, {}, {}, charge_spin);
+    model.compute(ener, force, virial, coord, atype, std::vector<VALUETYPE>(),
+                  0, inlist, 0, {}, {}, charge_spin);
   }
 };
 
@@ -202,8 +204,29 @@ TYPED_TEST(TestInferDeepPotDpa4cLongRangePtExpt, lmp_nlist_explicit) {
   const double epsilon = std::is_same<VALUETYPE, double>::value ? 1e-8 : 1e-4;
   double ener;
   std::vector<VALUETYPE> force, virial;
-  this->compute_lmp(ener, force, virial, this->charge_spin_explicit);
+  this->compute_lmp(this->dp, ener, force, virial, this->charge_spin_explicit);
   this->ref_explicit.check(ener, force, virial, epsilon);
+}
+
+// Unlike the mesh archive, this fixture is generated on every supported
+// Torch version, so the message-passing graph reader is exercised in CI.
+TYPED_TEST(TestInferDeepPotDpa4cLongRangePtExpt, dpa4_graph_lower) {
+  using VALUETYPE = TypeParam;
+  const double epsilon = std::is_same<VALUETYPE, double>::value ? 1e-8 : 1e-4;
+  deepmd::DeepPot model("../../tests/infer/deeppot_dpa4_long_range.pt2");
+  ASSERT_TRUE(model.has_long_range());
+  ASSERT_FALSE(model.uses_canonical_graph_inference());
+  deepmd_test::ExpectedRef ref;
+  ref.load("../../tests/infer/deeppot_dpa4_long_range.expected");
+  LongRangeRef<VALUETYPE> expected;
+  expected.load(ref, "explicit");
+  double ener;
+  std::vector<VALUETYPE> force, virial;
+  model.compute(ener, force, virial, this->coord, this->atype,
+                std::vector<VALUETYPE>(), {}, {}, this->charge_spin_explicit);
+  expected.check(ener, force, virial, epsilon);
+  this->compute_lmp(model, ener, force, virial, this->charge_spin_explicit);
+  expected.check(ener, force, virial, epsilon);
 }
 
 // A module that serves no periodic system rejects a cell.
@@ -331,6 +354,8 @@ class TestInferDeepPotDpa4cLongRangePeriodicPtExpt : public ::testing::Test {
                             atype, box, static_cast<float>(dp.cutoff()));
     const int nloc = static_cast<int>(atype.size());
     const int nall = static_cast<int>(atype_cpy.size());
+    ASSERT_GT(nall, nloc)
+        << "The periodic fixture must exercise ghost folding.";
     std::vector<int> ilist(nloc), numneigh(nloc);
     std::vector<int*> firstneigh(nloc);
     deepmd::InputNlist inlist(nloc, &ilist[0], &numneigh[0], &firstneigh[0]);
@@ -363,6 +388,17 @@ TYPED_TEST(TestInferDeepPotDpa4cLongRangePeriodicPtExpt, graph_lower) {
   if (this->IsSkipped()) {
     return;
   }
+  this->check_all(std::is_same<VALUETYPE, double>::value ? 1e-8 : 1e-4);
+}
+
+TYPED_TEST(TestInferDeepPotDpa4cLongRangePeriodicPtExpt, dpa4_graph_lower) {
+  using VALUETYPE = TypeParam;
+  this->load("../../tests/infer/deeppot_dpa4_long_range_periodic.pt2",
+             "../../tests/infer/deeppot_dpa4_long_range_periodic.expected");
+  if (this->IsSkipped()) {
+    return;
+  }
+  ASSERT_FALSE(this->dp.uses_canonical_graph_inference());
   this->check_all(std::is_same<VALUETYPE, double>::value ? 1e-8 : 1e-4);
 }
 

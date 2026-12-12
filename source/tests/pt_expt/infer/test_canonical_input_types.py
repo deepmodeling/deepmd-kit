@@ -38,7 +38,8 @@ def make_evaluator(method):
         "virtual_cpu_tensor",
     ],
 )
-def test_direct_canonical_only_transfers_consumed_types(dtype, case):
+@pytest.mark.parametrize("with_source_csr", [False, True])
+def test_direct_canonical_only_transfers_consumed_types(dtype, case, with_source_csr):
     n = 0 if case == "empty" else 4
     atom_types = np.zeros((1, n), dtype=dtype)
     if case in ("virtual", "virtual_cpu_tensor"):
@@ -74,9 +75,15 @@ def test_direct_canonical_only_transfers_consumed_types(dtype, case):
         ) as builder,
     ):
         result = evaluator._build_eval_graph(
-            np.zeros((1, n, 3)), atom_types, None, torch.device("cpu"), canonical=True
+            np.zeros((1, n, 3)),
+            atom_types,
+            None,
+            torch.device("cpu"),
+            canonical=True,
+            with_source_csr=with_source_csr,
         )
     assert result is builder.return_value
+    assert builder.call_args.kwargs["with_source_csr"] is with_source_csr
     assert not transfers
     if case in ("virtual", "virtual_cpu_tensor"):
         assert len(masks) == 1
