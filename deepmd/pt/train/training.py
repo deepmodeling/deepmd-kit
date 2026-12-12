@@ -77,6 +77,7 @@ from deepmd.pt.optimizer import (
     HybridMuonOptimizer,
     KFOptimizerWrapper,
     LKFOptimizer,
+    PhysMuonOptimizer,
 )
 from deepmd.pt.optimizer.hybrid_muon import (
     adam_route_patterns,
@@ -270,7 +271,14 @@ class Trainer:
             before this function is called.
             """
             opt_type = params.get("type", "Adam")
-            if opt_type not in ("Adam", "AdamW", "LKF", "AdaMuon", "HybridMuon"):
+            if opt_type not in (
+                "Adam",
+                "AdamW",
+                "LKF",
+                "AdaMuon",
+                "HybridMuon",
+                "PhysMuon",
+            ):
                 raise ValueError(f"Not supported optimizer type '{opt_type}'")
             opt_param = dict(params)
             opt_param.pop("type", None)
@@ -973,7 +981,8 @@ class Trainer:
                     )
 
         if self.is_distributed:
-            torch.cuda.set_device(LOCAL_RANK)
+            if DEVICE.type == "cuda":
+                torch.cuda.set_device(LOCAL_RANK)
             if self.sharding.shards_parameters:
                 if fully_shard is None:
                     raise RuntimeError(
@@ -1008,9 +1017,8 @@ class Trainer:
                 # this assumption before it ships.
                 self.wrapper = DDP(
                     self.wrapper,
-                    device_ids=[LOCAL_RANK],
+                    device_ids=[LOCAL_RANK] if DEVICE.type == "cuda" else None,
                     find_unused_parameters=self.multi_task,
-                    output_device=LOCAL_RANK,
                 )
 
         # TODO add lr warmups for multitask
@@ -1024,46 +1032,52 @@ class Trainer:
             )
         else:
             # === Common path for gradient-based optimizers ===
-            adam_betas = (
-                float(self.opt_param["adam_beta1"]),
-                float(self.opt_param["adam_beta2"]),
-            )
             weight_decay = float(self.opt_param["weight_decay"])
-            runtime_named_parameters = tuple(self.wrapper.named_parameters())
-
-            if self.opt_type in ("Adam", "AdamW"):
-                cls = torch.optim.Adam if self.opt_type == "Adam" else torch.optim.AdamW
-                extra = {"betas": adam_betas, "fused": DEVICE.type != "cpu"}
-            elif self.opt_type == "AdaMuon":
-                cls = AdaMuonOptimizer
-                extra = {
-                    "adam_betas": adam_betas,
-                    "momentum": float(self.opt_param["momentum"]),
-                    "lr_adjust": float(self.opt_param["lr_adjust"]),
-                    "lr_adjust_coeff": float(self.opt_param["lr_adjust_coeff"]),
-                }
-            elif self.opt_type == "HybridMuon":
-                cls = HybridMuonOptimizer
-                extra = {
-                    "adam_betas": adam_betas,
-                    "momentum": float(self.opt_param["momentum"]),
-                    "lr_adjust": float(self.opt_param["lr_adjust"]),
-                    "lr_adjust_coeff": float(self.opt_param["lr_adjust_coeff"]),
-                    "muon_mode": str(self.opt_param.get("muon_mode", "slice")),
-                    "enable_gram": bool(self.opt_param.get("enable_gram")),
-                    "flash_muon": bool(self.opt_param.get("flash_muon")),
-                    "magma_muon": bool(self.opt_param.get("magma_muon")),
-                    "adam_patterns": adam_route_patterns(
-                        self._get_inner_module().model.values()
-                    ),
-                    # FSDP2 shards parameters as DTensor; several torch._foreach_*
-                    # ops lack DTensor sharding propagation on older PyTorch, so
-                    # fall back to the per-tensor path under zero_stage >= 2.
-                    # DDP / ZeRO-1 keep plain tensors and use the default.
-                    "use_foreach": False if self.sharding.shards_parameters else None,
-                }
+            if self.opt_type in ("HybridMuon", "PhysMuon"):
+                adam_patterns = adam_route_patterns(
+                    self._get_inner_module().model.values()
+                )
+                use_foreach = False if self.sharding.shards_parameters else None
+                if self.opt_type == "PhysMuon":
+                    cls = PhysMuonOptimizer
+                    extra = PhysMuonOptimizer.kwargs_from_config(
+                        self.opt_param,
+                        num_steps=self.num_steps,
+                        lr_schedule=self.lr_schedule,
+                        wrapper=self.wrapper,
+                        rank=self.rank,
+                        adam_patterns=adam_patterns,
+                        use_foreach=use_foreach,
+                    )
+                else:
+                    cls = HybridMuonOptimizer
+                    extra = HybridMuonOptimizer.kwargs_from_config(
+                        self.opt_param,
+                        adam_patterns=adam_patterns,
+                        use_foreach=use_foreach,
+                    )
             else:
-                raise ValueError(f"Not supported optimizer type '{self.opt_type}'")
+                adam_betas = (
+                    float(self.opt_param["adam_beta1"]),
+                    float(self.opt_param["adam_beta2"]),
+                )
+                if self.opt_type in ("Adam", "AdamW"):
+                    cls = (
+                        torch.optim.Adam
+                        if self.opt_type == "Adam"
+                        else torch.optim.AdamW
+                    )
+                    extra = {"betas": adam_betas, "fused": DEVICE.type != "cpu"}
+                elif self.opt_type == "AdaMuon":
+                    cls = AdaMuonOptimizer
+                    extra = {
+                        "adam_betas": adam_betas,
+                        "momentum": float(self.opt_param["momentum"]),
+                        "lr_adjust": float(self.opt_param["lr_adjust"]),
+                        "lr_adjust_coeff": float(self.opt_param["lr_adjust_coeff"]),
+                    }
+                else:
+                    raise ValueError(f"Not supported optimizer type '{self.opt_type}'")
 
             self.optimizer = self._create_optimizer(
                 cls,
@@ -1071,12 +1085,23 @@ class Trainer:
                 weight_decay=weight_decay,
                 **extra,
             )
-            if self.opt_type == "HybridMuon":
-                target_optimizer = (
-                    self.optimizer.optim if self.sharding.stage == 1 else self.optimizer
+            if self.restart_training and optimizer_state_dict is None:
+                log.warning(
+                    "The restart checkpoint has no optimizer state; optimizer "
+                    "moments start at zero."
                 )
-                target_optimizer.set_param_names(runtime_named_parameters)
-            self._load_optimizer_state(optimizer_state_dict)
+            if self.opt_type in ("HybridMuon", "PhysMuon"):
+                target = getattr(self.optimizer, "optim", self.optimizer)
+                target.attach_trainer(
+                    self.wrapper,
+                    outer_optimizer=self.optimizer,
+                    state_dict=optimizer_state_dict if self.restart_training else None,
+                    load_fn=self._load_optimizer_state,
+                    resume_step=self.start_step,
+                    restart_training=self.restart_training,
+                )
+            elif self.restart_training and optimizer_state_dict is not None:
+                self._load_optimizer_state(optimizer_state_dict)
             self.scheduler = self._create_lr_scheduler(
                 self.optimizer,
                 self.lr_schedule,
@@ -1263,18 +1288,8 @@ class Trainer:
             return self.wrapper.module
         return self.wrapper
 
-    def _load_optimizer_state(
-        self, optimizer_state_dict: dict[str, Any] | None
-    ) -> None:
-        """Load optimizer state for restart training when available."""
-        if not self.restart_training:
-            return
-        if optimizer_state_dict is None:
-            log.warning(
-                "The restart checkpoint has no optimizer state; optimizer "
-                "moments start at zero."
-            )
-            return
+    def _load_optimizer_state(self, optimizer_state_dict: dict[str, Any]) -> None:
+        """Restore the saved optimizer state on the current sharding topology."""
         if self.sharding.shards_parameters:
             set_optimizer_state_dict(
                 self.wrapper,
@@ -1308,7 +1323,13 @@ class Trainer:
             return
         if not isinstance(self.wrapper, DDP):
             return
-        if self.opt_type not in ("Adam", "AdamW", "AdaMuon", "HybridMuon"):
+        if self.opt_type not in (
+            "Adam",
+            "AdamW",
+            "AdaMuon",
+            "HybridMuon",
+            "PhysMuon",
+        ):
             return
         inner = self._get_inner_module()
         if not any(getattr(module, "use_compile", False) for module in inner.modules()):
@@ -1419,7 +1440,7 @@ class Trainer:
                 print_str = f"Step {_step_id}: sample system{log_dict['sid']}  frame{log_dict['fid']}\n"
                 fout1.write(print_str)
                 fout1.flush()
-            if self.opt_type in ["Adam", "AdamW", "AdaMuon", "HybridMuon"]:
+            if self.opt_type in ["Adam", "AdamW", "AdaMuon", "HybridMuon", "PhysMuon"]:
                 cur_lr = self.scheduler.get_last_lr()[0]
                 pref_lr = cur_lr
                 model_pred, loss, more_loss = self.wrapper(
@@ -1453,6 +1474,9 @@ class Trainer:
                         stable=not self.sharding.shards_parameters,
                     )
                     self.nonfinite_grad_guard.update(total_norm)
+                local_opt = getattr(self.optimizer, "optim", self.optimizer)
+                if total_norm is not None and isinstance(local_opt, PhysMuonOptimizer):
+                    local_opt.set_pre_clip_grad_norm(total_norm)
                 with torch.device(DEVICE):
                     self.optimizer.step()
                 self.scheduler.step()

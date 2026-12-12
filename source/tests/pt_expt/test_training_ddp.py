@@ -2096,6 +2096,180 @@ def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
         dist.destroy_process_group()
 
 
+def _worker_phys_muon_ddp_restart(
+    rank, world_size, port, data_dir, shared_dir, backend, result_dict
+):
+    """Worker: verify PhysMuon out.json restart, budget toggles, and HybridMuon migration."""
+    import json
+
+    from deepmd.utils.model_preset import (
+        expand_model_preset,
+    )
+
+    if backend == "pt":
+        from deepmd.pt.entrypoints.main import get_trainer as build_trainer
+    else:
+        build_trainer = get_trainer
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if _DDP_BACKEND == "nccl":
+        torch.cuda.set_device(rank)
+    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=world_size)
+    try:
+        tmpdir = tempfile.mkdtemp(prefix=f"ddp_pm_restart_{backend}_r{rank}_")
+        old_cwd = os.getcwd()
+        os.chdir(tmpdir)
+        try:
+            resume_step = 0 if backend == "pt" else 1
+            updates_on_restart = 2
+            restart_steps = resume_step + updates_on_restart
+
+            def make_cfg(numb_steps: int, save_name: str, opt_type: str, **opt_opts):
+                cfg = _make_config(data_dir, numb_steps=numb_steps)
+                cfg["model"] = expand_model_preset(
+                    {
+                        "preset": "dpa4-nano-v20260911",
+                        "type_map": ["O", "H"],
+                        "descriptor": {
+                            "sel": 40,
+                            "seed": 1,
+                            "use_amp": False,
+                            "add_chg_spin_ebd": True,
+                            "default_chg_spin": [0.0, 1.0],
+                        },
+                        "fitting_net": {"seed": 1},
+                        "data_stat_nbatch": 1,
+                    }
+                )
+                cfg["training"].pop("validation_data", None)
+                cfg["training"]["save_ckpt"] = os.path.join(shared_dir, save_name)
+                cfg["training"]["save_freq"] = 1
+                cfg["optimizer"] = {"type": opt_type, **opt_opts}
+                normalized = normalize(
+                    update_deepmd_input(cfg, warning=False), backend=backend
+                )
+                out_json = os.path.join(tmpdir, f"{save_name}_out.json")
+                with open(out_json, "w") as fp:
+                    json.dump(normalized, fp, indent=4)
+                with open(out_json) as fp:
+                    reloaded = json.load(fp)
+                return normalize(
+                    update_deepmd_input(reloaded, warning=False), backend=backend
+                )
+
+            def group_of(trainer):
+                opt = getattr(trainer.optimizer, "optim", trainer.optimizer)
+                return opt, opt.param_groups[0]
+
+            # 1. Seed checkpoints at step 1: PhysMuon(budget=True), PhysMuon(budget=False), HybridMuon.
+            ckpt_pm_on = os.path.join(shared_dir, f"{backend}_pm_on.pt")
+            t_on = build_trainer(
+                make_cfg(
+                    1,
+                    f"{backend}_pm_on",
+                    "PhysMuon",
+                    budget=True,
+                    budget_lam=0.75,
+                    start_step=0,
+                )
+            )
+            t_on.run()
+
+            ckpt_pm_off = os.path.join(shared_dir, f"{backend}_pm_off.pt")
+            t_off = build_trainer(
+                make_cfg(
+                    1,
+                    f"{backend}_pm_off",
+                    "PhysMuon",
+                    budget=False,
+                    start_step=0,
+                )
+            )
+            t_off.run()
+
+            ckpt_hm = os.path.join(shared_dir, f"{backend}_hm.pt")
+            t_hm = build_trainer(make_cfg(1, f"{backend}_hm", "HybridMuon"))
+            t_hm.run()
+            dist.barrier()
+
+            # 2. Restart PhysMuon(budget=True) via out.json: keeps budget=True & lam=0.75;
+            #    restarting with budget=False disables budget cleanly.
+            r_keep = build_trainer(
+                make_cfg(
+                    restart_steps,
+                    f"{backend}_r_keep",
+                    "PhysMuon",
+                    budget=True,
+                    start_step=0,
+                ),
+                restart_model=ckpt_pm_on,
+            )
+            opt_keep, grp = group_of(r_keep)
+            assert r_keep.start_step == resume_step
+            assert grp["budget"] is True and grp["budget_lam"] == 0.75
+            assert grp["pm_step"] == 1
+            assert opt_keep._budget_hook is not None
+            r_keep.run()
+            assert grp["pm_step"] == 1 + updates_on_restart
+
+            r_disable = build_trainer(
+                make_cfg(restart_steps, f"{backend}_r_off", "PhysMuon", budget=False),
+                restart_model=ckpt_pm_on,
+            )
+            opt_dis, grp = group_of(r_disable)
+            assert grp["budget"] is False and grp["pm_step"] == 1
+            assert opt_dis._budget_hook is None
+
+            # 3. Restart PhysMuon(budget=False) with budget=True, budget_lam=0.25.
+            r_enable = build_trainer(
+                make_cfg(
+                    restart_steps,
+                    f"{backend}_r_on",
+                    "PhysMuon",
+                    budget=True,
+                    budget_lam=0.25,
+                ),
+                restart_model=ckpt_pm_off,
+            )
+            opt_en, grp = group_of(r_enable)
+            assert grp["budget"] is True and grp["budget_lam"] == 0.25
+            assert grp["pm_step"] == 1
+            assert opt_en._budget_hook is not None
+            assert any("pm_m_fast" in st for st in opt_en.state.values())
+            r_enable.run()
+            assert grp["pm_step"] == 1 + updates_on_restart
+            assert any(
+                st.get("pm_budget_init", torch.tensor(0.0)).item() == 1.0
+                for st in opt_en.state.values()
+            )
+
+            # 4. Migrate HybridMuon checkpoint to PhysMuon(budget=True) mid-run.
+            r_mig = build_trainer(
+                make_cfg(
+                    restart_steps,
+                    f"{backend}_r_mig",
+                    "PhysMuon",
+                    budget=True,
+                    start_step=0,
+                ),
+                restart_model=ckpt_hm,
+            )
+            opt_mig, grp = group_of(r_mig)
+            assert grp["budget"] is True and grp["pm_step"] == resume_step
+            assert opt_mig._budget_hook is not None
+            r_mig.run()
+            assert grp["pm_step"] == restart_steps
+
+            dist.barrier()
+            result_dict[rank] = "ok"
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    finally:
+        dist.destroy_process_group()
+
+
 class TestDDPExperts(unittest.TestCase):
     """DDP training of DPA4.5 with MoE, with HybridMuon."""
 
@@ -2160,6 +2334,57 @@ class TestDDPExperts(unittest.TestCase):
             self.assertLess(result["error"], 1e-4)
             self.assertGreater(result["reduced"], 0)
             self.assertLess(result["reduced"], result["whole"])
+
+    def test_phys_muon_restart_from_model_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pt_expt_phys_muon_empty_") as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                config = _make_config(self.data_dir, numb_steps=2)
+                config["training"].pop("validation_data")
+                config["optimizer"] = {"type": "PhysMuon"}
+                config = normalize(config, backend="pt_expt")
+                source = get_trainer(copy.deepcopy(config))
+                source._unwrapped.train_infos["step"] = 1
+                checkpoint = Path(tmp) / "weights.pt"
+                torch.save({"model": source._unwrapped.state_dict()}, checkpoint)
+
+                resumed = get_trainer(
+                    copy.deepcopy(config), restart_model=str(checkpoint)
+                )
+                self.assertEqual(resumed.start_step, 1)
+                self.assertEqual(resumed._local_optimizer._committed_step, 1)
+                self.assertFalse(resumed.optimizer.state)
+                resumed.run()
+                self.assertEqual(resumed._local_optimizer._committed_step, 2)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_phys_muon_ddp_restart_and_budget_toggle(self) -> None:
+        for backend in ("pt", "pt_expt"):
+            with (
+                self.subTest(backend=backend),
+                tempfile.TemporaryDirectory(
+                    prefix=f"ddp_pm_restart_{backend}_"
+                ) as shared_dir,
+            ):
+                port = _find_free_port()
+                result_dict = mp.Manager().dict()
+                mp.spawn(
+                    launch_worker,
+                    args=(
+                        "_worker_phys_muon_ddp_restart",
+                        2,
+                        port,
+                        self.data_dir,
+                        shared_dir,
+                        backend,
+                        result_dict,
+                    ),
+                    nprocs=2,
+                    join=True,
+                )
+                self.assertEqual(dict(result_dict), {0: "ok", 1: "ok"})
 
     def test_single_task(self) -> None:
         self._train(multi_task=False, compiled=False)

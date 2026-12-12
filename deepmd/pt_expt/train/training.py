@@ -112,6 +112,7 @@ from deepmd.loggers.training import (
 )
 from deepmd.pt.optimizer import (
     HybridMuonOptimizer,
+    PhysMuonOptimizer,
 )
 from deepmd.pt.optimizer.hybrid_muon import (
     adam_route_patterns,
@@ -2324,7 +2325,7 @@ class Trainer(AbstractTrainer):
                     # neither.
                     continues_run = self.restart_training and finetune_model is None
                     optimizer_state_dict = (
-                        state_dict["optimizer"] if continues_run else None
+                        state_dict.get("optimizer") if continues_run else None
                     )
                     ema_state_dict = (
                         state_dict.get(EMA_CHECKPOINT_KEY) if continues_run else None
@@ -2609,7 +2610,7 @@ class Trainer(AbstractTrainer):
 
         # Optimiser -----------------------------------------------------------
         opt_type = optimizer_params.get("type", "Adam")
-        if opt_type not in ("Adam", "AdamW", "HybridMuon"):
+        if opt_type not in ("Adam", "AdamW", "HybridMuon", "PhysMuon"):
             raise ValueError(f"Unsupported optimizer type: {opt_type}")
         self.opt_type = opt_type
         # LambdaLR multiplies each param group's initial learning rate by the
@@ -2617,50 +2618,70 @@ class Trainer(AbstractTrainer):
         # so use the nonzero schedule base as the denominator and let the
         # lambda initialize the optimizer to the requested warmup value.
         initial_lr = float(self.lr_schedule.start_lr)
-        adam_betas = (
-            float(optimizer_params["adam_beta1"]),
-            float(optimizer_params["adam_beta2"]),
-        )
         weight_decay = float(optimizer_params["weight_decay"])
+        if (
+            self.restart_training
+            and finetune_model is None
+            and optimizer_state_dict is None
+        ):
+            log.warning(
+                "The restart checkpoint has no optimizer state; optimizer "
+                "moments start at zero."
+            )
 
         if opt_type in ("Adam", "AdamW"):
             self.optimizer = self._create_optimizer(
                 torch.optim.Adam if opt_type == "Adam" else torch.optim.AdamW,
                 lr=initial_lr,
-                betas=adam_betas,
+                betas=(
+                    float(optimizer_params["adam_beta1"]),
+                    float(optimizer_params["adam_beta2"]),
+                ),
                 eps=float(optimizer_params["adam_eps"]),
                 weight_decay=weight_decay,
             )
+            if optimizer_state_dict is not None:
+                self._load_optimizer_state(optimizer_state_dict)
+            if self._element_rows is not None:
+                self.wrapper.register_comm_hook(None, self._element_rows.hook)
         else:
             adam_patterns = adam_route_patterns(self.models.values())
+            use_foreach = False if self.sharding.shards_parameters else None
+            if opt_type == "PhysMuon":
+                cls = PhysMuonOptimizer
+                extra = PhysMuonOptimizer.kwargs_from_config(
+                    optimizer_params,
+                    num_steps=self.num_steps,
+                    lr_schedule=self.lr_schedule,
+                    wrapper=self.wrapper,
+                    rank=self.rank,
+                    adam_patterns=adam_patterns,
+                    use_foreach=use_foreach,
+                )
+            else:
+                cls = HybridMuonOptimizer
+                extra = HybridMuonOptimizer.kwargs_from_config(
+                    optimizer_params,
+                    adam_patterns=adam_patterns,
+                    use_foreach=use_foreach,
+                )
             self.optimizer = self._create_optimizer(
-                HybridMuonOptimizer,
+                cls,
                 lr=initial_lr,
-                momentum=float(optimizer_params["momentum"]),
                 weight_decay=weight_decay,
-                adam_betas=adam_betas,
-                lr_adjust=float(optimizer_params["lr_adjust"]),
-                lr_adjust_coeff=float(optimizer_params["lr_adjust_coeff"]),
-                muon_mode=str(optimizer_params["muon_mode"]),
-                enable_gram=bool(optimizer_params["enable_gram"]),
-                flash_muon=bool(optimizer_params["flash_muon"]),
-                magma_muon=bool(optimizer_params["magma_muon"]),
-                adam_patterns=adam_patterns,
-                # Sharded parameters are DTensors, and several torch._foreach_*
-                # ops lack sharding propagation, so the per-tensor path applies.
-                use_foreach=False if self.sharding.shards_parameters else None,
+                **extra,
             )
-            # The parameter names route each tensor to Muon or Adam. They are
-            # supplied after construction because a redundancy-sharded
-            # optimizer treats every constructor keyword as a param-group
-            # default, which would serialize the whole model into each
-            # checkpoint.
-            self._local_optimizer.set_param_names(
-                tuple(self.wrapper.named_parameters())
+            self._local_optimizer.attach_trainer(
+                self.wrapper,
+                outer_optimizer=self.optimizer,
+                state_dict=optimizer_state_dict,
+                load_fn=self._load_optimizer_state,
+                resume_step=self.start_step,
+                restart_training=self.restart_training and finetune_model is None,
+                base_comm_hook=(
+                    self._element_rows.hook if self._element_rows is not None else None
+                ),
             )
-
-        if optimizer_state_dict is not None:
-            self._load_optimizer_state(optimizer_state_dict)
         for param_group in self.optimizer.param_groups:
             param_group["initial_lr"] = initial_lr
 
@@ -3136,7 +3157,6 @@ class Trainer(AbstractTrainer):
             ]
             if components:
                 self._element_rows = ElementRowReduction(components, DEVICE)
-                self.wrapper.register_comm_hook(None, self._element_rows.hook)
             return
 
         if fully_shard is None:
@@ -3575,7 +3595,7 @@ class Trainer(AbstractTrainer):
             return
         if not isinstance(self.wrapper, torch.nn.parallel.DistributedDataParallel):
             return
-        if self.opt_type not in ("Adam", "AdamW", "HybridMuon"):
+        if self.opt_type not in ("Adam", "AdamW", "HybridMuon", "PhysMuon"):
             return
         log.info(
             "Compiling training graphs before the first collective.",
@@ -3753,18 +3773,21 @@ class Trainer(AbstractTrainer):
         )
         loss.backward()
 
+        total_norm: torch.Tensor | None = None
         if self.gradient_max_norm > 0.0:
-            self.nonfinite_grad_guard.update(
-                clip_grad_norm_(
-                    self.wrapper.parameters(),
-                    self.gradient_max_norm,
-                    # A sharded gradient is a DTensor: the overflow-safe
-                    # reduction would measure this rank's shard alone, so the
-                    # distributed-native norm applies instead.
-                    stable=not self.sharding.shards_parameters,
-                )
+            total_norm = clip_grad_norm_(
+                self.wrapper.parameters(),
+                self.gradient_max_norm,
+                # A sharded gradient is a DTensor: the overflow-safe
+                # reduction would measure this rank's shard alone, so the
+                # distributed-native norm applies instead.
+                stable=not self.sharding.shards_parameters,
             )
-
+            self.nonfinite_grad_guard.update(total_norm)
+        if total_norm is not None and isinstance(
+            self._local_optimizer, PhysMuonOptimizer
+        ):
+            self._local_optimizer.set_pre_clip_grad_norm(total_norm)
         self._optimizer_step()
         synchronize_contact_edges(self.wrapper)
         if self.model_ema is not None:

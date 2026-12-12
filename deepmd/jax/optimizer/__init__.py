@@ -17,6 +17,10 @@ from packaging.version import (
     Version,
 )
 
+from deepmd.dpmodel.train.schedule import (
+    resolve_phys_muon_budget,
+    resolve_phys_muon_start_step,
+)
 from deepmd.jax.common import (
     from_flat_state,
     to_flat_state,
@@ -35,6 +39,9 @@ from .hybrid_muon import (
     export_hybrid_muon_state,
     import_hybrid_muon_state,
 )
+from .phys_muon import (
+    build_phys_muon,
+)
 
 
 def build_optimizer(
@@ -42,6 +49,8 @@ def build_optimizer(
     config: Mapping[str, Any],
     *,
     matrix_sharding: NamedSharding | None = None,
+    num_steps: int = 0,
+    lr_schedule: Any | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """Build the optimizer an input ``optimizer`` section configures.
 
@@ -49,11 +58,14 @@ def build_optimizer(
     ----------
     models : Mapping[str, Any]
         Models of the training tasks; their ``adam_route_patterns`` select
-        the HybridMuon AdamW routes.
+        the HybridMuon / PhysMuon AdamW routes.
     config : Mapping[str, Any]
-        The ``optimizer`` section, with ``type`` Adam, AdamW or HybridMuon.
+        The ``optimizer`` section, with ``type`` Adam, AdamW, HybridMuon, or PhysMuon.
     matrix_sharding : NamedSharding, optional
-        Placement of the HybridMuon orthogonalization batches.
+        Placement of the Muon orthogonalization batches.
+    num_steps : int, optional
+        Total training steps used to resolve ``start_ratio`` for PhysMuon when
+        ``start_step`` is omitted.
 
     Returns
     -------
@@ -68,8 +80,10 @@ def build_optimizer(
     params = deepcopy(dict(config))
     optimizer_type = params.pop("type", "Adam")
     beta1 = params.pop("adam_beta1", 0.9)
-    beta2 = params.pop("adam_beta2", 0.95 if optimizer_type == "HybridMuon" else 0.999)
-    if optimizer_type == "HybridMuon":
+    beta2 = params.pop(
+        "adam_beta2", 0.95 if optimizer_type in ("HybridMuon", "PhysMuon") else 0.999
+    )
+    if optimizer_type in ("HybridMuon", "PhysMuon"):
         # The pure JAX implementation uses XLA for every matrix operation.
         params.pop("flash_muon", None)
         adam_patterns = sorted(
@@ -79,10 +93,36 @@ def build_optimizer(
                 for pattern in model.adam_route_patterns()
             }
         )
-        return build_hybrid_muon(
+        if optimizer_type == "HybridMuon":
+            return build_hybrid_muon(
+                adam_betas=(beta1, beta2),
+                adam_patterns=adam_patterns,
+                matrix_sharding=matrix_sharding,
+                **params,
+            )
+        start_step = resolve_phys_muon_start_step(
+            params, num_steps, lr_schedule=lr_schedule
+        )
+        params.pop("start_ratio", None)
+        params.pop("start_lr", None)
+        params.pop("start_step", None)
+        budget_supported = (
+            matrix_sharding is not None
+            and matrix_sharding.num_devices >= 2
+            and all(
+                getattr(model, "uses_full_neighbor_list", lambda: True)()
+                for model in models.values()
+            )
+        )
+        params["budget"] = resolve_phys_muon_budget(
+            params.get("budget", "auto"),
+            supported=budget_supported,
+        )
+        return build_phys_muon(
             adam_betas=(beta1, beta2),
             adam_patterns=adam_patterns,
             matrix_sharding=matrix_sharding,
+            start_step=start_step,
             **params,
         )
     if optimizer_type not in {"Adam", "AdamW"}:
@@ -151,6 +191,7 @@ __all__ = [
     "build_adam",
     "build_hybrid_muon",
     "build_optimizer",
+    "build_phys_muon",
     "export_hybrid_muon_state",
     "import_hybrid_muon_state",
     "update_optimizer",
