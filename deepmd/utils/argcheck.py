@@ -6792,7 +6792,7 @@ def training_args(
         "Enable performance profiling. TensorFlow and PyTorch can export a Chrome "
         "JSON trace; PaddlePaddle starts its Nsight Systems profiling flow."
     )
-    doc_profiling_file = "Output file for the TensorFlow or PyTorch Chrome JSON trace."
+    doc_profiling_file = "Output file for the TensorFlow or PyTorch Chrome JSON trace. PT Exportable records at most three active steps after one wait and fifteen warmup steps, shortening the warmup for short runs. An interruption before capture starts can leave no trace."
     doc_enable_profiler = (
         "Enable the backend profiler. TensorFlow and PyTorch write profiler data "
         "under `tensorboard_log_dir`; PaddlePaddle starts Nsight Systems profiling."
@@ -7024,21 +7024,21 @@ def training_args(
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("tf", "pt", "pd") + doc_profiling,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd") + doc_profiling,
         ),
         Argument(
             "profiling_file",
             str,
             optional=True,
             default="timeline.json",
-            doc=supported_backends("tf", "pt") + doc_profiling_file,
+            doc=supported_backends("tf", "pt", "pt_expt") + doc_profiling_file,
         ),
         Argument(
             "enable_profiler",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("tf", "pt", "pd") + doc_enable_profiler,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd") + doc_enable_profiler,
         ),
         Argument(
             "tensorboard",
@@ -7052,7 +7052,8 @@ def training_args(
             str,
             optional=True,
             default="log",
-            doc=supported_backends("tf", "pt", "pd", "tf2") + doc_tensorboard_log_dir,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
+            + doc_tensorboard_log_dir,
         ),
         Argument(
             "tensorboard_freq",

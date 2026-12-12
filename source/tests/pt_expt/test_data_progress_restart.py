@@ -1266,3 +1266,176 @@ def test_two_rank_restart_preserves_each_rank(
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("tensorboard_trace", [False, True])
+def test_training_chrome_trace(tmp_path, monkeypatch, tensorboard_trace):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=24,
+        profiling=True,
+        profiling_file="trace.json",
+        enable_profiler=tensorboard_trace,
+        tensorboard_log_dir="events",
+    )
+    trainer = get_trainer(config)
+    trainer.run()
+    trace = Path("trace.json").read_bytes()
+    markers = [
+        e
+        for e in json.loads(trace)["traceEvents"]
+        if e.get("name", "").startswith("ProfilerStep#")
+    ]
+    assert len(markers) == 3
+    assert trainer.profiler is None
+    if tensorboard_trace:
+        assert next(Path("events").glob("rank0.*.pt.trace.json")).read_bytes() == trace
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_training_profiler_closes_after_failure(tmp_path, monkeypatch, blocked, caplog):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(numb_steps=3, profiling=True)
+    if blocked:
+        Path("blocked").touch()
+        config["training"]["profiling_file"] = "blocked/trace.json"
+    trainer = get_trainer(config)
+    train_step = trainer.train_step
+
+    def fail_on_second(task, step):
+        if step == 1:
+            raise RuntimeError("interrupted training step")
+        return train_step(task, step)
+
+    monkeypatch.setattr(trainer, "train_step", fail_on_second)
+    with pytest.raises(RuntimeError, match="interrupted training step"):
+        trainer.run()
+    assert trainer.profiler is None
+    if blocked:
+        assert "Could not close the training profiler" in caplog.text
+    else:
+        assert Path("timeline.json").stat().st_size > 0
+
+
+def test_training_scheduled_trace(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=20, enable_profiler=True, tensorboard_log_dir="events"
+    )
+    get_trainer(config).run()
+    events = list(Path("events").glob("rank0.*.pt.trace.json"))
+    assert len(events) == 1
+    assert json.loads(events[0].read_bytes())["traceEvents"]
+    assert not Path("timeline.json").exists()
+
+
+@pytest.mark.parametrize("suffix", [".json", ".json.gz"])
+def test_profile_outputs_are_rank_specific(tmp_path, suffix):
+    from types import (
+        SimpleNamespace,
+    )
+
+    outputs = []
+    for rank in range(2):
+        trainer = SimpleNamespace(
+            rank=rank,
+            world_size=2,
+            profile_file=tmp_path / f"trace{suffix}",
+            profile_log_dir=tmp_path / "events",
+        )
+        profiler = Mock()
+        profiler.export_chrome_trace.side_effect = lambda path, rank=rank: Path(
+            path
+        ).write_text(str(rank))
+        Trainer._write_profile(trainer, profiler)
+        outputs.append(
+            (
+                tmp_path / f"trace.rank{rank}{suffix}",
+                next((tmp_path / "events").glob(f"rank{rank}.*.pt.trace{suffix}")),
+            )
+        )
+    for rank, paths in enumerate(outputs):
+        assert all(path.read_text() == str(rank) for path in paths)
+
+
+def test_profile_silent_export_does_not_reuse_previous_trace(tmp_path):
+    from types import (
+        SimpleNamespace,
+    )
+
+    trace = tmp_path / "trace.json"
+    trace.write_text("previous")
+    events = tmp_path / "events"
+    trainer = SimpleNamespace(
+        profile_file=trace, profile_log_dir=events, world_size=1, rank=0
+    )
+    with pytest.raises(OSError, match="did not write"):
+        Trainer._write_profile(trainer, Mock())
+    assert trace.read_text() == "previous"
+    assert not list(events.iterdir())
+
+
+def test_successful_training_reports_profiler_error_inside_except(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(numb_steps=2, profiling=True)
+    profiler = Mock()
+    profiler.stop.side_effect = OSError("export failed")
+    monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
+    try:
+        raise ValueError("handled by caller")
+    except ValueError:
+        with pytest.raises(OSError, match="export failed"):
+            get_trainer(config).run()
+
+
+@pytest.mark.parametrize("training_fails", [False, True])
+def test_profiler_stops_when_learning_curve_close_fails(
+    tmp_path, monkeypatch, training_fails
+):
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(numb_steps=2, profiling=True)
+    trainer = get_trainer(config)
+    profiler = Mock()
+    monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
+    real_curve = trainer._open_learning_curve()
+
+    def fail_close():
+        real_curve.close()
+        raise OSError("curve close failed")
+
+    curve = Mock(wraps=real_curve)
+    curve.close.side_effect = fail_close
+    monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
+    if training_fails:
+        monkeypatch.setattr(
+            trainer, "train_step", Mock(side_effect=RuntimeError("training failed"))
+        )
+    with pytest.raises(
+        RuntimeError if training_fails else OSError,
+        match="training failed" if training_fails else "curve close failed",
+    ):
+        trainer.run()
+    assert real_curve.closed
+    profiler.stop.assert_called_once()
+    assert trainer.profiler is None
