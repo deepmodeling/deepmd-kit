@@ -173,6 +173,21 @@ class SpinFinetuneTest:
             with self.assertRaisesRegex(ValueError, "data_stat_full"):
                 method(sample)
 
+    def test_restart_rejects_unsupported_bias_before_training(self):
+        config = deepcopy(self.config)
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            prefix = Path(directory) / "spin"
+            config["training"].update(numb_steps=2, save_ckpt=str(prefix))
+            get_trainer(deepcopy(config)).run()
+            checkpoint = prefix.with_suffix(".pt")
+            before = checkpoint.read_bytes()
+            config["training"].update(numb_steps=4, change_bias_after_training=True)
+            config["model"]["data_stat_full"] = True
+            with self.assertRaisesRegex(ValueError, "data_stat_full"):
+                get_trainer(config, restart_model=str(checkpoint))
+            self.assertEqual(checkpoint.read_bytes(), before)
+            self.assertFalse(Path(f"{prefix}-4.pt").exists())
+
     def test__get_spin_sampled_func(self) -> None:
         """Test that _get_spin_sampled_func correctly transforms spin data."""
         # get data

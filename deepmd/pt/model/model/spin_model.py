@@ -528,16 +528,20 @@ class SpinModel(torch.nn.Module):
     def _spin_stat_sampler(
         self, sampled_func: Callable[[], list[dict]]
     ) -> Callable[[], list[dict]]:
-        if get_redu_stat_scanner(sampled_func) is not None:
-            raise ValueError(
-                "data_stat_full is unsupported for virtual-atom spin models; set data_stat_full=false to use sampled statistics"
-            )
+        self.validate_stat_sampler(sampled_func)
 
         @functools.lru_cache
         def spin_sampled_func() -> list[dict]:
             return [_pack_spin_stat_sample(self, sys) for sys in sampled_func()]
 
         return spin_sampled_func
+
+    @staticmethod
+    def validate_stat_sampler(sampled_func: Callable[[], list[dict]]) -> None:
+        if get_redu_stat_scanner(sampled_func) is not None:
+            raise ValueError(
+                "data_stat_full is unsupported for virtual-atom spin models; set data_stat_full=false to use sampled statistics"
+            )
 
     def change_out_bias(
         self,
