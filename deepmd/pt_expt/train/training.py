@@ -1961,6 +1961,15 @@ class Trainer(AbstractTrainer):
 
         model_params = config["model"]
         training_params = config["training"]
+        self.tensorboard_dir = (
+            training_params.get("tensorboard_log_dir", "log")
+            if training_params.get("tensorboard")
+            else None
+        )
+        self.tensorboard_freq = training_params.get("tensorboard_freq", 1)
+        if self.tensorboard_dir is not None and self.tensorboard_freq < 1:
+            raise ValueError("tensorboard_freq must be positive")
+        self.writer = None
         self._configured_data_seed = training_params.get("seed")
         optimizer_params = config.get("optimizer", {})
         validating_params = config.get("validating", {}) or {}
@@ -3703,6 +3712,51 @@ class Trainer(AbstractTrainer):
     def on_train_begin(self, tasks: TrainingTaskCollection) -> None:
         """Switch the wrapper to training mode."""
         self.wrapper.train()
+        if self.tensorboard_dir is not None:
+            self._last_event_time = time.monotonic()
+            if self.rank_context.is_chief:
+                from torch.utils.tensorboard import (
+                    SummaryWriter,
+                )
+
+                self.writer = SummaryWriter(
+                    log_dir=self.tensorboard_dir,
+                    purge_step=self.start_step + 1 if self.start_step else None,
+                )
+
+    def on_train_end(self, tasks: TrainingTaskCollection) -> None:
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except Exception:
+                if not self._training_failed:
+                    raise
+                log.exception("Could not close the training writer")
+            finally:
+                self.writer = None
+
+    def _write_train_event(
+        self, task_key: str, step: int, metrics: dict[str, Any], lr: float
+    ) -> None:
+        values = self._more_loss_to_float(metrics)
+        records = [(task_key, values)]
+        if self.is_distributed:
+            records = [None] * self.world_size if self.rank_context.is_chief else None
+            dist.gather_object((task_key, values), records, dst=0)
+        if self.writer is None:
+            return
+        grouped = {}
+        for task_name, rank_values in records:
+            for key, value in rank_values.items():
+                grouped.setdefault((task_name, key), []).append(value)
+        for (task_name, key), samples in grouped.items():
+            self.writer.add_scalar(f"{task_name}/train/{key}", np.mean(samples), step)
+        self.writer.add_scalar("train/learning_rate", lr, step)
+        now = time.monotonic()
+        self.writer.add_scalar(
+            "train/interval_seconds", now - self._last_event_time, step
+        )
+        self._last_event_time = now
 
     def collect_display_results(
         self,
@@ -3769,6 +3823,10 @@ class Trainer(AbstractTrainer):
         synchronize_contact_edges(self.wrapper)
         if self.model_ema is not None:
             self.model_ema.update()
+        if self.tensorboard_dir is not None and (
+            step == 0 or (step + 1) % self.tensorboard_freq == 0
+        ):
+            self._write_train_event(task_key, step + 1, more_loss, cur_lr_sched)
         return TrainStepResult(
             task_key=task_key,
             step=step,
@@ -3851,6 +3909,9 @@ class Trainer(AbstractTrainer):
             valid_results = {
                 key: value / sum_natoms for key, value in valid_results.items()
             }
+        if self.writer is not None:
+            for key, value in valid_results.items():
+                self.writer.add_scalar(f"{task.key}/validation/{key}", value, step + 1)
         return valid_results
 
     def learning_rate(self, step: int) -> float:

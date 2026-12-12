@@ -1266,3 +1266,133 @@ def test_two_rank_restart_preserves_each_rank(
         nprocs=2,
         join=True,
     )
+
+
+def test_training_tensorboard_frequency(tmp_path, monkeypatch):
+    accumulator = pytest.importorskip(
+        "tensorboard.backend.event_processing.event_accumulator"
+    )
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=3,
+        tensorboard=True,
+        tensorboard_freq=2,
+        tensorboard_log_dir="events",
+        disp_freq=3,
+    )
+    trainer = get_trainer(config)
+    trainer.run()
+    assert trainer.writer is None
+    log = accumulator.EventAccumulator("events").Reload()
+    assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
+    validation_tag = next(tag for tag in log.Tags()["scalars"] if "/validation/" in tag)
+    assert [e.step for e in log.Scalars(validation_tag)] == [1, 3]
+    from torch.utils.tensorboard import (
+        SummaryWriter,
+    )
+
+    with SummaryWriter("events") as writer:
+        writer.add_scalar("train/learning_rate", -1.0, 4)
+    config["training"]["numb_steps"] = 6
+    restart = get_trainer(config, restart_model="model.ckpt.pt")
+    restart.run()
+    log.Reload()
+    rates = log.Scalars("train/learning_rate")
+    assert [e.step for e in rates] == [1, 2, 4, 6]
+    assert all(e.value >= 0 for e in rates)
+    assert [e.step for e in log.Scalars(validation_tag)] == [1, 3, 6]
+
+
+def _ddp_event_worker(rank, directory, rendezvous):
+    import os
+
+    root = Path(directory)
+    os.chdir(root)
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        config = _config(root / "data", mode="directory", multitask=False)
+        config["training"].update(
+            numb_steps=2, tensorboard=True, tensorboard_log_dir="events"
+        )
+        get_trainer(config).run()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
+def test_tensorboard_chief_owns_event_stream(tmp_path, monkeypatch):
+    acc = pytest.importorskip("tensorboard.backend.event_processing.event_accumulator")
+    monkeypatch.setenv("DEVICE", "cpu")
+    _write_directory(tmp_path / "data")
+    mp.spawn(
+        _ddp_event_worker,
+        args=(str(tmp_path), (tmp_path / "rendezvous").as_uri()),
+        nprocs=2,
+    )
+    files = list((tmp_path / "events").glob("events.out.tfevents.*"))
+    assert len(files) == 1
+    assert [
+        e.step
+        for e in acc.EventAccumulator(str(files[0]))
+        .Reload()
+        .Scalars("train/learning_rate")
+    ] == [1, 2]
+
+
+def test_tensorboard_close_preserves_training_error(tmp_path, monkeypatch, caplog):
+    pytest.importorskip("tensorboard")
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(numb_steps=2, tensorboard=True)
+    trainer = get_trainer(config)
+    writer = Mock()
+    writer.close.side_effect = OSError("flush failed")
+    monkeypatch.setattr("torch.utils.tensorboard.SummaryWriter", lambda **kw: writer)
+    try:
+        raise ValueError("handled by caller")
+    except ValueError:
+        with pytest.raises(OSError, match="flush failed"):
+            trainer.run()
+    monkeypatch.setattr(
+        trainer, "train_step", Mock(side_effect=RuntimeError("training interrupted"))
+    )
+    with pytest.raises(RuntimeError, match="training interrupted"):
+        trainer.run()
+    assert trainer.writer is None
+    assert "flush failed" in caplog.text
+
+
+@pytest.mark.parametrize("training_fails", [False, True])
+def test_tensorboard_closes_after_curve_error(tmp_path, monkeypatch, training_fails):
+    pytest.importorskip("tensorboard")
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(numb_steps=2, tensorboard=True)
+    trainer = get_trainer(config)
+    writer = Mock()
+    monkeypatch.setattr("torch.utils.tensorboard.SummaryWriter", lambda **kw: writer)
+    curve = Mock()
+    curve.tell.return_value = 0
+    curve.close.side_effect = OSError("curve close failed")
+    monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
+    if training_fails:
+        monkeypatch.setattr(
+            trainer,
+            "train_step",
+            Mock(side_effect=RuntimeError("training interrupted")),
+        )
+    with pytest.raises(
+        RuntimeError if training_fails else OSError,
+        match="training interrupted" if training_fails else "curve close failed",
+    ):
+        trainer.run()
+    writer.close.assert_called_once()
+    assert trainer.writer is None

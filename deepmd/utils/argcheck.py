@@ -6797,7 +6797,7 @@ def training_args(
         "Enable the backend profiler. TensorFlow and PyTorch write profiler data "
         "under `tensorboard_log_dir`; PaddlePaddle starts Nsight Systems profiling."
     )
-    doc_tensorboard = "Enable tensorboard"
+    doc_tensorboard = "Enable TensorBoard. PT Exportable training scalars are per-task arithmetic means of the metrics from participating ranks."
     doc_tensorboard_log_dir = "The log directory of tensorboard outputs"
     doc_tensorboard_freq = "The frequency of writing tensorboard events."
     doc_gradient_max_norm = (
@@ -7045,21 +7045,24 @@ def training_args(
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("tf", "pt", "pd", "tf2") + doc_tensorboard,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
+            + doc_tensorboard,
         ),
         Argument(
             "tensorboard_log_dir",
             str,
             optional=True,
             default="log",
-            doc=supported_backends("tf", "pt", "pd", "tf2") + doc_tensorboard_log_dir,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
+            + doc_tensorboard_log_dir,
         ),
         Argument(
             "tensorboard_freq",
             int,
             optional=True,
             default=1,
-            doc=supported_backends("tf", "pt", "pd", "tf2") + doc_tensorboard_freq,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
+            + doc_tensorboard_freq,
         ),
         Argument(
             "gradient_max_norm",
