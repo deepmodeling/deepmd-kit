@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate the DPA4C long-range .pt2 test models and reference values.
+"""Generate the DPA4 and DPA4C long-range .pt2 test models and reference values.
 
 A latent-charge long-range module sums over every pair of atoms of a complete
 non-periodic system, and over the images of the cell of a periodic one when
@@ -19,6 +19,10 @@ covers each lower and each kind of module:
   ``deeppot_dpa4c_long_range_periodic_compressed.pt2``: compressed, fp32,
   compact canonical lower, whose operators are CUDA only; they are generated
   for the CUDA variant of the C++ suite (``DP_VARIANT=cuda``).
+  The periodic cases also have a ``_periodic_bridged`` variant with ZBL.
+- ``deeppot_dpa4_long_range.pt2`` and ``deeppot_dpa4_long_range_periodic.pt2``:
+  two-block DPA4 on the graph lower, to exercise the message-passing reader.
+  The periodic archive likewise needs torch >= 2.12.
 
 Every model conditions the descriptor on the charge state and constrains the
 latent charges to the total charge that state names, so a state other than
@@ -52,6 +56,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from dpa4_fixtures import (
+    dpa4_model_config,
     jitter_zero_arrays,
 )
 from gen_common import (
@@ -136,28 +141,43 @@ BOX = np.array(
 ).reshape(1, 9)
 
 
-def _periodic(config: dict) -> dict:
+def _periodic(config: dict, *, bridged: bool = False) -> dict:
     """The configuration with a long-range module that serves periodic systems."""
     config = copy.deepcopy(config)
     config["long_range"]["periodic"] = True
+    if bridged:
+        config["bridging_method"] = "ZBL"
     return config
 
 
 def _model_dict(config: dict) -> dict:
-    """Build the dpmodel of a configuration and jitter it in place of its zeros."""
-    from deepmd.dpmodel.model.model import (
-        get_model,
-    )
+    """Perturb the learned model without changing analytical parameters or biases."""
+    if config.get("type") == "dpa4":
+        from deepmd.pt_expt.model.get_model import (
+            get_model,
+        )
+    else:
+        from deepmd.dpmodel.model.model import (
+            get_model,
+        )
 
-    model = get_model(copy.deepcopy(config))
-    return jitter_zero_arrays(model.serialize(), np.random.default_rng(_JITTER_SEED))
+    data = get_model(copy.deepcopy(config)).serialize()
+    rng = np.random.default_rng(_JITTER_SEED)
+    if config.get("bridging_method"):
+        data["models"][0] = jitter_zero_arrays(data["models"][0], rng)
+        return data
+    return jitter_zero_arrays(data, rng)
 
 
-def _check_metadata(pt2_path: str, lower: str, periodic: bool = False) -> None:
+def _check_metadata(
+    pt2_path: str, lower: str, periodic: bool = False, *, message_passing: bool = False
+) -> None:
     """Assert the archive declares its lower and the long-range input it needs."""
     with zipfile.ZipFile(pt2_path) as zf:
         md = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
     assert md["lower_input_kind"] == lower, md["lower_input_kind"]
+    if message_passing:
+        assert md["has_message_passing"] is True
     expected = ["all_pairs", "pme_mesh"] if periodic else ["all_pairs"]
     assert md["topologies"] == expected, md["topologies"]
     if lower == "graph":
@@ -274,9 +294,28 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
     deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="auto")
 
 
-def main(*, compressed_only: bool = False) -> None:
+def _export_graph(
+    stem: str, config: dict, periodic: bool, *, message_passing: bool = False
+) -> None:
     from deepmd.pt_expt.utils.serialization import (
         deserialize_to_file,
+    )
+
+    data = {
+        "model": _model_dict(config),
+        "model_def_script": config,
+        "backend": "dpmodel",
+        "software": "deepmd-kit",
+        "version": "3.0.0",
+    }
+    print(f"Exporting to {stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
+    deserialize_to_file(f"{stem}.pt2", data, do_atomic_virial=True, lower_kind="graph")
+    _check_metadata(f"{stem}.pt2", "graph", periodic, message_passing=message_passing)
+    _write_ref(f"{stem}.pt2", f"{stem}.expected", periodic)
+
+
+def main(*, compressed_only: bool = False) -> None:
+    from deepmd.pt_expt.utils.serialization import (
         mesh_freeze_supported,
     )
 
@@ -286,41 +325,44 @@ def main(*, compressed_only: bool = False) -> None:
     ensure_inductor_compiler()
     load_custom_ops()
 
-    base_dir = os.path.dirname(__file__)
-    for suffix, periodic in (("", False), ("_periodic", True)):
-        config = _periodic(CONFIG) if periodic else CONFIG
-        stem = os.path.join(base_dir, f"deeppot_dpa4c_long_range{suffix}")
+    directory = os.path.dirname(__file__)
+    prefix = os.path.join(directory, "deeppot_dpa4c_long_range")
+    supports_mesh = not compressed_only and mesh_freeze_supported()
+    if not compressed_only:
+        _write_mesh_ref(_periodic(CONFIG), f"{prefix}_periodic_mesh.expected")
+    for periodic, bridged in ((False, False), (True, False), (True, True)):
+        stem = (
+            prefix + ("_periodic" if periodic else "") + ("_bridged" if bridged else "")
+        )
         # The dedicated Kokkos job consumes only compact canonical archives.
         # The main C++ job keeps the graph and mesh-builder reference coverage.
         if not compressed_only:
-            data = {
-                "model": _model_dict(config),
-                "model_def_script": config,
-                "backend": "dpmodel",
-                "software": "deepmd-kit",
-                "version": "3.0.0",
-            }
-            if periodic:
-                _write_mesh_ref(config, f"{stem}_mesh.expected")
-            if periodic and not mesh_freeze_supported():
-                # The C++ and LAMMPS suites skip the archive this torch cannot
-                # package.
+            if periodic and not supports_mesh:
                 print(f"Skipping {stem}.pt2: the mesh evaluation needs torch >= 2.12")  # noqa: T201
             else:
-                print(f"Exporting to {stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
-                deserialize_to_file(
-                    f"{stem}.pt2", data, do_atomic_virial=True, lower_kind="graph"
-                )
-                _check_metadata(f"{stem}.pt2", "graph", periodic)
-                _write_ref(f"{stem}.pt2", f"{stem}.expected", periodic)
+                config = _periodic(CONFIG, bridged=bridged) if periodic else CONFIG
+                _export_graph(stem, config, periodic)
         if os.environ.get("DP_VARIANT") == "cuda":
             compressed = f"{stem}_compressed"
             compressed_config = (
-                _periodic(COMPRESSED_CONFIG) if periodic else COMPRESSED_CONFIG
+                _periodic(COMPRESSED_CONFIG, bridged=bridged)
+                if periodic
+                else COMPRESSED_CONFIG
             )
             _export_compressed(f"{compressed}.pt2", compressed_config)
             _check_metadata(f"{compressed}.pt2", "dpa_canonical", periodic)
             _write_ref(f"{compressed}.pt2", f"{compressed}.expected", periodic)
+
+    if not compressed_only:
+        config = dpa4_model_config()
+        config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
+        config["long_range"] = LONG_RANGE
+        stem = os.path.join(directory, "deeppot_dpa4_long_range")
+        _export_graph(stem, config, False, message_passing=True)
+        if supports_mesh:
+            _export_graph(
+                f"{stem}_periodic", _periodic(config), True, message_passing=True
+            )
 
     print("\nDone!")  # noqa: T201
 
@@ -330,6 +372,6 @@ if __name__ == "__main__":
     parser.add_argument(
         "--compressed-only",
         action="store_true",
-        help="generate only the two CUDA compact-canonical fixtures for Kokkos",
+        help="generate only the CUDA compact-canonical fixtures for Kokkos",
     )
     main(compressed_only=parser.parse_args().compressed_only)

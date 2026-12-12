@@ -53,6 +53,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
     fitting_routes: list[int] | None = None,
     charge_fitting_routes: list[int] | None = None,
     border: BorderPlan | None = None,
+    pair_table: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -117,6 +118,12 @@ def dpa4c_canonical_compress_long_range_energy_force(
         Border plan of the node set for a descriptor of several blocks, whose
         communicator is ``communicator``, or ``None`` for a node set without
         halo nodes.
+    pair_table
+        Series constants of the analytical pair potential of a bridged
+        model with shape ``((T + 1) ** 2, 16)``, or ``None``. The operator
+        adds its energy to the node energies and its slope to the edge
+        gradient in the same edge scan as the descriptor backward, as the
+        fused operator without a long-range module does.
 
     Returns
     -------
@@ -217,6 +224,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
         [float(cutoff) for cutoff in descriptor.block_rcut[1:]]
         if descriptor.attentions
         else None,
+        pair_table,
     )
 
 

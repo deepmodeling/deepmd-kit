@@ -212,6 +212,20 @@ class TestGetModelDPA4(unittest.TestCase):
         model = get_model(raw)
         self.assertEqual(model.atomic_model.pair_exclude_types, [[0, 1]])
 
+    def test_normalized_long_range_pair_exclusions(self) -> None:
+        """An omitted exclusion list inherits the descriptor's; an explicit one must match."""
+        for method in ("none", "ZBL"):
+            with self.subTest(bridging_method=method):
+                raw = _make_raw_model_config(
+                    bridging_method=method, long_range={"type": "latent_charge"}
+                )
+                raw["descriptor"]["exclude_types"] = [[0, 1]]
+                model = get_model(_normalize_model(copy.deepcopy(raw)))
+                self.assertEqual(model.atomic_model.get_pair_exclude_types(), [[0, 1]])
+                raw["pair_exclude_types"] = []
+                with self.assertRaisesRegex(ValueError, "must match"):
+                    get_model(_normalize_model(raw))
+
     def test_pair_exclude_types_consistent(self) -> None:
         """Matching pair_exclude_types and descriptor.exclude_types are accepted."""
         raw = _make_raw_model_config()
