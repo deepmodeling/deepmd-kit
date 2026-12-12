@@ -1366,3 +1366,33 @@ def test_tensorboard_close_preserves_training_error(tmp_path, monkeypatch, caplo
         trainer.run()
     assert trainer.writer is None
     assert "flush failed" in caplog.text
+
+
+@pytest.mark.parametrize("training_fails", [False, True])
+def test_tensorboard_closes_after_curve_error(tmp_path, monkeypatch, training_fails):
+    pytest.importorskip("tensorboard")
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(numb_steps=2, tensorboard=True)
+    trainer = get_trainer(config)
+    writer = Mock()
+    monkeypatch.setattr("torch.utils.tensorboard.SummaryWriter", lambda **kw: writer)
+    curve = Mock()
+    curve.tell.return_value = 0
+    curve.close.side_effect = OSError("curve close failed")
+    monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
+    if training_fails:
+        monkeypatch.setattr(
+            trainer,
+            "train_step",
+            Mock(side_effect=RuntimeError("training interrupted")),
+        )
+    with pytest.raises(
+        RuntimeError if training_fails else OSError,
+        match="training interrupted" if training_fails else "curve close failed",
+    ):
+        trainer.run()
+    writer.close.assert_called_once()
+    assert trainer.writer is None
