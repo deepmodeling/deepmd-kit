@@ -29,6 +29,7 @@ namespace deepmd_compat = deepmd::hpp;
 #define FLOAT_PREC double
 
 namespace LAMMPS_NS {
+void prepare_parameter_computes(LAMMPS* lmp);
 void make_fparam_from_compute(LAMMPS* lmp,
                               const std::string& compute_fparam_id,
                               int dim_fparam,

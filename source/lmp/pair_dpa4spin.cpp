@@ -554,6 +554,9 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
       comm, error, &world, list);
   // Parameter computes can be collective even on ranks with no atoms.
+  if (!frame_compute_id.empty() || !atom_compute_id.empty()) {
+    prepare_parameter_computes(lmp);
+  }
   if (!frame_compute_id.empty()) {
     make_fparam_from_compute(lmp, frame_compute_id, deep_spin.dim_fparam(),
                              fparam);

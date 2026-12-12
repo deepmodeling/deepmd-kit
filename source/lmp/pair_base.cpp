@@ -132,13 +132,16 @@ void PairDeepBaseModel::make_fparam_from_compute(vector<double>& fparam) {
                                       fparam);
 }
 
-// Nested computes consult invocation bits without checking timestamps. Keep
-// same-step results cached when pair evaluation runs between output steps.
-static void expire_compute_results(LAMMPS* lmp) {
+// Inner rRESPA substeps can change positions without advancing ntimestep.
+void LAMMPS_NS::prepare_parameter_computes(LAMMPS* lmp) {
   if (lmp->update->whichflag == 2) {
     lmp->error->all(
         FLERR,
         "Compute-derived model parameters are unsupported during minimization");
+  }
+  if (strncmp(lmp->update->integrate_style, "respa", 5) == 0) {
+    lmp->modify->clearstep_compute();
+    return;
   }
   const auto step = lmp->update->ntimestep;
   for (int i = 0; i < lmp->modify->ncompute; ++i) {
@@ -174,7 +177,6 @@ void LAMMPS_NS::make_fparam_from_compute(LAMMPS* lmp,
     lmp->error->all(
         FLERR, "compute " + compute_fparam_id + " for fparam is not found");
   }
-  expire_compute_results(lmp);
   fparam.resize(dim_fparam);
 
   if (dim_fparam == 1) {
@@ -349,8 +351,7 @@ void LAMMPS_NS::make_aparam_from_compute(LAMMPS* lmp,
   }
   copy_atomic_parameters(
       lmp, compute, "compute " + compute_aparam_id, dim_aparam, aparam,
-      [compute, lmp] {
-        expire_compute_results(lmp);
+      [compute] {
         if (!(compute->invoked_flag & Compute::INVOKED_PERATOM)) {
           compute->compute_peratom();
           compute->invoked_flag |= Compute::INVOKED_PERATOM;

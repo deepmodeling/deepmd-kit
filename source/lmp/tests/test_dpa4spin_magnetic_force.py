@@ -425,3 +425,57 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
             "Compute-derived model parameters are unsupported during minimization"
             in trial.stdout + trial.stderr
         )
+
+
+def test_respa_refreshes_frame_compute(tmp_path):
+    model = _MODEL.with_name("deeppot_dpa4c_spin_lmp_params.pt2")
+    lmp = shutil.which("lmp")
+    if not lmp or not model.is_file():
+        _unavailable("requires LAMMPS and the spin parameter fixture")
+    script = f"""units metal
+atom_style spin
+atom_modify map yes
+region cell block 0 64 0 13 0 13 units box
+create_box 2 cell
+create_atoms 1 single 16 6 6 units box
+create_atoms 2 single 17 6 6 units box
+mass * 12
+set atom * spin/atom 1.2 0 0 1
+compute cm all com
+pair_style hybrid/overlay dpa4spin "{model}" fparam_from_compute cm aparam 0.1 zero 4.0
+pair_coeff * * dpa4spin Ni O
+pair_coeff * * zero
+velocity all set 100 0 0 units box
+fix integrate all nve
+timestep 0.001
+run_style respa 2 2 hybrid 1 2
+thermo_style custom step pe
+thermo_modify format float %.17g
+run 1
+write_dump all custom dynamic id fx fy fz modify sort id format float %.17g
+run_style verlet
+run 0
+write_dump all custom static id fx fy fz modify sort id format float %.17g
+"""
+    run = subprocess.run(
+        [lmp, "-log", "none"],
+        input=script,
+        text=True,
+        capture_output=True,
+        cwd=tmp_path,
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    energies = [
+        float(line.split()[1])
+        for line in run.stdout.splitlines()
+        if len(line.split()) == 2 and line.split()[0] == "1"
+    ]
+    assert len(energies) == 2
+    np.testing.assert_allclose(energies[0], energies[1], atol=1e-9, rtol=0)
+    np.testing.assert_allclose(
+        np.loadtxt(tmp_path / "dynamic", skiprows=9),
+        np.loadtxt(tmp_path / "static", skiprows=9),
+        atol=1e-9,
+        rtol=0,
+    )
