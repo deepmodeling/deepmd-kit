@@ -38,6 +38,7 @@
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
@@ -333,6 +334,31 @@ inline void copy_results(const std::vector<torch::Tensor>& targets,
                          const std::vector<torch::Tensor>& results,
                          const std::int64_t nodes) {
   constexpr std::int64_t kMultiTensorNodes = 8192;
+#ifdef DEEPMD_TORCH_HAS_CUDA
+  // In a captured evaluation the host constructs these views only once.
+  // Keep small systems on the original path. Larger force copies can
+  // use one block per view. Even with magnetic forces this gives at
+  // most 57 views, including the virial and atomic energies.
+  constexpr std::int64_t kTile = 1024;
+  if (nodes > kTile && nodes <= kMultiTensorNodes &&
+      c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
+          c10::cuda::CaptureStatus::Active &&
+      std::all_of(results.begin(), results.end(), [](const auto& t) {
+        return t.scalar_type() == torch::kFloat64 && t.is_contiguous();
+      })) {
+    std::vector<torch::Tensor> dst, src;
+    for (std::size_t k = 0; k < targets.size(); ++k) {
+      auto target = targets[k].view({-1});
+      auto result = results[k].view({-1});
+      for (std::int64_t i = 0; i < target.numel(); i += kTile) {
+        dst.push_back(target.slice(0, i, i + kTile));
+        src.push_back(result.slice(0, i, i + kTile));
+      }
+    }
+    at::_foreach_copy_(dst, src);
+    return;
+  }
+#endif
   if (nodes <= kMultiTensorNodes) {
     at::_foreach_copy_(targets, results);
     return;

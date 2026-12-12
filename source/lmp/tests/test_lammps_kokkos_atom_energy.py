@@ -18,18 +18,26 @@ _INFER = Path(__file__).resolve().parents[2] / "tests" / "infer"
     os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1",
     reason="Requires the CUDA Kokkos plugin and canonical fixtures",
 )
-@pytest.mark.parametrize("spin", [False, True], ids=["deepmd", "dpa4spin"])
-def test_per_atom_energy_survives_capacity_growth(spin: bool) -> None:
+@pytest.mark.parametrize(
+    ("spin", "replicate"),
+    [(False, 1), (True, 1), (False, 7)],
+    ids=["deepmd", "dpa4spin", "tiled-outputs"],
+)
+def test_per_atom_energy_survives_capacity_growth(spin: bool, replicate: int) -> None:
     style = "dpa4spin/kk" if spin else "deepmd/kk"
     model = _INFER / f"deeppot_dpa4_canonical{'_spin' if spin else ''}.pt2"
+    if replicate > 1:
+        model = _INFER / "deeppot_dpa4c_canonical_multiblock.pt2"
     # Keep Kokkos initialization/finalization and native allocator errors local
     # to this simulation.
     subprocess.run(
-        [sys.executable, __file__, style, str(model)], check=True, timeout=180
+        [sys.executable, __file__, style, str(model), str(replicate)],
+        check=True,
+        timeout=180,
     )
 
 
-def _check_growth(style: str, model: Path) -> None:
+def _check_growth(style: str, model: Path, replicate: int) -> None:
     from lammps import (
         LMP_STYLE_ATOM,
         LMP_TYPE_ARRAY,
@@ -64,14 +72,21 @@ def _check_growth(style: str, model: Path) -> None:
             ]
         )
 
+        if replicate > 1:
+            # 1029 atoms leave partial tiles in both the force and energy
+            # copies. Compare captured and replayed calls with the eager call.
+            lmp.command(f"replicate {replicate} {replicate} {replicate}")
+        n = int(lmp.get_natoms())
+
         def tallies() -> np.ndarray:
             lmp.command("run 0")
             energy = lmp.numpy.extract_compute("eat", LMP_STYLE_ATOM, LMP_TYPE_VECTOR)
             virial = lmp.numpy.extract_compute(
                 "centroid", LMP_STYLE_ATOM, LMP_TYPE_ARRAY
             )
-            ids = lmp.numpy.extract_atom("id")[:3]
-            rows = np.column_stack((energy[:3], virial[:3]))[np.argsort(ids)]
+            ids = lmp.numpy.extract_atom("id")[:n]
+            force = lmp.numpy.extract_atom("f")
+            rows = np.column_stack((energy[:n], virial[:n], force[:n]))[np.argsort(ids)]
             assert np.max(np.abs(rows[:, 0])) > 1e-8
             np.testing.assert_allclose(
                 rows[:, 0].sum(), lmp.get_thermo("pe"), rtol=1e-5
@@ -81,6 +96,11 @@ def _check_growth(style: str, model: Path) -> None:
             return rows
 
         before = tallies()
+        if replicate > 1:
+            assert np.max(np.abs(before[1024:, 0])) > 1e-8
+            assert np.max(np.abs(before[1024:, -3:])) > 1e-8
+            for _ in range(2):
+                np.testing.assert_allclose(tallies(), before, rtol=1e-5, atol=1e-7)
         capacity = lmp.extract_setting("nmax")
         # Grow the backing arrays while keeping the evaluated system unchanged.
         lmp.command("group transient empty")
@@ -89,11 +109,11 @@ def _check_growth(style: str, model: Path) -> None:
         )
         assert lmp.extract_setting("nmax") > capacity
         lmp.command("delete_atoms group transient compress no")
-        assert lmp.get_natoms() == 3
+        assert lmp.get_natoms() == n
         np.testing.assert_allclose(tallies(), before, rtol=1e-5, atol=1e-7)
     finally:
         lmp.finalize()
 
 
 if __name__ == "__main__":
-    _check_growth(sys.argv[1], Path(sys.argv[2]))
+    _check_growth(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]))
