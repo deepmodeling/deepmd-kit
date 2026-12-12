@@ -233,7 +233,7 @@ def test_restart_starts_a_fresh_metric_window(
     with sampling:
         initial.run()
 
-    config["training"].update(numb_steps=end, disp_freq=frequency)
+    config["training"].update(numb_steps=end, disp_freq=frequency, save_freq=3)
     resumed = get_trainer(config, restart_model=str(tmp_path / "model.ckpt.pt"))
     assert resumed.start_step == 2
     forward = resumed.wrapper.forward
@@ -262,6 +262,8 @@ def test_restart_starts_a_fresh_metric_window(
     with sampling, patch.object(resumed.wrapper, "forward", side_effect=record_forward):
         resumed.run()
     assert len(observed) == end - 2
+    if end == 4:
+        assert (tmp_path / "model.ckpt-3.pt").is_file()
 
     lines = (tmp_path / "lcurve.out").read_text().splitlines()
     columns = lines[0].split()[1:]

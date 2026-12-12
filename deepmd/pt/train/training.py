@@ -694,12 +694,8 @@ class Trainer:
             if self.restart_training:
                 info = state_dict["_extra_state"]["train_infos"]
                 # Older PT checkpoints store the last zero-based step. The
-                # initial checkpoint has zero learning rate and no optimizer state.
-                legacy_initial = (
-                    info["step"] == 0
-                    and info.get("lr") == 0.0
-                    and not (optimizer_state_dict or {}).get("state")
-                )
+                # initial checkpoint has zero learning rate even when LKF preallocates its state.
+                legacy_initial = info["step"] == 0 and info.get("lr") == 0.0
                 self.start_step = info.get(
                     "completed_steps", 0 if legacy_initial else info["step"] + 1
                 )
@@ -1710,7 +1706,7 @@ class Trainer:
             should_save_checkpoint = display_step_id == self.num_steps or (
                 self.save_freq > 0
                 and display_step_id % self.save_freq == 0
-                and _step_id != self.start_step
+                and _step_id != 0
             )
             if should_save_checkpoint:
                 self._save_training_checkpoint(
