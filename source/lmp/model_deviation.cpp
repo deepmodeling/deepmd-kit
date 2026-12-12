@@ -18,16 +18,23 @@ namespace {
 // Width of a column of the output file.
 constexpr int kColumn = 18;
 
-// Maximum, minimum and average over all atoms of a per-atom deviation, on
-// rank 0. A rank without atoms contributes no extremum.
+// Maximum, minimum and average over active atoms of a per-atom deviation, on
+// rank 0. When ``selected`` is provided, inactive atoms are skipped. A rank
+// without active atoms keeps the reduction-neutral seeds (max = 0,
+// min = DBL_MAX, sum = 0) so MPI_Reduce produces the exact global extrema.
 void reduce_deviation(const std::vector<double>& deviation,
+                      const std::vector<unsigned char>* selected,
                       const bigint natoms,
                       MPI_Comm world,
                       double reduced[3]) {
   double max = 0.0;
   double min = std::numeric_limits<double>::max();
   double sum = 0.0;
-  for (const double value : deviation) {
+  for (std::size_t ii = 0; ii < deviation.size(); ++ii) {
+    if (selected != nullptr && !(*selected)[ii]) {
+      continue;
+    }
+    const double value = deviation[ii];
     max = std::max(max, value);
     min = std::min(min, value);
     sum += value;
@@ -195,10 +202,13 @@ void ModelDeviation::unpack_reverse(int n, const int* list, const double* buf) {
   }
 }
 
-void ModelDeviation::write() {
+void ModelDeviation::write(const std::vector<unsigned char>* selected,
+                           bigint selected_natoms) {
   // Non-const, as the MPI stubs of a serial build take non-const buffers.
   int nlocal = atom->nlocal;
   const bigint natoms = atom->natoms;
+  const bigint deviation_natoms =
+      selected != nullptr ? selected_natoms : natoms;
   const int stride = magnetic ? 6 : 3;
 
   // === Step 1. Deviation of the force and the magnetic force of each atom ===
@@ -206,8 +216,14 @@ void ModelDeviation::write() {
   // its distance from the model average, divided by the norm of that average
   // plus the level ``eps`` for a relative deviation.
   const auto atom_deviation = [&](const int offset) {
-    std::vector<double> deviation(nlocal);
+    std::vector<double> deviation(nlocal, 0.0);
     for (int ii = 0; ii < nlocal; ++ii) {
+      // Excluded compact atoms have zero force in every model; skip them
+      // before computing or normalizing the deviation so ``relative 0``
+      // keeps their output at zero instead of producing 0 / (0 + 0) = NaN.
+      if (selected != nullptr && !(*selected)[ii]) {
+        continue;
+      }
       const double* row = rows_.data() + static_cast<std::size_t>(ii) * width();
       double average[3] = {0.0, 0.0, 0.0};
       for (int kk = 0; kk < nmodels; ++kk) {
@@ -234,10 +250,12 @@ void ModelDeviation::write() {
   };
   std::vector<double> force_deviation = atom_deviation(0);
   double force_stats[3] = {0.0, 0.0, 0.0};
-  reduce_deviation(force_deviation, natoms, world, force_stats);
+  reduce_deviation(force_deviation, selected, deviation_natoms, world,
+                   force_stats);
   double force_mag_stats[3] = {0.0, 0.0, 0.0};
   if (magnetic) {
-    reduce_deviation(atom_deviation(3), natoms, world, force_mag_stats);
+    reduce_deviation(atom_deviation(3), selected, deviation_natoms, world,
+                     force_mag_stats);
   }
 
   // === Step 2. Deviation of the virial per atom ===
@@ -246,7 +264,7 @@ void ModelDeviation::write() {
   std::vector<double> send(virials.size());
   std::vector<double> recv(virials.size());
   for (std::size_t ii = 0; ii < virials.size(); ++ii) {
-    send[ii] = virials[ii] / static_cast<double>(natoms);
+    send[ii] = virials[ii] / static_cast<double>(deviation_natoms);
   }
   MPI_Reduce(send.data(), recv.data(), static_cast<int>(send.size()),
              MPI_DOUBLE, MPI_SUM, 0, world);

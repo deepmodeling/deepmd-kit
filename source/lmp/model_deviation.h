@@ -92,8 +92,13 @@ class ModelDeviation : protected Pointers {
   void unpack_reverse(int n, const int* list, const double* buf);
 
   // Reduce the deviation of the stored outputs over all ranks and append it
-  // to the output file.
-  void write();
+  // to the output file. When ``selected`` is non-null, force and virial
+  // summary statistics are restricted to and normalized by the
+  // ``selected_natoms`` active atoms (for compact evaluation), while atomic
+  // deviation output still lists all atoms in tag order with unselected atoms
+  // kept at zero.
+  void write(const std::vector<unsigned char>* selected = nullptr,
+             bigint selected_natoms = 0);
 
  private:
   int nmodels;

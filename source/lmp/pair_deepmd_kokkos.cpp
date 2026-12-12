@@ -159,6 +159,12 @@ void PairDeepMDKokkos<DeviceType>::unpack_reverse_comm_kokkos(
 
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::init_style() {
+  if (compact_selection_enabled()) {
+    error->all(FLERR,
+               "pair style deepmd/kk does not yet support center_group compact "
+               "evaluation; use pair style deepmd");
+  }
+
   // Base setup and the full neighbor-list request.
   PairDeepMD::init_style();
 
