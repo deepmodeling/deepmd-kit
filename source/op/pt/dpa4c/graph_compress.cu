@@ -3019,8 +3019,11 @@ dpa4c_canonical_compress_energy_force(
 // ``prefactor``, ``order`` and ``spacing`` are those of
 // deepmd::latent_charge_sum, whose charged nodes are the owned real nodes of
 // the frames. The per-atom virial and the source CSR follow
-// dpa4c_canonical_compress_energy_force; the descriptor carries no spin
-// condition and the model no analytical pair potential.
+// dpa4c_canonical_compress_energy_force, and the descriptor carries no spin
+// condition. When ``pair_table`` is not empty, the edge backward of every run
+// also evaluates the analytical pair potential of a bridged model, whose
+// energy joins the node energy and whose slope joins the edge gradient
+// exactly as in dpa4c_canonical_compress_energy_force.
 std::tuple<torch::Tensor,
            torch::Tensor,
            torch::Tensor,
@@ -3089,7 +3092,8 @@ dpa4c_canonical_compress_long_range_energy_force(
     std::optional<torch::Tensor> blocks,
     std::optional<torch::Tensor> halo_send,
     std::optional<torch::Tensor> halo_swaps,
-    std::optional<std::vector<double>> block_rcut) {
+    std::optional<std::vector<double>> block_rcut,
+    std::optional<torch::Tensor> pair_table) {
   constexpr const char* kOp =
       "dpa4c_canonical_compress_long_range_energy_force";
   const bool atom_virial = check_energy_force_inputs(
@@ -3354,6 +3358,11 @@ dpa4c_canonical_compress_long_range_energy_force(
       arguments.edge_gradient =
           atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
       arguments.clear_padding = begin + count == owned;
+      if (pair_table.has_value() && pair_table->numel() != 0) {
+        attach_pair_term(arguments, *pair_table, edge_vec.device(),
+                         seed.data_ptr<double>() + begin,
+                         raw_energy.data_ptr<double>() + begin);
+      }
     };
     const EdgeGraph graph{destination_row_ptr, source, edge_vec_float};
     const BlockHead head{nullptr, form_cotangent};
@@ -3398,6 +3407,10 @@ dpa4c_canonical_compress_long_range_energy_force(
     arguments.edge_gradient =
         atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
     arguments.clear_padding = true;
+    if (pair_table.has_value() && pair_table->numel() != 0) {
+      attach_pair_term(arguments, *pair_table, edge_vec.device(),
+                       seed.data_ptr<double>(), raw_energy.data_ptr<double>());
+    }
     dispatch(channels, true, arguments, stream);
   }
 

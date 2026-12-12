@@ -58,6 +58,39 @@ def tetrahedral_spin_configurations() -> tuple[
     return coord, atype, spin_a, spin_b
 
 
+def dpa4_model_config() -> dict:
+    """Return the small float64 DPA4 energy model configuration shared by tests.
+
+    Returns
+    -------
+    dict
+        A fresh model section with the DPA4 descriptor and the ``dpa4_ener``
+        fitting, small enough to keep export compiles bounded.
+    """
+    return {
+        "type": "dpa4",
+        "type_map": ["O", "H"],
+        "descriptor": {
+            "type": "dpa4",
+            "sel": 20,
+            "rcut": 4.0,
+            "channels": 16,
+            "n_radial": 8,
+            "lmax": 2,
+            "mmax": 1,
+            "n_blocks": 2,
+            "precision": "float64",
+            "seed": 1,
+        },
+        "fitting_net": {
+            "type": "dpa4_ener",
+            "neuron": [16],
+            "precision": "float64",
+            "seed": 1,
+        },
+    }
+
+
 def jitter_zero_arrays(node, rng: np.random.Generator):
     """Return a copy of a serialized tree with every zero float array jittered.
 

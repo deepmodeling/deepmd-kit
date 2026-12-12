@@ -25,6 +25,9 @@ from deepmd.dpmodel.utils.neighbor_graph import (
 from deepmd.infer import (
     DeepPot,
 )
+from deepmd.pt_expt.descriptor.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.pt_expt.kernels import long_range as long_range_kernels
 from deepmd.pt_expt.kernels.dpa4c import canonical as dpa4c_canonical
 from deepmd.pt_expt.model.get_model import (
@@ -53,6 +56,10 @@ from deepmd.pt_expt.utils.serialization import (
     serialize_from_file,
 )
 
+from ...dpa4_fixtures import (
+    dpa4_model_config,
+    jitter_zero_arrays,
+)
 from ..compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
 )
@@ -65,11 +72,13 @@ CHANNELS = {"les": 1, "sog": 3}
 NEUTRAL = {"source": "neutral"}
 
 
-def _config(kernel: str = "les", constraint: dict | None = NEUTRAL) -> dict:
-    """Small float64 DPA4C model with a latent-charge long-range module."""
-    return {
-        "type_map": ["A", "B"],
-        "descriptor": {
+def _descriptor_blocks(descriptor: str) -> tuple[dict, dict]:
+    """The descriptor and fitting blocks of one model kind."""
+    if descriptor == "dpa4":
+        config = dpa4_model_config()
+        return config["descriptor"], config["fitting_net"]
+    return (
+        {
             "type": "dpa4c",
             "rcut": 3.0,
             "channels": 8,
@@ -78,12 +87,21 @@ def _config(kernel: str = "les", constraint: dict | None = NEUTRAL) -> dict:
             "precision": "float64",
             "seed": 17,
         },
-        "fitting_net": {
-            "type": "ener",
-            "neuron": [16, 16],
-            "precision": "float64",
-            "seed": 19,
-        },
+        {"type": "ener", "neuron": [16, 16], "precision": "float64", "seed": 19},
+    )
+
+
+def _config(
+    kernel: str = "les",
+    constraint: dict | None = NEUTRAL,
+    descriptor: str = "dpa4c",
+) -> dict:
+    """Small float64 model of ``descriptor`` with a latent-charge long-range module."""
+    descriptor_block, fitting_block = _descriptor_blocks(descriptor)
+    config = {
+        "type_map": ["A", "B"],
+        "descriptor": descriptor_block,
+        "fitting_net": fitting_block,
         "long_range": {
             "type": "latent_charge",
             "channels": CHANNELS[kernel],
@@ -92,10 +110,33 @@ def _config(kernel: str = "les", constraint: dict | None = NEUTRAL) -> dict:
             "charge_constraint": copy.deepcopy(constraint),
         },
     }
+    if descriptor == "dpa4":
+        # The dedicated DPA4 model type selects the DPA4 builder, which passes
+        # the long-range block to the same module factory as every other model.
+        config["type"] = "dpa4"
+    return config
 
 
 def _model(kernel: str = "les", **kwargs: object) -> torch.nn.Module:
     return get_model(_config(kernel, **kwargs)).to(env.DEVICE).eval()
+
+
+def _message_sensitive(model: torch.nn.Module, seed: int = 99) -> torch.nn.Module:
+    """Replace the DPA4 descriptor of ``model`` with one whose zero-init residuals are jittered.
+
+    DPA4 zero-initializes its residual output projections, which leaves a
+    freshly constructed descriptor independent of its neighbor edges; a
+    derivative check of the learned energy that route would then be vacuous.
+    Jittering every exactly-zero float array of the serialized descriptor
+    makes its read-out depend on the geometry, so the charges respond to it.
+    The descriptor is replaced in place; the same model object is returned.
+    """
+    descriptor = model.atomic_model.descriptor
+    data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(seed))
+    model.atomic_model.descriptor = (
+        DescrptDPA4.deserialize(data).to(env.DEVICE).train(descriptor.training)
+    )
+    return model
 
 
 def _tensor(x: np.ndarray, dtype: torch.dtype = torch.float64) -> torch.Tensor:
@@ -148,10 +189,48 @@ def _reference_energy(coord: np.ndarray, charge: np.ndarray, kernel: str) -> flo
     return energy
 
 
+def _bridged_config(kernel: str = "les") -> dict:
+    """The long-range model of :func:`_config`, bridged with ZBL on real elements."""
+    config = _config(kernel, constraint=None)
+    config["type_map"] = ["O", "H"]
+    config["bridging_method"] = "ZBL"
+    return config
+
+
+def test_bridged_force_matches_finite_differences() -> None:
+    """The composition differentiates the complete energy once through the shared graph."""
+    config = _bridged_config("les")
+    # The clamp freezes the separation the descriptor reads below its inner
+    # fraction, which would put a kink into the energy along a finite step.
+    config["bridging_clamp"] = None
+    model = get_model(config).to(env.DEVICE).eval()
+    rng = np.random.default_rng(5)
+    coord = rng.uniform(0.4, 2.2, (1, 4, 3))
+    atype = np.array([[0, 1, 0, 1]])
+    atype_t = _tensor(atype, torch.int64)
+    out = model(_tensor(coord), atype_t)
+
+    def energy(c: np.ndarray) -> float:
+        return model(_tensor(c), atype_t)["energy"].item()
+
+    h = 1e-5
+    force_fd = np.zeros((4, 3))
+    for i in range(4):
+        for d in range(3):
+            plus, minus = coord.copy(), coord.copy()
+            plus[0, i, d] += h
+            minus[0, i, d] -= h
+            force_fd[i, d] = -(energy(plus) - energy(minus)) / (2 * h)
+    np.testing.assert_allclose(
+        out["force"][0].detach().cpu().numpy(), force_fd, atol=1e-8
+    )
+
+
+@pytest.mark.parametrize("descriptor", ["dpa4c", "dpa4"])
 @pytest.mark.parametrize("kernel", ["les", "sog"])
-def test_energy_matches_direct_pair_sum(kernel: str) -> None:
+def test_energy_matches_direct_pair_sum(kernel: str, descriptor: str) -> None:
     """With fixed charges the energy is the documented pair sum, attributed half per atom."""
-    model = _model(kernel, constraint=None)
+    model = _model(kernel, constraint=None, descriptor=descriptor)
     _set_constant_charges(model, [1.0, -0.5])
     coord = np.array([[[0.0, 0.0, 0.0], [1.3, 0.0, 0.0], [0.0, 2.1, 0.4]]])
     atype = np.array([[0, 1, 1]])
@@ -205,10 +284,17 @@ def test_charges_follow_the_fitting_conditions(condition: str) -> None:
     assert torch.all(difference > 1e-6), difference
 
 
+@pytest.mark.parametrize("descriptor", ["dpa4c", "dpa4"])
 @pytest.mark.parametrize("kernel", ["les", "sog"])
-def test_force_virial_hessian_match_finite_differences(kernel: str) -> None:
+def test_force_virial_hessian_match_finite_differences(
+    kernel: str, descriptor: str
+) -> None:
     """Force, affine-strain virial and Hessian are derivatives of the complete energy."""
-    model = _model(kernel)
+    model = _model(kernel, descriptor=descriptor)
+    if descriptor == "dpa4":
+        # The zero-init residuals leave a bare DPA4 descriptor edge
+        # independent, so only the jittered one responds to the geometry.
+        model = _message_sensitive(model)
     # Atoms within the cutoff of each other make the charges depend on the
     # geometry, so the derivatives hold the response of the charges.
     rng = np.random.default_rng(3)
@@ -219,6 +305,15 @@ def test_force_virial_hessian_match_finite_differences(kernel: str) -> None:
 
     def energy(c: np.ndarray) -> float:
         return model(_tensor(c), atype_t)["energy"].item()
+
+    if descriptor == "dpa4":
+        # A later serialization change that defeats the jittering would make
+        # the bare descriptor edge independent again, and every check below
+        # would pass on a geometry-independent energy.
+        displaced = coord.copy()
+        displaced[0, 0, 0] += 0.07
+        shift = abs(energy(displaced) - float(out["energy"][0]))
+        assert shift > 1e-4, shift
 
     h = 1e-5
     force_fd = np.zeros((4, 3))
@@ -245,10 +340,11 @@ def test_force_virial_hessian_match_finite_differences(kernel: str) -> None:
         out["virial"][0].detach().cpu().numpy().reshape(3, 3), virial_fd, atol=1e-8
     )
 
-    hessian_model = _model(kernel)
+    hessian_model = copy.deepcopy(model)
     hessian_model.enable_hessian()
     hessian = hessian_model(coord_t, atype_t)["hessian"].detach().cpu().numpy()
     hessian = hessian.reshape(12, 12)
+    h = 5e-6
     hessian_fd = np.zeros((12, 12))
     for k in range(12):
         plus, minus = coord.copy(), coord.copy()
@@ -484,15 +580,18 @@ def test_graph_lower_rejects_halo_nodes() -> None:
         lower(graph.n_node - 1)
 
 
-def test_linear_composition_takes_the_exclusions_of_the_composition() -> None:
+@pytest.mark.parametrize("descriptor", ["dpa4c", "dpa4"])
+def test_linear_composition_takes_the_exclusions_of_the_composition(
+    descriptor: str,
+) -> None:
     """A long-range child follows the pair exclusion of its composition.
 
     The children of a composition share its neighbor graph and pair topology,
     so the exclusions of the composition give the child the semantics of the
     same model alone, and an exclusion of the child itself is rejected.
     """
-    child = _config("les", constraint=None)
-    child["type"] = "standard"
+    child = _config("les", constraint=None, descriptor=descriptor)
+    child.setdefault("type", "standard")
     composition = {
         "type": "linear_ener",
         "type_map": child["type_map"],
@@ -526,6 +625,25 @@ def test_linear_composition_takes_the_exclusions_of_the_composition() -> None:
         config["models"][0][key] = value
         with pytest.raises(error, match=match):
             get_model(config)
+    config = copy.deepcopy(composition)
+    config.pop("pair_exclude_types")
+    config["models"][0]["descriptor"]["exclude_types"] = [[0, 1]]
+    if descriptor == "dpa4":
+        # DPA4 promotes its descriptor mask to a model-wide exclusion.
+        with pytest.raises(ValueError, match="from the composition"):
+            get_model(config)
+        # The shorthand already supplies the promoted pair on the composition.
+        bridged = get_model(
+            dict(config["models"][0], type_map=["O", "H"], bridging_method="ZBL")
+        )
+        record = bridged.serialize()
+        type(bridged).deserialize(record)
+        record["pair_exclude_types"] = []
+        with pytest.raises(ValueError, match="from the composition"):
+            type(bridged).deserialize(record)
+    else:
+        # A standard DPA4C descriptor can exclude a short-range edge alone.
+        get_model(config)
     # a periodic module shares its composition with no other long-range module
     periodic = copy.deepcopy(child)
     periodic["long_range"]["periodic"] = True
@@ -776,12 +894,19 @@ def test_ordinary_record_keeps_version() -> None:
     assert not model.atomic_model.has_long_range()
 
 
+@pytest.mark.parametrize("descriptor", ["dpa4c", "dpa4"])
 @pytest.mark.parametrize("kernel", ["les", "sog"])
-def test_checkpoint_inference_matches_direct_forward(tmp_path, kernel: str) -> None:
+def test_checkpoint_inference_matches_direct_forward(
+    tmp_path, kernel: str, descriptor: str
+) -> None:
     """DeepPot on a checkpoint builds the topology over the real atoms only."""
-    model = _model(kernel)
+    model = _model(kernel, descriptor=descriptor)
+    if descriptor == "dpa4":
+        # A geometry-sensitive descriptor makes the checkpoint round trip
+        # exercise the exported edge path instead of a constant read-out.
+        model = _message_sensitive(model)
     checkpoint = tmp_path / f"long_range_{kernel}.pt"
-    wrapper = ModelWrapper(model, model_params=_config(kernel))
+    wrapper = ModelWrapper(model, model_params=_config(kernel, descriptor=descriptor))
     torch.save({"model": wrapper.state_dict()}, checkpoint)
     coord, atype = _batch(seed=7)
     expected = model(coord, atype, do_atomic_virial=True)
@@ -1075,17 +1200,77 @@ def test_compressed_frozen_model_matches_uncompressed(
             )
 
 
+@pytest.mark.parametrize("kernel", ["les", "sog"])
+def test_compressed_bridged_model_matches_uncompressed(tmp_path, kernel: str) -> None:
+    """A bridged long-range model keeps both terms through the freeze.
+
+    On a CUDA device the fused long-range operator adds the analytical pair
+    term in the same edge scan, and a charge network of one channel takes it;
+    the other modules deploy on the graph lower. Both match the uncompressed
+    composition.
+    """
+    config = _bridged_config(kernel)
+    config["descriptor"].update(n_radial=8, precision="float32")
+    config["fitting_net"].update(
+        neuron=[32, 32], activation_function="silu", resnet_dt=False
+    )
+    config["fitting_net"]["precision"] = "float32"
+    config["long_range"]["charge_net"] = {"neuron": [16, 16], "seed": 23}
+    model = get_model(config).to(env.DEVICE).eval()
+    generator = torch.Generator().manual_seed(5)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            noise = torch.randn(parameter.shape, generator=generator)
+            parameter.add_(0.05 * noise.to(parameter))
+    reference = copy.deepcopy(model)
+    model.atomic_model.enable_compression(0.5)
+    frozen = tmp_path / f"bridged_long_range_compressed_{kernel}.pt2"
+    deserialize_to_file(
+        str(frozen),
+        {"model": model.serialize(), "model_def_script": config},
+        do_atomic_virial=True,
+        lower_kind="auto",
+    )
+    dp = DeepPot(str(frozen), auto_batch_size=False)
+    fused = env.DEVICE.type == "cuda" and CHANNELS[kernel] == 1
+    expected_lower = "dpa_canonical" if fused else "graph"
+    assert dp.deep_eval.metadata["lower_input_kind"] == expected_lower
+    rng = np.random.default_rng(3)
+    coord = rng.uniform(0.0, 7.0, (1, 40, 3)) + 100.0
+    atype = rng.integers(0, 2, (1, 40))
+    names = ("energy", "force", "virial", "atom_energy", "atom_virial")
+    # The tables of the compressed descriptor approximate its networks; the
+    # analytical term reads no table and adds the same energy either way.
+    tolerance = 2e-5 if fused else 5e-4
+    expected = reference(
+        _tensor(coord), _tensor(atype, torch.int64), do_atomic_virial=True
+    )
+    actual = dp.eval(coord, None, atype, atomic=True)
+    for name, value in zip(names, actual, strict=True):
+        target = expected[name].detach().cpu().numpy().reshape(value.shape)
+        scale = np.abs(target).max()
+        assert np.abs(value - target).max() <= tolerance * scale + 1e-5, name
+
+
 def _two_block_config(
-    kernel: str, periodic: bool, width: int = 32, charge: tuple[int, ...] = (16, 16)
+    kernel: str,
+    periodic: bool,
+    width: int = 32,
+    charge: tuple[int, ...] = (16, 16),
+    bridged: bool = False,
 ) -> dict:
     """Return a compressible model of two blocks whose long-range module the fused operator serves.
 
     The second block reads a cutoff below that of the first, and the charge
     network has one channel, which the fused fitting kernels reproduce. The
     energy fitting has two hidden layers of ``width`` and the charge network
-    the hidden layers ``charge``.
+    the hidden layers ``charge``. A bridged model takes real element symbols
+    for the analytical pair term.
     """
     config = _config(kernel, constraint=NEUTRAL if kernel == "les" else None)
+    if bridged:
+        config["type_map"] = ["O", "H"]
+        config["bridging_method"] = "ZBL"
     config["descriptor"].update(
         n_radial=8, precision="float32", n_blocks=2, rcut=[3.0, 2.5]
     )
@@ -1114,10 +1299,11 @@ def _perturbed_model(config: dict) -> torch.nn.Module:
     return model
 
 
+@pytest.mark.parametrize("bridged", [False, True])
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("kernel", ["les", "sog"])
 def test_compressed_further_blocks_with_long_range_match_uncompressed(
-    tmp_path, kernel: str, periodic: bool
+    tmp_path, kernel: str, periodic: bool, bridged: bool
 ) -> None:
     """A compressed model of two blocks keeps its long-range module through the freeze.
 
@@ -1125,17 +1311,19 @@ def test_compressed_further_blocks_with_long_range_match_uncompressed(
     fused long-range operator evaluates the further block between the first
     block and the charges; on the CPU the graph lower evaluates the equations
     of the descriptor. Both match the uncompressed model on a cluster and, for
-    a periodic module, on the mesh of a periodic frame.
+    a periodic module, on the mesh of a periodic frame. A bridged model adds
+    the analytical pair term in the same backward as the descriptor, in every
+    block layout.
     """
     if periodic and env.DEVICE.type != "cuda" and not mesh_freeze_supported():
         pytest.skip(f"torch {torch.__version__} cannot package the mesh evaluation")
-    config = _two_block_config(kernel, periodic)
+    config = _two_block_config(kernel, periodic, bridged=bridged)
     model = _perturbed_model(config)
     reference = copy.deepcopy(model)
     if periodic:
-        reference.atomic_model.long_range.use_mesh_evaluation()
+        reference.atomic_model.fused_decomposition()[0].long_range.use_mesh_evaluation()
     model.atomic_model.enable_compression(0.5)
-    frozen = tmp_path / f"two_block_long_range_{kernel}.pt2"
+    frozen = tmp_path / f"two_block_long_range_{kernel}_{bridged}.pt2"
     deserialize_to_file(
         str(frozen),
         {"model": model.serialize(), "model_def_script": config},
@@ -1459,11 +1647,6 @@ def test_unsupported_combinations_fail() -> None:
     with pytest.raises(NotImplementedError, match="ZBL"):
         get_model(config)
     config = _config("les")
-    config["type_map"] = ["O", "H"]
-    config["bridging_method"] = "ZBL"
-    with pytest.raises(NotImplementedError, match="bridging"):
-        get_model(config)
-    config = _config("les")
     config["atom_exclude_types"] = [1]
     with pytest.raises(NotImplementedError, match="atom_exclude_types"):
         get_model(config)
@@ -1486,7 +1669,7 @@ def test_unsupported_combinations_fail() -> None:
         "rcut_smth": 2.0,
         "sel": [8, 8],
     }
-    with pytest.raises(NotImplementedError, match="DPA4C"):
+    with pytest.raises(NotImplementedError, match="DPA4 and DPA4C"):
         get_model(config)
 
 
@@ -1625,10 +1808,11 @@ def _kspace_reference(
     )
 
 
+@pytest.mark.parametrize("descriptor", ["dpa4c", "dpa4"])
 @pytest.mark.parametrize("tolerance", [None, 1e-4])
 @pytest.mark.parametrize("kernel", ["les", "sog"])
 def test_periodic_energy_matches_kspace_reference(
-    kernel: str, tolerance: float | None
+    kernel: str, tolerance: float | None, descriptor: str
 ) -> None:
     """With fixed charges the periodic energy is the documented k-space sum.
 
@@ -1636,7 +1820,7 @@ def test_periodic_energy_matches_kspace_reference(
     configured one.
     """
     options = {} if tolerance is None else {"kspace_tolerance": tolerance}
-    model = _periodic_model(kernel, constraint=None, **options)
+    model = _periodic_model(kernel, constraint=None, descriptor=descriptor, **options)
     _set_constant_charges(model, [1.0, -0.5])
     coord, atype, box = _periodic_case()
     out = model(_tensor(coord), _tensor(atype, torch.int64), box=_tensor(box))
@@ -1843,12 +2027,13 @@ def _periodic_frames() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return coord2, np.concatenate([atype, atype], axis=0), box2
 
 
+@pytest.mark.parametrize("descriptor", ["dpa4c", "dpa4"])
 @pytest.mark.parametrize(
     ("kernel", "grid_mode", "suffix"),
     [("les", "ragged", ".pt2"), ("sog", "pme", ".pte"), ("sog", "fixed", ".pt2")],
 )
 def test_periodic_frozen_model_matches_mesh_evaluation(
-    tmp_path, kernel: str, grid_mode: str, suffix: str
+    tmp_path, descriptor: str, kernel: str, grid_mode: str, suffix: str
 ) -> None:
     """A frozen periodic model evaluates every periodic frame on the mesh of its cell.
 
@@ -1858,13 +2043,17 @@ def test_periodic_frozen_model_matches_mesh_evaluation(
     """
     if suffix == ".pt2" and not mesh_freeze_supported():
         pytest.skip(f"torch {torch.__version__} cannot package the mesh evaluation")
-    config = _config(kernel)
+    config = _config(kernel, descriptor=descriptor)
     config["long_range"]["periodic"] = True
     config["long_range"]["k_grid_mode"] = grid_mode
     if grid_mode == "fixed":
         # Bounds that hold every wave number of the cells within the cutoff.
         config["long_range"]["k_grid_bounds"] = [14, 14, 14]
     model = get_model(config).to(env.DEVICE).eval()
+    if descriptor == "dpa4":
+        # A geometry-sensitive descriptor makes the archive evaluate its
+        # descriptor computation instead of a constant read-out.
+        model = _message_sensitive(model)
     frozen = tmp_path / f"periodic_{kernel}_{grid_mode}{suffix}"
     deserialize_to_file(
         str(frozen),
