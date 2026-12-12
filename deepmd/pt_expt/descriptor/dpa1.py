@@ -465,10 +465,6 @@ class DescrptDPA1(DescrptDPA1DP):
             raise ValueError("Compression is already enabled.")
         if self.se_atten.tebd_input_mode != "strip":
             raise RuntimeError("Type embedding compression only works in strip mode")
-        if self.se_atten.resnet_dt:
-            raise RuntimeError(
-                "Model compression error: descriptor resnet_dt must be false!"
-            )
 
         data = self.serialize()
         self.table = DPTabulate(

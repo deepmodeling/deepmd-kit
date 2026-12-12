@@ -918,9 +918,6 @@ class DescrptDPA2(BaseDescriptor, torch.nn.Module):
         # do some checks before the mocel compression process
         if self.compress:
             raise ValueError("Compression is already enabled.")
-        assert not self.repinit.resnet_dt, (
-            "Model compression error: repinit resnet_dt must be false!"
-        )
         for tt in self.repinit.exclude_types:
             if (tt[0] not in range(self.repinit.ntypes)) or (
                 tt[1] not in range(self.repinit.ntypes)

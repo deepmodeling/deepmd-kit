@@ -582,9 +582,6 @@ class DescrptSeTTebd(BaseDescriptor, torch.nn.Module):
         # do some checks before the model compression process
         if self.compress:
             raise ValueError("Compression is already enabled.")
-        assert not self.se_ttebd.resnet_dt, (
-            "Model compression error: descriptor resnet_dt must be false!"
-        )
         if self.tebd_input_mode != "strip":
             raise RuntimeError("Cannot compress model when tebd_input_mode != 'strip'")
         for tt in self.se_ttebd.exclude_types:

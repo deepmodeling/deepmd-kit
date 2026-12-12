@@ -175,9 +175,14 @@ def unaggregated_dy_dx(
     dy_dx: Any,
     ybar: Any,
     functype: int,
+    idt: Any | None = None,
 ) -> Any:
     """First derivative for subsequent layers."""
-    xp = array_api_compat.array_namespace(z, w, dy_dx, ybar)
+    xp = (
+        array_api_compat.array_namespace(z, w, dy_dx, ybar)
+        if idt is None
+        else array_api_compat.array_namespace(z, w, dy_dx, ybar, idt)
+    )
     if z.ndim != 2:
         raise ValueError("z must have 2 dimensions")
     if w.ndim != 2:
@@ -195,6 +200,8 @@ def unaggregated_dy_dx(
     dy_dx = xp.reshape(dy_dx, (length, size))
     accumulator = xp.matmul(dy_dx, w)
     dz_drou = grad_ybar_z * accumulator
+    if idt is not None:
+        dz_drou = dz_drou * xp.reshape(idt, (1, width))
 
     if width == size:
         dz_drou += dy_dx
@@ -212,9 +219,14 @@ def unaggregated_dy2_dx(
     dy2_dx: Any,
     ybar: Any,
     functype: int,
+    idt: Any | None = None,
 ) -> Any:
     """Second derivative for subsequent layers."""
-    xp = array_api_compat.array_namespace(z, w, dy_dx, dy2_dx, ybar)
+    xp = (
+        array_api_compat.array_namespace(z, w, dy_dx, dy2_dx, ybar)
+        if idt is None
+        else array_api_compat.array_namespace(z, w, dy_dx, dy2_dx, ybar, idt)
+    )
     if z.ndim != 2:
         raise ValueError("z must have 2 dimensions")
     if w.ndim != 2:
@@ -241,6 +253,8 @@ def unaggregated_dy2_dx(
     acc2 = xp.matmul(dy_dx, w)
 
     dz_drou = grad_ybar_z * acc1 + gg * acc2 * acc2
+    if idt is not None:
+        dz_drou = dz_drou * xp.reshape(idt, (1, width))
 
     if width == size:
         dz_drou += dy2_dx
@@ -312,6 +326,7 @@ class DPTabulate(BaseTabulate):
 
         self.bias = self._get_bias()
         self.matrix = self._get_matrix()
+        self.idt = self._get_idt()
 
         self.data_type = self._get_data_type()
         self.last_layer_size = self._get_last_layer_size()
@@ -350,117 +365,96 @@ class DPTabulate(BaseTabulate):
         self.bias = None
         return bias
 
+    @cached_property
+    def _idt_backend(self) -> dict[str, list[Any]]:
+        xp = array_api_compat.array_namespace(self._math_backend_sample)
+        idt = {
+            layer: [
+                xp.reshape(self._backend_asarray(value), (1, -1))
+                if value is not None and len(value) != 0
+                else None
+                for value in values
+            ]
+            for layer, values in self.idt.items()
+        }
+        self.idt = None
+        return idt
+
     def _make_data(self, xx: np.ndarray, idx: int) -> Any:
         """Forward pass through embedding net with derivative computation."""
         xp = array_api_compat.array_namespace(self._math_backend_sample)
         xx = xp.reshape(self._backend_asarray(xx), (-1, 1))
         for layer in range(self.layer_size):
-            matrix = self._matrix_backend["layer_" + str(layer + 1)][idx]
-            bias = self._bias_backend["layer_" + str(layer + 1)][idx]
+            layer_key = "layer_" + str(layer + 1)
+            matrix = self._matrix_backend[layer_key][idx]
+            bias = self._bias_backend[layer_key][idx]
+            idt = self._idt_backend[layer_key][idx]
             if layer == 0:
                 xbar = xp.matmul(xx, matrix) + bias
+                act = self._layer_0(xx, matrix, bias)
+                dy_act = unaggregated_dy_dx_s(
+                    act,
+                    matrix,
+                    xbar,
+                    self.functype,
+                )
+                dy2_act = unaggregated_dy2_dx_s(
+                    act,
+                    dy_act,
+                    matrix,
+                    xbar,
+                    self.functype,
+                )
+                if idt is not None:
+                    scaled_act = act * idt
+                    dy_act = dy_act * idt
+                    dy2_act = dy2_act * idt
+                else:
+                    scaled_act = act
                 if self.neuron[0] == 1:
-                    yy = self._layer_0(xx, matrix, bias) + xx
-                    dy = unaggregated_dy_dx_s(
-                        yy - xx,
-                        matrix,
-                        xbar,
-                        self.functype,
-                    ) + xp.ones(
+                    yy = scaled_act + xx
+                    dy = dy_act + xp.ones(
                         (1, 1), dtype=yy.dtype, device=array_api_compat.device(yy)
                     )
-                    dy2 = unaggregated_dy2_dx_s(
-                        yy - xx,
-                        dy,
-                        matrix,
-                        xbar,
-                        self.functype,
-                    )
+                    dy2 = dy2_act
                 elif self.neuron[0] == 2:
-                    tt, yy = self._layer_1(xx, matrix, bias)
-                    dy = unaggregated_dy_dx_s(
-                        yy - tt,
-                        matrix,
-                        xbar,
-                        self.functype,
-                    ) + xp.ones(
+                    tt = xp.concat([xx, xx], axis=1)
+                    yy = scaled_act + tt
+                    dy = dy_act + xp.ones(
                         (1, 2), dtype=yy.dtype, device=array_api_compat.device(yy)
                     )
-                    dy2 = unaggregated_dy2_dx_s(
-                        yy - tt,
-                        dy,
-                        matrix,
-                        xbar,
-                        self.functype,
-                    )
+                    dy2 = dy2_act
                 else:
-                    yy = self._layer_0(xx, matrix, bias)
-                    dy = unaggregated_dy_dx_s(
-                        yy,
-                        matrix,
-                        xbar,
-                        self.functype,
-                    )
-                    dy2 = unaggregated_dy2_dx_s(
-                        yy,
-                        dy,
-                        matrix,
-                        xbar,
-                        self.functype,
-                    )
+                    yy = scaled_act
+                    dy = dy_act
+                    dy2 = dy2_act
             else:
                 ybar = xp.matmul(yy, matrix) + bias
+                act = self._layer_0(yy, matrix, bias)
+                scaled_act = act * idt if idt is not None else act
                 if self.neuron[layer] == self.neuron[layer - 1]:
-                    zz = self._layer_0(yy, matrix, bias) + yy
-                    dz = unaggregated_dy_dx(
-                        zz - yy,
-                        matrix,
-                        dy,
-                        ybar,
-                        self.functype,
-                    )
-                    dy2 = unaggregated_dy2_dx(
-                        zz - yy,
-                        matrix,
-                        dy,
-                        dy2,
-                        ybar,
-                        self.functype,
-                    )
+                    zz = scaled_act + yy
                 elif self.neuron[layer] == 2 * self.neuron[layer - 1]:
-                    tt, zz = self._layer_1(yy, matrix, bias)
-                    dz = unaggregated_dy_dx(
-                        zz - tt,
-                        matrix,
-                        dy,
-                        ybar,
-                        self.functype,
-                    )
-                    dy2 = unaggregated_dy2_dx(
-                        zz - tt,
-                        matrix,
-                        dy,
-                        dy2,
-                        ybar,
-                        self.functype,
-                    )
+                    zz = scaled_act + xp.concat([yy, yy], axis=1)
                 else:
-                    zz = self._layer_0(yy, matrix, bias)
-                    dz = unaggregated_dy_dx(
-                        zz,
-                        matrix,
-                        dy,
-                        ybar,
-                        self.functype,
-                    )
-                    dy2 = unaggregated_dy2_dx(
-                        zz,
-                        matrix,
-                        dy,
-                        dy2,
-                        ybar,
-                        self.functype,
-                    )
+                    zz = scaled_act
+                dz = unaggregated_dy_dx(
+                    act,
+                    matrix,
+                    dy,
+                    ybar,
+                    self.functype,
+                    idt=idt,
+                )
+                dy2 = unaggregated_dy2_dx(
+                    act,
+                    matrix,
+                    dy,
+                    dy2,
+                    ybar,
+                    self.functype,
+                    idt=idt,
+                )
                 dy = dz
                 yy = zz
 
@@ -524,72 +518,84 @@ class DPTabulate(BaseTabulate):
             raise RuntimeError("Unsupported descriptor")
         return layer_size
 
-    def _get_network_variable(self, var_name: str) -> dict:
-        """Get network variables (weights or biases) for all layers."""
+    def _get_network_variable(self, var_name: str, optional: bool = False) -> dict:
+        """Get network variables (weights, biases, or timestep idt) for all layers."""
+        empty_excluded: Any = None if optional else np.array([])
         result = {}
         for layer in range(1, self.layer_size + 1):
             result["layer_" + str(layer)] = []
             if self.descrpt_type == "Atten":
-                node = self.embedding_net_nodes[0]["layers"][layer - 1]["@variables"][
-                    var_name
-                ]
+                vars_d = self.embedding_net_nodes[0]["layers"][layer - 1]["@variables"]
+                node = vars_d.get(var_name) if optional else vars_d[var_name]
                 result["layer_" + str(layer)].append(node)
             elif self.descrpt_type == "A":
                 if self.type_one_side:
                     for ii in range(self.ntypes):
                         if not self._all_excluded(ii):
-                            node = self.embedding_net_nodes[ii]["layers"][layer - 1][
+                            vars_d = self.embedding_net_nodes[ii]["layers"][layer - 1][
                                 "@variables"
-                            ][var_name]
+                            ]
+                            node = (
+                                vars_d.get(var_name) if optional else vars_d[var_name]
+                            )
                             result["layer_" + str(layer)].append(node)
                         else:
-                            result["layer_" + str(layer)].append(np.array([]))
+                            result["layer_" + str(layer)].append(empty_excluded)
                 else:
                     for ii in range(self.ntypes * self.ntypes):
                         if (
                             ii // self.ntypes,
                             ii % self.ntypes,
                         ) not in self.exclude_types:
-                            node = self.embedding_net_nodes[
+                            vars_d = self.embedding_net_nodes[
                                 (ii % self.ntypes) * self.ntypes + ii // self.ntypes
-                            ]["layers"][layer - 1]["@variables"][var_name]
+                            ]["layers"][layer - 1]["@variables"]
+                            node = (
+                                vars_d.get(var_name) if optional else vars_d[var_name]
+                            )
                             result["layer_" + str(layer)].append(node)
                         else:
-                            result["layer_" + str(layer)].append(np.array([]))
+                            result["layer_" + str(layer)].append(empty_excluded)
             elif self.descrpt_type == "T":
                 for ii in range(self.ntypes):
                     for jj in range(ii, self.ntypes):
-                        node = self.embedding_net_nodes[jj * self.ntypes + ii][
+                        vars_d = self.embedding_net_nodes[jj * self.ntypes + ii][
                             "layers"
-                        ][layer - 1]["@variables"][var_name]
+                        ][layer - 1]["@variables"]
+                        node = vars_d.get(var_name) if optional else vars_d[var_name]
                         result["layer_" + str(layer)].append(node)
             elif self.descrpt_type == "T_TEBD":
-                node = self.embedding_net_nodes[0]["layers"][layer - 1]["@variables"][
-                    var_name
-                ]
+                vars_d = self.embedding_net_nodes[0]["layers"][layer - 1]["@variables"]
+                node = vars_d.get(var_name) if optional else vars_d[var_name]
                 result["layer_" + str(layer)].append(node)
             elif self.descrpt_type == "R":
                 if self.type_one_side:
                     for ii in range(self.ntypes):
                         if not self._all_excluded(ii):
-                            node = self.embedding_net_nodes[ii]["layers"][layer - 1][
+                            vars_d = self.embedding_net_nodes[ii]["layers"][layer - 1][
                                 "@variables"
-                            ][var_name]
+                            ]
+                            node = (
+                                vars_d.get(var_name) if optional else vars_d[var_name]
+                            )
                             result["layer_" + str(layer)].append(node)
                         else:
-                            result["layer_" + str(layer)].append(np.array([]))
+                            result["layer_" + str(layer)].append(empty_excluded)
                 else:
                     for ii in range(self.ntypes * self.ntypes):
                         if (
                             ii // self.ntypes,
                             ii % self.ntypes,
                         ) not in self.exclude_types:
-                            node = self.embedding_net_nodes[
+                            vars_d = self.embedding_net_nodes[
                                 (ii % self.ntypes) * self.ntypes + ii // self.ntypes
-                            ]["layers"][layer - 1]["@variables"][var_name]
+                            ]["layers"][layer - 1]["@variables"]
+                            node = (
+                                vars_d.get(var_name) if optional else vars_d[var_name]
+                            )
                             result["layer_" + str(layer)].append(node)
                         else:
-                            result["layer_" + str(layer)].append(np.array([]))
+                            result["layer_" + str(layer)].append(empty_excluded)
             else:
                 raise RuntimeError("Unsupported descriptor")
         return result
@@ -599,6 +605,9 @@ class DPTabulate(BaseTabulate):
 
     def _get_matrix(self) -> Any:
         return self._get_network_variable("w")
+
+    def _get_idt(self) -> Any:
+        return self._get_network_variable("idt", optional=True)
 
     def _convert_numpy_to_tensor(self) -> None:
         """No-op: data stays as numpy arrays."""
