@@ -528,9 +528,10 @@ GPUs during export:
 CUDA_VISIBLE_DEVICES="" dp --pt-expt freeze -c model.ckpt.pt -o frozen_cpu.pt2
 ```
 
-CPU `.pt2` archives frozen with PyTorch 2.13 use single-threaded generated
-Inductor kernels for correctness, whereas PyTorch 2.12 and 2.14+ retain dynamic
-multi-threaded CPU kernels (see [Freeze a model](../freeze/freeze.md)).
+CPU `.pt2` archives frozen with PyTorch 2.13 use single-threaded scalar
+generated Inductor kernels for correctness, whereas PyTorch 2.12 and 2.14+
+retain dynamic multi-threaded CPU kernels (see
+[Freeze a model](../freeze/freeze.md)).
 
 ### Inference precision and performance
 

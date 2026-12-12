@@ -662,11 +662,12 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         * PyTorch 2.11 keeps PyTorch's default loop threshold and thread
           policy and disables CPU SIMD (``cpp.simdlen=1``).
         * PyTorch 2.13 lowers generated CPU inference kernels single-threaded
-          (``cpp.threads=1``, ``cpp.dynamic_threads=False``,
-          ``cpp.max_horizontal_fusion_size=1``) while keeping SIMD enabled,
-          trading multicore CPU parallelism for correctness until upstream
-          parallel atomic-add lowering handles scalar destination indices.
-          Training and CUDA kernels are unaffected.
+          and scalar (``cpp.threads=1``, ``cpp.dynamic_threads=False``,
+          ``cpp.simdlen=1``), trading multicore CPU parallelism and Inductor
+          SIMD for correctness until upstream parallel atomic-add lowering
+          handles scalar destination indices and ``CppVecKernel`` avoids
+          reusing scatter index temporaries before declaration. Training and
+          CUDA kernels are unaffected.
 
     Returns
     -------
@@ -761,15 +762,15 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         # into the wrong rows or outside the output. Scalar tails preserve
         # full-width SIMD blocks and parallel loops.
         compile_options["cpp.enable_loop_tail_vec"] = False
-        # PyTorch 2.11 CPU SIMD codegen can reuse a scatter's index array
-        # in an earlier gather before its declaration, even without
-        # horizontal fusion. Scalar codegen preserves the dynamic graph.
-        if release == (2, 11):
+        # PyTorch 2.11 and 2.13 CPU SIMD codegen (``CppVecKernel``) can emit a
+        # scatter's ``vec_to_array`` index temporary into ``self.stores`` and
+        # later reuse that CSE variable in a gather inside ``self.loads``
+        # before its declaration. Limiting horizontal fusion alone does not
+        # prevent vertical fusion of a scatter and gather that share a
+        # producer; scalar codegen (``cpp.simdlen=1``) bypasses
+        # ``CppVecKernel`` and preserves the dynamic graph.
+        if release in ((2, 11), (2, 13)):
             compile_options["cpp.simdlen"] = 1
-        elif release == (2, 13):
-            # Its serial lowering still needs separate scatter/gather loops
-            # to keep their temporary index arrays declared before use.
-            compile_options["cpp.max_horizontal_fusion_size"] = 1
         # The peak-memory reordering pass sizes buffers through
         # ``sizevars.size_hint(numel, fallback=0)``.  The inference graph is
         # lowered from ``make_fx`` fake placeholders whose edge-count symbols
@@ -797,13 +798,11 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         # PyTorch 2.13's vectorized atomic-add codegen also mishandles scalar
         # destination indices, including in DPA2's with-comm artifact. Merely
         # restoring its default loop threshold is insufficient: use the
-        # single-thread lowering until the parallel path is qualified. This
-        # affects deployed CPU inference artifacts frozen with PyTorch 2.13
-        # (not SIMD, training, or CUDA kernels): on an AMD EPYC 7K62 CPU,
-        # 2.13 CPU .pt2 steps plateau near ~1.1-1.3x single-thread speed
-        # (~2.4-3.6x slower at 8 threads and ~3.0-4.7x at 16 threads than
-        # PyTorch 2.12 on 375-atom DPA2 with-comm and 648/1536-atom DPA4C).
-        # PyTorch 2.12 and 2.14+ keep the forced dynamic-thread policy below.
+        # single-thread lowering (paired with ``cpp.simdlen=1`` above) until
+        # the parallel vectorized path is qualified. This affects deployed CPU
+        # inference artifacts frozen with PyTorch 2.13 (not training or CUDA
+        # kernels). PyTorch 2.12 and 2.14+ keep the forced dynamic-thread
+        # policy below.
         if under_lsan or release == (2, 13):
             # LeakSanitizer likewise requires serial force/virial reductions.
             compile_options["cpp.dynamic_threads"] = False

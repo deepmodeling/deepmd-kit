@@ -106,18 +106,15 @@ time (training and CUDA `.pt2` artifacts are unaffected):
   scaling across the runtime thread count.
 - **PyTorch 2.11:** keeps PyTorch's default loop threshold and thread policy
   and disables CPU SIMD (`cpp.simdlen=1`).
-- **PyTorch 2.13:** lowers generated CPU inference kernels single-threaded
-  (`cpp.threads=1`, `cpp.dynamic_threads=False`,
-  `cpp.max_horizontal_fusion_size=1`) while keeping SIMD enabled, to work
-  around an upstream vectorized atomic-add codegen defect on scalar
-  destination indices. Only external ATen/BLAS and neighbor-list calls still
-  use multiple threads. On a 48-core AMD EPYC 7K62 CPU (median of 5 steps),
-  a PyTorch 2.13 CPU `.pt2` matches or beats PyTorch 2.12 at 1 thread, but
-  plateaus at ~1.1–1.3× scaling under multi-threading — measuring 2.37–3.60×
-  slower at 8 threads and 2.96–4.68× slower at 16 threads across 375-atom
-  DPA2 (graph and with-comm) and 648/1536-atom DPA4C compared with PyTorch
-  2.12. For high-thread-count single-rank CPU `.pt2` deployment, freeze with
-  PyTorch 2.12 (or use MPI domain decomposition with 1 thread per rank).
+- **PyTorch 2.13:** lowers generated CPU inference kernels single-threaded and
+  scalar (`cpp.threads=1`, `cpp.dynamic_threads=False`, `cpp.simdlen=1`), to
+  work around upstream CPU Inductor codegen defects (vectorized parallel
+  atomic-add on scalar destination indices, and `CppVecKernel` reusing a
+  scatter's `vec_to_array` index temporary before its declaration in a fused
+  gather). Only external ATen/BLAS and neighbor-list calls still use multiple
+  threads and SIMD. For high-throughput single-rank CPU `.pt2` deployment,
+  freeze with PyTorch 2.12 (or PyTorch 2.14+ once supported), or use MPI domain
+  decomposition with 1 thread per rank.
 
 ## Freeze a JAX model with Hessian output {{ jax_icon }}
 

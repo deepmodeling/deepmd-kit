@@ -406,13 +406,19 @@ if(ENABLE_PYTORCH AND NOT DEEPMD_C_ROOT)
   endif()
   # PyTorch 2.14 requires C++20. MSVC also needs it for the designated
   # initializers and bit-field defaults already present in PyTorch 2.13 headers.
+  # Record the shared floor once so host C++ compilation and CUDA targets that
+  # include libtorch headers (such as deepmd_op_pt) apply the same
+  # minimum-standard rule without lowering any higher explicit override.
   if(NOT Torch_VERSION VERSION_LESS "2.14.0"
      OR (MSVC AND NOT Torch_VERSION VERSION_LESS "2.13.0"))
-    set_if_higher(CMAKE_CXX_STANDARD 20)
+    set(DEEPMD_PT_MIN_CXX_STANDARD 20)
   elseif(NOT Torch_VERSION VERSION_LESS "2.1.0")
-    set_if_higher(CMAKE_CXX_STANDARD 17)
+    set(DEEPMD_PT_MIN_CXX_STANDARD 17)
   elseif(NOT Torch_VERSION VERSION_LESS "1.5.0")
-    set_if_higher(CMAKE_CXX_STANDARD 14)
+    set(DEEPMD_PT_MIN_CXX_STANDARD 14)
+  endif()
+  if(DEFINED DEEPMD_PT_MIN_CXX_STANDARD)
+    set_if_higher(CMAKE_CXX_STANDARD ${DEEPMD_PT_MIN_CXX_STANDARD})
   endif()
   string(REGEX MATCH "_GLIBCXX_USE_CXX11_ABI=([0-9]+)" CXXABI_PT_MATCH
                "${TORCH_CXX_FLAGS}")
