@@ -170,11 +170,33 @@ Note that TensorFlow may have specific requirements for the compiler version to 
 
 Customized C++ OPs in the PyTorch backend are enabled by default when building the Python interface.
 Note that PyTorch may have specific requirements for the compiler version to support the C++ standard version and [`_GLIBCXX_USE_CXX11_ABI`](https://gcc.gnu.org/onlinedocs/libstdc++/manual/using_dual_abi.html) used by PyTorch.
+
+For a PyTorch-only CUDA build on Linux, install a CUDA toolkit matching the version reported by `torch.version.cuda`. The PyTorch wheel does not supply `nvcc`. From the source directory, set the toolkit path and check that the reported versions match before installing:
+
+```sh
+export CUDA_HOME=/path/to/cuda
+export CUDA_PATH="$CUDA_HOME"
+export CUDAToolkit_ROOT="$CUDA_HOME"
+export CUDACXX="$CUDA_HOME/bin/nvcc"
+export PATH="$CUDA_HOME/bin:$PATH"
+export PYTORCH_ROOT="$(python -c 'import torch; print(torch.__path__[0])')"
+nvcc --version
+python -c 'import torch; print(torch.version.cuda)'
+```
+
+Remove any conflicting CUDA paths (such as `-DCUDAToolkit_ROOT=...`) from `CMAKE_ARGS`. Once the versions match, install DeePMD-kit:
+
+```sh
+CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_CUDA_COMPILER=\"$CUDACXX\"" SKBUILD_BUILD_DIR="" \
+  DP_VARIANT=cuda DP_ENABLE_PYTORCH=1 DP_ENABLE_TENSORFLOW=0 python -m pip install -Cbuild-dir= .
+```
+
+If a job compiles CUDA code at runtime, set `CUDA_HOME` in the job and check it with `python -c 'from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)'`.
 :::
 
 ::::
 
-Execute
+If you installed the PyTorch CUDA build above, skip this step. For a default build, run:
 
 ```bash
 cd $deepmd_source_dir
