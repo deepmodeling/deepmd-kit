@@ -69,6 +69,10 @@ target_sources(
           ${LAMMPS_SOURCE_DIR}/EXTRA-FIX/fix_ttm.cpp # for ttm
 )
 target_link_libraries(lammps PUBLIC DeePMD::deepmd_c)
+if(DEFINED DP_USING_C_API AND NOT DP_USING_C_API)
+  target_link_libraries(lammps PUBLIC DeePMD::deepmd_cc)
+  target_compile_definitions(lammps PRIVATE DP_USE_CXX_API)
+endif()
 target_include_directories(
   lammps PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_LIST_DIR}
                  ${LAMMPS_SOURCE_DIR}/KSPACE ${LAMMPS_SOURCE_DIR}/EXTRA-FIX)
