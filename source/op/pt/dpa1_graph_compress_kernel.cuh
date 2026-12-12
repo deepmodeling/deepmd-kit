@@ -92,7 +92,8 @@ struct TableLocation {
 __device__ __forceinline__ int high_tail_index(
     float lower, float upper, float table_max, float stride0, float stride1) {
   const float boundary = nextafterf(table_max, lower);
-  const int first_stride = static_cast<int>(__fdividef(upper - lower, stride0));
+  const int first_stride =
+      static_cast<int>(__fdividef(upper - lower, stride0) + 0.5f);
   return first_stride + static_cast<int>(__fdividef(boundary - upper, stride1));
 }
 
@@ -114,13 +115,13 @@ __device__ __forceinline__ TableLocation locate_table(float radial,
     location.coordinate -= location.index * stride0 + lower;
   } else if (radial < table_max) {
     const int first_stride =
-        static_cast<int>(__fdividef(upper - lower, stride0));
+        static_cast<int>(__fdividef(upper - lower, stride0) + 0.5f);
     location.index =
         first_stride + static_cast<int>(__fdividef(radial - upper, stride1));
     location.coordinate -= (location.index - first_stride) * stride1 + upper;
   } else {
     const int first_stride =
-        static_cast<int>(__fdividef(upper - lower, stride0));
+        static_cast<int>(__fdividef(upper - lower, stride0) + 0.5f);
     location.index = high_tail_index(lower, upper, table_max, stride0, stride1);
     location.coordinate =
         table_max - ((location.index - first_stride) * stride1 + upper);
