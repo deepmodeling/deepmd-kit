@@ -235,7 +235,6 @@ class DescrptDPA4C(DescrptDPA4CDP):
             self.compress
             and not self.training
             and not self.exclude_types
-            and fused_operators_enabled()
             and graph.destination_order is not None
             and graph.destination_row_ptr is not None
         ):
@@ -245,7 +244,10 @@ class DescrptDPA4C(DescrptDPA4CDP):
                 op_available,
             )
 
-            if op_available(self.spin is not None) and graph_operator_eligible(self):
+            fused = fused_operators_enabled() and op_available(self.spin is not None)
+            if (
+                fused or self.charge_spin_embedding is not None
+            ) and graph_operator_eligible(self):
                 # The operator conditions the moment on device from its frozen
                 # per-type table, so it takes the raw input rather than the
                 # output of ``SpinChannels.conditioned_spin``.
@@ -254,6 +256,7 @@ class DescrptDPA4C(DescrptDPA4CDP):
                     graph,
                     atype,
                     None if self.spin is None else self.require_spin(spin),
+                    portable=not fused,
                 ), None
         if type_embedding is None:
             type_embedding = self.type_embedding.call()
