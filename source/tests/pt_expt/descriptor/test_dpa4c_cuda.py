@@ -2474,6 +2474,31 @@ def test_fused_canonical_cpu_reference_matches_the_kernel(
 
 
 @_GPU
+@pytest.mark.parametrize("single_type", [True, False])
+def test_unsplit_two_lane_virial_matches_the_reference(
+    single_type: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check all nine virial components when two lanes share each edge.
+
+    At eight channels the lanes accumulate five and four products. Use more
+    than half a wave of single-warp blocks so each row takes one warp and
+    the scan reuses the displacement. Keep the density of the 40-atom case.
+    """
+    multiprocessors = torch.cuda.get_device_properties("cuda").multi_processor_count
+    node_count = 16 * multiprocessors + 17
+    descriptor = _build_descriptor(8)
+    descriptor._set_compression(build_compression_artifacts(descriptor))
+    _check_canonical_against_reference(
+        descriptor,
+        False,
+        monkeypatch,
+        node_count=node_count,
+        side=5.0 * (node_count / 40) ** (1.0 / 3.0),
+        single_type=single_type,
+    )
+
+
+@_GPU
 @pytest.mark.parametrize(
     ("channels", "lmax", "radial_modes", "bridged"),
     [
