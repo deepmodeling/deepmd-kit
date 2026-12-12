@@ -8,7 +8,6 @@ converted to torch tensors at the boundary.
 
 import functools
 import logging
-import sys
 import time
 from collections.abc import (
     Callable,
@@ -3759,11 +3758,10 @@ class Trainer(AbstractTrainer):
 
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:
         if self.profiler is not None:
-            training_failed = sys.exc_info()[0] is not None
             try:
                 self.profiler.stop()
             except Exception:
-                if not training_failed:
+                if not self._training_failed:
                     raise
                 log.exception("Could not close the training profiler")
             finally:

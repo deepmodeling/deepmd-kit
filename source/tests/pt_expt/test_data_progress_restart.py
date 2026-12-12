@@ -1385,3 +1385,21 @@ def test_profile_silent_export_does_not_reuse_previous_trace(tmp_path):
         Trainer._write_profile(trainer, Mock())
     assert trace.read_text() == "previous"
     assert not list(events.iterdir())
+
+
+def test_successful_training_reports_profiler_error_inside_except(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(numb_steps=2, profiling=True)
+    profiler = Mock()
+    profiler.stop.side_effect = OSError("export failed")
+    monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
+    try:
+        raise ValueError("handled by caller")
+    except ValueError:
+        with pytest.raises(OSError, match="export failed"):
+            get_trainer(config).run()
