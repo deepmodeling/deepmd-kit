@@ -308,3 +308,33 @@ class TestAseCarryAll(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_periodic_cell_gradient(packed):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ase")
+    from deepmd.dpmodel.utils.neighbor_graph import (
+        build_neighbor_graph_ase,
+    )
+
+    coord = torch.tensor([[0.1, 0.0, 0.0], [1.9, 0.0, 0.0]], dtype=torch.float64)
+    box = torch.eye(3, dtype=coord.dtype)[None] * 2
+    if packed:
+        box = torch.cat([box, 1.5 * box])
+    else:
+        coord = coord[None]
+    types = torch.zeros(coord.shape[:-1], dtype=torch.int64)
+    strain = torch.zeros((), dtype=coord.dtype, requires_grad=True)
+    scale = 1 + strain * coord.new_tensor([1.0, 0.0, 0.0])
+    graph = build_neighbor_graph_ase(
+        coord * scale,
+        types,
+        box * scale,
+        0.5,
+        n_node=torch.tensor([2, 0]) if packed else None,
+    )
+    loss = graph.edge_vec[graph.edge_mask].square().sum()
+    loss.backward()
+    assert loss.item() == pytest.approx(0.08)
+    assert strain.grad.item() == pytest.approx(0.16)
