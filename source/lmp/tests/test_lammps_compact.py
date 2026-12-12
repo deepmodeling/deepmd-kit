@@ -58,6 +58,7 @@ def _make_system(
     compact: bool,
     triclinic: bool,
     deviation_file: Path | None = None,
+    relative: float | None = None,
     include_molecule: bool = True,
     interleave: bool = False,
     with_molecule_tail: bool = True,
@@ -124,6 +125,8 @@ def _make_system(
     style = "deepmd " + " ".join(str(model.resolve()) for model in models)
     if deviation_file is not None:
         style += f" out_file {deviation_file.resolve()} out_freq 1 atomic"
+        if relative is not None:
+            style += f" relative {relative:g}"
     if compact:
         style += " center_group qm environment_cutoff 1.5 include_molecule "
         style += "yes" if include_molecule else "no"
@@ -604,10 +607,24 @@ def test_deepmd_pppm_cutoff_compatibility(
         lammps.close()
 
 
+@pytest.mark.parametrize(
+    ("relative", "with_molecule_tail"),
+    [
+        (None, True),
+        (0.0, False),
+    ],
+)
 def test_compact_model_deviation_uses_selected_atoms_only(
-    compact_models: tuple[Path, Path], tmp_path: Path
+    compact_models: tuple[Path, Path],
+    tmp_path: Path,
+    relative: float | None,
+    with_molecule_tail: bool,
 ) -> None:
-    """Deviation summaries use the compact count while excluded atoms stay zero."""
+    """Deviation summaries use the compact count while excluded atoms stay zero.
+
+    With ``atomic relative 0`` and nonzero selected forces, excluded atoms must
+    stay at zero rather than normalizing ``0 / (0 + 0)`` into NaN.
+    """
     compact_output = tmp_path / "compact_devi.out"
     reference_output = tmp_path / "reference_devi.out"
     compact_lmp = _make_system(
@@ -616,6 +633,8 @@ def test_compact_model_deviation_uses_selected_atoms_only(
         compact=True,
         triclinic=False,
         deviation_file=compact_output,
+        relative=relative,
+        with_molecule_tail=with_molecule_tail,
     )
     reference_lmp = _make_system(
         compact_models,
@@ -623,16 +642,32 @@ def test_compact_model_deviation_uses_selected_atoms_only(
         compact=False,
         triclinic=False,
         deviation_file=reference_output,
+        relative=relative,
+        with_molecule_tail=with_molecule_tail,
     )
     try:
+        n_selected = 3 if with_molecule_tail else 2
         assert _pressure_tensor(compact_lmp) == pytest.approx(
             _pressure_tensor(reference_lmp)
         )
+        if relative is not None:
+            # Every selected atom must have a nonzero force so ``relative 0``
+            # yields finite reference deviations while excluded atoms verify
+            # skipping unselected rows instead of dividing 0 / (0 + 0).
+            _, compact_force, _ = _snapshot(compact_lmp, n_selected + 2)
+            _, reference_force, _ = _snapshot(reference_lmp, n_selected)
+            assert np.all(np.linalg.norm(reference_force, axis=1) > 0.0)
+            assert np.all(np.linalg.norm(compact_force[:n_selected], axis=1) > 0.0)
+            assert compact_force[n_selected:] == pytest.approx(0.0)
         compact_deviation = np.loadtxt(compact_output, ndmin=1)
         reference_deviation = np.loadtxt(reference_output, ndmin=1)
+        assert np.all(np.isfinite(compact_deviation))
+        assert np.all(np.isfinite(reference_deviation))
         assert compact_deviation[:7] == pytest.approx(reference_deviation[:7])
-        assert compact_deviation[7:10] == pytest.approx(reference_deviation[7:])
-        assert compact_deviation[10:] == pytest.approx(0.0)
+        assert compact_deviation[7 : 7 + n_selected] == pytest.approx(
+            reference_deviation[7:]
+        )
+        assert compact_deviation[7 + n_selected :] == pytest.approx(0.0)
     finally:
         compact_lmp.close()
         reference_lmp.close()

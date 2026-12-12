@@ -95,7 +95,8 @@ class ModelDeviation : protected Pointers {
   // to the output file. When ``selected`` is non-null, force and virial
   // summary statistics are restricted to and normalized by the
   // ``selected_natoms`` active atoms (for compact evaluation), while atomic
-  // deviation output still lists all atoms in tag order.
+  // deviation output still lists all atoms in tag order with unselected atoms
+  // kept at zero.
   void write(const std::vector<unsigned char>* selected = nullptr,
              bigint selected_natoms = 0);
 

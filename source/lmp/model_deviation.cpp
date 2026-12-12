@@ -216,8 +216,14 @@ void ModelDeviation::write(const std::vector<unsigned char>* selected,
   // its distance from the model average, divided by the norm of that average
   // plus the level ``eps`` for a relative deviation.
   const auto atom_deviation = [&](const int offset) {
-    std::vector<double> deviation(nlocal);
+    std::vector<double> deviation(nlocal, 0.0);
     for (int ii = 0; ii < nlocal; ++ii) {
+      // Excluded compact atoms have zero force in every model; skip them
+      // before computing or normalizing the deviation so ``relative 0``
+      // keeps their output at zero instead of producing 0 / (0 + 0) = NaN.
+      if (selected != nullptr && !(*selected)[ii]) {
+        continue;
+      }
       const double* row = rows_.data() + static_cast<std::size_t>(ii) * width();
       double average[3] = {0.0, 0.0, 0.0};
       for (int kk = 0; kk < nmodels; ++kk) {
