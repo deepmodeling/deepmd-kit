@@ -11,6 +11,7 @@
 #include "atom_masks.h"
 #include "comm.h"
 #include "error.h"
+#include "force.h"
 #include "kokkos.h"
 #include "neigh_list_kokkos.h"
 #include "neigh_request.h"
@@ -139,6 +140,9 @@ void PairDPA4SpinKokkos<DeviceType>::unpack_reverse_comm_kokkos(
 template <class DeviceType>
 void PairDPA4SpinKokkos<DeviceType>::init_style() {
   // Full neighbor-list request and the shared native-spin contract.
+  if (comm->nprocs > 1 && force->newton) {
+    error->all(FLERR, "Multi-rank dpa4spin/kk requires newton off");
+  }
   PairDPA4Spin::init_style();
 
   // Spatial and spin fields must have independent DualView ownership flags.

@@ -124,6 +124,9 @@ static const char cite_user_deepmd_package[] =
 
 PairDeepMD::PairDeepMD(LAMMPS* lmp)
     : PairDeepBaseModel(lmp, cite_user_deepmd_package, deep_pot) {
+  // Hybrid must tally the model virial explicitly when periodic ghost forces
+  // are folded.
+  no_virial_fdotr_compute = 1;
   print_summary("  ");
 }
 

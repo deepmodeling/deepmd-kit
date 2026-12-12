@@ -7,6 +7,13 @@
 > Each MPI rank can only use at most one GPU card.
 > See [How to control the parallelism of a job](../troubleshooting/howtoset_num_nodes.md) for details.
 
+Leave the pair Newton setting at its default. Omit `newton` from the input
+and omit Newton and neighbor-list overrides from `-pk kokkos`. Ordinary
+runs use Newton on. GPU Kokkos runs with `-k on g N -sf kk` use Newton off
+and a full neighbor list. Overriding pair Newton can give incorrect forces
+across MPI domains even when the energy is unchanged.
+With multiple MPI ranks, leave both pair and bond Newton off for `deepmd/kk` and `dpa4spin/kk`.
+
 ## CPU placement for a single GPU
 
 On a multi-socket Linux host, use `nvidia-smi topo -m` to find the CPUs nearest the GPU and `taskset -pc $$` to see the shell’s current CPU affinity. Check the scheduler allocation as well, since it may permit fewer CPUs than the affinity mask.

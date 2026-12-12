@@ -142,6 +142,7 @@ PairDPA4Spin::PairDPA4Spin(LAMMPS* lmp)
   // The model reports a nine-component atomic virial, which feeds compute
   // centroid/stress/atom.
   centroidstressflag = CENTROID_AVAIL;
+  no_virial_fdotr_compute = 1;
   respa_enable = 0;
   writedata = 0;
 

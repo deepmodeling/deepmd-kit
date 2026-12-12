@@ -129,6 +129,7 @@ DPA4SPIN_KOKKOS_REQUIRED=1 DEEPMD_KOKKOS_LMP="${LAMMPS_BUILD_DIR}/lmp" python -m
 	"${REPO_ROOT}/source/lmp/tests/test_lammps_kokkos_atom_energy.py" \
 	"${REPO_ROOT}/source/lmp/tests/test_dpa4spin_kokkos_magnetic_force.py" \
 	"${REPO_ROOT}/source/lmp/tests/test_dpa4spin_magnetic_force.py::test_change_units_after_pair_style[kokkos]" \
+	"${REPO_ROOT}/source/lmp/tests/test_kokkos_pressure.py" \
 	"${REPO_ROOT}/source/lmp/tests/test_lammps_dpa4c_multiblock_kokkos.py" \
 	"${REPO_ROOT}/source/lmp/tests/test_lammps_model_devi_canonical.py" \
 	--junitxml="${TEST_REPORT_DIR}/spin.xml"
