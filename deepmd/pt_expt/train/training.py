@@ -3735,7 +3735,10 @@ class Trainer(AbstractTrainer):
 
         path = self.profile_file
         if path is not None and self.world_size > 1:
-            path = path.with_name(f"{path.stem}.rank{self.rank}{path.suffix}")
+            suffix = ".json.gz" if path.name.endswith(".json.gz") else path.suffix
+            path = path.with_name(
+                f"{path.name.removesuffix(suffix)}.rank{self.rank}{suffix}"
+            )
         if self.profile_log_dir is not None:
             self.profile_log_dir.mkdir(parents=True, exist_ok=True)
             extension = (

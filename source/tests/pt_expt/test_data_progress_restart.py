@@ -1342,7 +1342,8 @@ def test_training_scheduled_trace(tmp_path, monkeypatch):
     assert not Path("timeline.json").exists()
 
 
-def test_profile_outputs_are_rank_specific(tmp_path):
+@pytest.mark.parametrize("suffix", [".json", ".json.gz"])
+def test_profile_outputs_are_rank_specific(tmp_path, suffix):
     from types import (
         SimpleNamespace,
     )
@@ -1352,7 +1353,7 @@ def test_profile_outputs_are_rank_specific(tmp_path):
         trainer = SimpleNamespace(
             rank=rank,
             world_size=2,
-            profile_file=tmp_path / "trace.json",
+            profile_file=tmp_path / f"trace{suffix}",
             profile_log_dir=tmp_path / "events",
         )
         profiler = Mock()
@@ -1362,8 +1363,8 @@ def test_profile_outputs_are_rank_specific(tmp_path):
         Trainer._write_profile(trainer, profiler)
         outputs.append(
             (
-                tmp_path / f"trace.rank{rank}.json",
-                next((tmp_path / "events").glob(f"rank{rank}.*.pt.trace.json")),
+                tmp_path / f"trace.rank{rank}{suffix}",
+                next((tmp_path / "events").glob(f"rank{rank}.*.pt.trace{suffix}")),
             )
         )
     for rank, paths in enumerate(outputs):
@@ -1417,8 +1418,14 @@ def test_profiler_stops_when_learning_curve_close_fails(
     trainer = get_trainer(config)
     profiler = Mock()
     monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
-    curve = Mock(wraps=trainer._open_learning_curve())
-    curve.close.side_effect = OSError("curve close failed")
+    real_curve = trainer._open_learning_curve()
+
+    def fail_close():
+        real_curve.close()
+        raise OSError("curve close failed")
+
+    curve = Mock(wraps=real_curve)
+    curve.close.side_effect = fail_close
     monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
     if training_fails:
         monkeypatch.setattr(
@@ -1429,5 +1436,6 @@ def test_profiler_stops_when_learning_curve_close_fails(
         match="training failed" if training_fails else "curve close failed",
     ):
         trainer.run()
+    assert real_curve.closed
     profiler.stop.assert_called_once()
     assert trainer.profiler is None
