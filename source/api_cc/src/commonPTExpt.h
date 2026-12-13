@@ -329,8 +329,10 @@ inline std::int64_t address_key(const void* pointer) {
  * graph replay on compute capability 12.0, the outputs of a DPA4C energy
  * model take 10 us in one kernel and 6 us in separate copies at 16,384 nodes,
  * and 18 and 8 us at 100,800.
+ *
+ * @return Whether this call tiled the copies during CUDA graph capture.
  */
-inline void copy_results(const std::vector<torch::Tensor>& targets,
+inline bool copy_results(const std::vector<torch::Tensor>& targets,
                          const std::vector<torch::Tensor>& results,
                          const std::int64_t nodes) {
   constexpr std::int64_t kMultiTensorNodes = 8192;
@@ -340,12 +342,17 @@ inline void copy_results(const std::vector<torch::Tensor>& targets,
   // use one block per view. Even with magnetic forces this gives at
   // most 57 views, including the virial and atomic energies.
   constexpr std::int64_t kTile = 1024;
+  const auto can_tile = [](const torch::Tensor& dst, const torch::Tensor& src) {
+    return src.is_cuda() && dst.device() == src.device() &&
+           src.scalar_type() == torch::kFloat64 &&
+           dst.scalar_type() == torch::kFloat64 && src.is_contiguous() &&
+           dst.is_contiguous() && dst.sizes() == src.sizes();
+  };
   if (nodes > kTile && nodes <= kMultiTensorNodes &&
       c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
           c10::cuda::CaptureStatus::Active &&
-      std::all_of(results.begin(), results.end(), [](const auto& t) {
-        return t.scalar_type() == torch::kFloat64 && t.is_contiguous();
-      })) {
+      std::equal(targets.begin(), targets.end(), results.begin(), results.end(),
+                 can_tile)) {
     std::vector<torch::Tensor> dst, src;
     for (std::size_t k = 0; k < targets.size(); ++k) {
       auto target = targets[k].view({-1});
@@ -356,16 +363,17 @@ inline void copy_results(const std::vector<torch::Tensor>& targets,
       }
     }
     at::_foreach_copy_(dst, src);
-    return;
+    return true;
   }
 #endif
   if (nodes <= kMultiTensorNodes) {
     at::_foreach_copy_(targets, results);
-    return;
+  } else {
+    for (std::size_t k = 0; k < targets.size(); ++k) {
+      targets[k].copy_(results[k]);
+    }
   }
-  for (std::size_t k = 0; k < targets.size(); ++k) {
-    targets[k].copy_(results[k]);
-  }
+  return false;
 }
 
 /**

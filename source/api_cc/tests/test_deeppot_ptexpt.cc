@@ -17,6 +17,47 @@
 #include "neighbor_list.h"
 #include "test_utils.h"
 
+#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT && defined(DEEPMD_TORCH_HAS_CUDA)
+TEST(PTExptCopyResults, capture_replay_and_recapture) {
+  if (!torch::cuda::is_available()) {
+    GTEST_SKIP() << "Requires CUDA";
+  }
+  const auto options =
+      torch::TensorOptions().device(torch::kCUDA).dtype(torch::kDouble);
+  deepmd::ptexpt::GraphReplay replay;
+  for (bool strided : {false, true}) {
+    for (int nodes : {1024, 1025, 1029, 8192, 8193}) {
+      SCOPED_TRACE(::testing::Message()
+                   << nodes << " nodes, strided=" << strided);
+      auto force = torch::arange(3 * nodes, options).view({nodes, 3});
+      auto energy = torch::arange(nodes, options);
+      auto dst_force = strided ? torch::empty({3, nodes}, options).t()
+                               : torch::empty_like(force);
+      auto dst_energy = torch::empty_like(energy);
+      int evaluations = 0;
+      bool tiled = false;
+      // A new size forces recapture. Eager fallback would invoke the
+      // callback again instead of replaying the captured copies.
+      for (int step = 0; step < 3; ++step) {
+        force.add_(1);
+        energy.sub_(2);
+        dst_force.fill_(NAN);
+        dst_energy.fill_(NAN);
+        replay.run({nodes, strided}, force.get_device(), [&] {
+          ++evaluations;
+          tiled = deepmd::ptexpt::copy_results({dst_force, dst_energy},
+                                               {force, energy}, nodes);
+        });
+        ASSERT_EQ(evaluations, step == 0 ? 1 : 2);
+        EXPECT_EQ(tiled, step > 0 && !strided && nodes > 1024 && nodes <= 8192);
+        EXPECT_TRUE(torch::equal(dst_force, force));
+        EXPECT_TRUE(torch::equal(dst_energy, energy));
+      }
+    }
+  }
+}
+#endif
+
 template <class VALUETYPE>
 class TestInferDeepPotAPtExpt : public ::testing::Test {
  protected:
