@@ -227,6 +227,14 @@ def test_multitask_shared_descriptor(
 
     wrapper = ModelWrapper(models)
     wrapper.share_params(links, {"first": 0.5, "second": 0.5})
+    for key, method in zip(("first", "second"), methods, strict=True):
+        learned, potential = models[key].atomic_model.fused_decomposition()
+        assert (potential is not None) == (method == "zbl")
+        assert (learned.descriptor.contact_clamp is not None) == (method == "zbl")
+    assert set(models["first"].get_fitting_net().parameters()).isdisjoint(
+        models["second"].get_fitting_net().parameters()
+    )
+
     first, second = (model.get_descriptor() for model in models.values())
     assert first is not second
     shared = dict(first.named_parameters())
