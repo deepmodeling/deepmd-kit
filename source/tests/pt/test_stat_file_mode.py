@@ -45,7 +45,7 @@ from deepmd.utils.out_stat import (
 )
 from deepmd.utils.stat_file import (
     StatFileSpec,
-    load_output_stat_full_scan,
+    _output_scan_versions,
     open_stat_file,
 )
 
@@ -174,7 +174,7 @@ def test_full_scan_replaces_a_sampled_cache(tmp_path: Path) -> None:
 
 def _full_scan_claim(stat_file: Path) -> bool:
     with open_stat_file(StatFileSpec(str(stat_file), "read")) as stat_path:
-        return load_output_stat_full_scan(stat_path)
+        return bool(_output_scan_versions(stat_path, ["energy"])["energy"])
 
 
 def _compute_energy_stats(stat_file: Path, sampler: Mock) -> np.ndarray:
@@ -203,7 +203,7 @@ def test_sampled_recompute_withdraws_the_full_scan_claim(tmp_path: Path) -> None
     assert not np.allclose(sampled, 7.0)
 
 
-def test_interrupted_replacement_drops_the_full_scan_claim(tmp_path: Path) -> None:
+def test_incomplete_full_scan_is_refitted_after_interruption(tmp_path: Path) -> None:
     stat_file = tmp_path / "stat.hdf5"
     _compute_energy_stats(stat_file, _energy_scan_sampler(7.0))
     assert _full_scan_claim(stat_file)
@@ -219,9 +219,9 @@ def test_interrupted_replacement_drops_the_full_scan_claim(tmp_path: Path) -> No
     ):
         _compute_energy_stats(stat_file, Mock(return_value=_energy_stat_sample()))
 
-    # the claim describes values that were about to be overwritten, so it must
-    # not outlive them: a lost claim only costs a rescan, a stale one is wrong
-    assert not _full_scan_claim(stat_file)
+    np.testing.assert_allclose(
+        _compute_energy_stats(stat_file, _energy_scan_sampler(9.0)), 9.0
+    )
 
 
 def test_default_stat_file_mode_remains_writable(tmp_path: Path) -> None:
@@ -671,20 +671,23 @@ def test_full_intensive_scan_masks_before_normalization(monkeypatch):
         )
 
 
-def test_legacy_intensive_scan_refits_excluded_types(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["stat.hdf5", "stat"])
+def test_partial_intensive_refit_preserves_legacy_outputs(tmp_path, monkeypatch, name):
     from deepmd.pt.utils import (
         stat,
     )
 
     batch = {
-        "find_energy": 1.0,
-        "natoms": torch.tensor([[2, 2, 1, 1]], device="cpu"),
-        "energy": torch.tensor([[2.0]], device="cpu"),
+        "find_p": 1.0,
+        "find_q": 1.0,
+        "natoms": torch.tensor([[2, 2, 1, 1], [1, 1, 0, 1]], device="cpu"),
+        "p": torch.tensor([[2.0], [99.0]], device="cpu"),
+        "q": torch.tensor([[3.0], [99.0]], device="cpu"),
     }
     monkeypatch.setattr(stat, "_full_pass_loader", lambda loader: loader)
-    cache = tmp_path / "stat.hdf5"
+    cache = tmp_path / name
 
-    def fit(path):
+    def fit(path, keys):
         sample = Mock(return_value=[batch])
         sample.redu_stat_scanner = ReduStatScanner(
             lambda n, keys, intensive, **kwargs: scan_redu_stats(
@@ -692,24 +695,22 @@ def test_legacy_intensive_scan_refits_excluded_types(tmp_path, monkeypatch):
             )
         )
         bias, _ = compute_output_stats(
-            sample,
-            2,
-            ["energy"],
-            stat_file_path=path,
-            intensive=True,
-            atom_exclude_types=[1],
+            sample, 2, keys, stat_file_path=path, intensive=True, atom_exclude_types=[1]
         )
-        return bias["energy"].cpu().numpy()
+        return [bias[key].flatten()[0].item() for key in keys]
 
-    cold = fit(None)
-    np.testing.assert_allclose(cold.ravel(), [2, 0])
-    _compute_energy_stats(cache, _energy_scan_sampler(4.0))
     with open_stat_file(StatFileSpec(str(cache))) as path:
+        path.mkdir(exist_ok=True, parents=True)
+        for key, value in (("p", 4.0), ("q", 6.0)):
+            (path / f"bias_atom_{key}").save_numpy(np.array([[value], [0.0]]))
+            (path / f"std_atom_{key}").save_numpy(np.ones((2, 1)))
+            (path / f"preset_bias_{key}").save_numpy(np.array([]))
         (path / "output_stat_full_scan").save_numpy(np.array([True]))
+        np.testing.assert_allclose(fit(path, ["p"]), [2])
     with open_stat_file(StatFileSpec(str(cache), "read")) as path:
-        with pytest.raises(ValueError, match="Rebuild"):
-            fit(path)
+        with pytest.raises(ValueError, match="recompute statistics for 'q'"):
+            fit(path, ["p", "q"])
     with open_stat_file(StatFileSpec(str(cache))) as path:
-        np.testing.assert_allclose(fit(path), cold)
+        np.testing.assert_allclose(fit(path, ["p", "q"]), [2, 3])
     with open_stat_file(StatFileSpec(str(cache), "read")) as path:
-        np.testing.assert_allclose(fit(path), cold)
+        np.testing.assert_allclose(fit(path, ["p", "q"]), [2, 3])

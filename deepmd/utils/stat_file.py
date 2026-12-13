@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import logging
 from collections.abc import (
     Mapping,
 )
@@ -202,75 +203,28 @@ def open_stat_file(
         owner.close()
 
 
+log = logging.getLogger(__name__)
+
 _FULL_SCAN_ITEM = "output_stat_full_scan"
-# Version 1 was a boolean and normalized intensive labels before exclusions.
 _FULL_SCAN_VERSION = 2
 
 
-def obsolete_intensive_scan(
-    path: DPPath | None, intensive: bool, excluded: list[int] | None
-) -> bool:
-    """Reject read-only legacy fits and request a refit for writable caches."""
-    if (
-        not intensive
-        or not excluded
-        or path is None
-        or not load_output_stat_full_scan(path)
-    ):
-        return False
-    version = int(np.asarray((path / _FULL_SCAN_ITEM).load_numpy()).item())
-    if version >= _FULL_SCAN_VERSION:
-        return False
-    if getattr(path, "mode", None) == "r":
-        raise ValueError(
-            "Rebuild the read-only statistics cache for intensive outputs with excluded atom types."
-        )
-    return True
-
-
-def load_output_stat_full_scan(path: DPPath | None) -> bool:
-    """Report whether the cached output statistics came from a full data scan.
-
-    A cache written before this flag existed reports ``False``: its values were
-    estimated from sampled batches.
-
-    Parameters
-    ----------
-    path
-        Statistics-cache root used by the current consumer.
-
-    Returns
-    -------
-    bool
-        Whether the cached output statistics scanned every frame.
-    """
-    if path is None or not (path / _FULL_SCAN_ITEM).is_file():
-        return False
-    return bool(np.asarray((path / _FULL_SCAN_ITEM).load_numpy()).item())
-
-
-def save_output_stat_full_scan(path: DPPath | None, full_scan: bool) -> None:
-    """Record how the output statistics now in the cache were produced.
-
-    A cache that never held full-scan statistics omits this flag: the absence
-    of the item means that its values were sampled. The item is
-    written only to claim a full scan, or to withdraw a claim that a sampled
-    recomputation has just invalidated.
-
-    Parameters
-    ----------
-    path
-        Writable statistics-cache root.
-    full_scan
-        Whether the stored statistics scanned every frame.
-    """
-    if path is None or (not full_scan and not load_output_stat_full_scan(path)):
-        return
-    path.mkdir(exist_ok=True, parents=True)
-    # a one-element array: the cache readers slice what they load
-    (path / _FULL_SCAN_ITEM).save_numpy(
-        np.array([_FULL_SCAN_VERSION if full_scan else 0])
-    )
+def _output_scan_versions(path: DPPath, keys: Sequence[str]) -> dict[str, int]:
+    """Return per-output fit provenance: sampled (0), legacy full (1), or masked full (2)."""
+    versions = {}
+    legacy = None
+    for key in keys:
+        item = path / f"{_FULL_SCAN_ITEM}_{key}"
+        if item.is_file():
+            versions[key] = int(np.asarray(item.load_numpy()).item())
+        else:
+            if legacy is None:
+                root = path / _FULL_SCAN_ITEM
+                legacy = int(
+                    root.is_file() and bool(np.asarray(root.load_numpy()).item())
+                )
+            versions[key] = legacy
+    return versions
 
 
 def load_required_items(
@@ -385,6 +339,9 @@ def load_output_stats(
     path: DPPath | None,
     keys: Sequence[str],
     assigned_bias: Mapping[str, np.ndarray | None],
+    *,
+    full_scan: bool = False,
+    masked_intensive: bool = False,
 ) -> tuple[dict[str, np.ndarray] | None, dict[str, np.ndarray] | None]:
     """Load output statistics computed with the same preset constraints.
 
@@ -402,6 +359,10 @@ def load_output_stats(
     assigned_bias
         Per-output constraints with shape (ntypes, ...), NaN for unassigned
         types, or None for an unconstrained output.
+    full_scan
+        Whether to replace sampled estimates with a full scan when writable.
+    masked_intensive
+        Whether intensive labels require normalization after atom exclusions.
 
     Returns
     -------
@@ -423,6 +384,22 @@ def load_output_stats(
     presets = load_required_items(path, [f"preset_bias_{key}" for key in cached_keys])
     if presets is None:
         return None, None
+    if path is not None and (full_scan or masked_intensive):
+        versions = _output_scan_versions(path, cached_keys)
+        readonly = getattr(path, "mode", None) == "r"
+        for key, version in versions.items():
+            if masked_intensive and version == 1:
+                if readonly:
+                    raise ValueError(
+                        f"Set stat_file_mode='update' to recompute statistics for {key!r}."
+                    )
+                return None, None
+        if full_scan and 0 in versions.values():
+            if not readonly:
+                return None, None
+            log.warning(
+                "The read-only statistics cache holds output statistics estimated from sampled batches."
+            )
     for key in cached_keys:
         if not np.array_equal(
             presets[f"preset_bias_{key}"],
@@ -448,6 +425,8 @@ def save_output_stats(
     bias: Mapping[str, np.ndarray],
     std: Mapping[str, np.ndarray],
     assigned_bias: Mapping[str, np.ndarray | None],
+    *,
+    full_scan: bool = False,
 ) -> None:
     """Replace output statistics and their preset records in one transaction.
 
@@ -464,6 +443,8 @@ def save_output_stats(
     assigned_bias
         Per-output constraints with shape (ntypes, ...), NaN for unassigned
         types, or None for an unconstrained output.
+    full_scan
+        Whether the output fits used all frames.
 
     Raises
     ------
@@ -480,9 +461,18 @@ def save_output_stats(
             "Output statistics require unique requested keys and matching "
             "bias/std outputs drawn from those keys."
         )
-    prefixes = ("bias_atom", "std_atom", "preset_bias")
+    prefixes = ("bias_atom", "std_atom", "preset_bias", _FULL_SCAN_ITEM)
     names = [f"{prefix}_{key}" for prefix in prefixes for key in keys]
+    # Sampled fits need an explicit zero only to override a legacy root marker.
+    record_scan = full_scan or (path / _FULL_SCAN_ITEM).is_file()
     items = {
+        **{
+            f"{_FULL_SCAN_ITEM}_{key}": np.array(
+                [_FULL_SCAN_VERSION if full_scan else 0]
+            )
+            for key in bias
+            if record_scan
+        },
         **{f"bias_atom_{key}": value for key, value in bias.items()},
         **{f"std_atom_{key}": value for key, value in std.items()},
         **{

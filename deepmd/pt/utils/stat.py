@@ -46,10 +46,7 @@ from deepmd.utils.preset_out_bias import (
     override_assigned_bias,
 )
 from deepmd.utils.stat_file import (
-    load_output_stat_full_scan,
     load_output_stats,
-    obsolete_intensive_scan,
-    save_output_stat_full_scan,
     save_output_stats,
 )
 
@@ -645,32 +642,14 @@ def compute_output_stats(
         stat_file_path = None
 
     # try to restore the bias from stat file
-    bias_atom_e, std_atom_e = load_output_stats(stat_file_path, keys, assigned_bias)
-    if bias_atom_e is not None and obsolete_intensive_scan(
-        stat_file_path, intensive, atom_exclude_types
-    ):
-        bias_atom_e, std_atom_e = None, None
-    if (
-        bias_atom_e is not None
-        and redu_scanner is not None
-        and not load_output_stat_full_scan(stat_file_path)
-    ):
-        # the cache holds sampled values, which is what data_stat_full replaces
-        if getattr(stat_file_path, "mode", None) == "r":
-            log.warning(
-                "`data_stat_full` is set, but the read-only statistics cache "
-                "holds output statistics estimated from sampled batches; they "
-                "are used as they are."
-            )
-        else:
-            log.info(
-                "Recomputing output statistics: the cache holds values "
-                "estimated from sampled batches, which `data_stat_full` "
-                "replaces."
-            )
-            bias_atom_e, std_atom_e = None, None
+    bias_atom_e, std_atom_e = load_output_stats(
+        stat_file_path,
+        keys,
+        assigned_bias,
+        full_scan=redu_scanner is not None,
+        masked_intensive=intensive and bool(atom_exclude_types),
+    )
 
-    # failed to restore the bias from stat file. compute
     if bias_atom_e is None:
         # only get data once, sampled is a list of dict[str, torch.Tensor]
         sampled = merged() if callable(merged) else merged
@@ -823,17 +802,14 @@ def compute_output_stats(
                 raise RuntimeError("Fail to compute stat.")
 
         if stat_file_path is not None:
-            # withdraw any standing claim before the values it describes are
-            # replaced, so an interruption leaves the cache looking sampled
-            save_output_stat_full_scan(stat_file_path, False)
             save_output_stats(
                 stat_file_path,
                 requested_keys,
                 bias_atom_e,
                 std_atom_e,
                 assigned_bias,
+                full_scan=redu_scanner is not None,
             )
-            save_output_stat_full_scan(stat_file_path, redu_scanner is not None)
 
     bias_atom_e = {kk: to_torch_tensor(vv) for kk, vv in bias_atom_e.items()}
     std_atom_e = {kk: to_torch_tensor(vv) for kk, vv in std_atom_e.items()}
