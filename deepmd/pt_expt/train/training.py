@@ -3721,7 +3721,7 @@ class Trainer(AbstractTrainer):
 
                 self.writer = SummaryWriter(
                     log_dir=self.tensorboard_dir,
-                    purge_step=self.start_step + 1 if self.start_step else None,
+                    purge_step=self.start_step + 1,
                 )
 
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:

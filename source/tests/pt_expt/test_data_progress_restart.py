@@ -1303,6 +1303,12 @@ def test_training_tensorboard_frequency(tmp_path, monkeypatch):
     rates = log.Scalars("train/learning_rate")
     assert [e.step for e in rates] == [1, 2, 4, 6]
     assert all(e.value >= 0 for e in rates)
+    from tensorboard.backend.event_processing import (
+        plugin_event_accumulator,
+    )
+
+    plugin = plugin_event_accumulator.EventAccumulator("events").Reload()
+    assert [e.step for e in plugin.Tensors("train/learning_rate")] == [1, 2, 4, 6]
     assert [e.step for e in log.Scalars(validation_tag)] == [1, 3, 6]
 
 
