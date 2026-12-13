@@ -120,7 +120,7 @@ def get_sezm_model(data: dict) -> BaseModel:
         if not is_native_spin_scheme(data["spin"].get("scheme", "deepspin")):
             raise NotImplementedError(
                 "DPA4/SeZM spin models require model.spin.scheme='native' "
-                "('native:orbit' or 'native:exchange' select the mode)."
+                "('native:soc' or 'native:nonsoc' select the mode)."
             )
         return get_native_spin_model(data)
     bridging_method = str(data.get("bridging_method", "none"))
@@ -253,7 +253,7 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
     ----------
     data : dict
         The data to construct the model. Must carry a top-level ``"spin"``
-        key with a native scheme (``native``, ``native:orbit`` or ``native:exchange``).
+        key with a native scheme (``native:soc`` or ``native:nonsoc``).
     """
     data = copy.deepcopy(data)
     spin_cfg = data.pop("spin")

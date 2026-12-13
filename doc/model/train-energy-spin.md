@@ -81,12 +81,12 @@ See `se_e2_a` examples in `$deepmd_source_dir/examples/spin/se_e2_a/input_torch.
   only used when {ref}`use_spin <model/spin[ener_spin]/use_spin>` is True for each atom type.
 
 The descriptors `se_e2_a`, `dpa1`, `dpa2`, and `dpa3` use the default
-`deepspin` (virtual-atom) scheme. DPA4/SeZM and DPA4C use native spin:
-`native:orbit` and `native:exchange` ({ref}`model.spin.scheme <model/spin>`)
-use time-even spin contractions without virtual atoms. The shorthand `native`
-selects `native:orbit`. See the [DPA4 spin documentation](dpa4.md#spin) and
-[DPA4C native-spin documentation](dpa4c.md#native-spin) for their physical
-symmetries and configuration.
+`deepspin` (virtual-atom) scheme. DPA4/SeZM and DPA4C use native spin.
+Set `model.spin.scheme` to `native:soc` if the DFT training labels were
+computed with spin–orbit coupling (SOC), and to `native:nonsoc` otherwise.
+The setting follows the data; it does not add SOC to labels calculated
+without it. See [DPA4 spin](dpa4.md#spin) and [DPA4C native spin](dpa4c.md#native-spin)
+for examples and the legacy aliases.
 
 > [!NOTE]
 > In the `deepspin` scheme, a virtual atom approaches its real atom as the

@@ -372,17 +372,25 @@ the PyTorch Exportable and PyTorch backends and the `ener_spin` loss; see
 `force_mag` data formats and loss weights. Spin training cannot be combined
 with `dens` mode.
 
-Add a `spin` section to the model and select the scheme according to how the
-training data were calculated:
+Choose `model.spin.scheme` based on whether spin–orbit coupling (SOC) was
+enabled in the DFT calculations that generated your training labels:
 
-| `spin.scheme`     | Use                                                                                                          |
-| ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| `native:orbit`    | Data with spin–orbit coupling (SOC). The energy can depend on moment directions relative to the lattice.     |
-| `native:exchange` | Data without SOC. Rotating all moments together while holding the lattice fixed leaves the energy unchanged. |
-| `native`          | Shorthand for `native:orbit`.                                                                                |
+| DFT calculations | `model.spin.scheme` |
+| ---------------- | ------------------- |
+| SOC enabled      | `native:soc`        |
+| SOC not enabled  | `native:nonsoc`     |
+
+With `native:soc`, the energy can depend on the directions of the magnetic
+moments relative to the lattice. With `native:nonsoc`, rotating all moments
+together while holding the lattice fixed leaves the energy unchanged.
+
+Existing inputs still work: `native` and `native:orbit` are aliases for
+`native:soc`, and `native:exchange` is an alias for `native:nonsoc`.
 
 Both schemes describe energies without an external magnetic field. Reversing
 all moments leaves the energy unchanged. No virtual atoms are added.
+
+For example, with SOC-enabled training data:
 
 ```json
 {
@@ -393,7 +401,7 @@ all moments leaves the energy unchanged. No virtual atoms are added.
       "O"
     ],
     "spin": {
-      "scheme": "native:orbit",
+      "scheme": "native:soc",
       "use_spin": [
         true,
         false
