@@ -15,6 +15,8 @@ import pytest
 def test_kokkos_pressure(tmp_path, base):
     if os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
         pytest.skip("requires CUDA Kokkos LAMMPS")
+    import torch
+
     lmp = Path(os.environ["DEEPMD_KOKKOS_LMP"])
     assert lmp.is_absolute() and lmp.is_file(), lmp
     model = (
@@ -36,13 +38,18 @@ def test_kokkos_pressure(tmp_path, base):
                 "-k",
                 "on",
                 "g",
-                "1",
+                str(min(torch.cuda.device_count(), ranks)),
                 "-sf",
                 "kk",
                 "-pk",
                 "kokkos",
                 *(
-                    ["newton", newton, "neigh", "half" if newton == "on" else "full"]
+                    [
+                        "newton",
+                        newton.split()[0],
+                        "neigh",
+                        "full" if newton == "off" else "half",
+                    ]
                     if newton
                     else []
                 ),
@@ -83,7 +90,7 @@ def test_kokkos_pressure(tmp_path, base):
             text=True,
             timeout=120,
         )
-        if ranks > 1 and newton == "on":
+        if ranks > 1 and newton in ("on", "off on"):
             assert run.returncode != 0
             assert (
                 f"Multi-rank {base}/kk requires newton off" in run.stdout + run.stderr
@@ -97,7 +104,8 @@ def test_kokkos_pressure(tmp_path, base):
         )
         return np.asarray(run.stdout.splitlines()[header + 1].split()[1:7], dtype=float)
 
-    pressure(f"{base}/kk", "on", False, ranks=2)
+    for mode in ("on", "off on"):
+        pressure(f"{base}/kk", mode, False, ranks=2)
     reference = pressure(base, "on", False)
     reference_forces = np.loadtxt(tmp_path / "forces", skiprows=9)
     default = pressure(f"{base}/kk", None, False, ranks=2)
