@@ -303,7 +303,8 @@ def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed):
     get_trainer(deepcopy(config)).run()
     checkpoint = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
     info = checkpoint["model"]["_extra_state"]["train_infos"]
-    assert info.pop("completed_steps") == completed
+    saved_steps = info.pop("completed_steps")
+    assert saved_steps == completed
     info["lr"] = 0.0
     torch.save(checkpoint, "legacy.pt")
     config["training"]["numb_steps"] = 3
