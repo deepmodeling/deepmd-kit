@@ -144,12 +144,7 @@ void LAMMPS_NS::prepare_parameter_computes(LAMMPS* lmp) {
     return;
   }
   const auto step = lmp->update->ntimestep;
-  for (int i = 0; i < lmp->modify->ncompute; ++i) {
-#if LAMMPS_VERSION_NUMBER >= 20220107
-    auto* c = lmp->modify->get_compute_by_index(i);
-#else
-    auto* c = lmp->modify->compute[i];
-#endif
+  for (int i = 0; auto* c = deepmd_compute_by_index(lmp->modify, i); ++i) {
     if (c->invoked_scalar != step) {
       c->invoked_flag &= ~Compute::INVOKED_SCALAR;
     }
