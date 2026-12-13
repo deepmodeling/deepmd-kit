@@ -2473,6 +2473,69 @@ def test_fused_canonical_cpu_reference_matches_the_kernel(
     )
 
 
+def _two_lane_spin_virial(unsplit: bool) -> list[int]:
+    """Check the destination virial and return the backward warps per row."""
+    from torch.profiler import (
+        ProfilerActivity,
+        profile,
+    )
+
+    from deepmd.pt_expt.utils.canonical_graph import (
+        canonical_graph_from_pairs,
+    )
+
+    # Fixed orbit spins break the symmetry of the global virial. Add only
+    # isolated CSR rows to change the launch without changing the bonds.
+    xyz = torch.tensor(
+        [[0, 0, 0], [1.13, 0.4, 0.76], [-0.33, 0.97, -0.19], [0.41, -0.38, 0.63]],
+        device="cuda",
+        dtype=torch.float32,
+    )
+    center, source = torch.where(~torch.eye(4, dtype=torch.bool, device="cuda"))
+    sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+    count = 16 * sms + 17 if unsplit else 4
+    graph = canonical_graph_from_pairs(
+        center, source, xyz[source] - xyz[center], center.new_tensor([count]), count
+    )
+    descriptor = _build_spin_descriptor(8, spin_mode="orbit")
+    descriptor._set_compression(build_compression_artifacts(descriptor))
+    fitting = _energy_fitting(descriptor)
+    with pytest.MonkeyPatch.context() as patch:
+        args = _fused_arguments(
+            patch,
+            descriptor,
+            fitting,
+            graph,
+            center.new_zeros(count),
+            fitting.bias_atom_e[:, 0],
+            xyz.new_tensor([0.15, 0.35, 1.2]).repeat(count, 1),
+        )
+    operator = torch.ops.deepmd.dpa4c_canonical_compress_energy_force
+    expected = operator(*[_to_cpu(arg) for arg in args])[3].reshape(3, 3)
+    with profile(activities=[ProfilerActivity.CUDA]) as trace:
+        actual = operator(*args)[3].cpu().reshape(3, 3)
+    # The independently assembled per-atom virial cannot detect a transpose
+    # in the destination accumulator. Check the global tensor directly.
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+    assert not torch.allclose(actual.T, expected, atol=2e-5, rtol=2e-5)
+    return [
+        split
+        for direction, _, split, _, _ in _edge_scans(trace)
+        if direction == "edge_backward"
+    ]
+
+
+@_GPU
+@pytest.mark.parametrize("unsplit", [False, True])
+def test_two_lane_spin_virial(unsplit: bool) -> None:
+    """Exercise both displacement reuse and the narrow split fallback."""
+    (split,) = _run_in_process(f"_two_lane_spin_virial({unsplit})")
+    if unsplit:
+        assert split == 1
+    else:
+        assert split > 1
+
+
 @_GPU
 @pytest.mark.parametrize("single_type", [True, False])
 def test_unsplit_two_lane_virial_matches_the_reference(
