@@ -1,11 +1,17 @@
 # TensorBoard Usage {{ tensorflow_icon }} {{ pytorch_icon }} {{ paddle_icon }}
 
 > [!NOTE]
-> **Supported backends**: TensorFlow {{ tensorflow_icon }}, PyTorch {{ pytorch_icon }}, Paddle {{ paddle_icon }}
+> **Supported backends**: TensorFlow {{ tensorflow_icon }}, PyTorch {{ pytorch_icon }}, PyTorch Exportable, Paddle {{ paddle_icon }}
 
 TensorBoard provides the visualization and tooling needed for machine learning
 experimentation. Full instructions for TensorBoard can be found
 [here](https://tensorflow.google.cn/tensorboard).
+
+## PyTorch Exportable
+
+Install TensorBoard with `pip install tensorboard`. In `training`, set `tensorboard` to `true` and `tensorboard_log_dir` to `"log"`. Run `tensorboard --logdir log` to view the learning rate and per-task metrics.
+
+Training metrics are averaged across ranks running the same task. Validation charts use sampled batches and current model weights. Full validation and EMA results appear in the validation logs.
 
 ## Highlighted features
 

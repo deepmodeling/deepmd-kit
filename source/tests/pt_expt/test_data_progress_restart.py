@@ -1318,7 +1318,14 @@ def _ddp_event_worker(rank, directory, rendezvous):
         config["training"].update(
             numb_steps=2, tensorboard=True, tensorboard_log_dir="events"
         )
-        get_trainer(config).run()
+        trainer = get_trainer(config)
+        write_event = trainer._write_train_event
+
+        def record(task_key, step, metrics, lr):
+            write_event(task_key, step, {**metrics, "probe": 2.0 + 2 * rank}, lr)
+
+        trainer._write_train_event = record
+        trainer.run()
     finally:
         dist.destroy_process_group()
 
@@ -1335,12 +1342,12 @@ def test_tensorboard_chief_owns_event_stream(tmp_path, monkeypatch):
     )
     files = list((tmp_path / "events").glob("events.out.tfevents.*"))
     assert len(files) == 1
-    assert [
-        e.step
-        for e in acc.EventAccumulator(str(files[0]))
-        .Reload()
-        .Scalars("train/learning_rate")
-    ] == [1, 2]
+    log = acc.EventAccumulator(str(files[0])).Reload()
+    assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
+    assert [(e.step, e.value) for e in log.Scalars("Default/train/probe")] == [
+        (1, 3.0),
+        (2, 3.0),
+    ]
 
 
 def test_tensorboard_close_preserves_training_error(tmp_path, monkeypatch, caplog):
