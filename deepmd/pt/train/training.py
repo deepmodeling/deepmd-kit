@@ -693,12 +693,20 @@ class Trainer:
                 state_dict = state_dict["model"]
             if self.restart_training:
                 info = state_dict["_extra_state"]["train_infos"]
-                # Older PT checkpoints store the last zero-based step. The
-                # initial checkpoint has zero learning rate even when LKF preallocates its state.
-                legacy_initial = info["step"] == 0 and info.get("lr") == 0.0
-                self.start_step = info.get(
-                    "completed_steps", 0 if legacy_initial else info["step"] + 1
-                )
+                if "completed_steps" in info:
+                    self.start_step = info["completed_steps"]
+                else:
+                    # A zero-LR warmup update advances Adam counters. LKF can
+                    # allocate state before the first update.
+                    states = (optimizer_state_dict or {}).get("state", {})
+                    initial = (
+                        info["step"] == 0
+                        and info.get("lr") == 0.0
+                        and not any(
+                            state.get("step", 0) > 0 for state in states.values()
+                        )
+                    )
+                    self.start_step = 0 if initial else info["step"] + 1
             if self.rank == 0:
                 if force_load:
                     input_keys = list(state_dict.keys())

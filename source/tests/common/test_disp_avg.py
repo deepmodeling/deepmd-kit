@@ -289,3 +289,26 @@ def test_instantaneous_display_omits_final_partial_interval():
     assert [
         step for step in range(1, 6) if should_display_step(step, 3, 5, average=False)
     ] == [1, 3]
+
+
+@pytest.mark.parametrize("completed", [0, 1])
+def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed):
+    from deepmd.pt.entrypoints.main import (
+        get_trainer,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    config = _config(multi_task=False, validation=False, disp_avg=True)
+    config["training"].update(numb_steps=completed, save_freq=1)
+    get_trainer(deepcopy(config)).run()
+    checkpoint = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
+    info = checkpoint["model"]["_extra_state"]["train_infos"]
+    assert info.pop("completed_steps") == completed
+    info["lr"] = 0.0
+    torch.save(checkpoint, "legacy.pt")
+    config["training"]["numb_steps"] = 3
+    resumed = get_trainer(config, restart_model=str(tmp_path / "legacy.pt"))
+    assert resumed.start_step == completed
+    resumed.run()
+    counters = [int(state["step"]) for state in resumed.optimizer.state.values()]
+    assert counters and set(counters) == {3}
