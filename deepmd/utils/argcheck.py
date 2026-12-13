@@ -236,8 +236,8 @@ def spin_args() -> list[Argument]:
         "For DPA4/SeZM and DPA4C, choose the scheme from the DFT training labels: "
         "use `native:soc` if spin-orbit coupling (SOC) was enabled in the DFT "
         "calculations, or `native:nonsoc` if it was not. "
-        "`native` and `native:orbit` are aliases for `native:soc`; "
-        "`native:exchange` is an alias for `native:nonsoc`. "
+        "`native:soc` is equivalent to `native` and `native:orbit`; "
+        "`native:nonsoc` is equivalent to `native:exchange`. "
         "Other models use the default `deepspin` virtual-atom representation."
     )
     doc_allow_missing_label = (

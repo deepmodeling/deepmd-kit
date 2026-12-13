@@ -85,8 +85,9 @@ The descriptors `se_e2_a`, `dpa1`, `dpa2`, and `dpa3` use the default
 Set `model.spin.scheme` to `native:soc` if the DFT training labels were
 computed with spin–orbit coupling (SOC), and to `native:nonsoc` otherwise.
 The setting follows the data; it does not add SOC to labels calculated
-without it. See [DPA4 spin](dpa4.md#spin) and [DPA4C native spin](dpa4c.md#native-spin)
-for examples and the legacy aliases.
+without it. `native` is shorthand for `native:soc`. See
+[DPA4 spin](dpa4.md#spin) and [DPA4C native spin](dpa4c.md#native-spin) for
+examples and equivalent spellings.
 
 > [!NOTE]
 > In the `deepspin` scheme, a virtual atom approaches its real atom as the

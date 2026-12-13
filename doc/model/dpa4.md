@@ -375,17 +375,17 @@ with `dens` mode.
 Choose `model.spin.scheme` based on whether spin–orbit coupling (SOC) was
 enabled in the DFT calculations that generated your training labels:
 
-| DFT calculations | `model.spin.scheme` |
-| ---------------- | ------------------- |
-| SOC enabled      | `native:soc`        |
-| SOC not enabled  | `native:nonsoc`     |
+| DFT calculations | Recommended `model.spin.scheme` | Equivalent spellings     |
+| ---------------- | ------------------------------- | ------------------------ |
+| SOC enabled      | `native:soc`                    | `native`, `native:orbit` |
+| SOC not enabled  | `native:nonsoc`                 | `native:exchange`        |
 
 With `native:soc`, the energy can depend on the directions of the magnetic
 moments relative to the lattice. With `native:nonsoc`, rotating all moments
 together while holding the lattice fixed leaves the energy unchanged.
 
-Existing inputs still work: `native` and `native:orbit` are aliases for
-`native:soc`, and `native:exchange` is an alias for `native:nonsoc`.
+The spellings in each row are interchangeable; none is deprecated. `native`
+remains shorthand for `native:soc`.
 
 Both schemes describe energies without an external magnetic field. Reversing
 all moments leaves the energy unchanged. No virtual atoms are added.
