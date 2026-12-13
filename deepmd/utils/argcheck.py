@@ -4190,7 +4190,7 @@ def model_args(
     extra_model_types: "list[Argument] | None" = None,
 ) -> list[Argument]:
     doc_type_map = "A list of strings. Give the name to each type of atoms. It is noted that the number of atom type of training system must be less than 128 in a GPU environment. If not given, type.raw in each system should use the same type indexes, and type_map.raw will take no effect."
-    doc_data_stat_nbatch = "The model determines the normalization from the statistics of the data. This key specifies the number of `frames` in each `system` used for statistics."
+    doc_data_stat_nbatch = "Maximum number of batches sampled per system for normalization statistics in PyTorch."
     doc_data_stat_protect = "Protect parameter for atomic energy regression."
     doc_data_stat_full = (
         "Scan every frame of the training data to compute the output statistics "

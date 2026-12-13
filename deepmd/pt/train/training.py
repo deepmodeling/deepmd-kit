@@ -972,6 +972,22 @@ class Trainer:
                         f"alpha={_lora_cfg.get('alpha', _lora_cfg['rank'])}"
                     )
 
+        self.bias_tasks = []
+        if self.change_bias_after_training and self.num_steps > self.start_step:
+            from deepmd.pt.model.model.spin_model import (
+                SpinModel,
+            )
+
+            for key, model in self.wrapper.model.items():
+                sampler = (
+                    self.get_sample_func[key]
+                    if self.multi_task
+                    else self.get_sample_func
+                )
+                if isinstance(model, SpinModel):
+                    model.validate_stat_sampler(sampler)
+                self.bias_tasks.append((model, sampler))
+
         if self.is_distributed:
             torch.cuda.set_device(LOCAL_RANK)
             if self.sharding.shards_parameters:
@@ -1017,23 +1033,6 @@ class Trainer:
         # author: iProzd
         # TODO add optimizers for multitask
         # author: iProzd
-        if self.change_bias_after_training and self.num_steps > self.start_step:
-            from deepmd.pt.model.model.spin_model import (
-                SpinModel,
-            )
-
-            tasks = (
-                (
-                    (self.model[key], self.get_sample_func[key])
-                    for key in self.model_keys
-                )
-                if self.multi_task
-                else [(self.model, self.get_sample_func)]
-            )
-            for model, sampler in tasks:
-                if isinstance(model, SpinModel):
-                    model.validate_stat_sampler(sampler)
-
         initial_lr = self.lr_schedule.value(self.start_step)
         if self.opt_type == "LKF":
             self.optimizer = LKFOptimizer(
@@ -1788,21 +1787,10 @@ class Trainer:
                 self._discarded_training_batches,
             )
 
-        if self.change_bias_after_training and self.num_steps > self.start_step:
+        if self.bias_tasks:
             if self.rank == 0 or dist.get_rank() == 0:
-                if not self.multi_task:
-                    self.model = model_change_out_bias(
-                        self.model,
-                        self.get_sample_func,
-                        _bias_adjust_mode="change-by-statistic",
-                    )
-                else:
-                    for model_key in self.model_keys:
-                        self.model[model_key] = model_change_out_bias(
-                            self.model[model_key],
-                            self.get_sample_func[model_key],
-                            _bias_adjust_mode="change-by-statistic",
-                        )
+                for model, sampler in self.bias_tasks:
+                    model_change_out_bias(model, sampler)
             self._save_training_checkpoint(
                 step=self.num_steps - 1,
                 display_step=self.num_steps,
