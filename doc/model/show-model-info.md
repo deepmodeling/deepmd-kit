@@ -17,6 +17,7 @@ dp --pt show <INPUT> <ATTRIBUTES...>
   - `fitting-net`: Displays parameters of the fitting network.
   - `size`: (Supported Backends: PyTorch and PaddlePaddle) Shows the parameter counts for various components.
   - `observed-type`: (Supported Backends: PyTorch) Shows the observed types (elements) of the model during data statistics. Only energy models are supported now.
+  - `serialization-tree`: Prints the structure of the serialized model.
 
 ## Example Usage
 
@@ -65,6 +66,10 @@ Depending on the provided attributes and the model type, the output includes:
   - Displays the count and list of observed element types of the model during data statistics.
   - For multitask models, it shows the observed types for each branch.
   - Note: This info shows the types observed during training data statistics, which may differ from the type map.
+
+- **serialization-tree**
+
+  - Displays the hierarchy returned by model serialization. For a multitask checkpoint, the output is labeled by branch. With a default scripted PyTorch `.pt` checkpoint, each label shows the full checkpoint tree. When the selected branch exposes its own serializer, the output shows that branch’s tree. Use this attribute with models whose inference backend supports serialization.
 
 ## Example Output
 

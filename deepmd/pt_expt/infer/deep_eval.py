@@ -53,6 +53,7 @@ from deepmd.infer.deep_dos import (
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
+    _standardize_fparam_aparam,
 )
 from deepmd.infer.deep_polar import (
     DeepPolar,
@@ -1396,10 +1397,15 @@ class DeepEval(DeepEvalBackend):
             Calculate the atomic energy and virial
         fparam
             The frame parameter.
-            The array should be of size nframes x dim_fparam.
+            The array can be of size :
+            - nframes x dim_fparam.
+            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
         aparam
-            The atomic parameter.
-            The array should be of size nframes x natoms x dim_aparam.
+            The atomic parameter
+            The array can be of size :
+            - nframes x natoms x dim_aparam.
+            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
+            - dim_aparam. Then all frames and atoms are provided with the same aparam.
         charge_spin
             The charge and spin values for each frame.
             The array should be reshape-compatible with nframes x 2, where the first
@@ -1422,6 +1428,14 @@ class DeepEval(DeepEvalBackend):
             cells = np.array(cells)
         natoms, numb_test = self._get_natoms_and_nframes(
             coords, atom_types, len(atom_types.shape) > 1
+        )
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            numb_test,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
         )
         request_defs = self._get_request_defs(atomic)
         spins = kwargs.get("spin")
@@ -2168,8 +2182,18 @@ class DeepEval(DeepEvalBackend):
         ABI.
         Both forwards return local public outputs directly.
         """
+        do_atomic_virial = any(
+            x.category == OutputVariableCategory.DERV_C for x in request_defs
+        )
         model_inputs, nframes, natoms = self._prepare_graph_inputs(
-            coords, cells, atom_types, fparam, aparam, charge_spin, spins=spins
+            coords,
+            cells,
+            atom_types,
+            fparam,
+            aparam,
+            charge_spin,
+            spins=spins,
+            do_atomic_virial=do_atomic_virial,
         )
         if self._is_pt2:
             model_ret = self._pt2_runner(*model_inputs)
@@ -2208,8 +2232,17 @@ class DeepEval(DeepEvalBackend):
         forwards return local public outputs without extended-atom
         communication.
         """
+        do_atomic_virial = any(
+            x.category == OutputVariableCategory.DERV_C for x in request_defs
+        )
         model_inputs, nframes, natoms = self._prepare_graph_inputs(
-            coords, cells, atom_types, fparam, aparam, charge_spin
+            coords,
+            cells,
+            atom_types,
+            fparam,
+            aparam,
+            charge_spin,
+            do_atomic_virial=do_atomic_virial,
         )
         if self._is_pt2:
             model_ret = self._pt2_runner(*model_inputs)
@@ -2236,6 +2269,7 @@ class DeepEval(DeepEvalBackend):
         atom_types: np.ndarray,
         *,
         canonical: bool,
+        with_source_csr: bool = True,
     ) -> tuple["NeighborGraph | CanonicalGraph", torch.Tensor, int, int]:
         """Build the local graph of the frames on the model device.
 
@@ -2250,6 +2284,8 @@ class DeepEval(DeepEvalBackend):
             Atom types with shape ``(natoms,)`` or ``(nframes, natoms)``.
         canonical
             Whether the graph takes the compact canonical layout.
+        with_source_csr
+            Whether a compact canonical graph builds its source CSR.
 
         Returns
         -------
@@ -2282,6 +2318,7 @@ class DeepEval(DeepEvalBackend):
             cells.reshape(nframes, 9) if cells is not None else None,
             self._device,
             canonical=canonical,
+            with_source_csr=with_source_csr,
         )
         atype_t = torch.as_tensor(
             atom_types.reshape(-1), dtype=torch.int64, device=self._device
@@ -2325,6 +2362,21 @@ class DeepEval(DeepEvalBackend):
                 graph = canonical_graph_from_neighbor_graph(graph)
         return graph, atype_t, nframes, natoms
 
+    def _wants_source_csr(self, do_atomic_virial: bool) -> bool:
+        """Return whether the current request needs the source CSR.
+
+        Short-range compact canonical exports whose
+        ``canonical_requires_source_csr`` is ``False`` read the source CSR
+        only for per-atom virials (``DERV_C``).
+        """
+        if self.metadata.get("lower_input_kind") != CANONICAL_LOWER_KIND:
+            return True
+        return (
+            do_atomic_virial
+            or bool(self.metadata["canonical_requires_source_csr"])
+            or bool(self.metadata.get("topologies", ()))
+        )
+
     def _prepare_graph_inputs(
         self,
         coords: np.ndarray,
@@ -2335,6 +2387,7 @@ class DeepEval(DeepEvalBackend):
         charge_spin: np.ndarray | None,
         *,
         spins: np.ndarray | None = None,
+        do_atomic_virial: bool = True,
     ) -> tuple[tuple[torch.Tensor | None, ...], int, int]:
         """Pack local graph inputs according to the exported artifact's ABI."""
         from deepmd.pt_expt.utils.canonical_graph import (
@@ -2345,7 +2398,11 @@ class DeepEval(DeepEvalBackend):
 
         canonical = self.metadata.get("lower_input_kind") == CANONICAL_LOWER_KIND
         graph, atype_t, nframes, natoms = self._build_device_graph(
-            coords, cells, atom_types, canonical=canonical
+            coords,
+            cells,
+            atom_types,
+            canonical=canonical,
+            with_source_csr=self._wants_source_csr(do_atomic_virial),
         )
         if canonical:
             # The fused DPA4C operators of several blocks read the reverse of
@@ -2513,6 +2570,7 @@ class DeepEval(DeepEvalBackend):
         device: "torch.device",
         *,
         canonical: bool = False,
+        with_source_csr: bool = True,
     ) -> "NeighborGraph | CanonicalGraph":
         """Build the local graph for the artifact's input layout.
 
@@ -2528,7 +2586,8 @@ class DeepEval(DeepEvalBackend):
         destination-major graph-form ``.pt2`` ABI after construction; the
         caller transfers its fields to the model device. Vesin emits the
         compact canonical layout directly when ``canonical`` asks for it and no
-        pair exclusions are needed.
+        pair exclusions are needed; only that direct branch honours
+        ``with_source_csr``.
         """
         # A caller may pass broadcast views, whose zero strides survive the
         # zero-copy conversion to torch; the Warp neighbor search on the
@@ -2654,6 +2713,7 @@ class DeepEval(DeepEvalBackend):
                         node_mask=aa >= 0
                         if (np.asarray(atom_types) < 0).any()
                         else None,
+                        with_source_csr=with_source_csr,
                     )
                 return build_neighbor_graph_vesin(
                     cc,
@@ -2922,6 +2982,19 @@ class DeepEval(DeepEvalBackend):
                 "eval_descriptor is not supported for this model type "
                 f"({type(self._dpmodel).__name__})."
             )
+        nframes = coords.shape[0]
+        natoms = len(atom_types) if len(atom_types.shape) == 1 else atom_types.shape[1]
+        # Canonicalize shared parameter shorthands before _prepare_nlist_inputs
+        # forwards them to _prepare_optional_lower_inputs, which reshapes to
+        # full frame-major shapes.
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            nframes,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
+        )
         (
             ext_coord_t,
             ext_atype_t,
@@ -2998,6 +3071,19 @@ class DeepEval(DeepEvalBackend):
                 "eval_fitting_last_layer is not supported for this model type "
                 f"({type(self._dpmodel).__name__})."
             )
+        nframes = coords.shape[0]
+        natoms = len(atom_types) if len(atom_types.shape) == 1 else atom_types.shape[1]
+        # Canonicalize shared parameter shorthands before _prepare_nlist_inputs
+        # forwards them to _prepare_optional_lower_inputs, which reshapes to
+        # full frame-major shapes.
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            nframes,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
+        )
         (
             ext_coord_t,
             ext_atype_t,
@@ -3120,6 +3206,16 @@ class DeepEval(DeepEvalBackend):
             cells = np.array(cells)
         natoms, numb_test = self._get_natoms_and_nframes(
             coords, atom_types, len(atom_types.shape) > 1
+        )
+        # Normalize shared parameter shorthands before auto batching so every
+        # batch receives frame-major arrays rather than shared shorthand.
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            numb_test,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
         )
         # Validate the whole request before batching can split distinct states.
         self._folded_charge_state(charge_spin)

@@ -517,6 +517,80 @@ class _AvailabilityIndex:
         return list(np.split(ordered_indices, cuts))
 
 
+@dataclass(frozen=True)
+class _StoredAvailability:
+    signatures: tuple[frozenset[str], ...]
+    frame_ids: np.ndarray | None
+
+    @classmethod
+    def from_metadata(cls, meta: dict, nframes: int) -> "_StoredAvailability | None":
+        if "label_availability" not in meta:
+            return None
+        index = meta["label_availability"]
+        if (
+            not isinstance(index, dict)
+            or type(index.get("version")) is not int
+            or index["version"] != 1
+        ):
+            raise ValueError("unsupported LMDB label_availability version")
+        rows = index.get("signatures")
+        if (
+            not isinstance(rows, list)
+            or (not rows and nframes != 0)
+            or not all(
+                isinstance(row, list)
+                and all(
+                    isinstance(k, str)
+                    and k
+                    and not k.startswith("find_")
+                    and _canonical_lmdb_key(k) == k
+                    for k in row
+                )
+                and len(set(row)) == len(row)
+                for row in rows
+            )
+        ):
+            raise ValueError("invalid LMDB label_availability signatures")
+        signatures = tuple(frozenset(row) for row in rows)
+        if len(set(signatures)) != len(rows):
+            raise ValueError("duplicate LMDB label_availability signatures")
+        if len(rows) == 1 and "frame_ids" not in index:
+            return cls(signatures, None)
+        # The signature count fixes the width; the wire representation is little endian.
+        dtype = np.dtype(np.min_scalar_type(max(0, len(rows) - 1))).newbyteorder("<")
+        raw = index.get("frame_ids")
+        if not isinstance(raw, bytes) or len(raw) != nframes * dtype.itemsize:
+            raise ValueError(
+                "invalid LMDB label_availability frame_ids length or encoding"
+            )
+        ids = np.frombuffer(raw, dtype=dtype)
+        if ids.size and int(ids.max()) >= len(rows):
+            raise ValueError("invalid LMDB label_availability frame_ids range")
+        return cls(signatures, ids)
+
+    def groups(
+        self,
+        keys: Sequence[str],
+        indices: np.ndarray,
+        retained_keys: np.ndarray | None = None,
+    ) -> list[np.ndarray]:
+        if not len(indices):
+            return []
+        if self.frame_ids is None:
+            return [indices]
+        masks = [tuple(k in row for k in keys) for row in self.signatures]
+        distinct = {mask: i for i, mask in enumerate(dict.fromkeys(masks))}
+        if len(distinct) == 1:
+            return [indices]
+        projection = np.asarray(
+            [distinct[mask] for mask in masks], dtype=self.frame_ids.dtype
+        )
+        positions = indices if retained_keys is None else retained_keys[indices]
+        return _AvailabilityIndex(
+            projection[self.frame_ids[positions]], len(distinct)
+        ).groups(indices)
+
+
 def _widen_signature_ids(ids: np.ndarray, written: int) -> np.ndarray:
     """Return the next wider unsigned ID buffer, preserving written entries."""
     widths = {
@@ -2315,9 +2389,11 @@ class LmdbDataReader:
         # the readahead this one large sequential value depends on. Training
         # draws frames in shuffled order and so leaves it disabled.
         meta = _read_metadata_of(self.lmdb_path)
-        self._env = _open_lmdb(self.lmdb_path)
-
         self.nframes, self._frame_fmt, self._natoms_per_type = _parse_metadata(meta)
+        self._stored_availability = _StoredAvailability.from_metadata(
+            meta, self.nframes
+        )
+        self._env = _open_lmdb(self.lmdb_path)
         self._natoms = sum(self._natoms_per_type)
         self._ntypes = len(type_map)
 
@@ -2898,6 +2974,12 @@ class LmdbDataReader:
         if not availability_keys:
             self._uniform_availability = True
             return [indices]
+        if self._stored_availability is not None:
+            return self._stored_availability.groups(
+                availability_keys,
+                indices,
+                None if self._keys_are_identity else self._retained_keys,
+            )
         if self._uniform_availability is None:
             self._uniform_availability = _probe_uniform_availability(
                 self._transaction(),
@@ -4247,9 +4329,11 @@ class LmdbTestData:
         meta = _read_metadata_of(self.lmdb_path)
         # Every read this class serves walks a group in ascending key order,
         # which is the pattern kernel readahead exists for.
-        self._env = _open_lmdb(self.lmdb_path, sequential=True)
-
         self.nframes, self._frame_fmt, self._natoms_per_type = _parse_metadata(meta)
+        self._stored_availability = _StoredAvailability.from_metadata(
+            meta, self.nframes
+        )
+        self._env = _open_lmdb(self.lmdb_path, sequential=True)
         self._natoms = sum(self._natoms_per_type)
         self._ntypes = (
             len(self._type_map) if self._type_map else len(self._natoms_per_type)
@@ -4420,6 +4504,8 @@ class LmdbTestData:
         if not availability_keys:
             self._uniform_availability = True
             return [frame_indices]
+        if self._stored_availability is not None:
+            return self._stored_availability.groups(availability_keys, frame_indices)
         if self._uniform_availability is None:
             groups = list(self._nloc_groups.values())
             per_group = max(1, _AVAILABILITY_PROBE_FRAMES // max(len(groups), 1))
@@ -4915,10 +5001,48 @@ def merge_lmdb(
     """
     import os
     import shutil
+    import stat
 
     # Validate every source before replacing or creating the destination. A
     # type-map validation failure must not destroy an existing dataset or
     # leave a partial output.
+    destination = Path(dst_path).resolve()
+    destination_stat = destination.stat() if destination.exists() else None
+    for source in map(Path, src_paths):
+        path = source.resolve(strict=True)
+        if (
+            path == destination
+            or path in destination.parents
+            or destination in path.parents
+        ):
+            raise ValueError(
+                f"LMDB source and destination overlap: {source} and {dst_path}"
+            )
+        # Walk each symlink hop: deleting an intermediate link also breaks the input.
+        absolute = source.absolute()
+        current = Path(absolute.anchor)
+        pending = list(reversed(absolute.parts[1:]))
+        while pending:
+            part = pending.pop()
+            current = current.parent if part == ".." else current / part
+            if destination_stat is not None and os.path.samestat(
+                current.stat(), destination_stat
+            ):
+                raise ValueError(
+                    f"LMDB source and destination overlap: {source} and {dst_path}"
+                )
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode) or (
+                os.name == "nt"
+                and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+            ):
+                target = current.readlink()
+                current = (
+                    Path(target.anchor) if target.is_absolute() else current.parent
+                )
+                pending.extend(
+                    reversed(target.parts[1:] if target.is_absolute() else target.parts)
+                )
     source_metadata: list[tuple[str, dict[str, Any]]] = []
     for src_path in src_paths:
         src_env = _open_lmdb(src_path)

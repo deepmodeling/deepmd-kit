@@ -19,7 +19,13 @@ env:
   DP_CI_ALLOW_MISSING_PADDLE: "1"
   DP_ENABLE_PADDLE: "0"
 jobs:
+  changes:
+    uses: ./.github/workflows/docs_only.yml
+    permissions:
+      contents: read
+
   test_python:
+    needs: changes
     name: Test Python on CUDA (${{ matrix.shard }})
     runs-on: [self-hosted, gpu, linux-x64]
     strategy:
@@ -38,7 +44,7 @@ jobs:
     # container:
     #   image: nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04
     #   options: --gpus all
-    if: github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+    if: github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || (github.event_name == 'merge_group' && needs.changes.outputs.docs_only != 'true'))
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -121,6 +127,7 @@ jobs:
           retention-days: 14
 
   test_cc:
+    needs: changes
     name: Test ${{ matrix.name }} on CUDA
     runs-on: [self-hosted, gpu, linux-x64]
     strategy:
@@ -131,7 +138,7 @@ jobs:
             name: C++
           - suite: kokkos
             name: Kokkos
-    if: github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')
+    if: github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || (github.event_name == 'merge_group' && needs.changes.outputs.docs_only != 'true'))
     steps:
       # Jobs run on separate runners, so the C++ job needs its own complete
       # CUDA toolchain and Python dependency installation.
@@ -279,7 +286,7 @@ jobs:
           retention-days: 14
   pass:
     name: Pass testing on CUDA
-    needs: [test_python, test_cc]
+    needs: [changes, test_python, test_cc]
     runs-on: ubuntu-slim
     if: always()
     steps:
@@ -288,4 +295,4 @@ jobs:
         with:
           jobs: ${{ toJSON(needs) }}
           # Require all Python, C++, and Kokkos matrix jobs on requested GPU runs.
-          allowed-skips: ${{ !(github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group')) && 'test_python, test_cc' || '' }}
+          allowed-skips: ${{ !(github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || (github.event_name == 'merge_group' && needs.changes.outputs.docs_only != 'true'))) && 'test_python, test_cc' || '' }}
