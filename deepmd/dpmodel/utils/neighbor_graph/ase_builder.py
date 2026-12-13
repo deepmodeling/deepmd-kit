@@ -16,10 +16,7 @@ from __future__ import (
 
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
-
-import numpy as np
 
 from .csr import (
     attach_edge_csr,
@@ -30,8 +27,13 @@ from .from_ijs import (
 from .graph import (
     apply_pair_exclusion,
 )
+from .host import (
+    search_real_atoms,
+)
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from deepmd.dpmodel.array_api import (
         Array,
     )
@@ -121,78 +123,15 @@ def build_neighbor_graph_ase(
             "install ase or use neighbor-graph method 'dense'."
         ) from e
 
-    # The ASE topology search runs on the CPU in numpy; convert safely from a
-    # CUDA / grad-requiring torch tensor (the original coord/box are still
-    # passed to neighbor_graph_from_ijs below, which recomputes edge_vec
-    # differentiably on the native backend/device).
-    def _to_cpu_numpy(x: Any) -> np.ndarray:
-        return np.asarray(x.detach().cpu()) if hasattr(x, "detach") else np.asarray(x)
+    def search(
+        positions: np.ndarray, cell: np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        atoms = Atoms(positions=positions, cell=cell, pbc=cell is not None)
+        return neighbor_list("ijS", atoms, rcut)
 
-    coord_np = _to_cpu_numpy(coord)
-    atype_np = _to_cpu_numpy(atype)
-    if n_node is None:
-        if (
-            coord_np.ndim != 3
-            or coord_np.shape[-1] != 3
-            or atype_np.shape != coord_np.shape[:2]
-        ):
-            raise ValueError(
-                "rectangular coord and atype must match; packed coordinates require n_node"
-            )
-        nf, nloc = coord_np.shape[:2]
-        counts = np.full(nf, nloc, dtype=np.int64)
-    else:
-        counts = _to_cpu_numpy(n_node)
-        if (
-            counts.ndim != 1
-            or counts.dtype.kind not in "iu"
-            or np.any(counts < 0)
-            or coord_np.shape != (int(counts.sum()), 3)
-            or atype_np.shape != (coord_np.shape[0],)
-        ):
-            raise ValueError(
-                "packed coord and atype must match the per-frame n_node counts"
-            )
-        counts = counts.astype(np.int64, copy=False)
-        nf = len(counts)
-    coord_np = coord_np.reshape(-1, 3)
-    offsets = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
-    box_np = _to_cpu_numpy(box).reshape(nf, 3, 3) if box is not None else None
-    periodic = box is not None
-
-    i_parts = []
-    j_parts = []
-    S_parts = []
-    nframe_parts = []
-    for f in range(nf):
-        atoms = Atoms(
-            positions=coord_np[offsets[f] : offsets[f + 1]],
-            cell=(box_np[f] if periodic else None),
-            pbc=periodic,
-        )
-        ii, jj, SS = neighbor_list("ijS", atoms, rcut)
-        i_parts.append(np.asarray(ii, dtype=np.int64))
-        j_parts.append(np.asarray(jj, dtype=np.int64))
-        S_parts.append(np.asarray(SS, dtype=np.int64).reshape(-1, 3))
-        nframe_parts.append(np.full((len(ii),), f, dtype=np.int64))
-
-    i_all = np.concatenate(i_parts) if i_parts else np.zeros((0,), dtype=np.int64)
-    j_all = np.concatenate(j_parts) if j_parts else np.zeros((0,), dtype=np.int64)
-    S_all = np.concatenate(S_parts) if S_parts else np.zeros((0, 3), dtype=np.int64)
-    nframe_all = (
-        np.concatenate(nframe_parts) if nframe_parts else np.zeros((0,), dtype=np.int64)
+    i_all, j_all, S_all, nframe_all, counts = search_real_atoms(
+        coord, atype, box, n_node, search
     )
-
-    # virtual atoms (atype < 0) are excluded as centers AND neighbors -- the
-    # World-2 builder contract shared with the dense reference builder; the
-    # geometric search above cannot know about them.
-    atype_np = atype_np.reshape(-1)
-    keep = (atype_np[offsets[nframe_all] + i_all] >= 0) & (
-        atype_np[offsets[nframe_all] + j_all] >= 0
-    )
-    i_all, j_all = i_all[keep], j_all[keep]
-    S_all, nframe_all = S_all[keep], nframe_all[keep]
-
     graph = neighbor_graph_from_ijs(
         i_all,
         j_all,
@@ -210,5 +149,5 @@ def build_neighbor_graph_ase(
         atype_flat = xp.reshape(xp.asarray(atype), (-1,))
         graph = apply_pair_exclusion(graph, atype_flat, pair_excl, compact=compact)
     if with_csr or canonicalize:
-        graph = attach_edge_csr(graph, len(coord_np), canonicalize=canonicalize)
+        graph = attach_edge_csr(graph, int(counts.sum()), canonicalize=canonicalize)
     return graph
