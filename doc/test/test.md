@@ -36,10 +36,10 @@ supported by energy-model testing.
 dp test -m graph.pb -s /path/to/system -d run_sysA
 ```
 
-Plot only frames with reference labels. A zero can be a real value or a placeholder. Match labels and atom counts to the output rows. Even without shuffling, LMDB groups frames by atom count and periodicity. If the order is unclear, test labelled subsets of the same size and periodicity separately.
+Plot only frames with reference labels. A zero can be a real value or a placeholder. Match labels and atom counts to the output rows. LMDB groups frames by atom count and uses the first frame's periodicity for the group. Test labeled subsets with the same atom count and periodicity separately.
 
 - **Energy:** Plot column 2 (predicted total energy) against column 1 (reference) in `run_sysA.e.out`. Compare offsets from the equality line within each system. Use `run_sysA.e_peratom.out` for unpadded frames. For padded frames, divide each total by the real atom count.
-- **Force:** In `run_sysA.f.out`, plot each predicted component (columns 4–6) against its reference (columns 1–3). Exclude atoms with input type `-1` (padding).
+- **Force (non-spin models):** In `run_sysA.f.out`, plot each predicted component (columns 4–6) against its reference (columns 1–3). Exclude atoms with input type `-1` (padding).
 - **Multiple systems:** One invocation appends all systems to the same files. Use distinct suffix-free prefixes such as `run_sysA` and `run_sysB` for separate invocations. Both `run.A` and `run.B` write to `run.e.out`.
 
 ## Evaluate stress
