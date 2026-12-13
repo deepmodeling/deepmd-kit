@@ -70,21 +70,34 @@ def _check_growth(style: str, model: Path) -> None:
 
         def tallies() -> np.ndarray:
             lmp.command("run 0")
+            count = lmp.extract_setting("nlocal")
             energy = lmp.numpy.extract_compute("eat", LMP_STYLE_ATOM, LMP_TYPE_VECTOR)
             virial = lmp.numpy.extract_compute(
                 "centroid", LMP_STYLE_ATOM, LMP_TYPE_ARRAY
             )
-            ids = lmp.numpy.extract_atom("id")[:3]
-            rows = np.column_stack((energy[:3], virial[:3]))[np.argsort(ids)]
+            ids = lmp.numpy.extract_atom("id")[:count]
+            rows = np.column_stack((energy[:count], virial[:count]))[np.argsort(ids)]
             assert np.max(np.abs(rows[:, 0])) > 1e-8
             np.testing.assert_allclose(
                 rows[:, 0].sum(), lmp.get_thermo("pe"), rtol=1e-5
+            )
+            # The first six centroid columns sum to the negative of the global
+            # pressure tensor times the volume, without a kinetic term.
+            pressure = np.array(
+                [lmp.get_thermo("p" + k) for k in ("xx", "yy", "zz", "xy", "xz", "yz")]
+            )
+            assert np.all(np.max(np.abs(rows[:, 1:]), axis=0) > 1e-8)
+            np.testing.assert_allclose(
+                rows[:, 1:7].sum(axis=0) / lmp.get_thermo("vol"),
+                -pressure,
+                rtol=5e-4,
+                atol=1e-5,
             )
             if spin:
                 np.testing.assert_array_equal(rows[1], 0.0)
             return rows
 
-        before = tallies()
+        original = tallies()
         capacity = lmp.extract_setting("nmax")
         # Grow the backing arrays while keeping the evaluated system unchanged.
         lmp.command("group transient empty")
@@ -94,44 +107,20 @@ def _check_growth(style: str, model: Path) -> None:
         assert lmp.extract_setting("nmax") > capacity
         lmp.command("delete_atoms group transient compress no")
         assert lmp.get_natoms() == 3
-        np.testing.assert_allclose(tallies(), before, rtol=1e-5, atol=1e-7)
-
-        def centroid() -> np.ndarray:
-            lmp.command("run 0")
-            count = lmp.extract_setting("nlocal")
-            ids = lmp.numpy.extract_atom("id")[:count]
-            values = lmp.numpy.extract_compute(
-                "centroid", LMP_STYLE_ATOM, LMP_TYPE_ARRAY
-            )
-            rows = values[:count][np.argsort(ids)]
-            # The first six columns sum to the negative of the global
-            # pressure tensor times the volume, without a kinetic term.
-            pressure = np.array(
-                [lmp.get_thermo("p" + k) for k in ("xx", "yy", "zz", "xy", "xz", "yz")]
-            )
-            assert np.all(np.max(np.abs(rows), axis=0) > 1e-8)
-            np.testing.assert_allclose(
-                rows[:, :6].sum(axis=0) / lmp.get_thermo("vol"),
-                -pressure,
-                rtol=5e-4,
-                atol=1e-5,
-            )
-            if spin:
-                np.testing.assert_array_equal(rows[1], 0.0)
-            return rows
+        np.testing.assert_allclose(tallies(), original, rtol=1e-5, atol=1e-7)
 
         # Adding a second, independent pair grows the active model rows
         # without changing the interactions of the first pair.
-        original = centroid()
         lmp.command("create_atoms 1 single 11 5 5 units box group transient")
         lmp.command("create_atoms 1 single 11.6 5.7 5.9 units box group transient")
-        grown = centroid()
+        grown = tallies()
         assert len(grown) == len(original) + 2
         np.testing.assert_allclose(grown[:-2], original, rtol=1e-5, atol=1e-7)
-        assert np.all(np.max(np.abs(grown[-2:]), axis=1) > 1e-8)
-        np.testing.assert_allclose(centroid(), grown, rtol=1e-5, atol=1e-7)
+        assert np.all(np.abs(grown[-2:, 0]) > 1e-8)
+        assert np.all(np.max(np.abs(grown[-2:, 1:]), axis=1) > 1e-8)
+        np.testing.assert_allclose(tallies(), grown, rtol=1e-5, atol=1e-7)
         lmp.command("delete_atoms group transient compress no")
-        np.testing.assert_allclose(centroid(), original, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(tallies(), original, rtol=1e-5, atol=1e-7)
     finally:
         lmp.finalize()
 
