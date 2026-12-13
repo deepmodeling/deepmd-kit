@@ -1368,22 +1368,59 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
             )
         )
     for rank, paths in enumerate(outputs):
-        assert all(path.read_text() == str(rank) for path in paths)
+        import gzip
+
+        for path in paths:
+            content = path.read_bytes()
+            if suffix == ".json.gz":
+                content = gzip.decompress(content)
+            assert content.decode() == str(rank)
 
 
-def test_profile_silent_export_does_not_reuse_previous_trace(tmp_path):
+def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=3,
+        save_freq=3,
+        profiling=True,
+        profiling_file="trace.json",
+        enable_profiler=True,
+        tensorboard_log_dir="events",
+    )
+    get_trainer(config).run()
+    trace = Path("trace.json")
+    previous = trace.read_bytes()
+    events = list(Path("events").glob("*.pt.trace.json"))
+    assert len(events) == 1
+    get_trainer(config, restart_model="model.ckpt.pt").run()
+    assert trace.read_bytes() == previous == events[0].read_bytes()
+    assert list(Path("events").glob("*.pt.trace.json")) == events
+    config["training"]["numb_steps"] = 4
+    get_trainer(config, restart_model="model.ckpt.pt").run()
+    assert len(list(Path("events").glob("*.pt.trace.json"))) == 2
+    assert trace.read_bytes() != previous
+
+
+@pytest.mark.parametrize("suffix", [".json", ".json.gz"])
+def test_profile_silent_export_does_not_reuse_previous_trace(tmp_path, suffix):
     from types import (
         SimpleNamespace,
     )
 
-    trace = tmp_path / "trace.json"
+    trace = tmp_path / f"trace{suffix}"
     trace.write_text("previous")
     events = tmp_path / "events"
     trainer = SimpleNamespace(
         profile_file=trace, profile_log_dir=events, world_size=1, rank=0
     )
+    profiler = Mock()
+    profiler.export_chrome_trace.side_effect = lambda path: Path(path).touch()
     with pytest.raises(OSError, match="did not write"):
-        Trainer._write_profile(trainer, Mock())
+        Trainer._write_profile(trainer, profiler)
+    assert Path(profiler.export_chrome_trace.call_args.args[0]).suffix == ".json"
     assert trace.read_text() == "previous"
     assert not list(events.iterdir())
 
@@ -1418,24 +1455,24 @@ def test_profiler_stops_when_learning_curve_close_fails(
     trainer = get_trainer(config)
     profiler = Mock()
     monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
-    real_curve = trainer._open_learning_curve()
+    with trainer._open_learning_curve() as real_curve:
 
-    def fail_close():
-        real_curve.close()
-        raise OSError("curve close failed")
+        def fail_close():
+            real_curve.close()
+            raise OSError("curve close failed")
 
-    curve = Mock(wraps=real_curve)
-    curve.close.side_effect = fail_close
-    monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
-    if training_fails:
-        monkeypatch.setattr(
-            trainer, "train_step", Mock(side_effect=RuntimeError("training failed"))
-        )
-    with pytest.raises(
-        RuntimeError if training_fails else OSError,
-        match="training failed" if training_fails else "curve close failed",
-    ):
-        trainer.run()
-    assert real_curve.closed
-    profiler.stop.assert_called_once()
-    assert trainer.profiler is None
+        curve = Mock(wraps=real_curve)
+        curve.close.side_effect = fail_close
+        monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
+        if training_fails:
+            monkeypatch.setattr(
+                trainer, "train_step", Mock(side_effect=RuntimeError("training failed"))
+            )
+        with pytest.raises(
+            RuntimeError if training_fails else OSError,
+            match="training failed" if training_fails else "curve close failed",
+        ):
+            trainer.run()
+        assert real_curve.closed
+        profiler.stop.assert_called_once()
+        assert trainer.profiler is None

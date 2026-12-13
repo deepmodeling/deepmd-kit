@@ -3714,8 +3714,10 @@ class Trainer(AbstractTrainer):
     def on_train_begin(self, tasks: TrainingTaskCollection) -> None:
         """Switch the wrapper to training mode."""
         self.wrapper.train()
-        if self.profile_file is not None or self.profile_log_dir is not None:
-            steps = max(1, self.num_steps - self.start_step)
+        steps = self.num_steps - self.start_step
+        if steps > 0 and (
+            self.profile_file is not None or self.profile_log_dir is not None
+        ):
             active = min(3, steps)
             wait = min(1, steps - active)
             warmup = min(15, steps - active - wait)
@@ -3730,6 +3732,7 @@ class Trainer(AbstractTrainer):
             self.profiler.start()
 
     def _write_profile(self, profiler: torch.profiler.profile) -> None:
+        import gzip
         import shutil
         import tempfile
 
@@ -3751,10 +3754,15 @@ class Trainer(AbstractTrainer):
         target = path if path is not None else event
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=target.parent) as staging:
-            trace = Path(staging) / target.name
+            trace = Path(staging) / "trace.json"
             profiler.export_chrome_trace(str(trace))
             if not trace.is_file() or trace.stat().st_size == 0:
                 raise OSError(f"Profiler did not write a trace for {target}")
+            if target.suffix == ".gz":
+                compressed = trace.with_suffix(".json.gz")
+                with trace.open("rb") as src, gzip.open(compressed, "wb") as dest:
+                    shutil.copyfileobj(src, dest)
+                trace = compressed
             if self.profile_log_dir is not None and path is not None:
                 shutil.copyfile(trace, event)
             trace.replace(target)
