@@ -29,7 +29,7 @@ model inference device separately.
 
 ```lammps
 thermo_style custom step temp pe pxx pyy pzz pxy pxz pyz
-thermo_modify format float %.17g
+thermo_modify format float %.17g flush yes
 run 0
 write_dump all custom forces.dump id type x y z fx fy fz modify sort id format float %.17g
 ```
