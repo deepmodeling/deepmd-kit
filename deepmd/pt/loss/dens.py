@@ -31,8 +31,8 @@ class DeNSLoss(EnergyStdLoss):
 
     A batch enters the denoising path with probability `dens_prob`. Otherwise the
     batch falls back to clean direct-force supervision while still using the `dens`
-    head. The training objective averages over real atoms within each frame, then
-    over frames. Reported force diagnostics pool components or atoms across frames.
+    head. Clean and corrupted atoms share the same denominator: the number of
+    real atoms in the batch.
     """
 
     def __init__(
@@ -407,19 +407,23 @@ class DeNSLoss(EnergyStdLoss):
                 force_pred_phys = atomic_model.denorm_dens_force(clean_force_pred_norm)
             force_target_norm = atomic_model.norm_dens_force(force_label)
             noise_only_mask = noise_mask if use_dens else torch.zeros_like(noise_mask)
-            # Average within each frame before averaging the batch.
-            weights = inv_natoms.expand_as(clean_mask) / clean_mask.shape[0]
+            real_count = (
+                (clean_mask | noise_only_mask)
+                .sum()
+                .clamp_min(1)
+                .to(GLOBAL_PT_FLOAT_PRECISION)
+            )
             clean_force_loss = self._compute_force_subset_loss(
                 clean_force_pred_norm[clean_mask].reshape(-1, 3),
                 force_target_norm[clean_mask].reshape(-1, 3),
-                coefficient=(pref_f * find_force) * weights[clean_mask],
+                coefficient=(pref_f * find_force) / real_count,
             )
             loss += clean_force_loss
             if use_dens:
                 noise_force_loss = self._compute_force_subset_loss(
                     denoising_force_pred_norm[noise_only_mask].reshape(-1, 3),
                     noise_target[noise_only_mask].reshape(-1, 3),
-                    coefficient=(denoise_pref * find_force) * weights[noise_only_mask],
+                    coefficient=(denoise_pref * find_force) / real_count,
                 )
                 loss += noise_force_loss
             if self.loss_func == "mse":
@@ -429,11 +433,8 @@ class DeNSLoss(EnergyStdLoss):
                 diff_noise = denoising_force_pred_norm[noise_only_mask].reshape(
                     -1, 3
                 ) - noise_target[noise_only_mask].reshape(-1, 3)
-                l2_num = torch.sum(torch.square(diff_clean))
-                l2_den = max(diff_clean.numel(), 1)
-                if noise_count := int(noise_only_mask.sum().item()):
-                    l2_num = l2_num + torch.sum(torch.square(diff_noise))
-                    l2_den += diff_noise.numel()
+                l2_num = diff_clean.square().sum() + diff_noise.square().sum()
+                l2_den = max(diff_clean.numel() + diff_noise.numel(), 1)
                 l2_force_loss = l2_num / l2_den
                 if not self.inference:
                     more_loss["l2_force_loss"] = self.display_if_exist(
