@@ -289,9 +289,13 @@ def train_test_split(
     perm = rng.permutation(n_groups)
     shuffled = [unique_groups[i] for i in perm]
 
+    if not (0 < test_size < 1 and 0 < valid_size < 1):
+        raise ValueError("test_size and valid_size must be between 0 and 1.")
     n_test = max(1, int(np.ceil(n_groups * test_size)))
     n_valid = max(1, int(np.ceil((n_groups - n_test) * valid_size)))
 
+    if n_test + n_valid >= n_groups:
+        raise ValueError("The requested split leaves no training groups.")
     test_groups = set(shuffled[:n_test])
     valid_groups = set(shuffled[n_test : n_test + n_valid])
     train_groups = set(shuffled[n_test + n_valid :])
@@ -461,6 +465,10 @@ def cross_validate(
     else:
         # Deterministic GroupKFold: sort groups, split by index (no shuffle).
         # Reproducible given the same set of systems and groups.
+        if n_groups < max(2, n_splits):
+            raise ValueError(
+                f"Need at least {max(2, n_splits)} groups for cv={cv!r}, got {n_groups}."
+            )
         groups_sorted = list(unique_groups)  # already sorted from dict keys
 
         if n_splits == 1:

@@ -156,6 +156,16 @@ class TestTrainTestSplit:
         v = set(_formula_to_group(valid))
         assert len(t & v) == 0
 
+    def test_no_training_groups(self):
+        with pytest.raises(ValueError, match="no training groups"):
+            train_test_split(self.systems[:2], group_by=["a", "b"])
+
+    @pytest.mark.parametrize("size", [-0.1, 1, float("nan")])
+    @pytest.mark.parametrize("key", ["test_size", "valid_size"])
+    def test_invalid_size(self, size, key):
+        with pytest.raises(ValueError, match="test_size"):
+            train_test_split(self.systems, group_by="formula", **{key: size})
+
     def test_no_group_by_raises(self):
         with pytest.raises(ValueError, match="Either manifest"):
             train_test_split(self.systems)
@@ -184,6 +194,20 @@ class TestCrossValidate:
                 label_key="energy",
                 cv=3,
                 group_by="formula",
+            )
+
+    @pytest.mark.parametrize("cv", [3, "holdout"])
+    def test_too_few_groups(self, cv):
+        with pytest.raises(ValueError, match="at least"):
+            cross_validate(
+                object(),
+                self.systems,
+                label_key="energy",
+                cv=cv,
+                group_by=[
+                    "same" if cv == "holdout" else str(i % 2)
+                    for i in range(len(self.systems))
+                ],
             )
 
     def test_invalid_granularity(self):
