@@ -275,20 +275,15 @@ def test_pair_deepmd_graph_matches_nlist_ref() -> None:
     np.testing.assert_allclose(f_graph, f_nlist, atol=1e-6, rtol=0)
 
 
-# ---------------------------------------------------------------------------
-# Multi-rank tests (message-passing with-comm graph route).
-#
-# DPA4's SeZM descriptor participates in per-block ghost exchange, so
-# multi-rank LAMMPS routes to the nested with-comm artifact instead of the
-# plain graph artifact used above. These tests are the correctness gate for
-# that machinery on DPA4, mirroring ``test_lammps_dpa2_graph_pt2.py``'s
-# multi-rank section (the SAME generic C++ dispatch; DPA4 required zero C++
-# changes, see the module docstring).
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.skipif(not pb_file.exists(), reason="requires the DPA4 graph fixture")
-def test_hybrid_overlay_retains_global_pressure(lammps) -> None:
+@pytest.mark.parametrize(
+    "style", ["hybrid/overlay", "hybrid/scaled", "hybrid/scaled/omp"]
+)
+def test_hybrid_global_pressure(lammps, style: str) -> None:
+    scaled = style.startswith("hybrid/scaled")
+    if scaled:
+        # Keep the interacting atoms in the same periodic image for the force tally.
+        lammps.displace_atoms("all move 4 0 0 units box")
     lammps.thermo_style("custom step pe pxx pyy pzz pxy pxz pyz")
 
     def pressure():
@@ -301,10 +296,28 @@ def test_hybrid_overlay_retains_global_pressure(lammps) -> None:
     lammps.pair_coeff("* *")
     standalone = pressure()
     assert np.linalg.norm(standalone) > 0
-    lammps.pair_style(f"hybrid/overlay deepmd {pb_file.resolve()} zero 4.0")
-    lammps.pair_coeff("* * deepmd")
-    lammps.pair_coeff("* * zero")
-    np.testing.assert_allclose(pressure(), standalone, rtol=1e-6, atol=1e-6)
+    if scaled:
+        lammps.variable("scale atom 0.5")
+        lammps.pair_style(f"{style} v_scale deepmd {pb_file.resolve()}")
+        lammps.pair_coeff("* * deepmd")
+    else:
+        lammps.pair_style(f"{style} deepmd {pb_file.resolve()} zero 4.0")
+        lammps.pair_coeff("* * deepmd")
+        lammps.pair_coeff("* * zero")
+    expected = 0.5 * standalone if scaled else standalone
+    np.testing.assert_allclose(pressure(), expected, rtol=1e-6, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Multi-rank tests (message-passing with-comm graph route).
+#
+# DPA4's SeZM descriptor participates in per-block ghost exchange, so
+# multi-rank LAMMPS routes to the nested with-comm artifact instead of the
+# plain graph artifact used above. These tests are the correctness gate for
+# that machinery on DPA4, mirroring ``test_lammps_dpa2_graph_pt2.py``'s
+# multi-rank section (the SAME generic C++ dispatch; DPA4 required zero C++
+# changes, see the module docstring).
+# ---------------------------------------------------------------------------
 
 
 def _run_mpi_subprocess(

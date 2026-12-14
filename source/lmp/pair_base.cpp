@@ -363,9 +363,11 @@ PairDeepBaseModel::PairDeepBaseModel(LAMMPS* lmp,
                                      const char* cite_user_package,
                                      deepmd_compat::DeepBaseModel& deep_model)
     : Pair(lmp), deep_base(deep_model), model_deviation(lmp) {
-  // Hybrid must tally the model virial explicitly when periodic ghost forces
-  // are folded.
-  no_virial_fdotr_compute = 1;
+  // Hybrid uses the model virial for folded ghost forces. Hybrid/scaled
+  // needs the final forces to account for atom-dependent weights.
+  no_virial_fdotr_compute =
+      !force->pair_style || strncmp(force->pair_style, "hybrid/scaled",
+                                    sizeof("hybrid/scaled") - 1) != 0;
   if (lmp->citeme) {
     lmp->citeme->add(cite_user_package);
   }
