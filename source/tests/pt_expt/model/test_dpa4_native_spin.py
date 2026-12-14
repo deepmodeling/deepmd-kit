@@ -1908,7 +1908,13 @@ def test_o3_accelerated_model_matches_dense(
 
 @pytest.mark.parametrize(
     "scheme,expected",
-    [("native", "orbit"), ("native:orbit", "orbit"), ("native:exchange", "exchange")],
+    [
+        ("native:soc", "orbit"),
+        ("native:nonsoc", "exchange"),
+        ("native", "orbit"),
+        ("native:orbit", "orbit"),
+        ("native:exchange", "exchange"),
+    ],
 )
 @pytest.mark.parametrize(
     "backend,descriptor",

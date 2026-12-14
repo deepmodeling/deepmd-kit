@@ -233,13 +233,11 @@ def spin_args() -> list[Argument]:
         "Required for the `deepspin` scheme; ignored by the `native` scheme."
     )
     doc_scheme = (
-        "The spin implementation scheme, only effective for descriptors that declare "
-        "native spin support (currently DPA4/SeZM and DPA4C). "
-        "`native:orbit` conditions the descriptor on time-even spin invariants "
-        "including spin-lattice coupling; `native:exchange` enforces independent "
-        "spin rotations. `native` is shorthand for `native:orbit`. Each native scheme "
-        "derives the magnetic force as the negative spin gradient of the energy, "
-        "without virtual atoms. Set this to `native` for DPA4/SeZM and DPA4C. "
+        "For DPA4/SeZM and DPA4C, choose the scheme from the DFT training labels: "
+        "use `native:soc` if spin-orbit coupling (SOC) was enabled in the DFT "
+        "calculations, or `native:nonsoc` if it was not. "
+        "`native:soc` is equivalent to `native` and `native:orbit`; "
+        "`native:nonsoc` is equivalent to `native:exchange`. "
         "Other models use the default `deepspin` virtual-atom representation."
     )
     doc_allow_missing_label = (
@@ -273,7 +271,7 @@ def spin_args() -> list[Argument]:
             str,
             optional=True,
             default="deepspin",
-            doc=supported_backends("pt", "pt_expt") + doc_scheme,
+            doc=supported_backends("pt", "pt_expt", "jax") + doc_scheme,
         ),
         Argument(
             "allow_missing_label",
