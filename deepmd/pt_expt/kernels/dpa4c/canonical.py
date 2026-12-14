@@ -80,9 +80,7 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
         return "the model excludes atom types (atom_exclude_types)"
     # A latent-charge long-range module joins the pipeline through the node
     # positions and the cells, which its operator reads in place of a pair
-    # list or a mesh; that pipeline reads no frame input and evaluates no pair
-    # potential, and further message-passing blocks on the fused long-range
-    # operator alone.
+    # list or a mesh; that pipeline reads no frame input.
     if parts[0].has_long_range():
         from deepmd.pt_expt.kernels.dpa4c.canonical_long_range import (
             fused_long_range_eligible,
@@ -117,15 +115,19 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
                 "the long-range module reads the charge state of each frame, "
                 "which the compression of the whole model folds"
             )
-        if parts[1] is not None:
-            return "the model combines a long-range module with a pair potential"
-        if descriptor.attentions and not fused_long_range_eligible(long_range):
+        # A bridged model and a descriptor of further message-passing blocks
+        # both need the fused long-range operator, which evaluates their pair
+        # term and their blocks in the same edge scan.
+        if (parts[1] is not None or descriptor.attentions) and (
+            not fused_long_range_eligible(long_range)
+        ):
             return (
-                "the charge network is not one the fused long-range operator, "
-                "which evaluates further message-passing blocks, reproduces "
-                "(one channel in float32 with tanh or silu hidden layers whose "
-                "widths are multiples of four, without resnet_dt), or the "
-                "loaded library lacks that operator"
+                "the model combines a long-range module with a pair potential "
+                "or evaluates further message-passing blocks, which the fused "
+                "long-range operator alone evaluates, and the charge network "
+                "is not one that operator reproduces (one channel in float32 "
+                "with tanh or silu hidden layers whose widths are multiples "
+                "of four, without resnet_dt), or the loaded library lacks it"
             )
     from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
         mega_eligible,

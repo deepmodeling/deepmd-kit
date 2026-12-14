@@ -36,13 +36,15 @@ def generator(monkeypatch):
         ("_write_ref", "reference"),
     ):
         monkeypatch.setattr(
-            module, name, lambda *args, key=key: calls[key].append(args)
+            module,
+            name,
+            lambda *args, key=key, **kwargs: calls[key].append(args),
         )
     return module, calls
 
 
 @pytest.mark.parametrize("compressed_only", [False, True])
-def test_kokkos_selection_keeps_both_compressed_models(
+def test_kokkos_selection_keeps_all_compressed_models(
     generator, monkeypatch, compressed_only
 ):
     module, calls = generator
@@ -51,20 +53,37 @@ def test_kokkos_selection_keeps_both_compressed_models(
     assert [Path(path).name for path, _ in calls["compressed"]] == [
         "deeppot_dpa4c_long_range_compressed.pt2",
         "deeppot_dpa4c_long_range_periodic_compressed.pt2",
+        "deeppot_dpa4c_long_range_periodic_bridged_compressed.pt2",
     ]
     assert calls["compressed"][0][1] == module.COMPRESSED_CONFIG
     assert calls["compressed"][1][1] == module._periodic(module.COMPRESSED_CONFIG)
-    assert len(calls["graph"]) == (0 if compressed_only else 2)
+    assert calls["compressed"][2][1] == {
+        **module._periodic(module.COMPRESSED_CONFIG),
+        "bridging_method": "ZBL",
+    }
+    assert len(calls["graph"]) == (0 if compressed_only else 5)
     assert len(calls["mesh"]) == (0 if compressed_only else 1)
-    assert len(calls["metadata"]) == (2 if compressed_only else 4)
-    assert len(calls["reference"]) == (2 if compressed_only else 4)
+    assert len(calls["metadata"]) == (3 if compressed_only else 8)
+    assert len(calls["reference"]) == (3 if compressed_only else 8)
 
 
 def test_cpu_default_preserves_graph_and_mesh_fixtures(generator, monkeypatch):
     module, calls = generator
     monkeypatch.delenv("DP_VARIANT", raising=False)
     module.main()
-    assert len(calls["graph"]) == 2
+    dpa4 = [
+        (Path(path).name, data["model_def_script"])
+        for path, data, _ in calls["graph"]
+        if data["model_def_script"].get("type") == "dpa4"
+    ]
+    assert [
+        (name, config["long_range"].get("periodic", False)) for name, config in dpa4
+    ] == [
+        ("deeppot_dpa4_long_range.pt2", False),
+        ("deeppot_dpa4_long_range_periodic.pt2", True),
+    ]
+    assert len(calls["graph"]) == 5
+    assert all(config["descriptor"]["n_blocks"] == 2 for _, config in dpa4)
     assert len(calls["mesh"]) == 1
     assert not calls["compressed"]
     assert all(
@@ -92,7 +111,10 @@ def test_old_torch_keeps_mesh_reference_and_compressed_periodic_model(
     monkeypatch.setenv("DP_VARIANT", "cuda")
     monkeypatch.setattr(serialization, "mesh_freeze_supported", lambda: False)
     module.main()
-    assert len(calls["graph"]) == 1
+    assert [Path(path).name for path, _, _ in calls["graph"]] == [
+        "deeppot_dpa4c_long_range.pt2",
+        "deeppot_dpa4_long_range.pt2",
+    ]
     assert len(calls["mesh"]) == 1
-    assert len(calls["compressed"]) == 2
-    assert len(calls["reference"]) == 3
+    assert len(calls["compressed"]) == 3
+    assert len(calls["reference"]) == 5

@@ -40,9 +40,10 @@ composition of models.
 
 ## Configuration
 
-The module is a `long_range` section of a standard energy model, beside the
-descriptor and the fitting. It is currently available with the
-[DPA4C](./dpa4c.md) descriptor:
+The module is a `long_range` section of an energy model, beside the
+descriptor and the fitting. It is available in the pt-expt backend with the
+[DPA4](./dpa4.md) descriptor, whose model section sets `"type": "dpa4"`, and
+with the [DPA4C](./dpa4c.md) descriptor:
 
 ```json
 "model": {
@@ -185,11 +186,13 @@ constrained.
 
 ### Exclusions
 
-Pairs of the types in `pair_exclude_types` see each other neither in the
-descriptor nor in the long-range interaction, while the `exclude_types` of
-the descriptor act on the descriptor alone. In a `linear_ener` composition,
-`pair_exclude_types` belongs to the composition, whose sub-models share its
-neighbor graph and pair topology. The reciprocal-space sum of a periodic
+Pairs in `pair_exclude_types` interact neither through the descriptor nor
+through the long-range module. In a standard DPA4C model,
+`descriptor.exclude_types` masks only local descriptor edges. The DPA4/SeZM
+model and the `bridging_method` shorthand also apply that setting to the
+model's pair exclusions. In an explicit `linear_ener` composition, put
+`pair_exclude_types` on the composition: its children share one neighbor
+graph and one long-range pair topology. The reciprocal-space sum of a periodic
 system is global and excludes no pair, so `pair_exclude_types` is not
 supported with a module that serves periodic systems, nor
 `atom_exclude_types` with any long-range module.
@@ -212,6 +215,11 @@ evaluates, whose mesh the operator transforms.
 A trained checkpoint (`.pt`) and the frozen model are evaluated by `dp test`
 and the Python inference interface; the C++ interface and LAMMPS, with
 `pair_style deepmd` and `pair_style deepmd/kk`, read the `.pt2` archive.
+A DPA4 model keeps the long-range module on its graph lower. The archive
+records the required topology names and parameters. The Python and C++
+inference interfaces use this metadata to build the topology inputs for each
+frame before calling the graph lower. A DPA4 descriptor is not compressed,
+so the compressed deployment and its dedicated operator do not apply.
 Since the sum covers the complete system, LAMMPS runs a model whose module
 serves no periodic system with non-periodic boundaries (`f`, `s` or `m`) in
 every dimension, and a model with `periodic: true` with boundaries periodic in
@@ -225,7 +233,10 @@ so that the ranks share the cost of the direct sum, while each evaluates the
 mesh of a periodic system whole. This requires DeePMD-kit built with MPI. Any
 other model, like an uncompressed one, runs on a single rank;
 `pair_style deepmd/kk` evaluates an uncompressed model on non-periodic systems
-only.
+only. For periodic DPA4 with `pair_style deepmd`, enable the atom map with
+`atom_modify map yes` so the graph can map ghost images to their owners.
+For the C++ neighbor-list interface, provide the same mapping in
+`InputNlist.mapping`.
 
 Compressing a descriptor conditioned on `charge_spin` specializes the model
 to one charge state at a time, and a constraint that reads its total charge
@@ -244,10 +255,18 @@ non-periodic system with memory that grows with the square of the number of
 atoms. A module with one charge channel and a charge network in `float32` with
 `tanh` or `silu` hidden layers whose widths are multiples of four and without
 `resnet_dt`, which the defaults give in a compressed model, runs faster still.
-A compressed DPA4C model with several message-passing blocks requires such a
-module on a CUDA device, on one MPI rank or on several.
+For a bridged DPA4C model, this single-channel operator also evaluates the
+analytical pair potential in the descriptor's edge scan. A single-block
+bridged model with an incompatible charge network uses the graph lower on
+one rank. A DPA4C model with several message-passing blocks requires the fused
+operator for compressed CUDA deployment; otherwise freeze it uncompressed.
 
 The following are not supported for a model with a long-range module:
 multi-rank (domain-decomposed) inference of a model that the dedicated
-operator does not evaluate, such as an uncompressed one, spin models, the
-tabulated ZBL potential, and short-range bridging.
+operator does not evaluate, such as an uncompressed one, spin models, and the
+tabulated ZBL potential.
+
+Short-range bridging (`bridging_method`) combines with the module. The
+composition uses the neighbor graph for the local energy and the analytical
+pair term, while the long-range module still includes interactions beyond the
+descriptor cutoff.
