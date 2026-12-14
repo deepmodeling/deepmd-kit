@@ -1790,7 +1790,9 @@ class Trainer:
         if self.bias_tasks:
             if self.rank == 0 or dist.get_rank() == 0:
                 for model, sampler in self.bias_tasks:
-                    model_change_out_bias(model, sampler)
+                    model_change_out_bias(
+                        model, sampler, _bias_adjust_mode="change-by-statistic"
+                    )
             self._save_training_checkpoint(
                 step=self.num_steps - 1,
                 display_step=self.num_steps,
