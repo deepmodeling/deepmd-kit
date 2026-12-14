@@ -2473,6 +2473,13 @@ def test_fused_canonical_cpu_reference_matches_the_kernel(
     )
 
 
+def _unsplit_two_lane_node_count() -> int:
+    """Exceed half a wave even when each resident warp handles a row."""
+    props = torch.cuda.get_device_properties("cuda")
+    warps_per_sm = props.max_threads_per_multi_processor // props.warp_size
+    return props.multi_processor_count * warps_per_sm // 2 + 1
+
+
 def _two_lane_spin_virial(unsplit: bool) -> list[int]:
     """Check the destination virial and return the backward warps per row."""
     from torch.profiler import (
@@ -2492,8 +2499,7 @@ def _two_lane_spin_virial(unsplit: bool) -> list[int]:
         dtype=torch.float32,
     )
     center, source = torch.where(~torch.eye(4, dtype=torch.bool, device="cuda"))
-    sms = torch.cuda.get_device_properties("cuda").multi_processor_count
-    count = 16 * sms + 17 if unsplit else 4
+    count = _unsplit_two_lane_node_count() if unsplit else 4
     graph = canonical_graph_from_pairs(
         center, source, xyz[source] - xyz[center], center.new_tensor([count]), count
     )
@@ -2544,11 +2550,10 @@ def test_unsplit_two_lane_virial_matches_the_reference(
     """Check all nine virial components when two lanes share each edge.
 
     At eight channels the lanes accumulate five and four products. Use more
-    than half a wave of single-warp blocks so each row takes one warp and
+    than half a wave of resident warps so each row takes one warp and
     the scan reuses the displacement. Keep the density of the 40-atom case.
     """
-    multiprocessors = torch.cuda.get_device_properties("cuda").multi_processor_count
-    node_count = 16 * multiprocessors + 17
+    node_count = _unsplit_two_lane_node_count()
     descriptor = _build_descriptor(8)
     descriptor._set_compression(build_compression_artifacts(descriptor))
     _check_canonical_against_reference(
