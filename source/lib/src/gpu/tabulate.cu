@@ -238,9 +238,9 @@ __forceinline__ __device__ void load_polynomial_params(
     const int& table_idx,
     const int& idx,
     const int& last_layer_size) {
-  const FPTYPE* ptr =
-      table + static_cast<size_t>(table_idx) * last_layer_size * 6 +
-      static_cast<size_t>(idx) * 6;
+  const FPTYPE* ptr = table +
+                      static_cast<size_t>(table_idx) * last_layer_size * 6 +
+                      static_cast<size_t>(idx) * 6;
 #if GOOGLE_CUDA
   var[0] = __ldg(ptr + 0);
   var[1] = __ldg(ptr + 1);
@@ -471,10 +471,10 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
         bool is_pad = false;
         if (ii < nnei) {
           const int em_base = block_idx * nnei * MTILE + ii * MTILE;
-          is_pad = (ago == em_x[block_idx * nnei + ii] &&
-                    em[em_base + 1] == (FPTYPE)0. &&
-                    em[em_base + 2] == (FPTYPE)0. &&
-                    em[em_base + 3] == (FPTYPE)0.);
+          is_pad =
+              (ago == em_x[block_idx * nnei + ii] &&
+               em[em_base + 1] == (FPTYPE)0. && em[em_base + 2] == (FPTYPE)0. &&
+               em[em_base + 3] == (FPTYPE)0.);
         }
         const unsigned mask = __ballot_sync(FULL_MASK, is_pad);
         if (mask != 0U) {

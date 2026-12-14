@@ -176,7 +176,8 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
   const size_t out_atom_stride =
       static_cast<size_t>(NDESCRPT) * last_layer_size;
   if (nnei <= 0) {
-    memset(out, 0, sizeof(FPTYPE) * static_cast<size_t>(nloc) * out_atom_stride);
+    memset(out, 0,
+           sizeof(FPTYPE) * static_cast<size_t>(nloc) * out_atom_stride);
     return;
   }
   const FPTYPE lower = table_info[0];
@@ -220,10 +221,9 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
       const FPTYPE* __restrict__ t_row =
           table + static_cast<size_t>(table_idx) * stride_tbl;
       const FPTYPE* __restrict__ two_ij =
-          ENABLE_SE_ATTEN
-              ? (two_embed +
-                 (static_cast<size_t>(ii) * nnei + jj) * last_layer_size)
-              : nullptr;
+          ENABLE_SE_ATTEN ? (two_embed + (static_cast<size_t>(ii) * nnei + jj) *
+                                             last_layer_size)
+                          : nullptr;
 
       if (extrapolate_delta != (FPTYPE)0.) {
         // Rare C1 linear extrapolation tail: evaluate p(x) + delta * p'(x)
@@ -402,14 +402,12 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
   const FPTYPE stride0 = table_info[3];
   const FPTYPE stride1 = table_info[4];
   const size_t stride_tbl = static_cast<size_t>(last_layer_size) * 6;
-  const size_t dy_atom_stride =
-      static_cast<size_t>(NDESCRPT) * last_layer_size;
+  const size_t dy_atom_stride = static_cast<size_t>(NDESCRPT) * last_layer_size;
   constexpr int V = (sizeof(FPTYPE) == 4) ? 8 : 4;
 
 #pragma omp parallel for
   for (int ii = 0; ii < nloc; ii++) {
-    FPTYPE* __restrict__ d_em_x_i =
-        dy_dem_x + static_cast<size_t>(ii) * nnei;
+    FPTYPE* __restrict__ d_em_x_i = dy_dem_x + static_cast<size_t>(ii) * nnei;
     FPTYPE* __restrict__ d_em_i =
         dy_dem + static_cast<size_t>(ii) * nnei * NDESCRPT;
     memset(d_em_x_i, 0, sizeof(FPTYPE) * nnei);
@@ -445,21 +443,21 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
       const FPTYPE* __restrict__ t_row =
           table + static_cast<size_t>(table_idx) * stride_tbl;
       const FPTYPE* __restrict__ two_ij =
-          ENABLE_SE_ATTEN
-              ? (two_embed +
-                 (static_cast<size_t>(ii) * nnei + jj) * last_layer_size)
-              : nullptr;
+          ENABLE_SE_ATTEN ? (two_embed + (static_cast<size_t>(ii) * nnei + jj) *
+                                             last_layer_size)
+                          : nullptr;
       FPTYPE* __restrict__ dtwo_ij =
-          ENABLE_SE_ATTEN
-              ? (dy_dtwo +
-                 (static_cast<size_t>(ii) * nnei + jj) * last_layer_size)
-              : nullptr;
+          ENABLE_SE_ATTEN ? (dy_dtwo + (static_cast<size_t>(ii) * nnei + jj) *
+                                           last_layer_size)
+                          : nullptr;
 
       FPTYPE grad = (FPTYPE)0.0;
-      FPTYPE* __restrict__ d_em_ij = d_em_i + static_cast<size_t>(jj) * NDESCRPT;
+      FPTYPE* __restrict__ d_em_ij =
+          d_em_i + static_cast<size_t>(jj) * NDESCRPT;
 
       if (extrapolate_delta != (FPTYPE)0.) {
-        // Rare C1 linear extrapolation tail: evaluate directly with exact Horner.
+        // Rare C1 linear extrapolation tail: evaluate directly with exact
+        // Horner.
         for (int kk = 0; kk < last_layer_size; ++kk) {
           const int base = 6 * kk;
           const FPTYPE a0_s = t_row[base + 0];
@@ -571,8 +569,8 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
                        c2 = t_row[base + 2], c3 = t_row[base + 3],
                        c4 = t_row[base + 4], c5 = t_row[base + 5];
           FPTYPE g = ((c1 + c2 * dx2) + (c3 * dx3 + c4 * dx4)) + c5 * dx5;
-          FPTYPE res = ((c0 + c1 * w1) + (c2 * w2 + c3 * w3)) +
-                       (c4 * w4 + c5 * w5);
+          FPTYPE res =
+              ((c0 + c1 * w1) + (c2 * w2 + c3 * w3)) + (c4 * w4 + c5 * w5);
           const FPTYPE resold = res;
           if (ENABLE_SE_ATTEN) {
             const FPTYPE t = two_ij[kk];
@@ -603,8 +601,8 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
                        c2 = t_row[base + 2], c3 = t_row[base + 3],
                        c4 = t_row[base + 4], c5 = t_row[base + 5];
           FPTYPE g = ((c1 + c2 * dx2) + (c3 * dx3 + c4 * dx4)) + c5 * dx5;
-          FPTYPE res = ((c0 + c1 * w1) + (c2 * w2 + c3 * w3)) +
-                       (c4 * w4 + c5 * w5);
+          FPTYPE res =
+              ((c0 + c1 * w1) + (c2 * w2 + c3 * w3)) + (c4 * w4 + c5 * w5);
           const FPTYPE resold = res;
           if (ENABLE_SE_ATTEN) {
             const FPTYPE t = two_ij[kk];
