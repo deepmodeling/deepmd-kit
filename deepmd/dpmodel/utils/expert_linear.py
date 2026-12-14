@@ -79,15 +79,15 @@ EXPERT_PARAMETER_NAMES: tuple[str, ...] = (
     *MAP_EXPERT_ATTRS,
     "adam_task_embedding",
     "expert_router",
+    "type_experts",
 )
 
 
 def is_expert_parameter(name: str) -> bool:
     """Whether a parameter name carries a term that only MoE holds.
 
-    The name of a term is the leaf of its parameter, except for the router,
-    whose own parameters carry names of their own under the segment
-    ``expert_router``.
+    A name matches a dedicated parameter or a child of an expert-only module
+    such as ``expert_router`` or ``type_experts``.
 
     Parameters
     ----------

@@ -1047,7 +1047,7 @@ def charge_state_artifacts(
         If a charge-conditioned descriptor is given no condition.
     """
     device = descriptor.stddev.device
-    type_embedding = descriptor.type_embedding.call().to(
+    type_embedding = descriptor.effective_type_embedding().to(
         device=device,
         dtype=torch.float32,
     )

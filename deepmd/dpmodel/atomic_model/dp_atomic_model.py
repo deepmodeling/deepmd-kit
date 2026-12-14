@@ -870,9 +870,7 @@ class DPAtomicModel(BaseAtomicModel):
         fitting_kwargs = {}
         reference_index = None
         training = getattr(self, "training", False)
-        frame_weights = self.descriptor.has_expert_router() or (
-            training and self.descriptor.has_experts()
-        )
+        frame_weights = self.descriptor.needs_frame_expert_condition(training)
         if frame_weights or (training and self.fitting_net.has_experts()):
             condition = self.expert_condition(graph, atype, charge_spin, training)
             if self.fitting_net.has_experts():

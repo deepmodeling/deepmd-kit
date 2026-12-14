@@ -258,8 +258,6 @@ class DescrptDPA4C(DescrptDPA4CDP):
                     None if self.spin is None else self.require_spin(spin),
                     portable=not fused,
                 ), None
-        if type_embedding is None:
-            type_embedding = self.type_embedding.call()
         return super().call_graph(
             graph,
             atype,

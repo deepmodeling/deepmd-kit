@@ -479,6 +479,22 @@ def descrpt_dpa4c_args() -> list[Argument]:
     """Return the DPA4C descriptor arguments."""
     return [
         Argument(
+            "element_experts",
+            dict,
+            [
+                Argument("mode", str),
+                Argument("n_experts", int, optional=True, default=4),
+                Argument("rank", int, optional=True, default=8),
+                Argument("top_k", [int, None], optional=True, default=None),
+            ],
+            optional=True,
+            doc="Residual experts on the element embedding. 'mole' mixes low-rank "
+            "linear maps; 'moe' activates each map with SiLU. Router logits depend "
+            "only on the element. top_k retains the largest softmax weights without "
+            "renormalizing. Omit top_k to use all experts. Use dp --pt-expt moe-merge "
+            "to fold the result exactly into the ordinary element table.",
+        ),
+        Argument(
             "rcut",
             [float, list[float]],
             optional=True,

@@ -227,6 +227,10 @@ def make_base_descriptor(
             """
             return False
 
+        def needs_frame_expert_condition(self, training: bool) -> bool:
+            """Whether this forward needs frame-wise routing or merge-aware draws."""
+            return self.has_expert_router() or (training and self.has_experts())
+
         def has_expert_router(self) -> bool:
             """Returns whether a router mixes experts by the conditions of the frames.
 

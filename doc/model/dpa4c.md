@@ -199,6 +199,48 @@ Explicit settings override the preset: `type_map` is replaced as a whole,
 while `descriptor` and `fitting_net` are merged key by key. See the
 [DPA4 preset rules](dpa4.md#presets) for expansion details and multi-task use.
 
+### Mergeable element experts
+
+A single-task model can learn the element embedding through a mixture. Add
+`element_experts` to `model.descriptor`, for example
+
+```json
+{
+  "mode": "moe",
+  "n_experts": 4,
+  "rank": 8,
+  "top_k": 2
+}
+```
+
+For each element $z$, the descriptor uses the effective row
+
+```math
+\widetilde T_z = T_z + \sum_{e\in S_z} p_{ze}\, B_e\,\phi(A_e T_z),
+\qquad p_{ze} = \operatorname{softmax}(L_{z,:})_e .
+```
+
+$L$ contains one trainable logit vector per element. $S_z$ selects the
+`top_k` largest logits, or all experts when `top_k` is omitted. The
+selected weights retain their probabilities under the full softmax.
+The two projections have inner width `rank`. Choose `"mole"` for the
+identity activation or `"moe"` for SiLU. The output projections start at
+zero, so a model initialized with the same seed starts at the plain embedding.
+The mixture reads only the element identity. The descriptor uses the same
+effective table for node features and the ordered type-pair encoder.
+
+After training, fold every element into its original embedding row with
+
+```bash
+dp --pt-expt moe-merge model.ckpt.pt -o plain.pt
+```
+
+The resulting single checkpoint uses the ordinary DPA4C architecture for
+every composition in its type map. The fold is exact up to floating-point
+roundoff for energies and their coordinate derivatives. It needs no training
+data or calibration. This option changes how the embedding is optimized
+during training and keeps the deployed model width and parameter count.
+
 ## Training
 
 The recommended objective is the standard conservative energy loss:
