@@ -1232,6 +1232,24 @@ class TestLmdbDataReader(unittest.TestCase):
             LmdbTestData(self._lmdb_path, type_map=self._type_map)
             self.assertEqual(opens, [True, True])
 
+    def test_mixed_periodicity_is_rejected(self):
+        for missing in (0, 1):
+            path = _create_lmdb(f"{self._tmpdir.name}/mixed{missing}", nframes=2)
+            env = lmdb.open(path)
+            with env.begin(write=True) as txn:
+                frame = _make_frame()
+                del frame["cells"]
+                txn.put(
+                    format(missing, "012d").encode(),
+                    msgpack.packb(frame, use_bin_type=True),
+                )
+            env.close()
+            data = LmdbTestData(path, self._type_map, shuffle_test=False)
+            with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
+                data.get_test()
+            with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
+                list(data.iter_test(chunk_atoms=6))
+
     def test_frame_tables_are_arrays_not_python_lists(self):
         """The per-frame tables must not be Python lists.
 
