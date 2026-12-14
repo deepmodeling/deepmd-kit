@@ -648,7 +648,7 @@ class DeepEval(ABC):
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
         External ASE neighbor lists are supported by TensorFlow frozen
-        graphs (``.pb``) and PyTorch Exportable models with neighbor-list or
+        graphs (``.pb``, one frame at a time) and PyTorch Exportable models with neighbor-list or
         supported edge inputs. For graph exports, use ``neighbor_graph_method="ase"``
         instead. TensorFlow 2 SavedModels do not accept external lists.
     **kwargs : dict
