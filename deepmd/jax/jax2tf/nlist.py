@@ -93,12 +93,15 @@ def nlist_distinguish_types(
     sel: list[int],
 ) -> tf.Tensor:
     """Given a nlist that does not distinguish atom types, return one that does."""
-    nloc = tf.shape(nlist)[1]
+    shape = tf.shape(nlist)
+    nf, nloc, nnei = shape[0], shape[1], shape[2]
     ret_nlist = []
-    tmp_atype = tf.tile(atype[:, None, :], [1, nloc, 1])
     mask = nlist == -1
     tnlist_0 = tf.where(mask, tf.zeros_like(nlist), nlist)
-    tnlist = tf_take_along_axis(tmp_atype, tnlist_0, axis=2)
+    tnlist = tf.reshape(
+        tf_take_along_axis(atype, tf.reshape(tnlist_0, [nf, nloc * nnei]), axis=1),
+        [nf, nloc, nnei],
+    )
     tnlist = tf.where(
         mask, tf.fill(tf.shape(tnlist), tf.cast(-1, tnlist.dtype)), tnlist
     )

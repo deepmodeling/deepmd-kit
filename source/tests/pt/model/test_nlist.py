@@ -292,3 +292,59 @@ class TestNeighList(unittest.TestCase):
                 torch.sort(nlist[0], descending=True, dim=-1)[0][:, : sum(self.nsel)],
                 torch.sort(nlist_full[0][1:2], descending=True, dim=-1)[0],
             )
+
+
+class TestNlistDistinguishTypesPT(unittest.TestCase):
+    def test_torch_script_and_edge_cases(self) -> None:
+        from deepmd.pt.utils.nlist import (
+            nlist_distinguish_types,
+        )
+
+        atype = torch.tensor(
+            [[0, 1, 0, 1, 1], [1, 0, 1, 0, 0]], dtype=torch.long, device=env.DEVICE
+        )
+        nlist = torch.tensor(
+            [
+                [[1, 2, 3, -1, 4], [0, 4, -1, -1, -1]],
+                [[2, 1, 0, 3, 4], [-1, -1, -1, -1, -1]],
+            ],
+            dtype=torch.long,
+            device=env.DEVICE,
+        )
+        expected = torch.tensor(
+            [
+                [[2, -1, 1, 3], [0, -1, 4, -1]],
+                [[1, 3, 2, 0], [-1, -1, -1, -1]],
+            ],
+            dtype=torch.long,
+            device=env.DEVICE,
+        )
+        got = nlist_distinguish_types(nlist, atype, [2, 2])
+        torch.testing.assert_close(got, expected)
+
+        scripted = torch.jit.script(nlist_distinguish_types)
+        torch.testing.assert_close(scripted(nlist, atype, [2, 2]), expected)
+
+        # Zero-sized edge cases
+        empty_nloc = nlist_distinguish_types(
+            torch.empty((2, 0, 4), dtype=torch.long, device=env.DEVICE),
+            torch.empty((2, 0), dtype=torch.long, device=env.DEVICE),
+            [2, 2],
+        )
+        self.assertEqual(tuple(empty_nloc.shape), (2, 0, 4))
+
+        # Large nall avoids O(nloc * nall) allocation on CPU/GPU
+        nloc, nall, nnei = 2048, 200000, 6
+        big_atype = (
+            torch.arange(nall, dtype=torch.long, device=env.DEVICE) % 2
+        ).unsqueeze(0)
+        big_nlist = torch.full((1, nloc, nnei), -1, dtype=torch.long, device=env.DEVICE)
+        big_nlist[0, :, 0] = 0
+        big_nlist[0, :, 1] = nall - 1
+        big_nlist[0, :, 2] = 2
+        out = nlist_distinguish_types(big_nlist, big_atype, [2, 2])
+        self.assertEqual(tuple(out.shape), (1, nloc, 4))
+        torch.testing.assert_close(
+            out[0, 0],
+            torch.tensor([0, 2, nall - 1, -1], dtype=torch.long, device=env.DEVICE),
+        )
