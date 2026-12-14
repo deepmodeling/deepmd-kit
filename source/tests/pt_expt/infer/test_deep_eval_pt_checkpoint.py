@@ -1249,6 +1249,23 @@ class TestPtExptLoadPtNativeSpinDPA4(unittest.TestCase):
             self.ref["mask_mag"].reshape(-1),
         )
 
+    def test_batched_native_spin_matches_single_frames(self) -> None:
+        dp = DeepPot(self.pt_path, auto_batch_size=False, neighbor_graph_method="dense")
+        coords = np.repeat(np.asarray(self.COORD).reshape(1, -1), 2, axis=0)
+        coords[1, 0] += 0.05
+        spin = np.repeat(np.asarray(self.SPIN).reshape(1, -1, 3), 2, axis=0)
+        spin[1] *= 0.8
+        boxes = np.repeat(np.asarray(self.BOX).reshape(1, 9), 2, axis=0)
+        batch = dp.eval(coords, boxes, self.ATYPE, spin=spin)
+        for i in range(2):
+            single = dp.eval(
+                coords[i : i + 1], boxes[i : i + 1], self.ATYPE, spin=spin[i : i + 1]
+            )
+            for actual, expected in zip(batch, single, strict=True):
+                np.testing.assert_allclose(
+                    actual[i], expected[0], rtol=1e-9, atol=1e-10
+                )
+
 
 class _SpinFilesMixin:
     """Build .pt + .pte for the chosen ``spin_config`` once per class."""
