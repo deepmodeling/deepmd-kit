@@ -3454,6 +3454,7 @@ def _deserialize_to_file_pt2(
     import deepmd.pt_expt.utils.env as _env
     from deepmd.pt.utils.compile_compat import (
         build_inductor_compile_options,
+        patch_aoti_int_array_cache,
         patch_inductor_force_int64_indexing,
         patch_inductor_stable_sort_fallback,
     )
@@ -3461,6 +3462,7 @@ def _deserialize_to_file_pt2(
     # Force int64 tensor indexing so the flattened index of a large
     # data-dependent tensor never wraps past 2**31 into an illegal address,
     # and keep the compact edge counts of per-block cutoffs unbounded.
+    patch_aoti_int_array_cache()
     patch_inductor_force_int64_indexing()
     patch_inductor_stable_sort_fallback()
     # The AOTInductor freeze must use the same Inductor lockdown as the

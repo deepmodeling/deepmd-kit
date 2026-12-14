@@ -61,6 +61,7 @@ from deepmd.pt.train.wrapper import (
 )
 from deepmd.pt.utils.compile_compat import (
     build_inductor_compile_options,
+    patch_aoti_int_array_cache,
     traced_output_keys,
 )
 from deepmd.pt.utils.env import (
@@ -1010,6 +1011,7 @@ def _freeze_sezm_to_pt2(
         exported = move_to_device_pass(exported, target_device)
 
     out_path_str = str(out_path)
+    patch_aoti_int_array_cache()
     compile_options = build_inductor_compile_options(inference=True)
     # Keep AOTInductor aligned with the eval compile path.  ``triton.max_tiles=1``
     # keeps data-dependent edge axes on Triton's x grid, whose bound is large
