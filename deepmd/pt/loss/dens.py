@@ -251,23 +251,20 @@ class DeNSLoss(EnergyStdLoss):
             )
         return atomic_model
 
-    def _compute_force_subset_loss(
-        self,
-        force_pred: torch.Tensor,
-        force_target: torch.Tensor,
-        coefficient: float | torch.Tensor,
+    def _force_error_sum(
+        self, prediction: torch.Tensor, target: torch.Tensor
     ) -> torch.Tensor:
-        """Compute one clean-force or denoising-force subset loss."""
-        diff = (force_target - force_pred).reshape(-1, 3)
+        """Sum per-atom force errors before applying the subset weight."""
+        diff = (prediction - target).reshape(-1, 3)
         if self.loss_func == "mse":
-            subset_loss = diff.square().mean(dim=-1)
-        elif self.loss_func == "mae":
-            subset_loss = torch.linalg.vector_norm(diff, dim=-1)
-        else:
-            raise NotImplementedError(
-                f"Loss type {self.loss_func} is not implemented for `dens` force loss."
+            return diff.square().sum(dtype=GLOBAL_PT_FLOAT_PRECISION) / 3
+        if self.loss_func == "mae":
+            return torch.linalg.vector_norm(diff, dim=-1).sum(
+                dtype=GLOBAL_PT_FLOAT_PRECISION
             )
-        return (coefficient * subset_loss).sum().to(GLOBAL_PT_FLOAT_PRECISION)
+        raise NotImplementedError(
+            f"Loss type {self.loss_func} is not implemented for `dens` force loss."
+        )
 
     def forward(
         self,
@@ -413,36 +410,24 @@ class DeNSLoss(EnergyStdLoss):
                 .clamp_min(1)
                 .to(GLOBAL_PT_FLOAT_PRECISION)
             )
-            clean_force_loss = self._compute_force_subset_loss(
-                clean_force_pred_norm[clean_mask].reshape(-1, 3),
-                force_target_norm[clean_mask].reshape(-1, 3),
-                coefficient=(pref_f * find_force) / real_count,
+            clean_error = self._force_error_sum(
+                clean_force_pred_norm[clean_mask], force_target_norm[clean_mask]
             )
-            loss += clean_force_loss
+            noise_error = clean_error.new_zeros(())
             if use_dens:
-                noise_force_loss = self._compute_force_subset_loss(
-                    denoising_force_pred_norm[noise_only_mask].reshape(-1, 3),
-                    noise_target[noise_only_mask].reshape(-1, 3),
-                    coefficient=(denoise_pref * find_force) / real_count,
+                noise_error = self._force_error_sum(
+                    denoising_force_pred_norm[noise_only_mask],
+                    noise_target[noise_only_mask],
                 )
-                loss += noise_force_loss
-            if self.loss_func == "mse":
-                diff_clean = clean_force_pred_norm[clean_mask].reshape(
-                    -1, 3
-                ) - force_target_norm[clean_mask].reshape(-1, 3)
-                diff_noise = denoising_force_pred_norm[noise_only_mask].reshape(
-                    -1, 3
-                ) - noise_target[noise_only_mask].reshape(-1, 3)
-                l2_num = diff_clean.square().sum() + diff_noise.square().sum()
-                l2_den = max(diff_clean.numel() + diff_noise.numel(), 1)
-                l2_force_loss = l2_num / l2_den
-                if not self.inference:
-                    more_loss["l2_force_loss"] = self.display_if_exist(
-                        l2_force_loss.detach(),
-                        find_force,
-                    )
-            elif self.loss_func == "mae":
-                pass
+            loss += (
+                (pref_f * clean_error + denoise_pref * noise_error)
+                * find_force
+                / real_count
+            )
+            if self.loss_func == "mse" and not self.inference:
+                more_loss["l2_force_loss"] = self.display_if_exist(
+                    ((clean_error + noise_error) / real_count).detach(), find_force
+                )
             clean_count = int(clean_mask.sum().item())
             if clean_count > 0:
                 clean_force_pred_phys = force_pred_phys[clean_mask].reshape(-1, 3)
