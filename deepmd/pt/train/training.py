@@ -41,6 +41,9 @@ from deepmd.dpmodel.train.data import (
 from deepmd.dpmodel.train.trainer import (
     should_display_step,
 )
+from deepmd.dpmodel.train.validation import (
+    resolve_best_checkpoint_dir,
+)
 from deepmd.dpmodel.utils.multi_task import (
     get_case_embd_config,
 )
@@ -125,7 +128,6 @@ from deepmd.pt_expt.train.gradient import (
 from deepmd.pt_expt.train.utils import (
     count_parameters,
     infer_env_defaults,
-    resolve_best_checkpoint_dir,
     scoped_env_defaults,
 )
 from deepmd.pt_expt.train.validation import (
@@ -368,11 +370,12 @@ class Trainer:
                 # sampling a few batches per system can miss rare elements
                 # entirely; scan every frame for the output statistics instead
                 get_sample.redu_stat_scanner = ReduStatScanner(
-                    lambda ntypes, keys, intensive: scan_redu_stats(
+                    lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
                         _training_data.dataloaders,
                         ntypes,
                         keys,
                         intensive=intensive,
+                        **kwargs,
                         min_pair_dist=_filter_enabled,
                         filter_enabled_by_system=getattr(
                             _training_data, "stat_filter_enabled", None

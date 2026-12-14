@@ -761,6 +761,36 @@ class TestLmdbDatasetGroups(unittest.TestCase):
                 shapes = {data.get_batch()["coord"].shape[1] for _ in range(20)}
                 self.assertEqual(shapes, {6, 8})
 
+    def test_task_policy_uses_grouped_epoch_lengths(self):
+        from deepmd.dpmodel.train.schedule import (
+            resolve_step_schedule,
+        )
+
+        trainer = Trainer.__new__(Trainer)
+        trainer.world_size = 1
+        trainer.training_data_by_task = {
+            "group": _build_data_system(
+                [
+                    {"systems": self.first, "batch_size": 1, "prob": 0.5},
+                    {"systems": self.second, "batch_size": 2, "prob": 0.5},
+                ],
+                ["O", "H"],
+            ),
+            "single": _build_data_system(
+                {"systems": self.first, "batch_size": 1}, ["O", "H"]
+            ),
+        }
+        for data in trainer.training_data_by_task.values():
+            self.addCleanup(data.close)
+        schedule = resolve_step_schedule(
+            {"numb_steps": 10, "model_prob_policy": "epoch_length"},
+            multi_task=True,
+            model_keys=["group", "single"],
+            training_data=trainer.training_data_by_task,
+            epoch_length=trainer._epoch_length,
+        )
+        np.testing.assert_allclose(schedule.model_prob, [0.8, 0.2])
+
     def test_group_probability_and_statistics_keep_sources_separate(self) -> None:
         data = _build_data_system(
             [
