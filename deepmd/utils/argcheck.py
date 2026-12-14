@@ -4100,8 +4100,8 @@ def long_range_args() -> Argument:
         "A long-range module added to the atomic energy of the energy fitting. "
         "It reads the same descriptor and is evaluated on complete systems: "
         "non-periodic ones directly, periodic ones in reciprocal space when "
-        "the module serves them. Currently validated with the DPA4C "
-        "descriptor."
+        "the module serves them. Currently validated with the DPA4 and DPA4C "
+        "descriptors."
     )
     return Argument(
         "long_range",
@@ -4197,7 +4197,9 @@ def model_args(
         "(bias and standard deviation of the fitting target) exactly, instead of "
         "estimating them from `data_stat_nbatch` batches per system. Recommended "
         "for datasets containing rare elements, whose bias is otherwise fitted "
-        "from too few frames. Input statistics still use `data_stat_nbatch`."
+        "from too few frames. In PyTorch fine-tuning, the per-type bias correction "
+        "uses the residuals of the current model on all eligible frames. "
+        "Input statistics still use `data_stat_nbatch`."
     )
     doc_data_bias_nsample = "The number of training samples in a system to compute and change the energy bias."
     doc_type_embedding = "The type embedding. In other backends, the type embedding is already included in the descriptor."
@@ -4210,7 +4212,11 @@ def model_args(
     doc_compress_config = "Model compression configurations"
     doc_spin = "The settings for systems with spin."
     doc_atom_exclude_types = "Exclude the atomic contribution of the listed atom types"
-    doc_pair_exclude_types = "The atom pairs of the listed types are not treated to be neighbors, i.e. they do not see each other."
+    doc_pair_exclude_types = (
+        "The listed atom-type pairs are not treated as neighbors. No pairs are "
+        "excluded by default. DPA4/SeZM models and the `bridging_method` shorthand "
+        "inherit `descriptor.exclude_types` when this field is omitted."
+    )
     doc_preset_out_bias = (
         "Fix the atomic output bias of chosen elements instead of fitting it from the data, keyed by output name. "
         "For an energy model it is the energy of an isolated atom, so with `vacuum_ref` in the fitting net an atom "
@@ -4303,7 +4309,6 @@ def model_args(
                 "pair_exclude_types",
                 list,
                 optional=True,
-                default=[],
                 doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
                 + doc_pair_exclude_types,
             ),
@@ -4666,6 +4671,7 @@ def sezm_model_args() -> Argument:
                 default={},
                 doc=supported_backends("pt", "pt_expt") + doc_info,
             ),
+            long_range_args(),
             *_bridging_method_args(),
             Argument(
                 "lora",
@@ -6894,6 +6900,14 @@ def training_args(
                 + "Multitask selection across ranks: synchronized or independent. "
                 "Requires at least two tasks; omission uses synchronized sampling.",
             ),
+            Argument(
+                "model_prob_policy",
+                str,
+                optional=True,
+                extra_check=lambda x: x in ("native_size", "epoch_length"),
+                doc=supported_backends("pt", "pt_expt")
+                + "Default task weights for fixed-step multi-task training: native_size (default) or epoch_length, proportional to nominal batches per task. Explicit model_prob takes precedence.",
+            ),
             Argument("model_prob", dict, optional=True, default={}, doc=doc_model_prob),
             Argument(
                 "num_epoch_dict",
@@ -7261,7 +7275,7 @@ def validating_args() -> Argument:
         "`best_ema.ckpt` prefix when EMA full validation is enabled). It is "
         "created recursively if it does not exist. If not set, the best "
         "checkpoints are written to the directory determined by "
-        "`training.save_ckpt`."
+        "`training.save_ckpt`. When a separate `training.save_dir` is used, PyTorch Exportable stores best files in a `<checkpoint basename>.best` subdirectory. To resume an older run with existing best records, set `validating.save_best_dir` to the original best directory."
     )
     doc_ema_full_validation = (
         "Whether to run the full validation flow on the EMA-smoothed model. "
@@ -7805,6 +7819,15 @@ def normalize(
     backend: str | None = None,
 ) -> dict[str, Any]:
     """Normalize config values and optionally run strict schema checks."""
+    training = data.get("training", {})
+    if "model_prob_policy" in training:
+        from deepmd.dpmodel.train.task_sampling import (
+            validate_model_prob_policy_backend,
+        )
+
+        validate_model_prob_policy_backend(training, backend)
+        if not multi_task or len(data.get("model", {}).get("model_dict", {})) < 2:
+            raise ValueError("training.model_prob_policy requires at least two tasks")
     base = Argument("base", dict, gen_args(multi_task=multi_task))
     data = base.normalize_value(data, trim_pattern="_*")
     training = data.get("training", {})
