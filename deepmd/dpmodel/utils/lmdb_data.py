@@ -4912,6 +4912,8 @@ def _copy_lmdb_source(
     frame_nlocs: list[int],
     frame_system_ids: list[int],
     system_id_offset: int,
+    source_ids: np.ndarray | None,
+    merged_ids: np.ndarray | None,
 ) -> tuple[int, dict, int]:
     """Copy one validated source under a ref-counted environment lease.
 
@@ -4933,6 +4935,8 @@ def _copy_lmdb_source(
                     continue
                 destination_key = format(frame_idx, dst_format).encode()
                 dst_txn.put(destination_key, raw)
+                if merged_ids is not None and source_ids is not None:
+                    merged_ids[frame_idx] = source_ids[source_index]
 
                 if source_nlocs is not None:
                     frame_nlocs.append(int(source_nlocs[source_index]))
@@ -5051,6 +5055,23 @@ def merge_lmdb(
                 source_metadata.append((src_path, _read_metadata(txn)))
         finally:
             _close_lmdb(src_path)
+    indexes = [
+        _StoredAvailability.from_metadata(meta, _parse_metadata(meta)[0])
+        for _, meta in source_metadata
+    ]
+    codes: dict[frozenset[str], int] = {}
+    merged_ids = None
+    if all(index is not None for index in indexes):
+        for index in indexes:
+            assert index is not None
+            for row in index.signatures:
+                codes.setdefault(row, len(codes))
+        if len(codes) > 1:
+            dtype = np.dtype(np.min_scalar_type(len(codes) - 1)).newbyteorder("<")
+            merged_ids = np.empty(
+                sum(_parse_metadata(m)[0] for _, m in source_metadata), dtype=dtype
+            )
+
     merged_type_map = _validate_merge_type_maps(source_metadata)
 
     if os.path.exists(dst_path):
@@ -5063,7 +5084,17 @@ def merge_lmdb(
     first_system_info: dict | None = None
     sys_id_offset = 0
     try:
-        for src_path, metadata in source_metadata:
+        for (src_path, metadata), index in zip(source_metadata, indexes, strict=True):
+            source_ids = None
+            if merged_ids is not None and index is not None:
+                remap = np.asarray(
+                    [codes[row] for row in index.signatures], dtype=merged_ids.dtype
+                )
+                source_ids = (
+                    np.broadcast_to(remap, (_parse_metadata(metadata)[0],))
+                    if index.frame_ids is None
+                    else remap[index.frame_ids]
+                )
             (
                 frame_idx,
                 source_system_info,
@@ -5077,6 +5108,8 @@ def merge_lmdb(
                 frame_nlocs,
                 frame_system_ids,
                 sys_id_offset,
+                source_ids,
+                merged_ids,
             )
             if first_system_info is None:
                 first_system_info = source_system_info
@@ -5088,6 +5121,14 @@ def merge_lmdb(
             "frame_nlocs": frame_nlocs,
             "frame_system_ids": frame_system_ids,
         }
+        if codes:
+            label_index: dict[str, Any] = {
+                "version": 1,
+                "signatures": [sorted(row) for row in codes],
+            }
+            if merged_ids is not None:
+                label_index["frame_ids"] = merged_ids[:frame_idx].tobytes()
+            merged_meta["label_availability"] = label_index
         if merged_type_map is not None:
             merged_meta["type_map"] = merged_type_map
         with dst_env.begin(write=True) as transaction:
