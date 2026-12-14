@@ -636,12 +636,29 @@ class DeepmdDataSystem:
         """
         b_data = {}
         max_natoms = max(bb["natoms_vec"][0] for bb in batch_data)
+        ntypes = self.get_ntypes()
         # natoms_vec
-        natoms_vec = np.zeros(2 + self.get_ntypes(), dtype=int)
+        natoms_vec = np.zeros(2 + ntypes, dtype=int)
         natoms_vec[0:3] = max_natoms
         b_data["natoms_vec"] = natoms_vec
-        # real_natoms_vec
-        real_natoms_vec = np.vstack([bb["natoms_vec"] for bb in batch_data])
+        # real_natoms_vec: use each source frame's actual composition when
+        # present (mixed-type children whose type.raw is a placeholder), and
+        # fall back to the fixed system natoms_vec for fixed-composition data.
+        real_natoms_rows = []
+        for bb in batch_data:
+            if "real_natoms_vec" in bb:
+                row = np.asarray(bb["real_natoms_vec"], dtype=int)
+                row = row.reshape(-1, row.shape[-1])
+                if row.shape[1] < 2 + ntypes:
+                    padded = np.zeros((row.shape[0], 2 + ntypes), dtype=int)
+                    padded[:, : row.shape[1]] = row
+                    row = padded
+                real_natoms_rows.append(row)
+            else:
+                real_natoms_rows.append(
+                    np.asarray(bb["natoms_vec"], dtype=int).reshape(1, -1)
+                )
+        real_natoms_vec = np.vstack(real_natoms_rows)
         b_data["real_natoms_vec"] = real_natoms_vec
         # type
         type_vec = np.full((len(batch_data), max_natoms), -1, dtype=int)
@@ -772,6 +789,22 @@ class DeepmdDataSystem:
         """Return optimizer workloads for the replicated NumPy data reader."""
         return np.asarray(self.nbatches, dtype=np.float64) / world_size
 
+    def get_stat_coverage_pool(self, sys_idx: int) -> int:
+        """Return the coverage pool identifier for statistical system ``sys_idx``.
+
+        Under ``batch_size="mixed:N"``, every statistical system draws from the
+        same shared pool, so coverage is checked once across all of them.
+        """
+        if self.mixed_systems:
+            return 0
+        return sys_idx
+
+    def has_stat_label(self, sys_idx: int, key: str) -> bool:
+        """Return whether statistical system ``sys_idx`` (or mixed pool) can provide ``key``."""
+        if self.mixed_systems:
+            return any(ds.has_stat_label(key) for ds in self.data_systems)
+        return self.data_systems[sys_idx].has_stat_label(key)
+
     def get_stat_possible_types(self, sys_idx: int) -> np.ndarray | None:
         """Return model type indices that can appear in statistical system ``sys_idx``."""
         if self.mixed_systems:
@@ -824,14 +857,9 @@ class DeepmdDataSystem:
         frame_batch["default_mesh"] = self.default_mesh[system_idx]
         if not self.mixed_systems:
             return frame_batch
-        # Reuse the production mixed-batch merger so atomic arrays and labels
-        # follow the exact same padding rules as randomly sampled mixed batches.
-        merged_batch = self._merge_batch_data([frame_batch])
-        if "real_natoms_vec" in frame_batch:
-            # _merge_batch_data derives this field from fixed system composition;
-            # preserve the actual per-frame composition for mixed-type children.
-            merged_batch["real_natoms_vec"] = frame_batch["real_natoms_vec"]
-        return merged_batch
+        # Reuse the production mixed-batch merger so atomic arrays, labels, and
+        # real_natoms_vec follow the exact same rules as randomly sampled batches.
+        return self._merge_batch_data([frame_batch])
 
     def print_summary(self, name: str) -> None:
         print_summary(

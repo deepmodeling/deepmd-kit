@@ -14,8 +14,6 @@ from unittest.mock import (
     patch,
 )
 
-import lmdb
-import msgpack
 import numpy as np
 import torch
 
@@ -46,6 +44,11 @@ from deepmd.utils.data_group import (
 )
 from deepmd.utils.path import (
     DPPath,
+)
+
+from ..common.mixed_type_data import (
+    create_mixed_type_lmdb,
+    write_mixed_npy_system,
 )
 
 
@@ -128,94 +131,6 @@ class _FakeMixedDataset:
         del dataloader
         with torch.device("cpu"):
             return collate_batch([self[int(token)]])
-
-
-def _write_pt_mixed_npy_system(
-    root: Path,
-    sets: list[dict],
-    *,
-    type_map: list[str],
-    type_raw: list[int] | None = None,
-) -> Path:
-    """Create a real mixed-type NumPy system directory on disk."""
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "type_map.raw").write_text("\n".join(type_map) + "\n")
-    first_types = np.asarray(sets[0]["real_atom_types"])
-    natoms = first_types.shape[1]
-    if type_raw is None:
-        type_raw = [0] * natoms
-    (root / "type.raw").write_text("\n".join(str(t) for t in type_raw) + "\n")
-    for idx, spec in enumerate(sets):
-        set_dir = root / f"set.{idx:03d}"
-        set_dir.mkdir(parents=True, exist_ok=True)
-        real_types = np.asarray(spec["real_atom_types"])
-        nframes = real_types.shape[0]
-        coords = np.asarray(spec["coord"], dtype=np.float64).reshape(nframes, -1)
-        boxes = np.tile((np.eye(3) * 10.0).reshape(-1), (nframes, 1)).astype(np.float64)
-        np.save(set_dir / "coord.npy", coords)
-        np.save(set_dir / "box.npy", boxes)
-        np.save(set_dir / "real_atom_types.npy", real_types)
-        if "energy" in spec and spec["energy"] is not None:
-            np.save(
-                set_dir / "energy.npy",
-                np.asarray(spec["energy"], dtype=np.float64).reshape(nframes, 1),
-            )
-    return root
-
-
-def _create_pt_mixed_lmdb(
-    path: Path,
-    frames: list[dict],
-    *,
-    type_map: list[str],
-) -> Path:
-    """Create a real LMDB dataset on disk for PyTorch stat tests."""
-    env = lmdb.open(str(path), map_size=10 * 1024 * 1024)
-    with env.begin(write=True) as txn:
-        meta = {
-            "nframes": len(frames),
-            "frame_idx_fmt": "012d",
-            "type_map": list(type_map),
-            "frame_nlocs": [len(frame["atom_types"]) for frame in frames],
-            "system_info": {
-                "natoms": [len(frames[0]["atom_types"])] + [0] * (len(type_map) - 1),
-                "formula": "test",
-            },
-        }
-        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
-        for idx, spec in enumerate(frames):
-            atype = np.asarray(spec["atom_types"], dtype=np.int64)
-            coord = np.asarray(spec["coord"], dtype=np.float64).reshape(-1, 3)
-            box = (np.eye(3) * 10.0).astype(np.float64)
-            ener = np.asarray([spec["energy"]], dtype=np.float64)
-            record = {
-                "atom_types": {
-                    "type": "<i8",
-                    "shape": atype.shape,
-                    "data": atype.tobytes(),
-                },
-                "coords": {
-                    "type": "<f8",
-                    "shape": coord.shape,
-                    "data": coord.tobytes(),
-                },
-                "cells": {
-                    "type": "<f8",
-                    "shape": box.shape,
-                    "data": box.tobytes(),
-                },
-                "energies": {
-                    "type": "<f8",
-                    "shape": ener.shape,
-                    "data": ener.tobytes(),
-                },
-            }
-            txn.put(
-                format(idx, "012d").encode(),
-                msgpack.packb(record, use_bin_type=True),
-            )
-    env.close()
-    return path
 
 
 class TestStatSamplingCoverage(unittest.TestCase):
@@ -321,7 +236,7 @@ class TestStatSamplingCoverage(unittest.TestCase):
         ]
 
         # Case 1: energy 7 only on C-C; rare C-O is unlabeled.
-        sys_labeled_cc = _write_pt_mixed_npy_system(
+        sys_labeled_cc = write_mixed_npy_system(
             self.tmpdir / "pt_labeled_cc",
             [
                 {
@@ -350,7 +265,7 @@ class TestStatSamplingCoverage(unittest.TestCase):
         np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 0.0])
 
         # Case 2: energy 7 only on rare C-O; C-C is unlabeled (placeholder 0).
-        sys_labeled_co = _write_pt_mixed_npy_system(
+        sys_labeled_co = write_mixed_npy_system(
             self.tmpdir / "pt_labeled_co",
             [
                 {
@@ -379,7 +294,7 @@ class TestStatSamplingCoverage(unittest.TestCase):
         np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 3.5])
 
         # Case 3: unlabeled C-O followed by labeled C-O -> prefer labeled C-O.
-        sys_later_labeled = _write_pt_mixed_npy_system(
+        sys_later_labeled = write_mixed_npy_system(
             self.tmpdir / "pt_later_labeled",
             [
                 {
@@ -411,7 +326,7 @@ class TestStatSamplingCoverage(unittest.TestCase):
 
     def test_real_npy_integral_float_atom_types_in_pt(self) -> None:
         """Integral float real_atom_types.npy works with PT type_map remapping."""
-        sys_dir = _write_pt_mixed_npy_system(
+        sys_dir = write_mixed_npy_system(
             self.tmpdir / "pt_float_types",
             [
                 {
@@ -444,7 +359,7 @@ class TestStatSamplingCoverage(unittest.TestCase):
     ) -> None:
         """Dataset fallback collation shares collate_batch without cyclic imports."""
         self.assertIs(dataset_collate_batch, collate_batch)
-        sys_dir = _write_pt_mixed_npy_system(
+        sys_dir = write_mixed_npy_system(
             self.tmpdir / "pt_dataset_collate",
             [
                 {
@@ -479,7 +394,7 @@ class TestStatSamplingCoverage(unittest.TestCase):
                 "energy": 10.0,
             },
         ]
-        lmdb_path = _create_pt_mixed_lmdb(
+        lmdb_path = create_mixed_type_lmdb(
             self.tmpdir / "pt_rare.lmdb", lmdb_frames, type_map=["C", "O"]
         )
         lmdb_ds = LmdbDataset(str(lmdb_path), ["C", "O"], batch_size=1)
@@ -497,7 +412,7 @@ class TestStatSamplingCoverage(unittest.TestCase):
             lmdb_ds.close()
 
         # Grouped NPY + LMDB dataset in PT.
-        npy_dir = _write_pt_mixed_npy_system(
+        npy_dir = write_mixed_npy_system(
             self.tmpdir / "pt_grouped_npy",
             [
                 {
@@ -535,6 +450,83 @@ class TestStatSamplingCoverage(unittest.TestCase):
             np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 6.5])
         finally:
             grouped.close()
+
+    def test_real_npy_pt_prioritizes_energy_over_forces_only_in_both_orders(
+        self,
+    ) -> None:
+        """PT sampling prioritizes energy-bearing candidates over forces-only ones."""
+        force_zero = [[0.1, 0.0, 0.0, -0.1, 0.0, 0.0]]
+        cc_both = {
+            "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+            "energy": [7.0],
+            "force": force_zero,
+        }
+        co_force_only = {
+            "coord": [[0.0, 0.0, 0.0, 2.5, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+            "energy": None,
+            "force": force_zero,
+        }
+        co_energy_only = {
+            "coord": [[0.0, 0.0, 0.0, 2.6, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 1]], dtype=np.int32),
+            "energy": [10.0],
+            "force": None,
+        }
+        reqs = [
+            DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True),
+            DataRequirementItem("force", 3, atomic=True, must=False, high_prec=False),
+        ]
+        for order_name, candidates in (
+            ("forces_first", [co_force_only, co_energy_only]),
+            ("energy_first", [co_energy_only, co_force_only]),
+        ):
+            with self.subTest(order=order_name):
+                sys_dir = write_mixed_npy_system(
+                    self.tmpdir / f"pt_{order_name}",
+                    [cc_both, *candidates],
+                    type_map=["C", "O"],
+                )
+                loader = DpLoaderSet(
+                    [str(sys_dir)],
+                    batch_size=1,
+                    type_map=["C", "O"],
+                    shuffle=False,
+                )
+                loader.add_data_requirement(reqs)
+                sampled = make_stat_input(
+                    loader.systems, loader.dataloaders, nbatches=1
+                )
+                self.assertEqual(
+                    collect_observed_types(sampled, ["C", "O"]), ["C", "O"]
+                )
+                bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+                np.testing.assert_allclose(
+                    bias["energy"].cpu().numpy().ravel(), [3.5, 6.5]
+                )
+
+        # Also verify a compatible forces-only candidate does not preempt an
+        # incompatible energy-bearing candidate when the base sample is forces-only.
+        cc_force_only = {
+            "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+            "energy": None,
+            "force": force_zero,
+        }
+        sys_compat_force = write_mixed_npy_system(
+            self.tmpdir / "pt_compat_force_base",
+            [cc_force_only, co_force_only, co_energy_only],
+            type_map=["C", "O"],
+        )
+        loader = DpLoaderSet(
+            [str(sys_compat_force)], batch_size=1, type_map=["C", "O"], shuffle=False
+        )
+        loader.add_data_requirement(reqs)
+        sampled = make_stat_input(loader.systems, loader.dataloaders, nbatches=1)
+        self.assertEqual(collect_observed_types(sampled, ["C", "O"]), ["C", "O"])
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [5.0, 5.0])
 
 
 class TestObservedTypeStatFile(unittest.TestCase):

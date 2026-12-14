@@ -29,7 +29,9 @@ from deepmd.pt.utils.utils import (
     to_torch_tensor,
 )
 from deepmd.utils.model_stat import (
+    batch_has_output_label,
     label_availability,
+    resolve_stat_label_keys,
     select_missing_type_batches,
 )
 from deepmd.utils.out_stat import (
@@ -162,6 +164,7 @@ def make_stat_input(
     min_pair_dist: float = 0.0,
     *,
     filter_enabled_by_system: Sequence[bool] | None = None,
+    stat_keys: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Pack data for statistics.
 
@@ -181,6 +184,11 @@ def make_stat_input(
     filter_enabled_by_system
         Optional source-specific filter policies for grouped datasets. The
         registered requirements retain each source's filter radius.
+    stat_keys
+        Optional output label keys whose bias statistics are being constrained.
+        When ``None``, candidate output-bias keys are inferred from the sampled
+        batches' ``find_*`` flags, excluding inputs, filters, weights, and
+        derivative labels.
 
     Returns
     -------
@@ -227,6 +235,7 @@ def make_stat_input(
                 datasets[system_index],
                 filter_enabled=filter_enabled,
                 dataloader=dataloader,
+                stat_keys=stat_keys,
             )
 
         if not sys_stat:
@@ -339,6 +348,7 @@ def _append_missing_type_frames(
     filter_enabled: bool = False,
     *,
     dataloader: Any = None,
+    stat_keys: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Add representative mixed-type frames for atom types missed by sampling.
 
@@ -358,17 +368,50 @@ def _append_missing_type_frames(
     if len(sampled_natoms_vec) == 0:
         return []
     sampled_counts = (
-        torch.cat(sampled_natoms_vec, dim=0)[:, 2:].sum(dim=0).detach().cpu().numpy()
+        torch.cat(sampled_natoms_vec, dim=0)[:, 2:]
+        .sum(dim=0)
+        .detach()
+        .cpu()
+        .numpy()
+        .astype(np.int64, copy=False)
     )
+    target_keys = resolve_stat_label_keys([sys_stat], stat_keys)
+    sampled_label_counts = {
+        key: (
+            sampled_counts.copy()
+            if batch_has_output_label(sys_stat, key)
+            else np.zeros_like(sampled_counts)
+        )
+        for key in target_keys
+    }
+    has_label_hook = getattr(dataset, "has_stat_label", None)
+    active_stat_keys: list[str] = []
+    for key in target_keys:
+        if (
+            sampled_label_counts[key].sum() > 0
+            or has_label_hook is None
+            or has_label_hook(key, dataloader)
+        ):
+            active_stat_keys.append(key)
 
     get_possible = getattr(dataset, "get_stat_possible_types", None)
     if get_possible is not None:
         possible = get_possible(dataloader)
         if possible is not None and len(possible) > 0:
-            if np.all(sampled_counts[possible] > 0):
+            obs_covered = bool(np.all(sampled_counts[possible] > 0))
+            labels_covered = all(
+                bool(np.all(sampled_label_counts[key][possible] > 0))
+                for key in active_stat_keys
+            )
+            if obs_covered and labels_covered:
                 return []
-    elif np.all(sampled_counts > 0):
-        return []
+    else:
+        obs_covered = bool(np.all(sampled_counts > 0))
+        labels_covered = all(
+            bool(np.all(sampled_label_counts[key] > 0)) for key in active_stat_keys
+        )
+        if obs_covered and labels_covered:
+            return []
 
     get_coverage = getattr(dataset, "get_stat_type_coverage", None)
     get_frame_batch = getattr(dataset, "get_stat_frame_batch", None)
@@ -424,6 +467,8 @@ def _append_missing_type_frames(
         load_candidate=_load_candidate,
         is_compatible=lambda batch: _is_compatible_pt_batch(sys_stat, batch),
         append_to_base=_append_to_base,
+        stat_keys=active_stat_keys,
+        sampled_label_counts=sampled_label_counts,
         logger=log,
         warning_context=f"filter_enabled={filter_enabled}",
     )

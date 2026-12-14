@@ -106,6 +106,11 @@ class DeepmdDataSetForLoader(Dataset):
     def preload_and_modify_all_data_torch(self) -> None:
         self._data_system.preload_and_modify_all_data_torch(max(1, NUM_WORKERS))
 
+    def has_stat_label(self, key: str, dataloader: Any = None) -> bool:
+        """Return whether any set in this dataset may provide labels for ``key``."""
+        del dataloader
+        return self._data_system.has_stat_label(key)
+
     def get_stat_possible_types(self, dataloader: Any = None) -> np.ndarray | None:
         """Return model type indices that can occur in this dataset."""
         del dataloader

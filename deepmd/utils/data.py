@@ -9,6 +9,7 @@ import logging
 from collections.abc import (
     Iterable,
     Iterator,
+    Mapping,
 )
 from concurrent.futures import (
     ThreadPoolExecutor,
@@ -709,6 +710,75 @@ class DeepmdData:
         tmp = np.append(tmp, natoms_vec)
         return tmp.astype(np.int32)
 
+    def _locate_frame(self, index: int) -> tuple[DPPath, int, int]:
+        """Validate a global frame index and resolve its set directory and offset."""
+        if index < 0 or index >= self.nframes:
+            raise IndexError(f"Frame index {index} out of range [0, {self.nframes})")
+        set_idx = bisect.bisect_right(self.prefix_sum, index)
+        set_dir = self.dirs[set_idx]
+        if not isinstance(set_dir, DPPath):
+            set_dir = DPPath(set_dir)
+        prev_end = 0 if set_idx == 0 else self.prefix_sum[set_idx - 1]
+        local_idx = index - prev_end
+        set_nframes = self.prefix_sum[set_idx] - prev_end
+        return set_dir, local_idx, set_nframes
+
+    def _load_single_frame_types(
+        self,
+        set_dir: DPPath,
+        local_idx: int,
+        set_nframes: int,
+        *,
+        batched: bool,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Load validated atom types (and ``real_natoms_vec`` if mixed) for one frame."""
+        if not self.mixed_type:
+            atom_type = self.atom_type[self.idx_map]
+            return (atom_type.reshape(1, -1) if batched else atom_type), None
+        type_path = set_dir / "real_atom_types.npy"
+        # For HDF5 files, use load_numpy; for filesystem, use memmap.
+        if isinstance(type_path, DPH5Path):
+            mmap_types = type_path.load_numpy()
+        else:
+            mmap_types = self._get_memmap(type_path)
+        frames = mmap_types.reshape(set_nframes, self.natoms)
+        raw_types = frames[local_idx : local_idx + 1] if batched else frames[local_idx]
+        return self._mixed_frame_types(raw_types, set_dir)
+
+    def _validate_frame_major_extents(
+        self,
+        data: Mapping[str, Any],
+        set_dir: DPPath,
+        *,
+        batched: bool,
+    ) -> None:
+        """Ensure all available frame-major fields in one frame share one extent.
+
+        A grid/density mismatch would otherwise broadcast silently (or fail
+        with a raw size error) far downstream in the loss.
+        """
+        min_ndim = 3 if batched else 2
+        frame_major_extents = {}
+        for kk, vv in self.data_dict.items():
+            if (
+                vv.get("special_shape") == "frame_major"
+                and kk in data
+                and float(data.get("find_" + kk, 0.0)) == 1.0
+            ):
+                arr = data[kk]
+                extent = (
+                    arr.shape[-2]
+                    if arr.ndim >= min_ndim
+                    else arr.shape[-1] // vv["ndof"]
+                )
+                frame_major_extents[kk] = extent
+        if len(set(frame_major_extents.values())) > 1:
+            raise ValueError(
+                f"The frame-major data in {set_dir} have inconsistent "
+                f"extents {frame_major_extents}; grid and density labels "
+                "must share the same number of points"
+            )
+
     def get_single_frame(self, index: int, num_worker: int) -> dict:
         """Orchestrates loading a single frame efficiently using memmap."""
         # Check if we have a cached modified frame and use_modifier_cache is True
@@ -719,21 +789,8 @@ class DeepmdData:
         ):
             return self._modified_frame_cache[index]
 
-        if index < 0 or index >= self.nframes:
-            raise IndexError(f"Frame index {index} out of range [0, {self.nframes})")
-        # 1. Find the correct set directory and local frame index
-        set_idx = bisect.bisect_right(self.prefix_sum, index)
-        set_dir = self.dirs[set_idx]
-        if not isinstance(set_dir, DPPath):
-            set_dir = DPPath(set_dir)
-        # Calculate local index within the set.* directory
-        local_idx = index - (0 if set_idx == 0 else self.prefix_sum[set_idx - 1])
-        # Calculate the number of frames in this set to avoid redundant _get_nframes calls
-        set_nframes = (
-            self.prefix_sum[set_idx]
-            if set_idx == 0
-            else self.prefix_sum[set_idx] - self.prefix_sum[set_idx - 1]
-        )
+        # 1. Validate index and resolve the containing set directory
+        set_dir, local_idx, set_nframes = self._locate_frame(index)
 
         frame_data = {}
         # 2. Concurrently load all non-reduced items
@@ -765,43 +822,16 @@ class DeepmdData:
             frame_data[key] = np.sum(tmp_in, axis=0)
 
         # 4. Handle atom types (mixed or standard)
-        if self.mixed_type:
-            type_path = set_dir / "real_atom_types.npy"
-            # For HDF5 files, use load_numpy; for filesystem, use memmap
-            if isinstance(type_path, DPH5Path):
-                mmap_types = type_path.load_numpy()
-            else:
-                mmap_types = self._get_memmap(type_path)
-            frame_data["type"], frame_data["real_natoms_vec"] = self._mixed_frame_types(
-                mmap_types[local_idx], set_dir
-            )
-        else:
-            frame_data["type"] = self.atom_type[self.idx_map]
+        frame_types, real_natoms_vec = self._load_single_frame_types(
+            set_dir, local_idx, set_nframes, batched=False
+        )
+        frame_data["type"] = frame_types
+        if real_natoms_vec is not None:
+            frame_data["real_natoms_vec"] = real_natoms_vec
 
-        # 5. Standardize keys
+        # 5. Standardize keys and validate frame-major extents
         frame_data = {kk.replace("atomic", "atom"): vv for kk, vv in frame_data.items()}
-
-        # frame-major keys of one frame must agree on the point extent: a
-        # grid/density mismatch would otherwise broadcast silently (or fail
-        # with a raw size error) far downstream in the loss. The per-frame
-        # payload is (npoints, ndof) for a 3-D source array and (npoints*ndof,)
-        # for a flattened one.
-        frame_major_extents = {}
-        for kk, vv in self.data_dict.items():
-            if (
-                vv.get("special_shape") == "frame_major"
-                and kk in frame_data
-                and float(frame_data.get("find_" + kk, 0.0)) == 1.0
-            ):
-                arr = frame_data[kk]
-                extent = arr.shape[-2] if arr.ndim >= 2 else arr.shape[-1] // vv["ndof"]
-                frame_major_extents[kk] = extent
-        if len(set(frame_major_extents.values())) > 1:
-            raise ValueError(
-                f"The frame-major data in {set_dir} have inconsistent "
-                f"extents {frame_major_extents}; grid and density labels "
-                "must share the same number of points"
-            )
+        self._validate_frame_major_extents(frame_data, set_dir, batched=False)
 
         # 6. Reshape non-atomic data to match expected format [ndof];
         # frame-major arrays keep their per-frame (npoints, ndof) layout
@@ -889,6 +919,21 @@ class DeepmdData:
             frame_offset = frame_end
         return counts, frames_for_type
 
+    def has_stat_label(self, key: str) -> bool:
+        """Return whether any set may supply global or atomic labels for ``key``."""
+        if self.modifier is not None:
+            return True
+        for candidate in (key, f"atom_{key}", f"atomic_{key}"):
+            info = self.data_dict.get(candidate)
+            if info is None:
+                continue
+            source_key = info["reduce"] if info["reduce"] is not None else candidate
+            for set_dir in self.dirs:
+                set_path = set_dir if isinstance(set_dir, DPPath) else DPPath(set_dir)
+                if self._get_data_path(set_path, source_key).is_file():
+                    return True
+        return False
+
     def get_single_batch(self, index: int) -> dict[str, Any]:
         """Load one frame in the exact batch layout returned by :meth:`get_batch`.
 
@@ -897,18 +942,7 @@ class DeepmdData:
         have shape ``(1, ndof)``, ``box`` retains its array layout, and
         single-frame-only keys (``atype``, ``fid``) are omitted.
         """
-        if index < 0 or index >= self.nframes:
-            raise IndexError(f"Frame index {index} out of range [0, {self.nframes})")
-        set_idx = bisect.bisect_right(self.prefix_sum, index)
-        set_dir = self.dirs[set_idx]
-        if not isinstance(set_dir, DPPath):
-            set_dir = DPPath(set_dir)
-        local_idx = index - (0 if set_idx == 0 else self.prefix_sum[set_idx - 1])
-        set_nframes = (
-            self.prefix_sum[set_idx]
-            if set_idx == 0
-            else self.prefix_sum[set_idx] - self.prefix_sum[set_idx - 1]
-        )
+        set_dir, local_idx, set_nframes = self._locate_frame(index)
 
         # Reuse the already-loaded set cache when it matches without advancing
         # batch iteration counters or mutating RNG state.
@@ -952,37 +986,14 @@ class DeepmdData:
                     np.reshape(tmp_in, [1, self.natoms, ndof]), axis=1
                 )
 
-        frame_major_extents = {}
-        for kk, vv in self.data_dict.items():
-            if (
-                vv.get("special_shape") == "frame_major"
-                and kk in batch_data
-                and float(batch_data.get("find_" + kk, 0.0)) == 1.0
-            ):
-                arr = batch_data[kk]
-                extent = arr.shape[-2] if arr.ndim >= 3 else arr.shape[-1] // vv["ndof"]
-                frame_major_extents[kk] = extent
-        if len(set(frame_major_extents.values())) > 1:
-            raise ValueError(
-                f"The frame-major data in {set_dir} have inconsistent "
-                f"extents {frame_major_extents}; grid and density labels "
-                "must share the same number of points"
-            )
+        self._validate_frame_major_extents(batch_data, set_dir, batched=True)
 
-        if self.mixed_type:
-            type_path = set_dir / "real_atom_types.npy"
-            if isinstance(type_path, DPH5Path):
-                mmap_types = type_path.load_numpy()
-            else:
-                mmap_types = self._get_memmap(type_path)
-            frame_types = mmap_types.reshape(set_nframes, self.natoms)[
-                local_idx : local_idx + 1
-            ]
-            batch_data["type"], batch_data["real_natoms_vec"] = self._mixed_frame_types(
-                frame_types, set_dir
-            )
-        else:
-            batch_data["type"] = self.atom_type[self.idx_map].reshape(1, -1)
+        batch_types, real_natoms_vec = self._load_single_frame_types(
+            set_dir, local_idx, set_nframes, batched=True
+        )
+        batch_data["type"] = batch_types
+        if real_natoms_vec is not None:
+            batch_data["real_natoms_vec"] = real_natoms_vec
 
         batch_data = {kk.replace("atomic", "atom"): vv for kk, vv in batch_data.items()}
         if self.modifier is not None:

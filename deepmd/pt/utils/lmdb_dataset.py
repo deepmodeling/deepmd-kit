@@ -432,6 +432,21 @@ class LmdbDataset(Dataset):
     def sampler_list(self) -> list:
         return [self._batch_sampler]
 
+    def has_stat_label(self, key: str, dataloader: Any = None) -> bool:
+        """Return whether this homogeneous LMDB stat group can provide ``key``."""
+        if self._reader._decode_config.frame_transform is not None:
+            return True
+        subset = getattr(dataloader, "dataset", None)
+        if isinstance(subset, torch.utils.data.Subset) and subset.dataset is self:
+            if len(subset.indices) == 0:
+                return False
+            from deepmd.utils.model_stat import (
+                batch_has_output_label,
+            )
+
+            return batch_has_output_label(self[int(subset.indices[0])], key)
+        return True
+
     def get_stat_possible_types(self, dataloader: Any = None) -> np.ndarray | None:
         """Return model type indices that can appear in this LMDB dataset."""
         del dataloader

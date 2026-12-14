@@ -247,6 +247,27 @@ class LmdbDataSystem:
         batch_size = self._reader.get_batch_size_for_nloc(nloc)
         return (nframes + batch_size - 1) // batch_size
 
+    def has_stat_label(self, sys_idx: int, key: str) -> bool:
+        """Return whether LMDB stat group ``sys_idx`` can provide ``key``."""
+        if not 0 <= sys_idx < len(self._stat_groups):
+            raise IndexError(
+                f"Statistical system index {sys_idx} is out of range for "
+                f"{len(self._stat_groups)} homogeneous groups."
+            )
+        if self._reader._decode_config.frame_transform is not None:
+            return True
+        _nloc, group_indices = self._stat_groups[sys_idx]
+        if len(group_indices) == 0:
+            return False
+        from deepmd.utils.model_stat import (
+            batch_has_output_label,
+        )
+
+        # Every frame in one homogeneous LMDB stat group shares the same
+        # availability mask, so inspecting one frame decides the whole group.
+        sample = self._reader.decode_batch([int(group_indices[0])], ragged=False)
+        return batch_has_output_label(sample, key)
+
     def get_stat_possible_types(self, sys_idx: int) -> np.ndarray | None:
         """Return model type indices that can appear in statistical system ``sys_idx``."""
         if not 0 <= sys_idx < len(self._stat_groups):
