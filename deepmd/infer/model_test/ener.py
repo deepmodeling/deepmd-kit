@@ -157,7 +157,7 @@ def _write_energy_test_details(
     *,
     detail_path: Path,
     system: str,
-    natoms: int,
+    atom_counts: np.ndarray,
     append_detail: bool,
     reference_energy: np.ndarray,
     prediction_energy: np.ndarray,
@@ -192,7 +192,8 @@ def _write_energy_test_details(
         header=f"{system}: data_e pred_e",
         append=append_detail,
     )
-    pe_atom = pe / natoms
+    denominator = np.where(atom_counts > 0, atom_counts, np.nan)[:, None]
+    pe_atom = pe / denominator
     save_txt_file(
         detail_path.with_suffix(".e_peratom.out"),
         pe_atom,
@@ -270,7 +271,7 @@ def _write_energy_test_details(
             "pred_vyy pred_vyz pred_vzx pred_vzy pred_vzz",
             append=append_detail,
         )
-        pv_atom = pv / natoms
+        pv_atom = pv / denominator
         save_txt_file(
             detail_path.with_suffix(".v_peratom.out"),
             pv_atom,
@@ -606,7 +607,7 @@ class EnerTester(ModelTester):
                 detail_path=context.detail_path,
                 system=context.system,
                 symm_virial=self.symm_virial,
-                natoms=natoms,
+                atom_counts=real_atoms.sum(axis=1),
                 append_detail=context.append_detail,
                 reference_energy=test_data["energy"],
                 prediction_energy=energy,

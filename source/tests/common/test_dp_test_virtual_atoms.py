@@ -63,6 +63,7 @@ def _evaluate(
     find_force=1.0,
     mixed_type=True,
     zero_real_pref=False,
+    periodic=False,
 ):
     """Evaluate padding cases together and per frame for reduction checks."""
     types = np.asarray(types)
@@ -79,21 +80,21 @@ def _evaluate(
         atom_pref[valid] = 0.0
     labels = {
         "type": types,
-        "box": np.zeros((nframes, 9)),
+        "box": np.tile(np.eye(3).reshape(1, 9), (nframes, 1)),
         "coord": np.zeros((nframes, natoms * 3)),
-        "energy": np.zeros((nframes, 1)),
-        "virial": np.zeros((nframes, 9)),
+        "energy": np.full((nframes, 1), 6.0),
+        "virial": np.full((nframes, 9), 4.0),
         "force": np.zeros_like(force),
         "hessian": np.zeros((nframes, (natoms * 3) ** 2)),
         "atom_pref": atom_pref,
         "find_energy": 0.0,
         "find_force": find_force,
-        "find_virial": 0.0,
+        "find_virial": float(periodic),
         "find_atom_pref": 1.0,
     }
     context = ChunkContext("padding", detail_file, False, 0)
     tester = EnerTester(_Evaluator(force, hessian), atomic=False)
-    data = SimpleNamespace(mixed_type=mixed_type, pbc=False)
+    data = SimpleNamespace(mixed_type=mixed_type, pbc=periodic)
     errors = tester.evaluate_chunk(data, labels, context)
 
     chunks = []
@@ -184,3 +185,14 @@ def test_padding_keeps_detail_file_layout(tmp_path):
     _evaluate([[0, -1], [-1, 0]], 10.0, detail_file=detail)
     assert np.loadtxt(detail + ".f.out").shape == (4, 6)
     assert np.loadtxt(detail + ".h.out").shape == (72, 2)
+
+
+def test_per_atom_details_use_real_counts(tmp_path):
+    detail = str(tmp_path / "counts")
+    _evaluate([[0, -1], [0, 1], [-1, -1]], 10.0, detail_file=detail, periodic=True)
+    np.testing.assert_allclose(
+        np.loadtxt(detail + ".e_peratom.out")[:, 0], [6, 3, np.nan]
+    )
+    np.testing.assert_allclose(
+        np.loadtxt(detail + ".v_peratom.out")[:, 0], [4, 2, np.nan]
+    )
