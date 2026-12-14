@@ -197,6 +197,45 @@ class VesinNeighborList(NeighborList):
         return extended_coord, extended_atype, nlist, mapping
 
 
+def _deduplicate_ghosts(
+    ghost_j: torch.Tensor,
+    ghost_s: torch.Tensor,
+    nloc: int,
+    shift_bias: int = 512,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Deduplicate periodic ghost images by unique ``(j, sx, sy, sz)``.
+
+    Returns ``(unique_j, unique_s, inverse_indices)`` where ``inverse_indices``
+    maps each periodic edge to its unique ghost index in ``[0, n_unique)``.
+    Uses 1D bit-packed ``int64`` keys when ``j`` and shifts fit within
+    ``33 + 3 * 10 = 63`` non-sign bits so ``torch.unique`` runs a 1D radix
+    sort rather than lexicographic 2D sorting.
+    """
+    shift_mask = 0x3FF
+    if shift_bias == 512 and nloc < (1 << 33) and int(ghost_s.abs().max()) < shift_bias:
+        keys = (
+            (ghost_j << 30)
+            | ((ghost_s[:, 0] + shift_bias) << 20)
+            | ((ghost_s[:, 1] + shift_bias) << 10)
+            | (ghost_s[:, 2] + shift_bias)
+        )
+        uniq_keys, inv = torch.unique(keys, return_inverse=True)
+        out_idx = uniq_keys >> 30
+        out_shifts = torch.stack(
+            [
+                ((uniq_keys >> 20) & shift_mask) - shift_bias,
+                ((uniq_keys >> 10) & shift_mask) - shift_bias,
+                (uniq_keys & shift_mask) - shift_bias,
+            ],
+            dim=1,
+        )
+        return out_idx, out_shifts, inv
+
+    ghost_js = torch.cat([ghost_j.unsqueeze(1), ghost_s], dim=1)
+    uniq_js, inv = torch.unique(ghost_js, dim=0, return_inverse=True)
+    return uniq_js[:, 0], uniq_js[:, 1:], inv
+
+
 def _build_single(
     positions: torch.Tensor,
     cell: torch.Tensor | None,
@@ -241,32 +280,34 @@ def _build_single(
     # of the ``max_nn`` that sizes the dense candidate matrix.
     real_pair = (atype[ii] >= 0) & (atype[jj] >= 0)
     ii, jj, ss = ii[real_pair], jj[real_pair], ss[real_pair]
-    # ss is int64 from the helper; cast to the coordinate dtype for the image sum.
-    ss = ss.to(positions.dtype)
-
-    # ghost atoms: neighbors reached through a non-zero periodic shift.  Rebuild
-    # their coordinates from the grad-carrying `positions`/`box` so autograd for
-    # forces/virials flows through the extended coordinates unchanged.  The image
-    # offset ``S @ box`` is a broadcast multiply-reduce, not a matmul: the
-    # (n_ghost, 3) @ (3, 3) product otherwise dispatches to a full fp64 GEMM
-    # kernel whose length-3 contraction is catastrophically inefficient
-    # (measured ~2 ms vs ~30 us for the reduce on a 4k-atom cell), while
-    # remaining bit-identical.
+    # ghost atoms: neighbors reached through a non-zero periodic shift.  Multiple
+    # local atoms frequently share the exact same periodic image ``(j, sx, sy, sz)``
+    # (~10-16x duplication on typical condensed-phase boxes).  Deduplicate by
+    # unique ``(j, S)`` before materializing ghost coordinates so ``extended_coord``,
+    # ``extended_atype``, ``mapping``, and downstream force/virial scatter tensors
+    # stay minimal while keeping gradients mathematically identical.
+    # Rebuild ghost coordinates from the grad-carrying ``positions``/``box`` via
+    # a broadcast multiply-reduce rather than a (n_ghost, 3) @ (3, 3) GEMM.
     out_mask = torch.any(ss != 0, dim=1)
-    out_idx = jj[out_mask]
-    out_coords = positions[out_idx] + (ss[out_mask][:, :, None] * box).sum(1)
-    nghost = int(out_idx.shape[0])
+    ghost_j = jj[out_mask]
+    ghost_s = ss[out_mask]
 
+    if ghost_j.numel() == 0:
+        out_idx = ghost_j
+        out_shifts = ghost_s.to(positions.dtype)
+        neigh_idx = jj
+    else:
+        out_idx, out_shifts_i, inv = _deduplicate_ghosts(ghost_j, ghost_s, nloc)
+        out_shifts = out_shifts_i.to(positions.dtype)
+        # remap neighbor column indices: unique ghosts -> [nloc, nloc + nghost_unique)
+        neigh_idx = jj.clone()
+        neigh_idx[out_mask] = nloc + inv
+
+    out_coords = positions[out_idx] + (out_shifts[:, :, None] * box).sum(1)
     extended_coord = torch.cat([positions, out_coords], dim=0)
     extended_atype = torch.cat([atype, atype[out_idx]], dim=0)
     mapping = torch.cat(
         [torch.arange(nloc, dtype=torch.int64, device=device), out_idx], dim=0
-    )
-
-    # remap neighbor column indices: ghosts -> [nloc, nloc + nghost)
-    neigh_idx = jj.clone()
-    neigh_idx[out_mask] = torch.arange(
-        nloc, nloc + nghost, dtype=torch.int64, device=device
     )
 
     # group pairs by center atom (vesin does not guarantee CSR ordering)
