@@ -696,10 +696,8 @@ def moe_argument(doc: str, *, selection: str | None = None) -> Argument:
         )
     doc_n_experts = "Number of routed experts per head. `0` uses no router."
     doc_element = (
-        "Elements with weights of their own. `true` gives them to every element "
-        "of the type map and `false` to none; a list of element symbols gives "
-        "them to the listed elements, and the other elements use the weights "
-        "shared by all elements."
+        "Give every element a routing slot with `true`, none with `false`, "
+        "or select elements by symbol. Other elements use the shared slot."
     )
     doc_mat_prob = (
         "Probability of merge-aware training (MAT): the fraction of the "
@@ -742,6 +740,12 @@ def moe_argument(doc: str, *, selection: str | None = None) -> Argument:
                 optional=True,
                 default=True,
                 doc=doc_element,
+            ),
+            Argument(
+                "element_delta",
+                bool,
+                optional=True,
+                doc="Learn per-element weight and bias increments (default true). Set false to condition only the router on element identity.",
             ),
             Argument(
                 "mat_prob",

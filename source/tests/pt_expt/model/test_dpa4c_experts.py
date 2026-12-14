@@ -37,11 +37,12 @@ from deepmd.utils.argcheck import (
 )
 
 
-def model_params(modules, layers=(), *, rank=2, mat_prob=0.0):
+def model_params(modules, layers=(), *, rank=2, mat_prob=0.0, element_delta=True):
     options = {
         "n_experts": 4,
         "top_k": 2,
         "task": False,
+        "element_delta": element_delta,
         "mat_prob": mat_prob,
     }
     if rank is not None:
@@ -99,21 +100,30 @@ SITES = ["type", "pair", "radial", "moment", "invariant"]
 
 
 @pytest.mark.parametrize(
-    ("rank", "modules", "layers"),
+    ("rank", "modules", "layers", "element_delta"),
     [
-        (None, SITES, [1, 2, 3]),
-        (2, SITES, [1, 2, 3]),
-        (2, ["pair", "moment"], []),
-        (2, [], [1, 3]),
+        (None, SITES, [1, 2, 3], False),
+        (2, SITES, [1, 2, 3], False),
+        (2, SITES, [1, 2, 3], True),
+        (2, ["pair", "moment"], [], True),
+        (2, [], [1, 3], False),
     ],
 )
-def test_multisite(tmp_path, rank, modules, layers, monkeypatch):
-    params = model_params(modules, layers, rank=rank, mat_prob=0.37)
+def test_multisite(tmp_path, rank, modules, layers, element_delta, monkeypatch):
+    params = model_params(
+        modules, layers, rank=rank, mat_prob=0.37, element_delta=element_delta
+    )
     model = get_model(copy.deepcopy(params)).to(DEVICE).eval()
     coord, atype, box = inputs()
     desc, fit = model.get_descriptor(), model.get_fitting_net()
     assert not desc.branch_local_parameters() and not fit.branch_local_parameters()
     assert len(fit._expert_maps()) == len(layers)
+    assert all(not layer.w.requires_grad for layer in desc._expert_maps())
+    assert all(layer.w.requires_grad for layer in fit._expert_maps())
+    for component in (desc, fit):
+        if component.has_expert_router() and not element_delta:
+            banks, _ = component.element_banks()
+            assert len(banks) == 1 and banks[0] is component.expert_router.adamw_element
     dense = get_model(model_params([])).to(DEVICE).eval()
     check_expert_state(sorted(set(model.state_dict()) - set(dense.state_dict())), [])
     baseline = dense(coord, atype, box)
@@ -130,9 +140,14 @@ def test_multisite(tmp_path, rank, modules, layers, monkeypatch):
             layer.expert_weight.copy_(
                 0.1 * torch.randn(layer.expert_weight.shape, generator=rng)
             )
-            layer.element_weight.copy_(
-                0.01 * torch.randn(layer.element_weight.shape, generator=rng)
+            assert (layer.element_weight is not None) == element_delta
+            assert (layer.element_bias is not None) == (
+                element_delta and layer.has_bias()
             )
+            if element_delta:
+                layer.element_weight.copy_(
+                    0.01 * torch.randn(layer.element_weight.shape, generator=rng)
+                )
 
     reference = model(coord, atype, box)
     assert not torch.allclose(reference["force"], baseline["force"])
@@ -181,8 +196,14 @@ def test_multisite(tmp_path, rank, modules, layers, monkeypatch):
         if not keep_all:
             assert "moe" not in cfg["descriptor"]
             assert "moe" not in cfg["fitting_net"]
-        elif layers:
-            assert not fitting_eligible(merged.get_fitting_net())
+        else:
+            for component in (merged.get_descriptor(), merged.get_fitting_net()):
+                assert all(
+                    layer.element_weight is not None
+                    for layer in component._expert_maps()
+                )
+            if layers:
+                assert not fitting_eligible(merged.get_fitting_net())
         output = merged(coord, atype, box)
         for key in keys:
             if keep_all:
@@ -225,7 +246,7 @@ def test_type_only_fold_without_mat():
         3,
         channels=8,
         type_map=["H", "C", "O"],
-        moe={"modules": ["type"], "mat_prob": 0.0, "rank": 2},
+        moe={"modules": ["type"], "mat_prob": 0.0, "rank": 2, "element_delta": False},
     )
     (layer,) = desc._expert_maps()
     layer.expert_weight.fill(0.1)

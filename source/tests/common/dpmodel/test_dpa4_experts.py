@@ -75,6 +75,10 @@ TYPE_MAP = ["H", "C", "O"]
 VARIANTS = {
     "full": ({}, {}),
     "factored": ({"rank": 4, "top_k": 2}, {"rank": 4, "top_k": 2}),
+    "router_only_elements": (
+        {"element_delta": False, "top_k": 2},
+        {"element_delta": False, "task": False, "rank": 4},
+    ),
     "descriptor": ({"n_experts": 3}, None),
     "fitting": (None, {"n_experts": 2}),
     "task": (
@@ -226,6 +230,8 @@ def merged_copy(model, **scenario):
         ({"router": {"layers": 0}}, True),
         ({"router": {"dropout": 0.25}}, True),
         ({"element": "false"}, True),
+        ({"element_delta": "false"}, False),
+        ({"element_delta": False, "n_experts": 0}, False),
         # A router without the charge/spin of the frames reads the element.
         ({"n_experts": 2, "element": False}, False),
     ],
@@ -827,7 +833,11 @@ class TestConditions:
 
 @pytest.mark.parametrize("resnet_dt", [False, True])
 @pytest.mark.parametrize(
-    "moe", [{"n_experts": 2}, {"rank": 3, "top_k": 2, "task": False, "layers": [2]}]
+    "moe",
+    [
+        {"n_experts": 2},
+        {"rank": 3, "top_k": 2, "task": False, "layers": [2], "element_delta": False},
+    ],
 )
 def test_energy_fitting_network_has_moe(resnet_dt, moe) -> None:
     options = {

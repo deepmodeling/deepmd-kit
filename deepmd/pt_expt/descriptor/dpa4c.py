@@ -30,9 +30,6 @@ from deepmd.pt_expt.kernels.utils import (
 from deepmd.pt_expt.utils.canonical_graph import (
     BorderPlan,
 )
-from deepmd.pt_expt.utils.expert_route import (  # noqa: F401
-    ConditionRouter,
-)
 from deepmd.pt_expt.utils.update_sel import (
     UpdateSel,
 )
@@ -85,6 +82,11 @@ def _promote_trainable_tree(module: torch.nn.Module) -> torch.nn.Module:
         if not getattr(submodule, "trainable", True):
             for parameter in submodule.parameters(recurse=True):
                 parameter.requires_grad_(False)
+    # DPA4C already supplies the shared path. Each extra projection is a
+    # residual, so only its expert terms train. Its base can hold a folded
+    # slot-zero matrix after merge.
+    for unit in module.expert_projections:
+        unit.layers[0].w.requires_grad_(False)
     return module
 
 

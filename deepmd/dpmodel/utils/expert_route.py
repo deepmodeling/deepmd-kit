@@ -11,9 +11,9 @@ the weight
 where :math:`W` is shared, :math:`V_\mathrm{task}` is the increment of the
 task of the model, :math:`U_z` the increment of the element :math:`z` of the
 atom of the row, and the :math:`A_k` are experts mixed by the coefficients
-:math:`c` of a router. The task and the element are discrete conditions that
-select an increment; the router reads the conditions of the frame, the task
-and the element. None of the conditions depends on the coordinates, so the
+:math:`c` of a router. The task and element increments are optional.
+The router can read the element even without an element increment.
+None of the conditions depends on the coordinates, so the
 weights are constant along a trajectory and the energy keeps the smoothness of
 the model.
 
@@ -129,10 +129,10 @@ def normalize_moe(
         - ``rank``: optional rank of each routed weight matrix.
         - ``top_k``: optional number of experts selected by each head.
         - ``task`` (true): include task increments and a task embedding.
-        - ``element`` (true): the elements with an increment of their own.
-          ``true`` gives every atom type one, ``false`` none, and a list of
-          element symbols gives the listed types one. With element increments
-          the router also reads the element of the atom.
+        - ``element`` (true): give every atom type its own routing slot.
+          A list of symbols selects a subset. Other types use slot zero.
+        - ``element_delta`` (true): also learn a weight and bias increment
+          per element slot. False keeps only the router embedding.
         - ``mat_prob`` (0.37): probability of merge-aware training (MAT),
           with which a training frame is evaluated as the model merged
           without elements evaluates it, with no weight specific to an
@@ -146,8 +146,7 @@ def normalize_moe(
 
     charge_spin : bool
         Whether the router reads the charge and spin multiplicity of the
-        frame. A router without them reads the task and the element, so it
-        requires element increments.
+        frame. A router without them requires element slots.
     selection : str or None
         Optional component-specific list (``modules`` or ``layers``).
 
@@ -164,7 +163,8 @@ def normalize_moe(
     """
     if moe is None:
         return None
-    options = {"n_experts", "element", "mat_prob", "router", "rank", "top_k", "task"}
+    flags = ("task", "element_delta")
+    options = {"n_experts", "element", "mat_prob", "router", "rank", "top_k", *flags}
     if selection:
         options.add(selection)
     unknown = sorted(set(moe) - options)
@@ -173,7 +173,6 @@ def normalize_moe(
     n_experts = int(moe.get("n_experts", 8))
     if n_experts < 0:
         raise ValueError(f"`n_experts` is non-negative; got {n_experts}")
-    extra: dict[str, Any] = {}
     for key in ("top_k", "rank"):
         if key not in moe:
             continue
@@ -185,13 +184,9 @@ def normalize_moe(
             or (key == "top_k" and value > n_experts)
         ):
             raise ValueError(f"invalid moe.{key}={value} for {n_experts} experts")
-        extra[key] = value
-    if selection and selection in moe:
-        extra[selection] = list(moe[selection])
-    if not isinstance(moe.get("task", True), bool):
-        raise ValueError("moe.task must be a boolean")
-    if "task" in moe:
-        extra["task"] = moe["task"]
+    for key in flags:
+        if not isinstance(moe.get(key, True), bool):
+            raise ValueError(f"moe.{key} must be a boolean")
     element = moe.get("element", True)
     if isinstance(element, (list, tuple)):
         element = [str(name) for name in element]
@@ -205,6 +200,8 @@ def normalize_moe(
     mat_prob = float(moe.get("mat_prob", 0.37))
     if not 0.0 <= mat_prob < 1.0:
         raise ValueError(f"`mat_prob` is in [0, 1); got {mat_prob}")
+    if element and not n_experts and not moe.get("element_delta", True):
+        raise ValueError("moe.element_delta=false needs a router for element slots")
     if not element and not moe.get("task", True):
         raise ValueError("task-free MoE needs `element`")
     if n_experts and not (charge_spin or element):
@@ -224,11 +221,11 @@ def normalize_moe(
             f"router `dim` and `layers` are positive; got {dim} and {layers}"
         )
     return {
+        **moe,
         "n_experts": n_experts,
         "element": element,
         "mat_prob": mat_prob,
         "router": {"dim": dim, "layers": layers},
-        **extra,
     }
 
 
@@ -260,7 +257,7 @@ def element_names(
     element: bool | list[str], type_map: list[str] | None
 ) -> list[str] | None:
     """
-    Elements with an increment of their own, in the order of their slots.
+    Elements with a routing slot of their own, in slot order.
 
     Parameters
     ----------
@@ -288,7 +285,7 @@ def element_slots(
     """
     Element slot of every atom type.
 
-    Slot 0 holds no increment; the elements with an increment take the slots
+    Slot 0 is shared. Elements with their own routing slots take the indices
     ``1, 2, ...`` in the order of ``element``, or of the types for ``True``.
     A type whose element is not listed takes slot 0, and a listed element
     that is not in the type map keeps its slot, which no atom takes.
@@ -305,7 +302,7 @@ def element_slots(
     Returns
     -------
     list[int] or None
-        The slot of every atom type; None without element increments.
+        The slot of every atom type, or None without element conditioning.
 
     Raises
     ------
@@ -322,7 +319,7 @@ def element_slots(
 
 
 def n_element_increments(element: bool | list[str], ntypes: int) -> int:
-    """Number of element increments that the ``element`` option builds."""
+    """Number of element slots excluding the shared slot zero."""
     if element is False:
         return 0
     return ntypes if element is True else len(element)
@@ -558,7 +555,9 @@ def merged_moe(moe: dict[str, Any], kept: list[str]) -> dict[str, Any] | None:
     if not kept:
         return None
     merged = {**moe, "n_experts": 0, "element": list(kept)}
-    for key in ("top_k", "rank"):
+    # Retained slots now hold materialized weight differences, even if
+    # training used only element embeddings in the router.
+    for key in ("top_k", "rank", "element_delta"):
         merged.pop(key, None)
     return merged
 
@@ -1145,7 +1144,11 @@ class ExpertComponent:
 
     def _expert_counts(self) -> list[int] | None:
         """Number of experts and of element increments of every map; None without MoE."""
-        return None if self.moe is None else [self.moe["n_experts"], self.n_elements]
+        if self.moe is None:
+            return None
+        # Keep self.n_elements for the router, row layout and merge scenarios.
+        deltas = self.n_elements if self.moe.get("element_delta", True) else 0
+        return [self.moe["n_experts"], deltas]
 
     # === Units and maps ===
 
@@ -1290,9 +1293,9 @@ class ExpertComponent:
         Returns
         -------
         list[str]
-            One pattern naming the task increments, or nothing without MoE.
+            One pattern naming task increments if the component has any.
         """
-        return [] if self.moe is None else ["task_weight."]
+        return ["task_weight."] if len(self.task_weight) else []
 
     # === Charge/spin state of the frames ===
 

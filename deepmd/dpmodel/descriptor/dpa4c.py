@@ -500,7 +500,7 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
             else None
         )
         descriptor_dim = self.get_dim_out()
-        self._init_projections(moe, seed)
+        self._init_projections(moe, descriptor_dim)
         # Every further block reads the calibrated descriptor of the previous block.
         attention_seed = child_seed(seed, 7)
         self.attentions = [
@@ -562,7 +562,7 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         return self.density_floor * self.envelope_mass[0]
 
     def _init_projections(
-        self, moe: dict[str, Any] | None, seed: int | list[int] | None
+        self, moe: dict[str, Any] | None, descriptor_dim: int
     ) -> None:
         """Build one shared-framework linear unit per site and endpoint."""
         self._init_moe(moe, charge_spin=False, selection="modules")
@@ -570,13 +570,12 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         projections = []
         if self.moe is not None:
             if self.moe.get("task", False) or not self.n_elements:
-                raise ValueError("DPA4C MoE requires element weights and no task")
+                raise ValueError("DPA4C MoE requires element slots and no task")
             self.moe["task"] = False
             # A padding node has no element increment.
             assert self.element_slot is not None
             self.element_slot.append(0)
             pair_width = self.pair_film.pair_hidden_width
-            descriptor_dim = self.get_dim_out()
             widths = {
                 "type": (self.channels, self.channels),
                 "pair": (pair_width, pair_width),
@@ -603,8 +602,8 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
                     else (site,)
                 )
                 for name in names:
-                    # The existing expert network with no hidden layer is a
-                    # single linear map. Zero the shared part of the residual too.
+                    # One bias-free linear map. The original descriptor is
+                    # the shared path, so the residual has a fixed zero base.
                     unit = ExpertFittingNet(
                         *dims,
                         neuron=[],
@@ -612,7 +611,7 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
                         experts=self._expert_counts(),
                         precision=self.precision,
                         trainable=self.trainable,
-                        seed=seed,
+                        seed=self.seed,
                     )
                     unit.layers[0].w.fill(0)
                     self.projection_index[name] = len(projections)
@@ -621,7 +620,7 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         self._init_task_and_router(
             chg_spin_dim=0,
             precision=self.precision,
-            seed=child_seed(seed, 8),
+            seed=child_seed(self.seed, 8),
             trainable=self.trainable,
         )
 

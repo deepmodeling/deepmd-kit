@@ -201,7 +201,8 @@ while `descriptor` and `fitting_net` are merged key by key. See the
 
 ### Element-routed linear experts
 
-Use the same `moe` option and `dp --pt-expt moe-merge` command as DPA4.
+DPA4C and [DPA4](dpa4.md#mixture-of-experts-moe) share the `moe` option
+and `dp --pt-expt moe-merge` command. Both mix linear experts (MoLE).
 This single-task example routes five descriptor projections and the three
 hidden layers of the energy fitting. Omit either `moe` section to leave that
 component unchanged.
@@ -217,6 +218,7 @@ component unchanged.
     ],
     "descriptor": {
       "moe": {
+        "element_delta": false,
         "n_experts": 8,
         "top_k": 4,
         "rank": 8,
@@ -232,6 +234,7 @@ component unchanged.
     "fitting_net": {
       "moe": {
         "task": false,
+        "element_delta": false,
         "n_experts": 8,
         "top_k": 4,
         "rank": 8,
@@ -246,10 +249,24 @@ component unchanged.
 }
 ```
 
-The descriptor router reads only element identities. Set `task: false` on the
-fitting to omit its task increments and embedding too. Each routed matrix is
-$W(z) = W + U_z + \sum_k p_k(z) A_k B_k$. The shared and element terms
-remain full matrices. Omitting `rank` gives each expert a full matrix.
+The original descriptor and fitting supply the shared path. The descriptor
+router reads only element identities. Setting `task` to `false` on the fitting
+also removes its task embedding and task increments.
+
+With `element_delta` set to `false`, the router learns an embedding per
+element without allocating a separate matrix and bias per element per layer.
+For a fitting layer the example mixes weights before activation,
+
+$$
+W(z) = W + \sum_{k \in \mathrm{TopK}(z)} p_k(z) A_k B_k .
+$$
+
+The bias follows the same mixture. A descriptor projection adds only the
+routed update to the existing computation. Keeping the default
+`element_delta` adds a learned increment $U_z$ to each routed matrix.
+Omitting `rank` gives each expert a full matrix. Both forms use the same
+linear operation and merge.
+
 Omitting `top_k` mixes all experts. Top-k masks logits before softmax.
 For top-1 the selected expert keeps its original softmax probability so the
 router can learn. The implementation mixes weights densely.
@@ -273,7 +290,9 @@ dp --pt-expt moe-merge model.pt -o plain.pt
 ```
 
 The first command folds the router into per-element weights and preserves
-the full prediction up to rounding. The second exports the shared branch
+the full prediction up to rounding. Even when `element_delta` is false in
+training, this export materializes the per-element matrices and can increase
+checkpoint size. The second command exports the shared branch
 trained by merge-aware training (`mat_prob`, default 0.37). Use the same
 probability for descriptor and fitting so they select the same frames.
 On these frames the descriptor bypasses the extra projections except
