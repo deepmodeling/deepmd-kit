@@ -198,6 +198,8 @@ You do not need to set `sel`: the neighbor search uses every atom within
 is the exception. There `sel` limits the neighbor list; use `auto` or choose a
 value large enough for your data.
 
+`so3_readout` controls how the final scalar descriptor uses angular information. `none` uses only the degree-zero channels. `glu` and `mlp` combine all degrees on the SO(3) grid before extracting the scalar, using a quadratic grid product or a pointwise polynomial MLP, respectively. Both grid modes use the final block’s degree. Their frame order is `readout_kmax` (default `kmax`, configurable on JAX and PyTorch Exportable only), capped at the readout degree.
+
 ## Training
 
 Use `loss.type: "ener"` for energy, force and virial training. The model accepts
@@ -329,6 +331,38 @@ the published coefficients. They use the
 functional form in [Phys. Rev. A 111, 032818 (2025)](https://doi.org/10.1103/PhysRevA.111.032818).
 Pairs containing elements heavier than uranium use normalized ZBL coefficients.
 
+## Long-range interactions
+
+The [long-range latent-charge module](./long-range.md) adds the electrostatic
+interaction between every pair of atoms of a frame, including the pairs beyond
+the cutoff that the short-range model cannot see. It is available with DPA4 in
+the pt-expt backend. Set `long_range` beside the descriptor and the fitting
+network:
+
+```json
+{
+  "model": {
+    "type": "dpa4",
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "descriptor": {
+      "rcut": 6.0
+    },
+    "fitting_net": {},
+    "long_range": {
+      "type": "latent_charge",
+      "periodic": true
+    }
+  }
+}
+```
+
+The module takes part in training, freezing and inference. See
+[long-range interactions](./long-range.md) for the kernels, the charge
+constraint and the deployment rules.
+
 ## Spin
 
 DPA4 can take the magnetic moment of every atom as an input. Use it for
@@ -407,6 +441,10 @@ the spin-free model, so train and validate the resulting spin model before
 using it.
 
 ## Mixture of experts (MoE)
+
+**Experimental:** MoE may introduce breaking changes in future releases.
+MoE training checkpoints are not guaranteed to load or resume training with
+newer versions of DeePMD-kit.
 
 A mixture of experts (MoE) lets one DPA4.5 model use different weights for
 different tasks, elements, and charge and spin states, where a model without

@@ -43,7 +43,7 @@ def _check_growth(style: str, model: Path) -> None:
         lmp.commands_list(
             [
                 "package kokkos neigh full newton off",
-                f"units {'real' if spin else 'metal'}",
+                "units metal",
                 f"atom_style {'spin' if spin else 'atomic'}/kk",
                 "atom_modify map yes",
                 "region box block 0 20 0 20 0 20 units box",

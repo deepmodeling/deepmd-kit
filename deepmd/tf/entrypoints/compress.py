@@ -27,6 +27,7 @@ from deepmd.tf.utils.errors import (
 )
 from deepmd.tf.utils.graph import (
     get_tensor_by_name_from_graph,
+    is_compressed_model,
     load_graph_def,
 )
 from deepmd.tf.utils.update_sel import (
@@ -131,7 +132,10 @@ def compress(
                 train_data,
             )
 
-    _check_compress_type(graph)
+    if is_compressed_model(graph):
+        raise RuntimeError(
+            "The input frozen model has already been compressed! Please do not compress the model repeatedly. "
+        )
 
     tf.constant(
         t_min_nbor_dist,
@@ -197,16 +201,3 @@ def compress(
             "exceeding protobuf's limitation (2 GB). You should try to "
             "increase the step size."
         ) from e
-
-
-def _check_compress_type(graph: tf.Graph) -> None:
-    try:
-        t_model_type = bytes.decode(get_tensor_by_name_from_graph(graph, "model_type"))
-    except GraphWithoutTensorError as e:
-        # Compatible with the upgraded model, which has no 'model_type' info
-        t_model_type = None
-
-    if t_model_type == "compressed_model":
-        raise RuntimeError(
-            "The input frozen model has already been compressed! Please do not compress the model repeatedly. "
-        )

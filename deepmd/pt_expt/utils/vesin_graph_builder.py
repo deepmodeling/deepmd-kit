@@ -206,6 +206,8 @@ def build_canonical_graph_vesin(
     rcut: float,
     search: VesinNeighborSearch,
     node_mask: torch.Tensor | None = None,
+    *,
+    with_source_csr: bool = True,
 ) -> CanonicalGraph:
     """Build the compact deployment graph directly from Vesin displacements.
 
@@ -223,12 +225,16 @@ def build_canonical_graph_vesin(
         Active-node mask with shape (nf, nloc), on the coordinate device.
         None includes all nodes. Inactive nodes remain in the node axis but
         have no incoming or outgoing edges.
+    with_source_csr : bool
+        Whether to build the source CSR. ``False`` leaves two-entry zero
+        placeholders for consumers that decline the per-atom virial.
 
     Returns
     -------
     CanonicalGraph
-        Local graph with exact-cutoff float32 geometry and dual CSR. Geometry
-        is detached; this builder serves exported models with explicit forces.
+        Local graph with exact-cutoff float32 geometry, destination CSR, and
+        optional source CSR. Geometry is detached; this builder serves exported
+        models with explicit forces.
     """
     nf, nloc, _ = coord.shape
     centers, sources, vectors = [], [], []
@@ -268,4 +274,5 @@ def build_canonical_graph_vesin(
         edge_vec,
         torch.full((nf,), nloc, dtype=torch.int64, device=coord.device),
         nf * nloc,
+        with_source_csr=with_source_csr,
     )

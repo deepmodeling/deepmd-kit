@@ -55,6 +55,14 @@ conda create -n deepmd deepmd-kit lammps horovod -c conda-forge
 The supported platforms include Linux x86-64, macOS x86-64, and macOS arm64.
 Read [conda-forge FAQ](https://conda-forge.org/docs/user/tipsandtricks.html#installing-cuda-enabled-packages-like-tensorflow-and-pytorch) to learn how to install CUDA-enabled packages.
 
+### Missing CUDA driver headers when freezing a Conda model
+
+If Triton fails to find `cuda.h` during GPU freezing, install the matching conda-forge CUDA runtime development headers in the activated environment (for example, `conda install -c conda-forge 'cuda-cudart-dev=12.*'` for CUDA 12). If the compiler still cannot find the header, locate it with `find "$CONDA_PREFIX/targets" -name cuda.h` and add its containing directory to `CPATH` before retrying. For example, on Linux x86-64:
+
+```sh
+export CPATH="$CONDA_PREFIX/targets/x86_64-linux/include${CPATH:+:$CPATH}"
+```
+
 ### Official channel (deprecated)
 
 > [!CAUTION]
