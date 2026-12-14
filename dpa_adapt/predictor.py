@@ -289,15 +289,25 @@ class DPAPredictor:
             ``predictions`` : np.ndarray, shape (n_frames, task_dim)
             ``uncertainty`` : np.ndarray, shape (n_frames, task_dim)  (if requested)
         """
-        features = self._extract_and_condition(data, fmt)
+        if return_uncertainty and self._estimator_type in ("ridge", "linear"):
+            raise ValueError(
+                "Ridge regression has a unique closed-form solution and "
+                "cannot produce uncertainty estimates. "
+                "Use estimator='rf' or estimator='mlp' for uncertainty."
+            )
 
+        if self.n_committee > 1 and not hasattr(self, "estimators_"):
+            raise RuntimeError("Call fit() before predicting with a committee.")
+        features = self._extract_and_condition(data, fmt)
+        if self.n_committee > 1:
+            preds = np.stack([e.predict(features) for e in self.estimators_])
+            preds = preds.reshape(self.n_committee, -1, self._task_dim)
+            result = DotDict({"predictions": preds.mean(axis=0)})
+            if return_uncertainty:
+                result["uncertainty"] = preds.std(axis=0)
+            return result
         if return_uncertainty:
             return self._predict_with_uncertainty(features)
-
-        if self.n_committee > 1:
-            preds = np.array([e.predict(features) for e in self.estimators_])
-            preds = preds.reshape(self.n_committee, -1, self._task_dim)
-            return DotDict({"predictions": np.mean(preds, axis=0)})
 
         raw = self._predictor.predict(features)
         predictions = np.asarray(raw).reshape(-1, self._task_dim)
@@ -316,23 +326,6 @@ class DPAPredictor:
                 {
                     "predictions": np.mean(tree_preds, axis=0),
                     "uncertainty": np.std(tree_preds, axis=0),
-                }
-            )
-
-        if self._estimator_type in ("ridge", "linear"):
-            raise ValueError(
-                "Ridge regression has a unique closed-form solution and "
-                "cannot produce uncertainty estimates. "
-                "Use estimator='rf' or estimator='mlp' for uncertainty."
-            )
-
-        if self.n_committee > 1:
-            preds = np.array([e.predict(features) for e in self.estimators_])
-            preds = preds.reshape(self.n_committee, -1, self._task_dim)
-            return DotDict(
-                {
-                    "predictions": np.mean(preds, axis=0),
-                    "uncertainty": np.std(preds, axis=0),
                 }
             )
 
