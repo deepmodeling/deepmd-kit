@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -123,12 +124,24 @@ static const char cite_user_deepmd_package[] =
     "}\n\n";
 
 PairDeepMD::PairDeepMD(LAMMPS* lmp)
-    : PairDeepBaseModel(lmp, cite_user_deepmd_package, deep_pot) {
+    : PairDeepBaseModel(lmp, cite_user_deepmd_package, deep_pot),
+      compact_evaluation(lmp) {
   print_summary("  ");
 }
 
 PairDeepMD::~PairDeepMD() {
   // Ensure base class destructor is called
+}
+
+void* PairDeepMD::extract(const char* name, int& dim) {
+  if (void* value = compact_evaluation.extract(name, dim)) {
+    return value;
+  }
+  return PairDeepBaseModel::extract(name, dim);
+}
+
+double PairDeepMD::init_one(int i, int j) {
+  return compact_evaluation.cutoff(PairDeepBaseModel::init_one(i, j));
 }
 
 double PairDeepMD::eval_energy_with_fparam(
@@ -143,32 +156,26 @@ double PairDeepMD::eval_energy_with_fparam(
                "Pair style 'deepmd' does not support spin atoms, please use "
                "pair style 'deepspin' instead.");
   }
-
-  bool do_ghost = true;
-  double** x = atom->x;
-  int* type = atom->type;
-  int nlocal = atom->nlocal;
-  int nghost = 0;
-  if (do_ghost) {
-    nghost = atom->nghost;
-  }
-  int nall = nlocal + nghost;
-
-  std::vector<int> dtype(nall);
-  for (int ii = 0; ii < nall; ++ii) {
-    dtype[ii] = type_idx_map[type[ii] - 1];
-  }
-
-  double dener(0);
-  std::vector<double> dforce(nall * 3);
-  std::vector<double> dvirial(9, 0);
-  std::vector<double> dcoord(nall * 3, 0.);
-  std::vector<double> dbox(9, 0);
-  std::vector<double> daparam;
-
   if (fparam_override.size() != static_cast<size_t>(dim_fparam)) {
     error->all(FLERR, "fparam override has the wrong dimension");
   }
+
+  bool do_ghost = true;
+  std::vector<int> dtype;
+  std::vector<double> dcoord;
+  // Auxiliary energy evaluations stay on the generic backend representation so
+  // compact selection, index space, and cache invalidation remain coordinated
+  // with force evaluation through CompactEvaluation.
+  const CompactEvaluation::EvaluationPlan plan =
+      compact_evaluation.prepare_evaluation(
+          list, type_idx_map, deep_pot.numb_types(), dist_unit_cvt_factor,
+          false, model_deviation, dtype, dcoord);
+
+  double dener(0);
+  std::vector<double> dforce(plan.nall * 3, 0.0);
+  std::vector<double> dvirial(9, 0);
+  std::vector<double> dbox(9, 0);
+  std::vector<double> daparam;
 
   // get box
   dbox[0] = domain->h[0] / dist_unit_cvt_factor;  // xx
@@ -183,27 +190,10 @@ double PairDeepMD::eval_energy_with_fparam(
     dbox.clear();
   }
 
-  // get coord
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      dcoord[ii * 3 + dd] =
-          (x[ii][dd] - domain->boxlo[dd]) / dist_unit_cvt_factor;
-    }
-  }
-
-  // Owner mapping for message-passing .pt2 models that gather ghost features
-  // through the LAMMPS atom map; unused by other models.
-  std::vector<int> mapping_vec(nall, -1);
-  if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-    for (size_t ii = 0; ii < nall; ++ii) {
-      mapping_vec[ii] = atom->map(atom->tag[ii]);
-    }
-  }
-
   if (do_compute_aparam) {
     make_aparam_from_compute(daparam);
   } else if (aparam.size() > 0) {
-    make_uniform_aparam(daparam, aparam, nlocal);
+    make_uniform_aparam(daparam, aparam, plan.nlocal);
   } else if (do_ttm) {
 #ifdef USE_TTM
     if (dim_aparam > 0) {
@@ -211,23 +201,18 @@ double PairDeepMD::eval_energy_with_fparam(
     }
 #endif
   }
-  int ago = neighbor->ago;
 
   if (do_ghost) {
     if (!list) {
       error->all(FLERR,
                  "deepmd/fparam/dedn requires an available pair neighbor list");
     }
-    auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
-        comm, error, &world, list);
-    lmp_list.set_mask(NEIGHMASK);
-    if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-      lmp_list.set_mapping(mapping_vec.data());
-    }
+    auto lmp_list =
+        compact_evaluation.make_nlist<deepmd_compat::InputNlist>(plan, list);
 
     try {
-      deep_pot.compute(dener, dforce, dvirial, dcoord, dtype, dbox, nghost,
-                       lmp_list, ago, fparam_override, daparam);
+      deep_pot.compute(dener, dforce, dvirial, dcoord, dtype, dbox, plan.nghost,
+                       lmp_list, plan.ago, fparam_override, daparam);
     } catch (deepmd_compat::deepmd_exception& e) {
       error->one(FLERR, e.what());
     }
@@ -253,9 +238,7 @@ void PairDeepMD::compute(int eflag, int vflag) {
                "centroid/stress/atom command for 9-element atomic virial.");
   }
   bool do_ghost = true;
-  double** x = atom->x;
   double** f = atom->f;
-  int* type = atom->type;
   int nlocal = atom->nlocal;
   int nghost = 0;
   if (do_ghost) {
@@ -271,15 +254,21 @@ void PairDeepMD::compute(int eflag, int vflag) {
         "style 'deepspin' instead.");
   }
 
-  vector<int> dtype(nall);
-  for (int ii = 0; ii < nall; ++ii) {
-    dtype[ii] = type_idx_map[type[ii] - 1];
-  }
+  const bool allow_packing =
+      !do_compute_aparam && !do_ttm && (dim_aparam == 0 || !aparam.empty());
+  vector<int> dtype;
+  vector<double> dcoord;
+  const CompactEvaluation::EvaluationPlan plan =
+      compact_evaluation.prepare_evaluation(
+          list, type_idx_map, deep_pot.numb_types(), dist_unit_cvt_factor,
+          allow_packing, model_deviation, dtype, dcoord);
 
   double dener(0);
-  vector<double> dforce(nall * 3);
+  // Zero-initialize forces so excluded atoms (type -1) remain zero when
+  // backend select_map writes only active atom slots.
+  vector<double> dforce(plan.nall * 3, 0.0);
+  bool dforce_is_packed = plan.packed;
   vector<double> dvirial(9, 0);
-  vector<double> dcoord(nall * 3, 0.);
   vector<double> dbox(9, 0);
   vector<double> daparam;
 
@@ -296,28 +285,11 @@ void PairDeepMD::compute(int eflag, int vflag) {
     dbox.clear();
   }
 
-  // get coord
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      dcoord[ii * 3 + dd] =
-          (x[ii][dd] - domain->boxlo[dd]) / dist_unit_cvt_factor;
-    }
-  }
-
-  // Owner mapping for message-passing .pt2 models that gather ghost features
-  // through the LAMMPS atom map; unused by other models.
-  std::vector<int> mapping_vec(nall, -1);
-  if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-    for (size_t ii = 0; ii < nall; ++ii) {
-      mapping_vec[ii] = atom->map(atom->tag[ii]);
-    }
-  }
-
   if (do_compute_aparam) {
     make_aparam_from_compute(daparam);
   } else if (aparam.size() > 0) {
     // uniform aparam
-    make_uniform_aparam(daparam, aparam, nlocal);
+    make_uniform_aparam(daparam, aparam, plan.nlocal);
   } else if (do_ttm) {
 #ifdef USE_TTM
     if (dim_aparam > 0) {
@@ -334,33 +306,33 @@ void PairDeepMD::compute(int eflag, int vflag) {
     make_fparam_from_fix(fparam);
   }
 
-  int ago = neighbor->ago;
   if (do_ghost) {
-    auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
-        comm, error, &world, list);
-    lmp_list.set_mask(NEIGHMASK);
-    if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-      lmp_list.set_mapping(mapping_vec.data());
-    }
+    auto lmp_list =
+        compact_evaluation.make_nlist<deepmd_compat::InputNlist>(plan, list);
     // cvflag_atom is the right flag for the cvatom matrix
     if (!(eflag_atom || cvflag_atom)) {
       try {
-        deep_pot.compute(dener, dforce, dvirial, dcoord, dtype, dbox, nghost,
-                         lmp_list, ago, fparam, daparam, charge_spin);
+        deep_pot.compute(dener, dforce, dvirial, dcoord, dtype, dbox,
+                         plan.nghost, lmp_list, plan.ago, fparam, daparam,
+                         charge_spin);
       } catch (deepmd_compat::deepmd_exception& e) {
         error->one(FLERR, e.what());
       }
     }
     // do atomic energy and virial
     else {
-      vector<double> deatom(nall * 1, 0);
-      vector<double> dvatom(nall * 9, 0);
+      vector<double> deatom(plan.nall * 1, 0.0);
+      vector<double> dvatom(plan.nall * 9, 0.0);
       try {
         deep_pot.compute(dener, dforce, dvirial, deatom, dvatom, dcoord, dtype,
-                         dbox, nghost, lmp_list, ago, fparam, daparam,
+                         dbox, plan.nghost, lmp_list, plan.ago, fparam, daparam,
                          charge_spin);
       } catch (deepmd_compat::deepmd_exception& e) {
         error->one(FLERR, e.what());
+      }
+      if (plan.packed) {
+        compact_evaluation.scatter_output(deatom, 1, nall);
+        compact_evaluation.scatter_output(dvatom, 9, nall);
       }
       if (eflag_atom) {
         for (int ii = 0; ii < nlocal; ++ii) {
@@ -395,17 +367,28 @@ void PairDeepMD::compute(int eflag, int vflag) {
     // The further models of the ensemble are evaluated on the same neighbor
     // list at the steps that write the model deviation.
     if (model_deviation.due()) {
+      if (plan.packed) {
+        compact_evaluation.scatter_output(dforce, 3, nall);
+        dforce_is_packed = false;
+      }
       model_deviation.store(0, dforce, dvirial);
       const int ensemble_ago = model_deviation.ensemble_ago();
       for (std::size_t kk = 0; kk < ensemble.size(); ++kk) {
         double energy = 0.0;
-        vector<double> model_force, model_virial;
+        // Zero-initialize per-model forces so atoms excluded by compact
+        // selection (type -1) keep zero force when backend select_map writes
+        // only active atom slots.
+        vector<double> model_force(plan.nall * 3, 0.0);
+        vector<double> model_virial(9, 0.0);
         try {
           ensemble[kk].compute(energy, model_force, model_virial, dcoord, dtype,
-                               dbox, nghost, lmp_list, ensemble_ago, fparam,
-                               daparam, charge_spin);
+                               dbox, plan.nghost, lmp_list, ensemble_ago,
+                               fparam, daparam, charge_spin);
         } catch (deepmd_compat::deepmd_exception& e) {
           error->one(FLERR, e.what());
+        }
+        if (plan.packed) {
+          compact_evaluation.scatter_output(model_force, 3, nall);
         }
         model_deviation.store(kk + 1, model_force, model_virial);
       }
@@ -416,7 +399,8 @@ void PairDeepMD::compute(int eflag, int vflag) {
         comm->reverse_comm_pair(this);
 #endif
       }
-      model_deviation.write();
+      model_deviation.write(compact_evaluation.selected(),
+                            compact_evaluation.selected_natoms());
     }
   } else {
     if (ensemble.empty()) {
@@ -430,12 +414,12 @@ void PairDeepMD::compute(int eflag, int vflag) {
     }
   }
 
-  // get force
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      f[ii][dd] += scale[1][1] * dforce[3 * ii + dd] * force_unit_cvt_factor;
-    }
-  }
+  // Add compact forces directly on ordinary steps. Expanding to a zero-filled
+  // full-system array is necessary only on model-deviation steps, where LAMMPS
+  // reverse communication and per-atom statistics address the native atom
+  // indices through all_force.
+  compact_evaluation.accumulate_forces(
+      f, dforce, dforce_is_packed, scale[1][1] * force_unit_cvt_factor, nall);
 
   // accumulate energy and virial
   if (eflag) {
@@ -452,7 +436,7 @@ void PairDeepMD::compute(int eflag, int vflag) {
 }
 
 static bool is_key(const string& input) {
-  if (ModelDeviation::is_option(input)) {
+  if (ModelDeviation::is_option(input) || CompactEvaluation::is_option(input)) {
     return true;
   }
   vector<string> keys;
@@ -508,6 +492,7 @@ void PairDeepMD::settings(int narg, char** arg) {
   dim_chg_spin = deep_pot.dim_chg_spin();
 
   model_deviation.reset();
+  compact_evaluation.reset();
   fparam.clear();
   aparam.clear();
   charge_spin.clear();
@@ -518,6 +503,9 @@ void PairDeepMD::settings(int narg, char** arg) {
     }
     if (const int used = model_deviation.parse(narg, arg, iarg,
                                                ener_unit_cvt_factor, is_key)) {
+      iarg += used;
+    } else if (const int used =
+                   compact_evaluation.parse(narg, arg, iarg, is_key)) {
       iarg += used;
     } else if (string(arg[iarg]) == string("fparam")) {
       for (int ii = 0; ii < dim_fparam; ++ii) {
@@ -628,6 +616,7 @@ void PairDeepMD::settings(int narg, char** arg) {
     }
   }
 
+  compact_evaluation.validate_settings();
   if ((int)do_ttm + (int)do_compute_aparam + (int)(aparam.size() > 0) > 1) {
     error->all(FLERR,
                "aparam, aparam_from_compute, and ttm should NOT be set "
@@ -681,6 +670,7 @@ void PairDeepMD::settings(int narg, char** arg) {
     cout << endl
          << pre << "rcut in model:      " << cutoff << endl
          << pre << "ntypes in model:    " << numb_types << endl;
+    compact_evaluation.print_info(cout, pre);
     if (fparam.size() > 0) {
       cout << pre << "using fparam(s):    ";
       for (int ii = 0; ii < dim_fparam; ++ii) {
@@ -755,6 +745,7 @@ void PairDeepMD::init_style() {
                "every model carries one; use models with long-range modules "
                "throughout, or a periodic system.");
   }
+  compact_evaluation.init_style(long_range);
 }
 
 /* ----------------------------------------------------------------------

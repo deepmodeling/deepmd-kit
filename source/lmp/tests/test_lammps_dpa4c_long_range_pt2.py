@@ -181,6 +181,59 @@ def test_periodic_boundary_is_rejected(lammps_periodic) -> None:
         lammps_periodic.run(0)
 
 
+@pytest.mark.parametrize("periodic", [False, True])
+def test_compact_selection_rejects_long_range_model(periodic: bool) -> None:
+    """Compact evaluation must reject models that carry a long-range module."""
+    model = periodic_pt2_file if periodic else pt2_file
+    if not model.is_file():
+        pytest.skip(f"Skip because {model} was not generated.")
+    lmp = _lammps(
+        "p p p" if periodic else "f f f",
+        periodic_data_file if periodic else data_file,
+    )
+    try:
+        lmp.group("qm id 1")
+        lmp.pair_style(
+            f"deepmd {model.resolve()} center_group qm "
+            "environment_cutoff 2.0 include_molecule no"
+        )
+        lmp.pair_coeff("* *")
+        with pytest.raises(
+            Exception,
+            match=r"compact pair_style deepmd does not support models with a "
+            r"long-range module",
+        ):
+            lmp.run(0)
+    finally:
+        lmp.close()
+
+
+@pytest.mark.parametrize("long_range_first", [True, False])
+def test_compact_selection_rejects_ensemble_with_long_range_model(
+    lammps_periodic, long_range_first: bool, tmp_path: Path
+) -> None:
+    """Any long-range model in a compact ensemble must be rejected."""
+    if not periodic_pt2_file.is_file() or not short_range_file.is_file():
+        pytest.skip("Skip because periodic long-range or short-range model is missing.")
+    models = [periodic_pt2_file, short_range_file]
+    if not long_range_first:
+        models.reverse()
+    lammps_periodic.group("qm id 1")
+    lammps_periodic.pair_style(
+        "deepmd "
+        + " ".join(str(model.resolve()) for model in models)
+        + f" out_freq 1 out_file {tmp_path / 'model_devi.out'}"
+        " center_group qm environment_cutoff 2.0 include_molecule no"
+    )
+    lammps_periodic.pair_coeff("* *")
+    with pytest.raises(
+        Exception,
+        match=r"compact pair_style deepmd does not support models with a "
+        r"long-range module",
+    ):
+        lammps_periodic.run(0)
+
+
 @pytest.mark.parametrize("long_range_first", [True, False])
 def test_model_deviation_periodic_boundary_is_rejected(
     lammps_periodic, long_range_first: bool, tmp_path: Path

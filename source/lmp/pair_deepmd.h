@@ -32,6 +32,7 @@ namespace deepmd_compat = deepmd::hpp;
 #include <iostream>
 #include <map>
 
+#include "compact_evaluation.h"
 #include "pair_base.h"
 #define FLOAT_PREC double
 
@@ -44,9 +45,14 @@ class PairDeepMD : public PairDeepBaseModel {
   void coeff(int, char**) override;
   void init_style() override;
   void compute(int, int) override;
+  double init_one(int, int) override;
+  void* extract(const char*, int&) override;
   int pack_reverse_comm(int, int, double*) override;
   void unpack_reverse_comm(int, int*, double*) override;
   double eval_energy_with_fparam(const std::vector<double>& fparam_override);
+  bool compact_selection_enabled() const {
+    return compact_evaluation.enabled();
+  }
 
  protected:
   virtual int model_device() { return get_node_rank(); }
@@ -61,6 +67,11 @@ class PairDeepMD : public PairDeepBaseModel {
   // The model carries a long-range module, which reads the cell of a
   // periodic system and no cell for a non-periodic one.
   bool long_range = false;
+
+ private:
+  // Compact subsystem selection, single-rank packing, and backend cache
+  // consistency shared between force evaluation and auxiliary energy calls.
+  CompactEvaluation compact_evaluation;
 };
 
 }  // namespace LAMMPS_NS
