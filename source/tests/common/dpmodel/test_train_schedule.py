@@ -248,3 +248,30 @@ def test_epoch_budgets_override_explicit_policy(policy):
         epoch_length=lambda _: 3,
     )
     np.testing.assert_allclose(schedule.model_prob, [1 / 3, 2 / 3])
+
+
+@pytest.mark.parametrize("epochs", [np.nan, np.inf, 1e308])
+def test_nonfinite_step_count(epochs):
+    with pytest.raises(ValueError, match=r"positive|finite"):
+        resolve_step_schedule(
+            {"numb_epoch": epochs},
+            multi_task=False,
+            model_keys=["a"],
+            training_data={"a": FakeData(2)},
+            epoch_length=lambda _: 2,
+        )
+
+
+@pytest.mark.parametrize("key", ["model_prob", "num_epoch_dict"])
+def test_multitask_overflow(key):
+    params = {key: {"a": 1e308, "b": 1e308}}
+    if key == "model_prob":
+        params["numb_steps"] = 10
+    with pytest.raises(ValueError, match="finite"):
+        resolve_step_schedule(
+            params,
+            multi_task=True,
+            model_keys=["a", "b"],
+            training_data={"a": FakeData(1), "b": FakeData(1)},
+            epoch_length=lambda _: 1,
+        )
