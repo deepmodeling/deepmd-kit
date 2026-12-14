@@ -329,10 +329,8 @@ inline std::int64_t address_key(const void* pointer) {
  * graph replay on compute capability 12.0, the outputs of a DPA4C energy
  * model take 10 us in one kernel and 6 us in separate copies at 16,384 nodes,
  * and 18 and 8 us at 100,800.
- *
- * @return Whether this call tiled the copies during CUDA graph capture.
  */
-inline bool copy_results(const std::vector<torch::Tensor>& targets,
+inline void copy_results(const std::vector<torch::Tensor>& targets,
                          const std::vector<torch::Tensor>& results,
                          const std::int64_t nodes) {
   constexpr std::int64_t kMultiTensorNodes = 8192;
@@ -363,7 +361,7 @@ inline bool copy_results(const std::vector<torch::Tensor>& targets,
       }
     }
     at::_foreach_copy_(dst, src);
-    return true;
+    return;
   }
 #endif
   if (nodes <= kMultiTensorNodes) {
@@ -373,7 +371,6 @@ inline bool copy_results(const std::vector<torch::Tensor>& targets,
       targets[k].copy_(results[k]);
     }
   }
-  return false;
 }
 
 /**
