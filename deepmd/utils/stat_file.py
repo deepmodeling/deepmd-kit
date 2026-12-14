@@ -209,6 +209,17 @@ _FULL_SCAN_ITEM = "output_stat_full_scan"
 _FULL_SCAN_VERSION = 2
 
 
+def resolve_stat_exclusions(
+    merged: Callable[[], list[dict]] | list[dict],
+    excluded: list[int] | None,
+) -> tuple[list[dict] | Callable[[], list[dict]], list[int] | None]:
+    """Resolve the same type exclusions for cache lookup and fitting."""
+    if excluded is not None:
+        return merged, excluded
+    sampled = merged() if callable(merged) else merged
+    return sampled, sampled[0].get("atom_exclude_types") if sampled else None
+
+
 def retained_type_mask(ntypes: int, excluded: list[int] | None) -> np.ndarray:
     """Return one flag per atom type, independent of exclusion order."""
     mask = np.ones(ntypes, dtype=bool)
