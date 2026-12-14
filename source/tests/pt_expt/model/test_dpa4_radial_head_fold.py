@@ -349,6 +349,15 @@ def test_guard_rejects_mismatched_operands(
     assert strided.stride(-1) != 1
     assert fused._radial_packed_weights(strided) is None
 
+    # Accepted counterpart: a truncated-degree slice of a wider surface is
+    # exactly what a pyramid ``l_schedule`` hands a block -- non-contiguous
+    # with a unit last stride -- and stays on the folded head.
+    wider = torch.randn(radial.shape[0], conv.lmax + 2, conv.channels)
+    sliced = wider[:, : conv.lmax + 1, :]
+    assert not sliced.is_contiguous()
+    assert sliced.stride(-1) == 1
+    assert fused._radial_packed_weights(sliced) is not None
+
     # CPU operand without the pin.
     conv._force_radial_packed = None
     assert fused._radial_packed_weights(radial) is None
@@ -357,6 +366,87 @@ def test_guard_rejects_mismatched_operands(
     conv._force_radial_packed = True
     conv._triton_radial_weff = conv._triton_radial_weff.to(torch.float64)
     assert fused._radial_packed_weights(radial) is None
+
+
+@_REQUIRES_TRITON_VALUE_PATH
+def test_ineligible_inputs_never_pack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Input-only guards run before the lazy pack, not after it."""
+    _descrpt, conv = _build_conv(monkeypatch)
+    fused = conv._triton_value_path
+    _drop_packed_buffers(conv)
+    radial = torch.randn(8, conv.lmax + 1, conv.channels)
+    wide = torch.randn(radial.shape[0], 96, conv.lmax + 1)
+    strided = wide.transpose(1, 2)[..., : conv.channels]
+
+    packs: list[int] = []
+    real_pack = type(fused)._pack_radial_weights
+
+    def _spy_pack(path_self: Any) -> Any:
+        packs.append(1)
+        return real_pack(path_self)
+
+    monkeypatch.setattr(type(fused), "_pack_radial_weights", _spy_pack)
+    conv._force_radial_packed = True
+    assert fused._radial_packed_weights(radial.to(torch.float64)) is None
+    assert fused._radial_packed_weights(strided) is None
+    conv._force_radial_packed = None
+    assert fused._radial_packed_weights(radial) is None
+    assert packs == []
+
+    # The eligible hook-less call packs exactly once.
+    conv._force_radial_packed = True
+    assert fused._radial_packed_weights(radial) is not None
+    assert len(packs) == 1
+
+
+@_REQUIRES_TRITON_VALUE_PATH
+def test_legacy_pt_backend_stays_unfolded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shared value path never folds the legacy PT convolution."""
+    from deepmd.pt.model.descriptor.sezm_nn.so2 import (
+        SO2Convolution as LegacySO2Convolution,
+    )
+    from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
+        make_triton_value_path,
+    )
+
+    _set_infer_env(monkeypatch, "2")
+    conv = (
+        LegacySO2Convolution(
+            lmax=_LMAX,
+            mmax=_MMAX,
+            channels=_CHANNELS,
+            n_focus=_N_FOCUS,
+            focus_dim=_FOCUS_DIM,
+            mixing_layers=3,
+            radial_so2_mode="degree_channel",
+            radial_so2_rank=_RANK,
+            n_atten_head=1,
+            dtype=torch.float32,
+            seed=7,
+            trainable=False,
+        )
+        .to("cpu")
+        .eval()
+    )
+    assert conv.radial_hidden_proj is not None
+    assert not hasattr(conv, "_force_radial_packed")
+
+    fused = make_triton_value_path(conv)
+    assert fused is not None
+    fused.prepare_inference_weights()
+    # The prepare hook leaves no dead packed buffers on the legacy module.
+    assert getattr(conv, "_triton_radial_weff", None) is None
+    assert getattr(conv, "_triton_radial_wh", None) is None
+
+    radial = torch.randn(16, conv.lmax + 1, conv.channels)
+    assert fused._radial_packed_weights(radial) is None
+    if torch.cuda.is_available():
+        # Even a CUDA operand cannot fold: the legacy backend never opts in.
+        assert fused._radial_packed_weights(radial.cuda()) is None
 
 
 @_REQUIRES_TRITON_VALUE_PATH
@@ -564,3 +654,72 @@ def test_cpu_export_keeps_the_unfolded_head(monkeypatch: pytest.MonkeyPatch) -> 
     shapes = _graph_tensor_shapes(exported)
     assert _MIXER_SHAPE in shapes, "the unfolded mixer weight must stay a constant"
     assert _WEFF_SHAPE not in shapes, "the folded weight must not reach the graph"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_cuda_export_fold_matches_unfolded_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Toggling only the fold leaves energy, force and virial unchanged.
+
+    Selection asserts cannot establish numerical parity: two exports of the
+    same serialized model, one natural and one with the exporter's pin
+    dropped, must agree on every physical output within fp32 summation
+    noise.
+    """
+    from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
+        SO2_VALUE_PATH_TRITON_AVAILABLE,
+    )
+
+    if not SO2_VALUE_PATH_TRITON_AVAILABLE:
+        pytest.skip("The Triton SO(2) value path is unavailable")
+
+    _set_infer_env(monkeypatch, "2")
+    monkeypatch.setattr(_env, "DEVICE", torch.device("cpu"))
+    model = get_model(copy.deepcopy(_model_config())).to("cpu").eval()
+    data = {"model": model.serialize()}
+    data["model"] = jitter_zero_arrays(data["model"], np.random.default_rng(113))
+
+    monkeypatch.setattr(_env, "DEVICE", torch.device("cuda"))
+    folded = _trace_and_export(
+        data,
+        lower_kind="graph",
+        do_atomic_virial=True,
+    )[0]
+
+    original_setattr = SO2Convolution.__setattr__
+
+    def _drop_pin(module_self: Any, name: str, value: Any) -> Any:
+        if name == "_force_radial_packed" and value is True:
+            value = None
+        return original_setattr(module_self, name, value)
+
+    monkeypatch.setattr(SO2Convolution, "__setattr__", _drop_pin)
+    unfolded = _trace_and_export(
+        data,
+        lower_kind="graph",
+        do_atomic_virial=True,
+    )[0]
+
+    sample = build_synthetic_graph_inputs(
+        model,
+        e_max=None,
+        nframes=1,
+        nloc=6,
+        dtype=torch.float64,
+        device=torch.device("cuda"),
+    )
+    out_folded = folded.module()(*sample)
+    out_unfolded = unfolded.module()(*sample)
+
+    for key in ("energy", "force", "virial", "atom_energy", "atom_virial"):
+        reference = out_unfolded[key]
+        candidate = out_folded[key]
+        assert reference is not None and candidate is not None, key
+        scale = reference.double().abs().max().clamp_min(1e-12)
+        assert torch.allclose(
+            candidate.double(),
+            reference.double(),
+            rtol=1e-4,
+            atol=(1e-4 * scale).item(),
+        ), f"folded and unfolded exports disagree on {key}"
