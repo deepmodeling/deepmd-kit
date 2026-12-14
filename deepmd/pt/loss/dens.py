@@ -31,8 +31,8 @@ class DeNSLoss(EnergyStdLoss):
 
     A batch enters the denoising path with probability `dens_prob`. Otherwise the
     batch falls back to clean direct-force supervision while still using the `dens`
-    head. When only part of the batch is corrupted, each subset loss is weighted by
-    its atom fraction so the mixed objective matches one full-batch per-atom average.
+    head. Clean and corrupted atoms share the same denominator: the number of
+    real atoms in the batch.
     """
 
     def __init__(
@@ -251,30 +251,20 @@ class DeNSLoss(EnergyStdLoss):
             )
         return atomic_model
 
-    def _compute_force_subset_loss(
-        self,
-        force_pred: torch.Tensor,
-        force_target: torch.Tensor,
-        coefficient: float | torch.Tensor,
+    def _force_error_sum(
+        self, prediction: torch.Tensor, target: torch.Tensor
     ) -> torch.Tensor:
-        """Compute one clean-force or denoising-force subset loss."""
-        if force_pred.numel() == 0:
-            return force_pred.new_zeros((), dtype=GLOBAL_PT_FLOAT_PRECISION)
-        diff_f = (force_target - force_pred).reshape(-1)
+        """Sum per-atom force errors before applying the subset weight."""
+        diff = (prediction - target).reshape(-1, 3)
         if self.loss_func == "mse":
-            subset_loss = torch.mean(torch.square(diff_f))
-        elif self.loss_func == "mae":
-            subset_loss = torch.linalg.vector_norm(
-                (force_target - force_pred).reshape(-1, 3),
-                ord=2,
-                dim=1,
-                keepdim=True,
-            ).mean()
-        else:
-            raise NotImplementedError(
-                f"Loss type {self.loss_func} is not implemented for `dens` force loss."
+            return diff.square().sum(dtype=GLOBAL_PT_FLOAT_PRECISION) / 3
+        if self.loss_func == "mae":
+            return torch.linalg.vector_norm(diff, dim=-1).sum(
+                dtype=GLOBAL_PT_FLOAT_PRECISION
             )
-        return (coefficient * subset_loss).to(GLOBAL_PT_FLOAT_PRECISION)
+        raise NotImplementedError(
+            f"Loss type {self.loss_func} is not implemented for `dens` force loss."
+        )
 
     def forward(
         self,
@@ -314,9 +304,9 @@ class DeNSLoss(EnergyStdLoss):
         # width with phantom atoms that belong to no system. The factor is
         # therefore applied inside the mean over frames, where on a batch of
         # uniform atom count it reduces to the scalar ``1 / natoms``.
-        inv_natoms = 1.0 / (input_dict["atype"] >= 0).sum(dim=-1, keepdim=True).to(
-            dtype=force_label.dtype
-        )  # [nf, 1]
+        inv_natoms = 1.0 / (input_dict["atype"] >= 0).sum(
+            dim=-1, keepdim=True
+        ).clamp_min(1).to(dtype=force_label.dtype)  # [nf, 1]
 
         if self.has_e and "energy" in model_pred and "energy" in label:
             energy_pred = model_pred.get("energy_norm", model_pred["energy"])
@@ -414,49 +404,30 @@ class DeNSLoss(EnergyStdLoss):
                 force_pred_phys = atomic_model.denorm_dens_force(clean_force_pred_norm)
             force_target_norm = atomic_model.norm_dens_force(force_label)
             noise_only_mask = noise_mask if use_dens else torch.zeros_like(noise_mask)
-            # Each subset loss averages over its own atoms and is then scaled
-            # by that subset's share, so the two recombine into one average
-            # over the real atoms. The share is taken against the real-atom
-            # count rather than the padded width, or phantom slots would
-            # dilute both terms by the padding fraction.
             real_count = (
-                (input_dict["atype"] >= 0).sum().to(dtype=GLOBAL_PT_FLOAT_PRECISION)
+                (clean_mask | noise_only_mask)
+                .sum()
+                .clamp_min(1)
+                .to(GLOBAL_PT_FLOAT_PRECISION)
             )
-            clean_fraction = clean_mask.sum() / real_count
-            noise_fraction = noise_only_mask.sum() / real_count
-            clean_force_loss = self._compute_force_subset_loss(
-                clean_force_pred_norm[clean_mask].reshape(-1, 3),
-                force_target_norm[clean_mask].reshape(-1, 3),
-                coefficient=(pref_f * find_force) * clean_fraction,
+            clean_error = self._force_error_sum(
+                clean_force_pred_norm[clean_mask], force_target_norm[clean_mask]
             )
-            loss += clean_force_loss
+            noise_error = clean_error.new_zeros(())
             if use_dens:
-                noise_force_loss = self._compute_force_subset_loss(
-                    denoising_force_pred_norm[noise_only_mask].reshape(-1, 3),
-                    noise_target[noise_only_mask].reshape(-1, 3),
-                    coefficient=(denoise_pref * find_force) * noise_fraction,
+                noise_error = self._force_error_sum(
+                    denoising_force_pred_norm[noise_only_mask],
+                    noise_target[noise_only_mask],
                 )
-                loss += noise_force_loss
-            if self.loss_func == "mse":
-                diff_clean = clean_force_pred_norm[clean_mask].reshape(
-                    -1, 3
-                ) - force_target_norm[clean_mask].reshape(-1, 3)
-                diff_noise = denoising_force_pred_norm[noise_only_mask].reshape(
-                    -1, 3
-                ) - noise_target[noise_only_mask].reshape(-1, 3)
-                l2_num = torch.sum(torch.square(diff_clean))
-                l2_den = max(diff_clean.numel(), 1)
-                if noise_count := int(noise_only_mask.sum().item()):
-                    l2_num = l2_num + torch.sum(torch.square(diff_noise))
-                    l2_den += diff_noise.numel()
-                l2_force_loss = l2_num / l2_den
-                if not self.inference:
-                    more_loss["l2_force_loss"] = self.display_if_exist(
-                        l2_force_loss.detach(),
-                        find_force,
-                    )
-            elif self.loss_func == "mae":
-                pass
+            loss += (
+                (pref_f * clean_error + denoise_pref * noise_error)
+                * find_force
+                / real_count
+            )
+            if self.loss_func == "mse" and not self.inference:
+                more_loss["l2_force_loss"] = self.display_if_exist(
+                    ((clean_error + noise_error) / real_count).detach(), find_force
+                )
             clean_count = int(clean_mask.sum().item())
             if clean_count > 0:
                 clean_force_pred_phys = force_pred_phys[clean_mask].reshape(-1, 3)
