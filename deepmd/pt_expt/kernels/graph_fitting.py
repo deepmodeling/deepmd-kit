@@ -127,7 +127,8 @@ def fitting_eligible(fit: Any) -> bool:
     bool
         ``True`` when the fused operator reproduces the reference forward.
     """
-    if getattr(fit, "element_experts", None) is not None:
+    # The fused path only reads plain weights, including after a partial merge.
+    if getattr(fit, "moe", None) is not None:
         return False
     if fit.numb_fparam or fit.numb_aparam or fit.dim_case_embd:
         return False

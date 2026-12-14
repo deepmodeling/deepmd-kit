@@ -30,6 +30,9 @@ from deepmd.pt_expt.kernels.utils import (
 from deepmd.pt_expt.utils.canonical_graph import (
     BorderPlan,
 )
+from deepmd.pt_expt.utils.expert_route import (  # noqa: F401
+    ConditionRouter,
+)
 from deepmd.pt_expt.utils.update_sel import (
     UpdateSel,
 )
@@ -741,9 +744,10 @@ class DescrptDPA4C(DescrptDPA4CDP):
             specialization.
         """
         del min_nbor_dist, table_extrapolate, table_stride_2, check_frequency
-        if self.element_experts is not None and set(self.element_experts["modules"]) - {
+        if set(self.projection_index) - {
             "type",
             "pair",
+            "pair_neighbor",
         }:
             raise ValueError(
                 "DPA4C compression requires a plain merge for radial, moment or invariant experts"

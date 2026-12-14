@@ -43,6 +43,7 @@ from deepmd.dpmodel.utils.expert_linear import (
 )
 from deepmd.dpmodel.utils.expert_route import (
     ALL_ELEMENTS,
+    ConditionRouter,
     ExpertRoute,
     ExpertScenario,
     RowLayout,
@@ -73,6 +74,7 @@ TYPE_MAP = ["H", "C", "O"]
 # Expert configurations of the descriptor and of the fitting network.
 VARIANTS = {
     "full": ({}, {}),
+    "factored": ({"rank": 4, "top_k": 2}, {"rank": 4, "top_k": 2}),
     "descriptor": ({"n_experts": 3}, None),
     "fitting": (None, {"n_experts": 2}),
     "task": (
@@ -213,7 +215,9 @@ def merged_copy(model, **scenario):
 @pytest.mark.parametrize(
     ("moe", "charge_spin"),
     [
-        ({"rank": 4}, True),
+        ({"rank": 0}, True),
+        ({"top_k": 9}, True),
+        ({"unknown": 4}, True),
         ({"n_experts": -1}, True),
         ({"mat_prob": 1.0}, True),
         ({"mat_prob": -0.1}, True),
@@ -282,6 +286,21 @@ def test_input_with_unusable_moe_is_refused(section, options, error, message) ->
                 "training": {"training_data": {"systems": ["x"]}, "numb_steps": 1},
             }
         )
+
+
+@pytest.mark.parametrize("k", [1, 2, 4])
+def test_top_k_is_stable_and_survives_serialization(k) -> None:
+    router = ConditionRouter(n_units=1, n_experts=4, top_k=k, n_elements=2, seed=8)
+    router.head_bias[:] = [2.0, 2.0, 1.0, 0.0]
+    slots = np.array([0, 1, 2])
+    result = router(None, slot=slots)
+    np.testing.assert_array_equal(np.count_nonzero(result, axis=-1), k)
+    if k == 1:
+        np.testing.assert_allclose(result[0, 0, 0], 1 / (2 + np.exp(-1) + np.exp(-2)))
+    else:
+        np.testing.assert_allclose(result.sum(axis=-1), 1)
+    restored = ConditionRouter.deserialize(router.serialize())
+    np.testing.assert_array_equal(restored(None, slot=slots), result)
 
 
 def test_moe_defaults() -> None:
@@ -807,7 +826,10 @@ class TestConditions:
 
 
 @pytest.mark.parametrize("resnet_dt", [False, True])
-def test_energy_fitting_network_has_moe(resnet_dt) -> None:
+@pytest.mark.parametrize(
+    "moe", [{"n_experts": 2}, {"rank": 3, "top_k": 2, "task": False, "layers": [2]}]
+)
+def test_energy_fitting_network_has_moe(resnet_dt, moe) -> None:
     options = {
         "ntypes": len(TYPE_MAP),
         "dim_descrpt": 8,
@@ -826,7 +848,7 @@ def test_energy_fitting_network_has_moe(resnet_dt) -> None:
         return fitting.call(descriptor, types)["energy"]
 
     plain = EnergyFittingNet(**options)
-    fitting = EnergyFittingNet(**options, moe={"n_experts": 2})
+    fitting = EnergyFittingNet(**options, moe=moe)
     # The batched products of the chunks round as the plain product does not.
     np.testing.assert_allclose(output(fitting), output(plain), atol=1e-13)
     set_component_state(fitting, lambda value: rng.normal(0.0, 0.05, value.shape))

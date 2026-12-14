@@ -7,23 +7,14 @@ from typing import (
 from deepmd.dpmodel.common import (
     DEFAULT_PRECISION,
 )
-from deepmd.dpmodel.descriptor.dpa4c_nn.element_experts import (
-    ElementExpertUpdate,
-    expert_options,
-    merged_options,
-)
 from deepmd.dpmodel.fitting.invar_fitting import (
     InvarFitting,
-)
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
 )
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.fitting.general_fitting import (
         GeneralFitting,
     )
-
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -62,7 +53,6 @@ class EnergyFittingNet(InvarFitting):
         seed: int | list[int] | None = None,
         default_fparam: list | None = None,
         moe: dict[str, Any] | None = None,
-        element_experts: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             var_name="energy",
@@ -92,104 +82,17 @@ class EnergyFittingNet(InvarFitting):
             moe=moe,
         )
 
-        self.element_experts = None
-        if element_experts is not None:
-            if moe is not None or not mixed_types or dim_case_embd:
-                raise ValueError(
-                    "element_experts requires a shared energy fitting without `moe` or a case embedding"
-                )
-            self.element_experts = expert_options(
-                element_experts, "layers", list(range(1, len(neuron) + 1))
-            )
-            self._set_layer_experts(
-                [
-                    ElementExpertUpdate(
-                        layer.w.shape[0],
-                        layer.w.shape[1],
-                        ntypes,
-                        self.element_experts,
-                        precision=precision,
-                        trainable=self.trainable[i],
-                        seed=child_seed(seed, ntypes + i + 1),
-                    )
-                    if i + 1 in self.element_experts["layers"]
-                    else None
-                    for i, layer in enumerate(self.nets[()].layers[:-1])
-                ]
-            )
-
-    def _set_layer_experts(self, updates: list) -> None:
-        self.layer_experts = updates
-
-    def has_experts(self) -> bool:
-        """Whether either expert parameterization is active."""
-        return self.element_experts is not None or super().has_experts()
-
-    def expert_options(self) -> dict:
-        """Report the fitting options for checkpoint reconstruction."""
-        return {**super().expert_options(), "element_experts": self.element_experts}
-
-    def _fitting_route(self, atype: Any, condition: Any) -> Any:
-        if self.element_experts is None:
-            return super()._fitting_route(atype, condition)
-        prob = self.element_experts.get("mat_prob", 0.0)
-        return atype, None if condition is None else condition.element_keep(prob)
-
-    def _run_expert_net(
-        self, x: Any, route: Any, *, return_middle: bool = False
-    ) -> tuple:
-        if self.element_experts is None:
-            return super()._run_expert_net(x, route, return_middle=return_middle)
-        net = self.nets[()]
-        atype, keep = route
-        for i, update in enumerate(self.layer_experts):
-            hidden = net.layers[i](x)
-            x = hidden if update is None else hidden + update.call(x, atype, keep)
-        return (x if return_middle else None), net.call_last(x)
-
-    def merge_experts(self, scenario: Any) -> Any:
-        """Merge each selected hidden layer independently."""
-        if self.element_experts is None:
-            return super().merge_experts(scenario)
-        options = merged_options(self.element_experts, scenario)
-        data = self.serialize()
-        if options is None:
-            data.pop("element_experts")
-            data.pop("layer_experts")
-            data["@version"] = 5
-        else:
-            data["element_experts"] = options
-            data["layer_experts"] = [
-                None if update is None else update.merge()
-                for update in self.layer_experts
-            ]
-        return type(self).deserialize(data)
-
     @classmethod
     def deserialize(cls, data: dict) -> "GeneralFitting":
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 6, 1)
-        updates = data.pop("layer_experts", None)
+        check_version_compatibility(data.pop("@version", 1), 5, 1)
         data.pop("var_name")
         data.pop("dim_out")
-        obj = super().deserialize(data)
-        if updates is not None:
-            obj._set_layer_experts(
-                [
-                    None if record is None else ElementExpertUpdate.deserialize(record)
-                    for record in updates
-                ]
-            )
-        return obj
+        return super().deserialize(data)
 
     def serialize(self) -> dict:
         """Serialize the fitting to dict."""
-        data = {**super().serialize(), "type": "ener"}
-        if self.element_experts is not None:
-            data["@version"] = 6
-            data["element_experts"] = self.element_experts.copy()
-            data["layer_experts"] = [
-                None if update is None else update.serialize()
-                for update in self.layer_experts
-            ]
-        return data
+        return {
+            **super().serialize(),
+            "type": "ener",
+        }
