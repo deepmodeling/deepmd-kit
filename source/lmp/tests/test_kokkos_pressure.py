@@ -31,7 +31,7 @@ def test_kokkos_pressure(tmp_path, base):
     with zipfile.ZipFile(model) as archive:
         species = json.loads(archive.read("model/extra/metadata.json"))["type_map"][0]
 
-    def pressure(style, newton, per_atom, ranks=1):
+    def pressure(style, newton, per_atom, ranks=1, *, scaled=False):
         args = [lmp]
         if style.endswith("/kk"):
             args += [
@@ -66,7 +66,12 @@ def test_kokkos_pressure(tmp_path, base):
             "create_atoms 1 single 10.75 6.1 6.4 units box\n"
             "create_atoms 1 single 9.9 7.5 6.2 units box\nmass * 12\n"
             + ("set atom * spin/atom 1.2 0 0 1\n" if base == "dpa4spin" else "")
-            + f"velocity all set 0 0 0\npair_style {style} {model}\npair_coeff * * {species}\n"
+            + "velocity all set 0 0 0\n"
+            + (
+                f"variable scale atom 0.5\npair_style hybrid/scaled v_scale {style} {model}\npair_coeff * * {style} {species}\n"
+                if scaled
+                else f"pair_style {style} {model}\npair_coeff * * {species}\n"
+            )
             + (
                 "compute pa all centroid/stress/atom NULL virial\ncompute s all reduce sum c_pa[1]\n"
                 if per_atom
@@ -108,6 +113,14 @@ def test_kokkos_pressure(tmp_path, base):
         pressure(f"{base}/kk", mode, False, ranks=2)
     reference = pressure(base, "on", False)
     reference_forces = np.loadtxt(tmp_path / "forces", skiprows=9)
+    # LAMMPS hybrid/scaled does not support atom_style spin.
+    if base == "deepmd":
+        np.testing.assert_allclose(
+            pressure(base, "on", False, scaled=True),
+            0.5 * reference,
+            rtol=1e-4,
+            atol=1e-5,
+        )
     default = pressure(f"{base}/kk", None, False, ranks=2)
     np.testing.assert_allclose(default, reference, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(

@@ -124,9 +124,6 @@ static const char cite_user_deepmd_package[] =
 
 PairDeepMD::PairDeepMD(LAMMPS* lmp)
     : PairDeepBaseModel(lmp, cite_user_deepmd_package, deep_pot) {
-  // Hybrid must tally the model virial explicitly when periodic ghost forces
-  // are folded.
-  no_virial_fdotr_compute = 1;
   print_summary("  ");
 }
 
@@ -497,7 +494,7 @@ void PairDeepMD::settings(int narg, char** arg) {
       models, deep_pot, ensemble,
       [&](deepmd_compat::DeepPot& model, const string& path) {
         try {
-          model.init(path, get_node_rank(), get_file_content(path));
+          model.init(path, model_device(), get_file_content(path));
         } catch (deepmd_compat::deepmd_exception& e) {
           error->one(FLERR, e.what());
         }

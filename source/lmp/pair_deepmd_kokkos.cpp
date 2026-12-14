@@ -68,6 +68,7 @@ PairDeepMDKokkos<DeviceType>::PairDeepMDKokkos(LAMMPS* lmp)
       canonical_halo(false),
       device_path_ok(false),
       reverse_used_host(false) {
+  no_virial_fdotr_compute = 1;
   respa_enable = 0;
   kokkosable = 1;
   atomKK = (AtomKokkos*)atom;
@@ -75,6 +76,11 @@ PairDeepMDKokkos<DeviceType>::PairDeepMDKokkos(LAMMPS* lmp)
   datamask_read = X_MASK | TYPE_MASK | ENERGY_MASK | VIRIAL_MASK;
   datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
   reverse_comm_device = 1;
+}
+
+template <class DeviceType>
+int PairDeepMDKokkos<DeviceType>::model_device() {
+  return kokkos_model_device<DeviceType>(error);
 }
 
 template <class DeviceType>
@@ -162,10 +168,6 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
   compact_graph.check_newton("deepmd/kk");
   PairDeepMD::init_style();
 
-  // The device edge path requires a GPU execution space.
-  if (std::is_same<DeviceType, LMPHostType>::value) {
-    error->all(FLERR, "pair style deepmd/kk runs on the GPU backend only.");
-  }
   // The constructor runs before LAMMPS confirms that KOKKOS is enabled, so
   // the virial of the graph is allocated here, once: its address stays fixed
   // from run to run, as the replay of a graph without halo nodes keys on it.

@@ -142,7 +142,6 @@ PairDPA4Spin::PairDPA4Spin(LAMMPS* lmp)
   // The model reports a nine-component atomic virial, which feeds compute
   // centroid/stress/atom.
   centroidstressflag = CENTROID_AVAIL;
-  no_virial_fdotr_compute = 1;
   respa_enable = 0;
   writedata = 0;
 
@@ -246,7 +245,7 @@ void PairDPA4Spin::settings(int narg, char** arg) {
       models, deep_spin, ensemble,
       [&](deepmd_compat::DeepSpin& model, const std::string& path) {
         try {
-          model.init(path, get_node_rank());
+          model.init(path, model_device());
         } catch (deepmd_compat::deepmd_exception& e) {
           error->one(FLERR, e.what());
         }
