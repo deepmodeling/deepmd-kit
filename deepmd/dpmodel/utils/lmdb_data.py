@@ -5006,6 +5006,8 @@ def merge_lmdb(
     # Validate every source before replacing or creating the destination. A
     # type-map validation failure must not destroy an existing dataset or
     # leave a partial output.
+    if not src_paths:
+        raise ValueError("At least one source LMDB is required")
     destination = Path(dst_path).resolve()
     destination_stat = destination.stat() if destination.exists() else None
     for source in map(Path, src_paths):
@@ -5053,6 +5055,18 @@ def merge_lmdb(
             _close_lmdb(src_path)
     merged_type_map = _validate_merge_type_maps(source_metadata)
 
+    if destination.is_dir() and any(destination.iterdir()):
+        if (
+            any(
+                entry.name not in {"data.mdb", "lock.mdb"}
+                or entry.is_symlink()
+                or not entry.is_file()
+                for entry in destination.iterdir()
+            )
+            or not (destination / "data.mdb").is_file()
+        ):
+            raise ValueError(f"Refusing to replace a non-LMDB directory: {dst_path}")
+        _parse_metadata(_read_metadata_of(dst_path))
     if os.path.exists(dst_path):
         shutil.rmtree(dst_path)
     dst_env = lmdb.open(dst_path, map_size=map_size)

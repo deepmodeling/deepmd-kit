@@ -1361,6 +1361,34 @@ class TestMergeLmdbSystemIds:
         assert list(reader.frame_system_ids[:5]) == [0] * 5
         assert list(reader.frame_system_ids[5:8]) == [1] * 3
 
+    def test_empty_sources_preserve_destination(self, tmp_path):
+        dst = tmp_path / "output"
+        _create_test_lmdb(str(dst))
+        with pytest.raises(ValueError, match="source LMDB"):
+            merge_lmdb([], str(dst))
+        assert (dst / "data.mdb").is_file()
+
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_unrelated_directory_is_preserved(self, tmp_path, lmdb_dir, existing):
+        dst = tmp_path / "output"
+        if existing:
+            _create_test_lmdb(str(dst))
+        else:
+            dst.mkdir()
+        marker = dst / "notes"
+        marker.write_text("keep")
+        with pytest.raises(ValueError, match="non-LMDB"):
+            merge_lmdb([str(lmdb_dir)], str(dst))
+        assert marker.read_text() == "keep"
+
+    def test_replace_existing_dataset(self, tmp_path):
+        dst = str(tmp_path / "output")
+        src = str(tmp_path / "input")
+        _create_test_lmdb(dst, nframes=1)
+        _create_test_lmdb(src, nframes=2)
+        merge_lmdb([src], dst)
+        assert lmdb_data._read_metadata_of(dst)["nframes"] == 2
+
     def test_merge_preserves_type_map(self, tmp_path):
         src1, src2 = str(tmp_path / "tm1.lmdb"), str(tmp_path / "tm2.lmdb")
         _create_lmdb_with_system_ids(
