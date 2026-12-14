@@ -41,7 +41,7 @@ def search_real_atoms(
             counts.ndim != 1
             or counts.dtype.kind not in "iu"
             or np.any(counts < 0)
-            or coord_np.shape != (int(counts.sum()), 3)
+            or coord_np.shape != (sum(counts.tolist()), 3)
             or atype_np.shape != (coord_np.shape[0],)
         ):
             raise ValueError(

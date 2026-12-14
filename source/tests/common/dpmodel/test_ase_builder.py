@@ -112,6 +112,20 @@ class TestAseCarryAll(unittest.TestCase):
             start, edges = stop, edges + active
         assert edges == int(packed.edge_mask.sum()) == 4
 
+    def test_reject_overflowing_node_counts(self):
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_neighbor_graph_ase,
+        )
+
+        with pytest.raises(ValueError, match="n_node"):
+            build_neighbor_graph_ase(
+                np.empty((0, 3), dtype=np.float64),
+                np.empty(0, dtype=np.int64),
+                None,
+                1.0,
+                n_node=np.array([2**63, 2**63], dtype=np.uint64),
+            )
+
     def test_virtual_guard_and_real_pair_exclusion(self):
         from deepmd.dpmodel.utils.exclude_mask import (
             PairExcludeMask,
