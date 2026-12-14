@@ -175,7 +175,6 @@ from deepmd.pt_expt.train.utils import (
     count_parameters,
     infer_compile_enabled,
     infer_env_defaults,
-    resolve_best_checkpoint_dir,
     scoped_env_defaults,
 )
 from deepmd.pt_expt.train.validation import (
@@ -2249,6 +2248,12 @@ class Trainer(AbstractTrainer):
             rank=self.rank,
         )
 
+        self.default_best_dir = (
+            self.ckpt_store.directory / (self.ckpt_store.prefix.name + ".best")
+            if training_params.get("save_dir")
+            else self.ckpt_store.prefix.parent
+        )
+
         # Learning rate -------------------------------------------------------
         self.lr_schedule = make_learning_rate_schedule(
             config["learning_rate"], self.num_steps
@@ -2759,8 +2764,8 @@ class Trainer(AbstractTrainer):
             num_steps=self.num_steps,
             rank=self.rank,
             restart_training=self.restart_training,
-            checkpoint_dir=resolve_best_checkpoint_dir(
-                validating_params, self.save_ckpt
+            checkpoint_dir=Path(
+                validating_params.get("save_best_dir") or self.default_best_dir
             ),
             ensure_supported=lambda: self._raise_if_full_validation_unsupported(
                 validation_data

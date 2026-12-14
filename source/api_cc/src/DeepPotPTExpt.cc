@@ -1454,7 +1454,7 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
           host_atype.const_data_ptr<std::int64_t>(),
           pair_exclude_host_.empty() ? nullptr : pair_exclude_host_.data(),
           ntypes, static_cast<double>(rcut), graph_edge_fp32_,
-          /*with_source_csr=*/true, device, graph_scratch_);
+          /*with_source_csr=*/true, device);
       graph_pack.atype = node_atype;
       graph_pack.n_node = n_node_tensor;
       graph_pack.n_local = n_local_tensor;
@@ -1539,8 +1539,7 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
           host_atype.const_data_ptr<std::int64_t>(),
           pair_exclude_host_.empty() ? nullptr : pair_exclude_host_.data(),
           ntypes, static_cast<double>(rcut), graph_edge_fp32_,
-          graph_reads_source_csr_ || lower_input_is_canonical_, device,
-          graph_scratch_);
+          graph_reads_source_csr_ || lower_input_is_canonical_, device);
       graph_pack.atype = node_atype;
       graph_pack.n_node = n_node_tensor;
       graph_pack.n_local = n_local_tensor;

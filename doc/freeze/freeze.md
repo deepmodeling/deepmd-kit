@@ -60,6 +60,14 @@ extension. `--lower-kind graph` requires a graph-eligible model. Conversely, a
 graph-capable DPA model may override a requested `nlist` lower with the graph
 form and emit a warning. In multi-task mode, select a model branch with
 `--task CHOSEN_BRANCH` (aliases: `--head`, `--model-branch`).
+
+By default, freezing a graph model also exports its communication artifact when applicable. For a single-rank deployment, you can omit it with `--single-rank` (equivalently, `--no-comm-artifact`):
+
+```bash
+dp --pt-expt freeze -c model.ckpt.pt -o model.pt2 --single-rank
+```
+
+Models that require this artifact for multi-rank inference must be frozen with the default settings before deployment on multiple ranks.
 :::
 
 :::{tab-item} Paddle {{ paddle_icon }}
