@@ -266,14 +266,14 @@ For top-1 the selected logit keeps its full-softmax probability so it can
 learn. Omitting `modules` preserves the original type-only option and its
 full-softmax masking convention.
 
-| Selection    | Router input   | Action                                                     |
-| ------------ | -------------- | ---------------------------------------------------------- |
-| `type`       | Element        | Update the shared embedding table before node and pair use. |
-| `pair`       | Ordered pair   | Update the Pair FiLM preactivation before the frame bias.   |
-| `radial`     | Ordered pair   | Map the radial basis to a residual before the cutoff.       |
-| `moment`     | Center element | Update scalars and scale each higher-degree channel.        |
-| `invariant`  | Center element | Update calibrated features after the final readout.         |
-| `layers`     | Center element | Add a residual from the input of each selected hidden layer. |
+| Selection   | Router input   | Action                                                       |
+| ----------- | -------------- | ------------------------------------------------------------ |
+| `type`      | Element        | Update the shared embedding table before node and pair use.  |
+| `pair`      | Ordered pair   | Update the Pair FiLM preactivation before the frame bias.    |
+| `radial`    | Ordered pair   | Map the radial basis to a residual before the cutoff.        |
+| `moment`    | Center element | Update scalars and scale each higher-degree channel.         |
+| `invariant` | Center element | Update calibrated features after the final readout.          |
+| `layers`    | Center element | Add a residual from the input of each selected hidden layer. |
 
 Moment updates read scalar moments and apply the same scale to every
 direction of each channel. Routing is independent of coordinates, task,
