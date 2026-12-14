@@ -80,6 +80,11 @@ EXPERT_PARAMETER_NAMES: tuple[str, ...] = (
     "adam_task_embedding",
     "expert_router",
     "type_experts",
+    "pair_experts",
+    "radial_experts",
+    "moment_experts",
+    "invariant_experts",
+    "layer_experts",
 )
 
 

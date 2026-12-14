@@ -314,6 +314,11 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         if self.moe is None and issubclass(self.nets.network_type, ExpertFittingNet):
             self.nets.network_type = self.nets.NETWORK_TYPE_MAP["fitting_network"]
 
+    def _fitting_route(self, atype: Array, condition: ExpertCondition | None) -> Any:
+        """Route once for the atoms and their matching vacuum references."""
+        (route,) = self._unit_routes(self._expert_route(atype, condition))
+        return route
+
     def _run_expert_net(
         self, x: Array, route: UnitRoute, *, return_middle: bool = False
     ) -> tuple[Array | None, Array]:
@@ -388,7 +393,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         xp = array_api_compat.array_namespace(xx, atype)
         nf, nloc, _ = xx.shape
         atype_flat = xp.reshape(atype, (nf * nloc,))
-        (route,) = self._unit_routes(self._expert_route(atype_flat, condition))
+        route = self._fitting_route(atype_flat, condition)
 
         def flat(inputs: Array) -> Array:
             return xp.reshape(inputs, (nf * nloc, inputs.shape[-1]))
@@ -1068,8 +1073,8 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             atype,
             None,
         )
-        if self.moe is not None:
-            (route,) = self._unit_routes(self._expert_route(atype, None))
+        if self.has_experts():
+            route = self._fitting_route(atype, None)
             out = self._run_expert_net(xx_vac, route)[1]
         elif self.mixed_types:
             out = self.nets[()](xx_vac)
@@ -1284,7 +1289,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                     middle_outs = middle_outs + xp.where(
                         mid_mask, hidden, xp.zeros_like(hidden)
                     )
-        elif self.moe is not None:
+        elif self.has_experts():
             middle_outs, outs = self._call_experts(
                 xx, xx_zeros, xx_vac, atype, condition, return_middle_output
             )

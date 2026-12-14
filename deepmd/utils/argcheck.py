@@ -469,6 +469,48 @@ def descrpt_se_a_args() -> list[Argument]:
     ]
 
 
+def element_experts_argument(*, fitting: bool = False) -> Argument:
+    """Residual experts routed by atom types only."""
+    selection = (
+        Argument(
+            "layers",
+            list[int],
+            optional=True,
+            doc="One-based hidden layers. Defaults to all hidden layers.",
+        )
+        if fitting
+        else Argument(
+            "modules",
+            list[str],
+            optional=True,
+            doc="Select type, pair, radial, moment and/or invariant. Defaults to type.",
+        )
+    )
+    return Argument(
+        "element_experts",
+        dict,
+        [
+            selection,
+            Argument(
+                "mode", str, doc="Use mole for linear experts or moe for SiLU experts."
+            ),
+            Argument("n_experts", int, optional=True, default=4),
+            Argument("rank", int, optional=True, default=8),
+            Argument("top_k", [int, None], optional=True, default=None),
+            Argument(
+                "mat_prob",
+                float,
+                optional=True,
+                default=0.0,
+                doc="Fraction of frames trained on the plain branch.",
+            ),
+        ],
+        optional=True,
+        doc=supported_backends("pt_expt")
+        + "Element-only residual experts. Merge with --elements all to retain all element maps.",
+    )
+
+
 @descrpt_args_plugin.register(
     "dpa4c",
     alias=["DPA4C"],
@@ -478,22 +520,7 @@ def descrpt_se_a_args() -> list[Argument]:
 def descrpt_dpa4c_args() -> list[Argument]:
     """Return the DPA4C descriptor arguments."""
     return [
-        Argument(
-            "element_experts",
-            dict,
-            [
-                Argument("mode", str),
-                Argument("n_experts", int, optional=True, default=4),
-                Argument("rank", int, optional=True, default=8),
-                Argument("top_k", [int, None], optional=True, default=None),
-            ],
-            optional=True,
-            doc="Residual experts on the element embedding. 'mole' mixes low-rank "
-            "linear maps; 'moe' activates each map with SiLU. Router logits depend "
-            "only on the element. top_k retains the largest softmax weights without "
-            "renormalizing. Omit top_k to use all experts. Use dp --pt-expt moe-merge "
-            "to fold the result exactly into the ordinary element table.",
-        ),
+        element_experts_argument(),
         Argument(
             "rcut",
             [float, list[float]],
@@ -3314,6 +3341,7 @@ def fitting_ener() -> list[Argument]:
             doc=doc_use_aparam_as_mask,
         ),
         moe_argument(doc_fitting_moe),
+        element_experts_argument(fitting=True),
     ]
 
 

@@ -7,6 +7,7 @@ import torch
 
 from deepmd.dpmodel.fitting.ener_fitting import EnergyFittingNet as EnergyFittingNetDP
 from deepmd.pt_expt.common import (
+    promote_buffers,
     torch_module,
 )
 from deepmd.pt_expt.kernels.graph_fitting import (
@@ -30,6 +31,14 @@ from .invar_fitting import (
 @BaseFitting.register("ener")
 @torch_module
 class EnergyFittingNet(SharesInvarParams, ExpertFittingParameters, EnergyFittingNetDP):
+    def _set_layer_experts(self, updates: list) -> None:
+        super()._set_layer_experts(updates)
+        for update in self.layer_experts:
+            if update is not None and not update.merged:
+                promote_buffers(
+                    update.router, ("adam_type_embedding",), update.trainable
+                )
+
     def call_graph(
         self,
         descriptor: torch.Tensor,
@@ -58,7 +67,7 @@ class EnergyFittingNet(SharesInvarParams, ExpertFittingParameters, EnergyFitting
         """
         if (
             not self.training
-            and self.moe is None
+            and not self.has_experts()
             and not return_middle_output
             and fparam is None
             and aparam is None

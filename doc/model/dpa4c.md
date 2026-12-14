@@ -199,47 +199,115 @@ Explicit settings override the preset: `type_map` is replaced as a whole,
 while `descriptor` and `fitting_net` are merged key by key. See the
 [DPA4 preset rules](dpa4.md#presets) for expansion details and multi-task use.
 
-### Mergeable element experts
+### Element-only residual experts
 
-A single-task model can learn the element embedding through a mixture. Add
-`element_experts` to `model.descriptor`, for example
+With `dp --pt-expt`, select the descriptor modules and energy fitting layers
+independently. This example enables all eight sites of the single-task Neo
+model. Remove either `element_experts` section to keep that component plain.
 
 ```json
 {
-  "mode": "moe",
-  "n_experts": 4,
-  "rank": 8,
-  "top_k": 2
+  "model": {
+    "preset": "dpa4c-neo-v20261111",
+    "type_map": [
+      "H",
+      "C",
+      "O"
+    ],
+    "descriptor": {
+      "element_experts": {
+        "mode": "mole",
+        "modules": [
+          "type",
+          "pair",
+          "radial",
+          "moment",
+          "invariant"
+        ],
+        "n_experts": 8,
+        "top_k": 4,
+        "rank": 8,
+        "mat_prob": 0.37
+      }
+    },
+    "fitting_net": {
+      "element_experts": {
+        "mode": "mole",
+        "layers": [
+          1,
+          2,
+          3
+        ],
+        "n_experts": 8,
+        "top_k": 4,
+        "rank": 8,
+        "mat_prob": 0.37
+      }
+    }
+  }
 }
 ```
 
-For each element $z$, the descriptor uses the effective row
+Each selected site has its own projections and a row of trainable router
+logits per element $z_i$ or ordered pair $(z_i,z_j)$. For routing group $g$
+and input $x$, the residual is
 
 ```math
-\widetilde T_z = T_z + \sum_{e\in S_z} p_{ze}\, B_e\,\phi(A_e T_z),
-\qquad p_{ze} = \operatorname{softmax}(L_{z,:})_e .
+\Delta_g(x) = \sum_{e\in S_g} p_{ge} B_e\,\phi(A_e x),
+\qquad
+p_{ge} = \frac{\exp L_{ge}}{\sum_{j\in S_g}\exp L_{gj}}.
 ```
 
-$L$ contains one trainable logit vector per element. $S_z$ selects the
-`top_k` largest logits, or all experts when `top_k` is omitted. The
-selected weights retain their probabilities under the full softmax.
-The two projections have inner width `rank`. Choose `"mole"` for the
-identity activation or `"moe"` for SiLU. The output projections start at
-zero, so a model initialized with the same seed starts at the plain embedding.
-The mixture reads only the element identity. The descriptor uses the same
-effective table for node features and the ordered type-pair encoder.
+Choose `mole` for the identity activation or `moe` for SiLU. Each output
+projection starts at zero. The inner width is `rank` (default 8). The packed
+projections evaluate all `n_experts` (default 4). The largest `top_k` logits
+select the terms contributing to the sum, with all selected by default.
+For top-1 the selected logit keeps its full-softmax probability so it can
+learn. Omitting `modules` preserves the original type-only option and its
+full-softmax masking convention.
 
-After training, fold every element into its original embedding row with
+| Selection    | Router input   | Action                                                     |
+| ------------ | -------------- | ---------------------------------------------------------- |
+| `type`       | Element        | Update the shared embedding table before node and pair use. |
+| `pair`       | Ordered pair   | Update the Pair FiLM preactivation before the frame bias.   |
+| `radial`     | Ordered pair   | Map the radial basis to a residual before the cutoff.       |
+| `moment`     | Center element | Update scalars and scale each higher-degree channel.        |
+| `invariant`  | Center element | Update calibrated features after the final readout.         |
+| `layers`     | Center element | Add a residual from the input of each selected hidden layer. |
+
+Moment updates read scalar moments and apply the same scale to every
+direction of each channel. Routing is independent of coordinates, task,
+charge and spin. Fitting hidden layers are numbered from 1 and default to
+all hidden layers. Use a shared energy fitting without `moe` or case embeddings.
+
+#### Merging a checkpoint
+
+To preserve the expert function for every composition up to roundoff, run
+
+```bash
+dp --pt-expt moe-merge model.ckpt.pt --elements all -o retained.pt
+```
+
+This folds the type embedding, caches the pair update, and removes the
+routers. Each remaining group holds one residual matrix for MoLE or a SiLU
+network of width `top_k * rank` for MoE. Storage can grow with the number
+of element pairs. The retained model uses the element-aware implementation.
+The DPA4C compression kernels support type and pair updates. Radial, moment
+and invariant updates require the uncompressed path.
+
+For an ordinary DPA4C checkpoint, set the same positive `mat_prob` in both
+active components before training. Merge-aware training (MAT) uses a shared
+draw per frame to bypass the selected residuals with that probability,
+including on the isolated-atom references. The type table stays active on
+both branches because it always folds exactly. Export the shared branch with
 
 ```bash
 dp --pt-expt moe-merge model.ckpt.pt -o plain.pt
 ```
 
-The resulting single checkpoint uses the ordinary DPA4C architecture for
-every composition in its type map. The fold is exact up to floating-point
-roundoff for energies and their coordinate derivatives. It needs no training
-data or calibration. This option changes how the embedding is optimized
-during training and keeps the deployed model width and parameter count.
+Evaluate this branch separately because its predictions can differ from
+the full expert model. With the default `mat_prob` of zero, a plain merge
+is available only for an embedding-only model, where it is exact.
 
 ## Training
 

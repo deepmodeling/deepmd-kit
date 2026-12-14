@@ -103,6 +103,8 @@ from .dpa4c_nn import (
 )
 from .dpa4c_nn.element_experts import (
     ElementExpertUpdate,
+    expert_options,
+    merged_options,
 )
 
 if TYPE_CHECKING:
@@ -114,6 +116,7 @@ if TYPE_CHECKING:
         Array,
     )
     from deepmd.dpmodel.utils.expert_route import (
+        ExpertCondition,
         ExpertScenario,
     )
     from deepmd.utils.data_system import (
@@ -236,8 +239,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         Reserved for descriptor API compatibility; only ``None`` is supported.
         Native spin is configured through ``use_spin``.
     element_experts
-        Optional element-only low-rank mixture on the type table. Both linear and
-        nonlinear experts can be folded into the ordinary table for inference.
+        Element-only residual experts at the selected descriptor modules.
+        The default selects the type table alone.
     contact_clamp
         Fraction of each pair's data edge at and below which the separation the
         descriptor reads is frozen; ``None`` reads every separation unchanged.
@@ -273,6 +276,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
     _ENVELOPE_EXPONENT = 5
     # Absolute floor of the neighborhood normalizers, read by the default and
     # by a record written before ``density_floor`` existed.
+    _EXPERT_SITES = ("type", "pair", "radial", "moment", "invariant")
     _DEGREE_NORM_FLOOR = 0.25
     _EPS = 1.0e-7
     _STAT_EPS = 1.0e-12
@@ -417,18 +421,6 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             trainable=self.trainable,
             padding=True,
         )
-        self.type_experts = (
-            ElementExpertUpdate(
-                self.channels,
-                self.ntypes,
-                precision=self.precision,
-                trainable=self.trainable,
-                seed=child_seed(seed, 8),
-                **element_experts,
-            )
-            if element_experts is not None
-            else None
-        )
         self.radial_basis = RadialBasis(
             rcut=self.rcut,
             basis_type=self.basis_type,
@@ -509,10 +501,48 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             if self.add_chg_spin_ebd
             else None
         )
-        # Every further block owns its attention and the C³ envelope of its
-        # cutoff. The encoders read the complete calibrated descriptor of the
-        # previous block, spin invariants included.
+        # Element-only updates use separate seeds for reproducible site ablations.
         descriptor_dim = self.get_dim_out()
+        self.element_experts = None
+        self.mat_prob = 0.0
+        if element_experts is not None:
+            options = element_experts.copy()
+            if "modules" not in options:
+                # Checkpoints of the original embedding-only option masked
+                # the probabilities after normalization.
+                options.update(modules=["type"], legacy_mask=True)
+            self.element_experts = expert_options(
+                options, "modules", self._EXPERT_SITES
+            )
+            self.mat_prob = options.get("mat_prob", 0.0)
+
+        def update(site: str, width: int, out: int) -> ElementExpertUpdate | None:
+            if (
+                self.element_experts is None
+                or site not in self.element_experts["modules"]
+            ):
+                return None
+            groups = self.ntypes + 1
+            if site in ("pair", "radial"):
+                groups *= groups
+            return ElementExpertUpdate(
+                width,
+                out,
+                self.ntypes if site == "type" else groups,
+                self.element_experts,
+                precision=self.precision,
+                trainable=self.trainable,
+                seed=child_seed(seed, 8 + self._EXPERT_SITES.index(site)),
+                table=site == "pair",
+            )
+
+        self.type_experts = update("type", self.channels, self.channels)
+        pair_width = self.pair_film.pair_hidden_width
+        self.pair_experts = update("pair", pair_width, pair_width)
+        self.radial_experts = update("radial", self.n_radial, self.channels)
+        self.moment_experts = update("moment", self.channels, sum(self.degree_channels))
+        self.invariant_experts = update("invariant", descriptor_dim, descriptor_dim)
+        # Every further block reads the calibrated descriptor of the previous block.
         attention_seed = child_seed(seed, 7)
         self.attentions = [
             BlockAttention(
@@ -575,35 +605,87 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
     def effective_type_embedding(self) -> Array:
         """Element table consumed by node, pair, statistics and compression paths."""
         table = self.type_embedding.call()
-        return table if self.type_experts is None else self.type_experts.call(table)
+        if self.type_experts is None:
+            return table
+        xp = array_api_compat.array_namespace(table)
+        return xp.concat(
+            (table[:-1] + self.type_experts.call(table[:-1]), table[-1:]), axis=0
+        )
+
+    def effective_pair_latent(
+        self,
+        table: Array,
+        *,
+        include_plain: bool = False,
+    ) -> tuple[Array, Array]:
+        """Build the finite pair table, also keeping the shared rows during MAT."""
+        pre, shift = self.pair_film.pair_latent(table)
+        if self.pair_experts is None:
+            return pre, shift
+        updated = pre + self.pair_experts.call(pre)
+        if not include_plain:
+            return updated, shift
+        xp = array_api_compat.array_namespace(pre)
+        return xp.concat((pre, updated), axis=0), xp.concat((shift, shift), axis=0)
 
     def has_experts(self) -> bool:
-        """Whether the element table is parameterized by experts."""
-        return self.type_experts is not None
+        """Whether the descriptor holds trainable or merged element maps."""
+        return self.element_experts is not None
 
     def needs_frame_expert_condition(self, training: bool) -> bool:
-        """The type table is shared by all frames, also during training."""
-        return False
+        """Only merge-aware training (MAT) needs a frame draw."""
+        return training and self.mat_prob > 0
 
     def expert_options(self) -> dict[str, Any]:
-        """Input option to remove when producing an ordinary checkpoint."""
-        return {
-            "element_experts": None
-            if self.type_experts is None
-            else self.type_experts.options
-        }
+        """Return the configuration needed to reconstruct the merged model."""
+        return {"element_experts": self.element_experts}
 
     def merge_experts(self, scenario: ExpertScenario) -> DescrptDPA4C:
-        """Bake all real elements at once, independently of the frame conditions."""
-        if self.type_experts is None:
+        """Bake the type table and optionally retain the other maps per element."""
+        if self.element_experts is None:
             return self
-        plain = self.serialize()
-        del plain["element_experts"]
-        plain["@version"] = 5
-        plain["type_embedding"]["@variables"]["adam_type_embedding"] = to_numpy_array(
-            self.effective_type_embedding()
+        data = self.serialize()
+        table = self.effective_type_embedding()
+        data["type_embedding"]["@variables"]["adam_type_embedding"] = to_numpy_array(
+            table
         ).copy()
-        return type(self).deserialize(plain)
+        sites = [name for name in self.element_experts["modules"] if name != "type"]
+        options = merged_options(self.element_experts, scenario) if sites else None
+        if options is None:
+            data.pop("element_experts")
+            data.pop("expert_maps")
+            data["@version"] = 5
+        else:
+            data["element_experts"] = {**options, "modules": sites}
+            data["expert_maps"] = {
+                name: getattr(self, name + "_experts").merge(
+                    self.pair_film.pair_latent(table)[0] if name == "pair" else None
+                )
+                for name in sites
+            }
+        return type(self).deserialize(data)
+
+    def _update_moments(
+        self, moments: Array, atype: Array, keep: Array | None
+    ) -> Array:
+        """Use invariant scalars to gate all directions of a channel equally."""
+        xp = array_api_compat.array_namespace(moments)
+        scalar = moments[:, : self.channels]
+        delta = self.moment_experts.call(scalar, atype, keep)
+        parts = [scalar + delta[:, : self.channels]]
+        offset = self.channels
+        for degree, width in enumerate(self.degree_channels[1:], start=1):
+            start, stop = self.degree_offsets[degree : degree + 2]
+            scale = 1 + delta[:, offset : offset + width]
+            block = xp.reshape(
+                moments[:, start:stop], (moments.shape[0], 2 * degree + 1, width)
+            )
+            parts.append(
+                xp.reshape(block * scale[:, None, :], (moments.shape[0], stop - start))
+            )
+            offset += width
+        parts.append(moments[:, self.degree_offsets[-1] :])
+        return xp.concat(parts, axis=1)
 
     # === Descriptor evaluation ===
 
@@ -615,6 +697,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         comm_dict: dict | None = None,
         spin: Array | None = None,
         charge_spin: Array | None = None,
+        condition: ExpertCondition | None = None,
     ) -> tuple[Array, None]:
         """Evaluate DPA4C on a flat neighbor graph.
 
@@ -647,6 +730,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             ``(nf, 2)``, or a single pair broadcast over the frames. Read
             only when the descriptor is configured with ``add_chg_spin_ebd``,
             which then falls back to ``default_chg_spin`` if this is absent.
+        condition
+            Per-frame draws for merge-aware training.
 
         Returns
         -------
@@ -684,6 +769,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 charge_spin, graph.n_node.shape[0], graph.edge_vec
             ),
             comm_dict=comm_dict,
+            keep=None if condition is None else condition.element_keep(self.mat_prob),
         )
 
         # === Step 3. Restore the graph input dtype ===
@@ -859,6 +945,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         spin: Array | None = None,
         charge_spin: Array | None = None,
         comm_dict: dict | None = None,
+        keep: Array | None = None,
     ) -> tuple[Array, Array]:
         """Evaluate the graph-native descriptor equations.
 
@@ -885,6 +972,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             Without communication, every source node must carry its complete
             neighborhood. ``n_local`` specifies energy ownership, not whether
             a node has a complete neighborhood.
+        keep
+            Per-node MAT mask, or None to use all selected expert modules.
 
         Returns
         -------
@@ -939,7 +1028,10 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             atype,
             type_shift,
         )
-        pair_latent = self.pair_film.pair_latent(type_embedding)
+        edge_keep = None if keep is None else self.gather_rows(keep, dst, xp)
+        pair_latent = self.effective_pair_latent(
+            type_embedding, include_plain=edge_keep is not None
+        )
 
         # === Step 3. Condition the per-node spin ===
         # The mask and the reference magnitude are applied once, so every
@@ -958,6 +1050,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             pair_latent,
             edge_hidden_bias,
             conditioned_spin,
+            edge_keep,
         )
 
         # === Step 5. Reduce the degree-wise moments ===
@@ -988,14 +1081,16 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             )
 
         # === Step 7. Build calibrated invariant features ===
-        return (
-            self.build_invariant_descriptor(
-                moments,
-                center_type_embedding,
-                divisors,
-            ),
-            envelope[:, None],
+        if self.moment_experts is not None:
+            moments = self._update_moments(moments, atype, keep)
+        descriptor = self.build_invariant_descriptor(
+            moments, center_type_embedding, divisors
         )
+        if self.invariant_experts is not None:
+            descriptor = descriptor + self.invariant_experts.call(
+                descriptor, atype, keep
+            )
+        return descriptor, envelope[:, None]
 
     def run_further_blocks(
         self,
@@ -1170,6 +1265,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         pair_latent: tuple[Array, Array],
         edge_hidden_bias: Array | None = None,
         conditioned_spin: Array | None = None,
+        edge_keep: Array | None = None,
     ) -> tuple[Array, Array, Array, Array | None]:
         r"""Build the enveloped edge amplitudes, harmonics, and spin payload.
 
@@ -1205,6 +1301,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         conditioned_spin
             Conditioned per-node spin with shape ``(N, 3)``, or
             ``None`` for a spin-free descriptor.
+        edge_keep
+            Per-edge MAT mask inherited from the center atom.
 
         Returns
         -------
@@ -1264,6 +1362,13 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         radial_hidden = self.radial_embedding.call_hidden(radial_basis)
         radial = self.radial_embedding.call_output(radial_hidden)
         pair_index = center_type * (self.ntypes + 1) + neighbor_type
+        if self.radial_experts is not None:
+            radial = radial + self.radial_experts.call(
+                radial_basis, pair_index, edge_keep
+            )
+        if self.pair_experts is not None and edge_keep is not None:
+            # Select a table per frame before gathering the edge features.
+            pair_index = pair_index + edge_keep * (self.ntypes + 1) ** 2
         scale, shift, mixing, spin_scale, spin_shift = self.build_pair_conditioning(
             pair_latent,
             pair_index,
@@ -1709,7 +1814,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 merge_envelope_mass(base_class, self, model_prob)
         for name in (
             "type_embedding",
-            "type_experts",
+            *(site + "_experts" for site in self._EXPERT_SITES),
             "radial_basis",
             "radial_embedding",
             "radial_mode_head",
@@ -1783,8 +1888,13 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             self.add_chg_spin_ebd,
             self.density_floor,
             None
-            if self.type_experts is None
-            else tuple(sorted(self.type_experts.options.items())),
+            if self.element_experts is None
+            else tuple(
+                sorted(
+                    (k, tuple(v) if isinstance(v, list) else v)
+                    for k, v in self.element_experts.items()
+                )
+            ),
             np.dtype(PRECISION_DICT[self.precision]).name,
         )
 
@@ -2278,9 +2388,13 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 ),
             },
         }
-        if self.type_experts is not None:
-            data["@version"] = 6
-            data["element_experts"] = self.type_experts.serialize()
+        if self.element_experts is not None:
+            data["@version"] = 7
+            data["element_experts"] = self.element_experts.copy()
+            data["expert_maps"] = {
+                name: getattr(self, name + "_experts").serialize()
+                for name in self.element_experts["modules"]
+            }
         if self.compress:
             data["compress"] = {
                 "@variables": {
@@ -2306,7 +2420,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         """
         data = data.copy()
         version = data.pop("@version")
-        check_version_compatibility(version, 6, 1)
+        check_version_compatibility(version, 7, 1)
         data.pop("@class")
         data.pop("type")
         # Records of format 2 and earlier hold one block.
@@ -2316,7 +2430,11 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         compression = data.pop("compress", None)
         variables = data.pop("@variables")
         type_embedding = data.pop("type_embedding")
-        expert_maps = data.pop("element_experts", None)
+        expert_maps = data.pop("expert_maps", {})
+        if version == 6:
+            expert_maps = {"type": data.pop("element_experts")}
+            data["element_experts"] = expert_maps["type"]["options"]
+
         radial_basis = data.pop("radial_basis")
         radial_embedding = data.pop("radial_embedding")
         radial_mode_head = data.pop("radial_mode_head")
@@ -2337,8 +2455,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         if contact_clamp is not None:
             obj.contact_clamp = ContactClamp.deserialize(contact_clamp)
         obj.type_embedding = SeZMTypeEmbedding.deserialize(type_embedding)
-        if expert_maps is not None:
-            obj.type_experts = ElementExpertUpdate.deserialize(expert_maps)
+        for name, record in expert_maps.items():
+            setattr(obj, name + "_experts", ElementExpertUpdate.deserialize(record))
         obj.radial_basis = RadialBasis.deserialize(radial_basis)
         obj.radial_embedding = SwiGLUMLP.deserialize(radial_embedding)
         obj.radial_mode_head = (
