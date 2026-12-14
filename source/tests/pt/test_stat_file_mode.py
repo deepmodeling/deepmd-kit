@@ -687,7 +687,7 @@ def test_partial_intensive_refit_preserves_legacy_outputs(tmp_path, monkeypatch,
     monkeypatch.setattr(stat, "_full_pass_loader", lambda loader: loader)
     cache = tmp_path / name
 
-    def fit(path, keys):
+    def fit(path, keys, excluded=(1,)):
         sample = Mock(return_value=[batch])
         sample.redu_stat_scanner = ReduStatScanner(
             lambda n, keys, intensive, **kwargs: scan_redu_stats(
@@ -695,9 +695,14 @@ def test_partial_intensive_refit_preserves_legacy_outputs(tmp_path, monkeypatch,
             )
         )
         bias, _ = compute_output_stats(
-            sample, 2, keys, stat_file_path=path, intensive=True, atom_exclude_types=[1]
+            sample,
+            2,
+            keys,
+            stat_file_path=path,
+            intensive=True,
+            atom_exclude_types=list(excluded),
         )
-        return [bias[key].flatten()[0].item() for key in keys]
+        return [bias[key].flatten().cpu().tolist() for key in keys]
 
     with open_stat_file(StatFileSpec(str(cache))) as path:
         path.mkdir(exist_ok=True, parents=True)
@@ -706,11 +711,22 @@ def test_partial_intensive_refit_preserves_legacy_outputs(tmp_path, monkeypatch,
             (path / f"std_atom_{key}").save_numpy(np.ones((2, 1)))
             (path / f"preset_bias_{key}").save_numpy(np.array([]))
         (path / "output_stat_full_scan").save_numpy(np.array([True]))
-        np.testing.assert_allclose(fit(path, ["p"]), [2])
+        np.testing.assert_allclose(fit(path, ["p"]), [[2, 0]])
     with open_stat_file(StatFileSpec(str(cache), "read")) as path:
         with pytest.raises(ValueError, match="recompute statistics for 'q'"):
             fit(path, ["p", "q"])
     with open_stat_file(StatFileSpec(str(cache))) as path:
-        np.testing.assert_allclose(fit(path, ["p", "q"]), [2, 3])
+        np.testing.assert_allclose(fit(path, ["p", "q"]), [[2, 0], [3, 0]])
     with open_stat_file(StatFileSpec(str(cache), "read")) as path:
-        np.testing.assert_allclose(fit(path, ["p", "q"]), [2, 3])
+        np.testing.assert_allclose(fit(path, ["p", "q"]), [[2, 0], [3, 0]])
+
+    for excluded in ([0], [], [1], []):
+        cold = fit(None, ["p"], excluded)
+        with open_stat_file(StatFileSpec(str(cache), "read")) as path:
+            with pytest.raises(ValueError, match="recompute statistics for 'p'"):
+                fit(path, ["p"], excluded)
+            np.testing.assert_allclose(fit(path, ["q"]), [[3, 0]])
+        with open_stat_file(StatFileSpec(str(cache))) as path:
+            np.testing.assert_allclose(fit(path, ["p"], excluded), cold)
+        with open_stat_file(StatFileSpec(str(cache), "read")) as path:
+            np.testing.assert_allclose(fit(path, ["p"], excluded), cold)

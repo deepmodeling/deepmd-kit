@@ -209,6 +209,14 @@ _FULL_SCAN_ITEM = "output_stat_full_scan"
 _FULL_SCAN_VERSION = 2
 
 
+def retained_type_mask(ntypes: int, excluded: list[int] | None) -> np.ndarray:
+    """Return one flag per atom type, independent of exclusion order."""
+    mask = np.ones(ntypes, dtype=bool)
+    if excluded:
+        mask[excluded] = False
+    return mask
+
+
 def _output_scan_versions(path: DPPath, keys: Sequence[str]) -> dict[str, int]:
     """Return per-output fit provenance: sampled (0), legacy full (1), or masked full (2)."""
     versions = {}
@@ -341,7 +349,7 @@ def load_output_stats(
     assigned_bias: Mapping[str, np.ndarray | None],
     *,
     full_scan: bool = False,
-    masked_intensive: bool = False,
+    type_mask: np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray] | None, dict[str, np.ndarray] | None]:
     """Load output statistics computed with the same preset constraints.
 
@@ -361,8 +369,8 @@ def load_output_stats(
         types, or None for an unconstrained output.
     full_scan
         Whether to replace sampled estimates with a full scan when writable.
-    masked_intensive
-        Whether intensive labels require normalization after atom exclusions.
+    type_mask
+        Retained atom types for intensive outputs, including all types when unmasked.
 
     Returns
     -------
@@ -384,11 +392,18 @@ def load_output_stats(
     presets = load_required_items(path, [f"preset_bias_{key}" for key in cached_keys])
     if presets is None:
         return None, None
-    if path is not None and (full_scan or masked_intensive):
+    if path is not None and (full_scan or type_mask is not None):
         versions = _output_scan_versions(path, cached_keys)
         readonly = getattr(path, "mode", None) == "r"
         for key, version in versions.items():
-            if masked_intensive and version == 1:
+            if type_mask is None:
+                continue
+            stored = path / f"output_type_mask_{key}"
+            if stored.is_file():
+                compatible = np.array_equal(stored.load_numpy(), type_mask)
+            else:
+                compatible = version == 0 and bool(type_mask.all())
+            if not compatible:
                 if readonly:
                     raise ValueError(
                         f"Set stat_file_mode='update' to recompute statistics for {key!r}."
@@ -427,6 +442,7 @@ def save_output_stats(
     assigned_bias: Mapping[str, np.ndarray | None],
     *,
     full_scan: bool = False,
+    type_mask: np.ndarray | None = None,
 ) -> None:
     """Replace output statistics and their preset records in one transaction.
 
@@ -445,6 +461,8 @@ def save_output_stats(
         types, or None for an unconstrained output.
     full_scan
         Whether the output fits used all frames.
+    type_mask
+        Retained atom types for intensive outputs.
 
     Raises
     ------
@@ -461,7 +479,13 @@ def save_output_stats(
             "Output statistics require unique requested keys and matching "
             "bias/std outputs drawn from those keys."
         )
-    prefixes = ("bias_atom", "std_atom", "preset_bias", _FULL_SCAN_ITEM)
+    prefixes = (
+        "bias_atom",
+        "std_atom",
+        "preset_bias",
+        _FULL_SCAN_ITEM,
+        "output_type_mask",
+    )
     names = [f"{prefix}_{key}" for prefix in prefixes for key in keys]
     # Sampled fits need an explicit zero only to override a legacy root marker.
     record_scan = full_scan or (path / _FULL_SCAN_ITEM).is_file()
@@ -472,6 +496,11 @@ def save_output_stats(
             )
             for key in bias
             if record_scan
+        },
+        **{
+            f"output_type_mask_{key}": type_mask
+            for key in bias
+            if type_mask is not None
         },
         **{f"bias_atom_{key}": value for key, value in bias.items()},
         **{f"std_atom_{key}": value for key, value in std.items()},

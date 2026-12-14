@@ -48,6 +48,7 @@ from deepmd.utils.preset_out_bias import (
 )
 from deepmd.utils.stat_file import (
     load_output_stats,
+    retained_type_mask,
     save_output_stats,
 )
 
@@ -369,13 +370,13 @@ def compute_output_stats(
     if model_forward is not None:
         stat_file_path = None
 
-    # try to restore the bias from stat file
+    retained = retained_type_mask(ntypes, atom_exclude_types) if intensive else None
     bias_atom_e, std_atom_e = load_output_stats(
         stat_file_path,
         keys,
         assigned_bias,
         full_scan=redu_scanner is not None,
-        masked_intensive=intensive and bool(atom_exclude_types),
+        type_mask=retained,
     )
 
     if bias_atom_e is None:
@@ -504,6 +505,7 @@ def compute_output_stats(
                 std_atom_e,
                 assigned_bias,
                 full_scan=redu_scanner is not None,
+                type_mask=retained,
             )
 
     bias_atom_e = {kk: to_paddle_tensor(vv) for kk, vv in bias_atom_e.items()}
