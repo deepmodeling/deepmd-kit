@@ -5387,6 +5387,12 @@ class _TritonSO2ValuePath:
         up-projected surface and the second projection of the unpacked path.
         """
         conv = self._conv
+        if not hasattr(conv, "_force_radial_packed"):
+            # PT-expt-only: the legacy PT convolution binds this shared
+            # value path too but never opts into the fold, so neither the
+            # prepare hook nor the lazy path packs or registers radial
+            # buffers on it.
+            return None
         proj = conv.radial_hidden_proj
         mixer = conv.radial_degree_mixer
         if proj is None or mixer is None:
@@ -5422,7 +5428,29 @@ class _TritonSO2ValuePath:
         surface and then projecting it -- algebraically the same product,
         differing only in fp32 summation order.
         """
-        if self._conv.training:
+        if self._conv.training or not hasattr(self._conv, "_force_radial_packed"):
+            # The fold is enabled through the PT-expt ``SO2Convolution``
+            # only: the legacy PT convolution binds this shared value path
+            # too, and without this gate its eager CUDA eval would fold
+            # while its CPU-traced export never does.  Legacy PT keeps the
+            # unfolded two-step head on every path.
+            return None
+        # The device resolves through the trace-time pin when one is set:
+        # export flows trace on CPU, and the runtime check would otherwise
+        # resolve a CUDA-target artifact to the unpacked head.  The folded
+        # head's inputs no longer require full contiguity -- a pyramid
+        # schedule hands each block a truncated slice of the shared radial
+        # surface, and ``flatten(1)`` copies such views correctly.
+        forced = self._conv._force_radial_packed
+        target_is_cuda = forced if forced is not None else radial_feat.is_cuda
+        # Input-only checks come before the lazy pack so an ineligible
+        # hook-less call never pays for a product it would discard.
+        if (
+            radial_feat.dtype is not torch.float32
+            or not target_is_cuda
+            or radial_feat.ndim != 3
+            or radial_feat.stride(-1) != 1
+        ):
             return None
         weff = getattr(self._conv, "_triton_radial_weff", None)
         wh = getattr(self._conv, "_triton_radial_wh", None)
@@ -5445,20 +5473,8 @@ class _TritonSO2ValuePath:
             if packed is None:
                 return None
             weff, wh = packed
-        # The device resolves through the trace-time pin when one is set:
-        # export flows trace on CPU, and the runtime check would otherwise
-        # resolve a CUDA-target artifact to the unpacked head.  The folded
-        # head's inputs no longer require full contiguity -- a pyramid
-        # schedule hands each block a truncated slice of the shared radial
-        # surface, and ``flatten(1)`` copies such views correctly.
-        forced = getattr(self._conv, "_force_radial_packed", None)
-        target_is_cuda = forced if forced is not None else radial_feat.is_cuda
         if (
-            radial_feat.dtype is not torch.float32
-            or not target_is_cuda
-            or radial_feat.ndim != 3
-            or radial_feat.stride(-1) != 1
-            or radial_feat.shape[-1] != wh.shape[0]
+            radial_feat.shape[-1] != wh.shape[0]
             or radial_feat.shape[1] * wh.shape[0] != weff.shape[0]
             or weff.dtype is not radial_feat.dtype
             or wh.dtype is not radial_feat.dtype
