@@ -2,7 +2,6 @@
 """Compare i-PI wire results with the direct inference API."""
 
 import os
-import socket
 import struct
 
 import numpy as np
@@ -10,6 +9,7 @@ import pytest
 from driver_session import (
     MODEL,
     driver_session,
+    receive,
 )
 from scipy.constants import (
     physical_constants,
@@ -18,17 +18,6 @@ from scipy.constants import (
 # Independent CODATA values; the driver uses older rounded conversion constants.
 BOHR = physical_constants["Bohr radius"][0] / 1e-10
 HARTREE = physical_constants["Hartree energy in eV"][0]
-
-
-def receive(connection: socket.socket, size: int) -> bytes:
-    """Read exactly one protocol field, including fragmented socket replies."""
-    data = bytearray()
-    while len(data) < size:
-        part = connection.recv(size - len(data))
-        if not part:
-            raise EOFError(f"Driver disconnected after {len(data)} of {size} bytes")
-        data.extend(part)
-    return bytes(data)
 
 
 @pytest.mark.skipif(

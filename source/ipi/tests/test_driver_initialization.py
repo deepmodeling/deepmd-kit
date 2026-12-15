@@ -8,6 +8,7 @@ import unittest
 
 from driver_session import (
     driver_session,
+    receive,
 )
 
 
@@ -18,12 +19,7 @@ from driver_session import (
 class TestDPIPIInitialization(unittest.TestCase):
     def assert_ready(self, connection: socket.socket) -> None:
         connection.sendall(b"STATUS      ")
-        response = b""
-        while len(response) < 12:
-            part = connection.recv(12 - len(response))
-            self.assertTrue(part, "driver closed before STATUS reply")
-            response += part
-        self.assertEqual(response, b"READY       ")
+        self.assertEqual(receive(connection, 12), b"READY       ")
 
     def exchange(
         self, payload: bytes, length: int | None = None, *, verbose: bool = False

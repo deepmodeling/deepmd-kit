@@ -26,6 +26,17 @@ from pathlib import (
 MODEL = Path(__file__).resolve().parents[2] / "tests/infer/deeppot_sea.pth"
 
 
+def receive(connection: socket.socket, size: int) -> bytes:
+    """Read exactly one protocol field, including fragmented socket replies."""
+    data = bytearray()
+    while len(data) < size:
+        part = connection.recv(size - len(data))
+        if not part:
+            raise EOFError(f"Driver disconnected after {len(data)} of {size} bytes")
+        data.extend(part)
+    return bytes(data)
+
+
 @dataclass
 class DriverSession:
     """Use the connection inside the context and check the result after exit."""
