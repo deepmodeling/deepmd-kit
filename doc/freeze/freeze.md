@@ -104,6 +104,26 @@ C++ inference interface.
 
 ::::
 
+## CPU `.pt2` threading policy {{ pytorch_icon }}
+
+AOTInductor bakes its CPU threading policy into the generated kernels at freeze
+time (training and CUDA `.pt2` artifacts are unaffected):
+
+- **PyTorch 2.12 and 2.14+:** generated CPU inference kernels force dynamic
+  multi-threaded loops (`cpp.min_chunk_size=1`, `cpp.dynamic_threads=True`),
+  scaling across the runtime thread count.
+- **PyTorch 2.11:** keeps PyTorch's default loop threshold and thread policy
+  and disables CPU SIMD (`cpp.simdlen=1`).
+- **PyTorch 2.13:** lowers generated CPU inference kernels single-threaded and
+  scalar (`cpp.threads=1`, `cpp.dynamic_threads=False`, `cpp.simdlen=1`), to
+  work around upstream CPU Inductor codegen defects (vectorized parallel
+  atomic-add on scalar destination indices, and `CppVecKernel` reusing a
+  scatter's `vec_to_array` index temporary before its declaration in a fused
+  gather). Only external ATen/BLAS and neighbor-list calls still use multiple
+  threads and SIMD. For high-throughput single-rank CPU `.pt2` deployment,
+  freeze with PyTorch 2.12 (or PyTorch 2.14+ once supported), or use MPI domain
+  decomposition with 1 thread per rank.
+
 ## Freeze a JAX model with Hessian output {{ jax_icon }}
 
 Use `--hessian` to add coordinate-Hessian output to a frozen JAX energy model:

@@ -343,11 +343,13 @@ if(USE_CUDA_TOOLKIT AND DEEPMD_TORCH_HAS_CUDA)
   # Operators that serve host and device rows order the device ones through the
   # c10 CUDA stream API of a CUDA-enabled PyTorch.
   target_compile_definitions(deepmd_op_pt PRIVATE DEEPMD_TORCH_HAS_CUDA)
-  # libtorch headers require at least C++17, and PyTorch 2.14+ requires C++20.
-  # Preserve an explicitly higher CUDA standard requested by the user.
+  # libtorch CUDA headers require at least C++17 and inherit the PyTorch
+  # minimum-standard decision computed in source/CMakeLists.txt (C++20 for
+  # PyTorch 2.14+, or MSVC with PyTorch 2.13+). Preserve any higher explicit
+  # CMAKE_CUDA_STANDARD override requested by the user.
   set(DEEPMD_PT_CUDA_STANDARD 17)
-  if(NOT Torch_VERSION VERSION_LESS "2.14.0")
-    set_if_higher(DEEPMD_PT_CUDA_STANDARD 20)
+  if(DEFINED DEEPMD_PT_MIN_CXX_STANDARD)
+    set_if_higher(DEEPMD_PT_CUDA_STANDARD ${DEEPMD_PT_MIN_CXX_STANDARD})
   endif()
   if(CMAKE_CUDA_STANDARD)
     set_if_higher(DEEPMD_PT_CUDA_STANDARD ${CMAKE_CUDA_STANDARD})

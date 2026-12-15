@@ -104,6 +104,9 @@ from deepmd.pt.model.model import (
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
+from deepmd.pt.utils import (
+    compile_compat,
+)
 from deepmd.pt.utils.compile_compat import (
     SUPPORTED_COMPILE_TORCH,
 )
@@ -1078,6 +1081,123 @@ class TestSeZMFreezeGuards(_ClearDefaultDeviceTestCase):
         # plus the eight border_op communication tensors).
         self.assertTrue(metadata["has_comm_artifact"])
         self.assertIn("model/extra/forward_lower_with_comm.pt2", names)
+
+    @unittest.skipIf(_SKIP_OFF_COMPILE_TORCH, _SKIP_OFF_COMPILE_TORCH_REASON)
+    def test_freeze_patches_inductor_serial_and_simd_options_on_aoti_seams(
+        self,
+    ) -> None:
+        """``freeze_sezm_to_pt2`` applies serial/SIMD Inductor patches to both AOTI calls.
+
+        Asserts live ``torch._inductor.config.cpp`` values inside a strict-signature
+        ``aoti_compile_and_package`` stub (no ``**kwargs``) for both the regular
+        and with-comm artifacts so regressions dropping ``inductor_config.patch``
+        keys are caught directly at the freeze seam.
+        """
+        from torch._inductor import config as inductor_config
+
+        orig_state = (
+            inductor_config.cpp.threads,
+            inductor_config.cpp.dynamic_threads,
+            inductor_config.cpp.simdlen,
+            inductor_config.cpp.min_chunk_size,
+            inductor_config.cpp.enable_loop_tail_vec,
+        )
+
+        cases = [
+            (
+                (2, 13),
+                {
+                    "threads": 1,
+                    "dynamic_threads": False,
+                    "simdlen": 1,
+                    "enable_loop_tail_vec": False,
+                },
+            ),
+            (
+                (2, 11),
+                {
+                    "threads": orig_state[0],
+                    "dynamic_threads": orig_state[1],
+                    "simdlen": 1,
+                    "min_chunk_size": orig_state[3],
+                    "enable_loop_tail_vec": False,
+                },
+            ),
+            (
+                (2, 12),
+                {
+                    "threads": orig_state[0],
+                    "dynamic_threads": True,
+                    "simdlen": orig_state[2],
+                    "min_chunk_size": 1,
+                    "enable_loop_tail_vec": False,
+                },
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ckpt_path = _write_tiny_sezm_checkpoint(tmp_path, _tiny_sezm_model_params())
+            for release, expected in cases:
+                with self.subTest(release=release):
+                    observed: list[dict[str, object]] = []
+
+                    # Strict signature matching freeze_pt2.py's exact call shape.
+                    def fake_compile(
+                        _exported: torch.export.ExportedProgram, package_path: str
+                    ) -> None:
+                        observed.append(
+                            {
+                                "threads": inductor_config.cpp.threads,
+                                "dynamic_threads": inductor_config.cpp.dynamic_threads,
+                                "simdlen": inductor_config.cpp.simdlen,
+                                "min_chunk_size": inductor_config.cpp.min_chunk_size,
+                                "enable_loop_tail_vec": inductor_config.cpp.enable_loop_tail_vec,
+                                "max_tiles": inductor_config.triton.max_tiles,
+                            }
+                        )
+                        with zipfile.ZipFile(package_path, "w") as zf:
+                            zf.writestr("model/data.pkl", b"")
+
+                    out_path = tmp_path / f"seam_{release[0]}_{release[1]}.pt2"
+                    env_patch = {
+                        k: v
+                        for k, v in os.environ.items()
+                        if k != "DP_GEN_UNDER_SANITIZER"
+                    }
+                    with (
+                        mock.patch.dict(os.environ, env_patch, clear=True),
+                        mock.patch.object(
+                            compile_compat, "_torch_release", return_value=release
+                        ),
+                        mock.patch(
+                            "torch._inductor.aoti_compile_and_package",
+                            side_effect=fake_compile,
+                        ),
+                    ):
+                        freeze_sezm_to_pt2(
+                            str(ckpt_path), str(out_path), device=_CPU, with_comm=True
+                        )
+
+                    # Both regular and nested with-comm AOTI compilations must observe
+                    # the patched Inductor configuration.
+                    self.assertEqual(len(observed), 2)
+                    for snapshot in observed:
+                        self.assertEqual(snapshot["max_tiles"], 1)
+                        for key, value in expected.items():
+                            self.assertEqual(snapshot[key], value)
+
+                    # ``inductor_config.patch`` must restore global state on exit.
+                    self.assertEqual(
+                        (
+                            inductor_config.cpp.threads,
+                            inductor_config.cpp.dynamic_threads,
+                            inductor_config.cpp.simdlen,
+                            inductor_config.cpp.min_chunk_size,
+                            inductor_config.cpp.enable_loop_tail_vec,
+                        ),
+                        orig_state,
+                    )
 
 
 if __name__ == "__main__":

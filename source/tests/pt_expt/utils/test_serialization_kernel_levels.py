@@ -18,6 +18,9 @@ from unittest import (
 import pytest
 import torch
 
+from deepmd.pt.utils import (
+    compile_compat,
+)
 from deepmd.pt_expt.utils import (
     serialization,
 )
@@ -307,3 +310,132 @@ def test_communication_artifact_is_optional(
         assert ("model/extra/forward_lower_with_comm.pt2" in archive.namelist()) is (
             not single_process
         )
+
+
+@pytest.mark.parametrize(
+    ("release", "lsan", "expected_present", "expected_absent"),
+    [
+        (
+            (2, 13),
+            False,
+            {
+                "cpp.threads": 1,
+                "cpp.dynamic_threads": False,
+                "cpp.simdlen": 1,
+                "cpp.enable_loop_tail_vec": False,
+                "assert_indirect_indexing": False,
+                "triton.max_tiles": 1,
+            },
+            ("cpp.min_chunk_size", "cpp.max_horizontal_fusion_size"),
+        ),
+        (
+            (2, 11),
+            False,
+            {
+                "cpp.simdlen": 1,
+                "cpp.enable_loop_tail_vec": False,
+                "assert_indirect_indexing": False,
+                "triton.max_tiles": 1,
+            },
+            (
+                "cpp.threads",
+                "cpp.dynamic_threads",
+                "cpp.min_chunk_size",
+                "cpp.max_horizontal_fusion_size",
+            ),
+        ),
+        (
+            (2, 12),
+            False,
+            {
+                "cpp.min_chunk_size": 1,
+                "cpp.dynamic_threads": True,
+                "cpp.enable_loop_tail_vec": False,
+                "assert_indirect_indexing": False,
+                "triton.max_tiles": 1,
+            },
+            ("cpp.threads", "cpp.simdlen", "cpp.max_horizontal_fusion_size"),
+        ),
+        (
+            (2, 14),
+            False,
+            {
+                "cpp.min_chunk_size": 1,
+                "cpp.dynamic_threads": True,
+                "cpp.enable_loop_tail_vec": False,
+                "assert_indirect_indexing": False,
+                "triton.max_tiles": 1,
+            },
+            ("cpp.threads", "cpp.simdlen", "cpp.max_horizontal_fusion_size"),
+        ),
+        (
+            (2, 12),
+            True,
+            {
+                "cpp.threads": 1,
+                "cpp.dynamic_threads": False,
+                "cpp.enable_loop_tail_vec": False,
+                "assert_indirect_indexing": False,
+                "triton.max_tiles": 1,
+            },
+            ("cpp.min_chunk_size", "cpp.simdlen", "cpp.max_horizontal_fusion_size"),
+        ),
+    ],
+)
+def test_deserialize_to_file_forwards_serial_and_simd_inductor_configs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    release: tuple[int, int],
+    lsan: bool,
+    expected_present: dict[str, object],
+    expected_absent: tuple[str, ...],
+) -> None:
+    """``deserialize_to_file`` forwards serial/SIMD options via ``inductor_configs``.
+
+    Uses a strict-signature stub (requiring ``inductor_configs`` explicitly,
+    without ``**kwargs``) across both the regular and with-comm AOTI calls so a
+    regression that stops forwarding these keys fails directly at the freeze
+    seam.
+    """
+    data = {"model": {"type": "dpa4"}}
+    captured_configs: list[dict[str, object]] = []
+
+    def trace(*args: object, **kwargs: object) -> tuple:
+        return (
+            None,
+            {"has_comm_artifact": True, "has_chg_spin_ebd": False},
+            data,
+            ["energy"],
+        )
+
+    def compile_package(
+        exported: object,
+        *,
+        package_path: str,
+        inductor_configs: dict[str, object],
+    ) -> None:
+        captured_configs.append(dict(inductor_configs))
+        with zipfile.ZipFile(package_path, "w") as archive:
+            archive.writestr("model/data.pkl", b"")
+
+    if lsan:
+        monkeypatch.setenv("DP_GEN_UNDER_SANITIZER", "lsan")
+    else:
+        monkeypatch.delenv("DP_GEN_UNDER_SANITIZER", raising=False)
+    monkeypatch.setattr(compile_compat, "_torch_release", lambda: release)
+    monkeypatch.setattr(serialization, "_trace_and_export", trace)
+
+    output = tmp_path / f"seam_{release[0]}_{release[1]}_{lsan}.pt2"
+    with mock.patch(
+        "torch._inductor.aoti_compile_and_package", side_effect=compile_package
+    ):
+        serialization.deserialize_to_file(
+            str(output), data, lower_kind="graph", with_comm=True
+        )
+
+    assert len(captured_configs) == 2
+    for cfg in captured_configs:
+        for key, value in expected_present.items():
+            assert cfg[key] == value
+        for key in expected_absent:
+            assert key not in cfg

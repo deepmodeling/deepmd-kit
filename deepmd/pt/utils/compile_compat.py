@@ -653,6 +653,22 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         peak-memory reordering pass (see below); training graphs carry real
         size hints from the first traced call and benefit from the pass.
 
+        For CPU inference artifacts (which bake these options into the frozen
+        ``.pt2`` kernels at export time), threading policy varies by PyTorch
+        release:
+
+        * PyTorch 2.12 and 2.14+ force dynamic multi-threaded loops
+          (``cpp.min_chunk_size=1``, ``cpp.dynamic_threads=True``).
+        * PyTorch 2.11 keeps PyTorch's default loop threshold and thread
+          policy and disables CPU SIMD (``cpp.simdlen=1``).
+        * PyTorch 2.13 lowers generated CPU inference kernels single-threaded
+          and scalar (``cpp.threads=1``, ``cpp.dynamic_threads=False``,
+          ``cpp.simdlen=1``), trading multicore CPU parallelism and Inductor
+          SIMD for correctness until upstream parallel atomic-add lowering
+          handles scalar destination indices and ``CppVecKernel`` avoids
+          reusing scatter index temporaries before declaration. Training and
+          CUDA kernels are unaffected.
+
     Returns
     -------
     dict[str, Any]
@@ -746,10 +762,14 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         # into the wrong rows or outside the output. Scalar tails preserve
         # full-width SIMD blocks and parallel loops.
         compile_options["cpp.enable_loop_tail_vec"] = False
-        # PyTorch 2.11 CPU SIMD codegen can reuse a scatter's index array
-        # in an earlier gather before its declaration, even without
-        # horizontal fusion. Scalar codegen preserves the dynamic graph.
-        if release == (2, 11):
+        # PyTorch 2.11 and 2.13 CPU SIMD codegen (``CppVecKernel``) can emit a
+        # scatter's ``vec_to_array`` index temporary into ``self.stores`` and
+        # later reuse that CSE variable in a gather inside ``self.loads``
+        # before its declaration. Limiting horizontal fusion alone does not
+        # prevent vertical fusion of a scatter and gather that share a
+        # producer; scalar codegen (``cpp.simdlen=1``) bypasses
+        # ``CppVecKernel`` and preserves the dynamic graph.
+        if release in ((2, 11), (2, 13)):
             compile_options["cpp.simdlen"] = 1
         # The peak-memory reordering pass sizes buffers through
         # ``sizevars.size_hint(numel, fallback=0)``.  The inference graph is
@@ -773,13 +793,18 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         # system sized at run time, so the guard is removed rather than
         # retuned.
         under_lsan = os.environ.get("DP_GEN_UNDER_SANITIZER") == "lsan"
-        # PyTorch 2.11 corrupts the process heap when its CPU backend lowers
-        # the dynamic SeZM inference graph with forced parallel loops. Keeping
-        # its default threshold and thread policy preserves the same graph
-        # semantics without activating the defective codegen path.
-        if under_lsan:
-            # LeakSanitizer fails on the generated OpenMP force/virial
-            # reductions, so its memory-safety fixtures use serial codegen.
+        # PyTorch 2.11 corrupts the process heap with forced parallel loops,
+        # so it keeps PyTorch's default loop threshold and thread policy.
+        # PyTorch 2.13's vectorized atomic-add codegen also mishandles scalar
+        # destination indices, including in DPA2's with-comm artifact. Merely
+        # restoring its default loop threshold is insufficient: use the
+        # single-thread lowering (paired with ``cpp.simdlen=1`` above) until
+        # the parallel vectorized path is qualified. This affects deployed CPU
+        # inference artifacts frozen with PyTorch 2.13 (not training or CUDA
+        # kernels). PyTorch 2.12 and 2.14+ keep the forced dynamic-thread
+        # policy below.
+        if under_lsan or release == (2, 13):
+            # LeakSanitizer likewise requires serial force/virial reductions.
             compile_options["cpp.dynamic_threads"] = False
             compile_options["cpp.threads"] = 1
         elif release != (2, 11):
