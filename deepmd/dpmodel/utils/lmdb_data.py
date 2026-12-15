@@ -4652,7 +4652,7 @@ class LmdbTestData:
         Returns dict matching DeepmdData.get_test() format:
         """
         frame_indices, natoms = self._resolve_group(nloc)
-        return self._test_chunk(frame_indices, natoms)
+        return self._stack_frames(self._read_frames(frame_indices), natoms)
 
     def iter_test(
         self,
@@ -4694,7 +4694,7 @@ class LmdbTestData:
         step = max(1, int(chunk_atoms) // max(1, natoms))
         for begin in range(0, len(frame_indices), step):
             chunk = frame_indices[begin : begin + step]
-            yield self._test_chunk(chunk, natoms)
+            yield self._stack_frames(self._read_frames(chunk), natoms)
 
     def _resolve_group(self, nloc: int | None) -> tuple[np.ndarray, int]:
         """Return the retained frame indices and atom count of one group.
@@ -4732,16 +4732,6 @@ class LmdbTestData:
             f"Available groups: {group_summary}"
         )
         return self._nloc_groups[natoms], natoms
-
-    def _test_chunk(self, indices: Sequence[int], natoms: int) -> dict[str, Any]:
-        result = self._stack_frames(self._read_frames(indices), natoms)
-        periodic = ~np.all(np.isclose(result["box"], 0.0), axis=1)
-        if np.any(periodic != self.pbc):
-            raise ValueError(
-                "LMDB test frames mix periodic and nonperiodic boundary conditions. "
-                "Test periodic and nonperiodic systems separately."
-            )
-        return result
 
     def _stack_frames(
         self, frames: list[dict[str, Any]], natoms: int
@@ -4784,6 +4774,12 @@ class LmdbTestData:
             if boxes
             else np.zeros((0, 9), dtype=self._resolve_dtype("box"))
         )
+        periodic = ~np.all(np.isclose(result["box"], 0.0), axis=1)
+        if np.any(periodic != self.pbc):
+            raise ValueError(
+                "LMDB test frames mix periodic and nonperiodic boundary conditions. "
+                "Test periodic and nonperiodic systems separately."
+            )
         result["type"] = (
             np.stack(atypes) if atypes else np.zeros((0, natoms), dtype=np.int64)
         )

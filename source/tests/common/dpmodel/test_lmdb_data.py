@@ -1249,6 +1249,9 @@ class TestLmdbDataReader(unittest.TestCase):
                 data.get_test()
             with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
                 list(data.iter_test(chunk_atoms=6))
+            for indices in ([1], [0, 1]):
+                with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
+                    data.get_test_by_indices(indices)
 
     def test_frame_tables_are_arrays_not_python_lists(self):
         """The per-frame tables must not be Python lists.
@@ -2195,9 +2198,13 @@ class TestTypeMapRemapping(unittest.TestCase):
                     txn.put(b"000000000000", msgpack.packb(frame, use_bin_type=True))
                 test_data = LmdbTestData(path, type_map=["H", "O"], shuffle_test=False)
                 self.assertEqual(test_data.pbc, box_kind in ("cells", "box"))
-                np.testing.assert_array_equal(
-                    test_data.get_test_by_indices([1])["type"], [[1, -1, 0]]
-                )
+                if test_data.pbc:
+                    np.testing.assert_array_equal(
+                        test_data.get_test_by_indices([1])["type"], [[1, -1, 0]]
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
+                        test_data.get_test_by_indices([1])
                 with self.assertRaisesRegex(ValueError, "frame 0.*He.*model type_map"):
                     test_data.get_test_by_indices([0])
 
