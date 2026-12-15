@@ -1336,211 +1336,144 @@ def test_empty_save_dir_preserves_best_on_restart(tmp_path, monkeypatch):
     assert not Path("runs/model.ckpt.best").exists()
 
 
-@pytest.mark.parametrize("tensorboard_trace", [False, True])
-def test_training_chrome_trace(tmp_path, monkeypatch, tensorboard_trace):
-    import json
-
+def test_training_tensorboard_frequency(tmp_path, monkeypatch):
+    accumulator = pytest.importorskip(
+        "tensorboard.backend.event_processing.event_accumulator"
+    )
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
     config["training"].update(
-        numb_steps=24,
-        profiling=True,
-        profiling_file="trace.json",
-        enable_profiler=tensorboard_trace,
+        numb_steps=3,
+        tensorboard=True,
+        tensorboard_freq=2,
         tensorboard_log_dir="events",
+        disp_freq=3,
     )
     trainer = get_trainer(config)
     trainer.run()
-    trace = Path("trace.json").read_bytes()
-    markers = [
-        e
-        for e in json.loads(trace)["traceEvents"]
-        if e.get("name", "").startswith("ProfilerStep#")
-    ]
-    assert len(markers) == 3
-    assert trainer.profiler is None
-    if tensorboard_trace:
-        assert next(Path("events").glob("rank0.*.pt.trace.json")).read_bytes() == trace
+    assert trainer.writer is None
+    log = accumulator.EventAccumulator("events").Reload()
+    assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
+    validation_tag = next(tag for tag in log.Tags()["scalars"] if "/validation/" in tag)
+    assert [e.step for e in log.Scalars(validation_tag)] == [1, 3]
+    from torch.utils.tensorboard import (
+        SummaryWriter,
+    )
+
+    with SummaryWriter("events") as writer:
+        writer.add_scalar("train/learning_rate", -1.0, 4)
+    config["training"]["numb_steps"] = 6
+    restart = get_trainer(config, restart_model="model.ckpt.pt")
+    restart.run()
+    log.Reload()
+    rates = log.Scalars("train/learning_rate")
+    assert [e.step for e in rates] == [1, 2, 4, 6]
+    assert all(e.value >= 0 for e in rates)
+    from tensorboard.backend.event_processing import (
+        plugin_event_accumulator,
+    )
+
+    plugin = plugin_event_accumulator.EventAccumulator("events").Reload()
+    assert [e.step for e in plugin.Tensors("train/learning_rate")] == [1, 2, 4, 6]
+    assert [e.step for e in log.Scalars(validation_tag)] == [1, 3, 6]
 
 
-@pytest.mark.parametrize("blocked", [False, True])
-def test_training_profiler_closes_after_failure(tmp_path, monkeypatch, blocked, caplog):
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "data"
-    _write_directory(path)
-    config = _config(path, mode="directory", multitask=False)
-    config["training"].update(numb_steps=3, profiling=True)
-    if blocked:
-        Path("blocked").touch()
-        config["training"]["profiling_file"] = "blocked/trace.json"
-    trainer = get_trainer(config)
-    train_step = trainer.train_step
+def _ddp_event_worker(rank, directory, rendezvous):
+    import os
 
-    def fail_on_second(task, step):
-        if step == 1:
-            raise RuntimeError("interrupted training step")
-        return train_step(task, step)
+    root = Path(directory)
+    os.chdir(root)
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        config = _config(root / "data", mode="directory", multitask=False)
+        config["training"].update(
+            numb_steps=2, tensorboard=True, tensorboard_log_dir="events"
+        )
+        trainer = get_trainer(config)
+        write_event = trainer._write_train_event
 
-    monkeypatch.setattr(trainer, "train_step", fail_on_second)
-    with pytest.raises(RuntimeError, match="interrupted training step"):
+        def record(task_key, step, metrics, lr):
+            write_event(task_key, step, {**metrics, "probe": 2.0 + 2 * rank}, lr)
+
+        trainer._write_train_event = record
         trainer.run()
-    assert trainer.profiler is None
-    if blocked:
-        assert "Could not close the training profiler" in caplog.text
-    else:
-        assert Path("timeline.json").stat().st_size > 0
+    finally:
+        dist.destroy_process_group()
 
 
-def test_training_scheduled_trace(tmp_path, monkeypatch):
-    import json
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
+def test_tensorboard_chief_owns_event_stream(tmp_path, monkeypatch):
+    acc = pytest.importorskip("tensorboard.backend.event_processing.event_accumulator")
+    monkeypatch.setenv("DEVICE", "cpu")
+    _write_directory(tmp_path / "data")
+    mp.spawn(
+        _ddp_event_worker,
+        args=(str(tmp_path), (tmp_path / "rendezvous").as_uri()),
+        nprocs=2,
+    )
+    files = list((tmp_path / "events").glob("events.out.tfevents.*"))
+    assert len(files) == 1
+    log = acc.EventAccumulator(str(files[0])).Reload()
+    assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
+    assert [(e.step, e.value) for e in log.Scalars("Default/train/probe")] == [
+        (1, 3.0),
+        (2, 3.0),
+    ]
 
+
+def test_tensorboard_close_preserves_training_error(tmp_path, monkeypatch, caplog):
+    pytest.importorskip("tensorboard")
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
-    config["training"].update(
-        numb_steps=20, enable_profiler=True, tensorboard_log_dir="events"
-    )
-    get_trainer(config).run()
-    events = list(Path("events").glob("rank0.*.pt.trace.json"))
-    assert len(events) == 1
-    assert json.loads(events[0].read_bytes())["traceEvents"]
-    assert not Path("timeline.json").exists()
-
-
-@pytest.mark.parametrize("suffix", [".json", ".json.gz"])
-def test_profile_outputs_are_rank_specific(tmp_path, suffix):
-    from types import (
-        SimpleNamespace,
-    )
-
-    outputs = []
-    for rank in range(2):
-        trainer = SimpleNamespace(
-            rank=rank,
-            world_size=2,
-            profile_file=tmp_path / f"trace{suffix}",
-            profile_log_dir=tmp_path / "events",
-        )
-        profiler = Mock()
-        profiler.export_chrome_trace.side_effect = lambda path, rank=rank: Path(
-            path
-        ).write_text(str(rank))
-        Trainer._write_profile(trainer, profiler)
-        outputs.append(
-            (
-                tmp_path / f"trace.rank{rank}{suffix}",
-                next((tmp_path / "events").glob(f"rank{rank}.*.pt.trace{suffix}")),
-            )
-        )
-    for rank, paths in enumerate(outputs):
-        import gzip
-
-        for path in paths:
-            content = path.read_bytes()
-            if suffix == ".json.gz":
-                content = gzip.decompress(content)
-            assert content.decode() == str(rank)
-
-
-def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    data = tmp_path / "data"
-    _write_directory(data)
-    config = _config(data, mode="directory", multitask=False)
-    config["training"].update(
-        numb_steps=3,
-        save_freq=3,
-        profiling=True,
-        profiling_file="trace.json",
-        enable_profiler=True,
-        tensorboard_log_dir="events",
-    )
-    get_trainer(config).run()
-    trace = Path("trace.json")
-    previous = trace.read_bytes()
-    events = list(Path("events").glob("*.pt.trace.json"))
-    assert len(events) == 1
-    get_trainer(config, restart_model="model.ckpt.pt").run()
-    assert trace.read_bytes() == previous == events[0].read_bytes()
-    assert list(Path("events").glob("*.pt.trace.json")) == events
-    config["training"]["numb_steps"] = 4
-    get_trainer(config, restart_model="model.ckpt.pt").run()
-    assert len(list(Path("events").glob("*.pt.trace.json"))) == 2
-    assert trace.read_bytes() != previous
-
-
-@pytest.mark.parametrize("suffix", [".json", ".json.gz"])
-def test_profile_silent_export_does_not_reuse_previous_trace(tmp_path, suffix):
-    from types import (
-        SimpleNamespace,
-    )
-
-    trace = tmp_path / f"trace{suffix}"
-    trace.write_text("previous")
-    events = tmp_path / "events"
-    trainer = SimpleNamespace(
-        profile_file=trace, profile_log_dir=events, world_size=1, rank=0
-    )
-    profiler = Mock()
-    profiler.export_chrome_trace.side_effect = lambda path: Path(path).touch()
-    with pytest.raises(OSError, match="did not write"):
-        Trainer._write_profile(trainer, profiler)
-    assert Path(profiler.export_chrome_trace.call_args.args[0]).suffix == ".json"
-    assert trace.read_text() == "previous"
-    assert not list(events.iterdir())
-
-
-def test_successful_training_reports_profiler_error_inside_except(
-    tmp_path, monkeypatch
-):
-    monkeypatch.chdir(tmp_path)
-    data = tmp_path / "data"
-    _write_directory(data)
-    config = _config(data, mode="directory", multitask=False)
-    config["training"].update(numb_steps=2, profiling=True)
-    profiler = Mock()
-    profiler.stop.side_effect = OSError("export failed")
-    monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
+    config["training"].update(numb_steps=2, tensorboard=True)
+    trainer = get_trainer(config)
+    writer = Mock()
+    writer.close.side_effect = OSError("flush failed")
+    monkeypatch.setattr("torch.utils.tensorboard.SummaryWriter", lambda **kw: writer)
     try:
         raise ValueError("handled by caller")
     except ValueError:
-        with pytest.raises(OSError, match="export failed"):
-            get_trainer(config).run()
+        with pytest.raises(OSError, match="flush failed"):
+            trainer.run()
+    monkeypatch.setattr(
+        trainer, "train_step", Mock(side_effect=RuntimeError("training interrupted"))
+    )
+    with pytest.raises(RuntimeError, match="training interrupted"):
+        trainer.run()
+    assert trainer.writer is None
+    assert "flush failed" in caplog.text
 
 
 @pytest.mark.parametrize("training_fails", [False, True])
-def test_profiler_stops_when_learning_curve_close_fails(
-    tmp_path, monkeypatch, training_fails
-):
+def test_tensorboard_closes_after_curve_error(tmp_path, monkeypatch, training_fails):
+    pytest.importorskip("tensorboard")
     monkeypatch.chdir(tmp_path)
     data = tmp_path / "data"
     _write_directory(data)
     config = _config(data, mode="directory", multitask=False)
-    config["training"].update(numb_steps=2, profiling=True)
+    config["training"].update(numb_steps=2, tensorboard=True)
     trainer = get_trainer(config)
-    profiler = Mock()
-    monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
-    with trainer._open_learning_curve() as real_curve:
-
-        def fail_close():
-            real_curve.close()
-            raise OSError("curve close failed")
-
-        curve = Mock(wraps=real_curve)
-        curve.close.side_effect = fail_close
-        monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
-        if training_fails:
-            monkeypatch.setattr(
-                trainer, "train_step", Mock(side_effect=RuntimeError("training failed"))
-            )
-        with pytest.raises(
-            RuntimeError if training_fails else OSError,
-            match="training failed" if training_fails else "curve close failed",
-        ):
-            trainer.run()
-        assert real_curve.closed
-        profiler.stop.assert_called_once()
-        assert trainer.profiler is None
+    writer = Mock()
+    monkeypatch.setattr("torch.utils.tensorboard.SummaryWriter", lambda **kw: writer)
+    curve = Mock()
+    curve.tell.return_value = 0
+    curve.close.side_effect = OSError("curve close failed")
+    monkeypatch.setattr(trainer, "_open_learning_curve", lambda: curve)
+    if training_fails:
+        monkeypatch.setattr(
+            trainer,
+            "train_step",
+            Mock(side_effect=RuntimeError("training interrupted")),
+        )
+    with pytest.raises(
+        RuntimeError if training_fails else OSError,
+        match="training interrupted" if training_fails else "curve close failed",
+    ):
+        trainer.run()
+    writer.close.assert_called_once()
+    assert trainer.writer is None

@@ -20,6 +20,7 @@
 #include "neigh_list.h"
 #include "neigh_request.h"
 #include "neighbor.h"
+#include "pair_base.h"
 #include "update.h"
 #include "utils.h"
 
@@ -229,7 +230,10 @@ void PairDPA4Spin::settings(int narg, char** arg) {
   const std::string style = force->pair_style;
   // The models precede the first keyword.
   const auto is_keyword = [](const std::string& word) {
-    return word == "charge_spin" || ModelDeviation::is_option(word);
+    return word == "charge_spin" || word == "fparam" || word == "aparam" ||
+           word == "fparam_from_compute" || word == "aparam_from_fix" ||
+           word == "fparam_from_fix" || word == "aparam_from_compute" ||
+           ModelDeviation::is_option(word);
   };
   std::vector<std::string> models;
   while (static_cast<int>(models.size()) < narg &&
@@ -254,6 +258,13 @@ void PairDPA4Spin::settings(int narg, char** arg) {
   cutoff = ensemble_cutoff * dist_unit_cvt_factor;
 
   // The artifact determines how many values follow charge_spin.
+  fparam.clear();
+  aparam.clear();
+  frame_compute_id.clear();
+  frame_fix_id.clear();
+  atom_compute_id.clear();
+  atom_fix_id.clear();
+  frame_fix_index = -1;
   const int dim_chg_spin = deep_spin.dim_chg_spin();
   std::vector<double> charge_spin;
   model_deviation.reset();
@@ -263,6 +274,47 @@ void PairDPA4Spin::settings(int narg, char** arg) {
     if (const int used = model_deviation.parse(
             narg, arg, iarg, ener_unit_cvt_factor, is_keyword)) {
       iarg += used;
+    } else if (key == "fparam" || key == "aparam" ||
+               key == "fparam_from_compute" || key == "aparam_from_compute" ||
+               key == "fparam_from_fix" || key == "aparam_from_fix") {
+      if (kokkosable) {
+        error->all(FLERR, "Frame and atomic parameters require host dpa4spin");
+      }
+      const bool frame = key.front() == 'f';
+      auto& values = frame ? fparam : aparam;
+      auto& compute_id = frame ? frame_compute_id : atom_compute_id;
+      auto& fix_id = frame ? frame_fix_id : atom_fix_id;
+      const int count = frame ? deep_spin.dim_fparam() : deep_spin.dim_aparam();
+      if (!values.empty() || !compute_id.empty() || !fix_id.empty() ||
+          count == 0) {
+        error->all(FLERR, "Unexpected or duplicate parameter source: " + key);
+      }
+      ++iarg;
+      if (key == "fparam" || key == "aparam") {
+        if (narg - iarg < count) {
+          error->all(FLERR,
+                     key + " expects " + std::to_string(count) + " values");
+        }
+        for (int i = 0; i < count; ++i) {
+          values.push_back(utils::numeric(FLERR, arg[iarg++], false, lmp));
+        }
+      } else {
+        if (iarg == narg || is_keyword(arg[iarg])) {
+          error->all(FLERR, key + " expects an ID");
+        }
+        if (key == "fparam_from_fix" || key == "aparam_from_fix") {
+          fix_id = arg[iarg++];
+          if (frame && iarg < narg && !is_keyword(arg[iarg])) {
+            const int index = utils::inumeric(FLERR, arg[iarg++], false, lmp);
+            if (index < 1) {
+              error->all(FLERR, key + " expects a positive vector index");
+            }
+            frame_fix_index = index - 1;
+          }
+        } else {
+          compute_id = arg[iarg++];
+        }
+      }
     } else if (key == "charge_spin") {
       // One charge state holds for the whole run, so a second occurrence names
       // no state the style could serve. Values already read mark the keyword
@@ -293,12 +345,8 @@ void PairDPA4Spin::settings(int narg, char** arg) {
       }
       iarg += 1 + dim_chg_spin;
     } else {
-      error->all(FLERR, "Illegal pair_style command: pair style " + style +
-                            " takes the artifact paths followed by the "
-                            "optional keywords charge_spin, "
-                            "out_freq, out_file, atomic, relative and "
-                            "relative_v, not '" +
-                            key + "'.");
+      error->all(FLERR,
+                 "Unknown keyword '" + key + "' for pair style " + style);
     }
   }
 
@@ -505,6 +553,27 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   const int nall = nlocal + nghost;
   auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
       comm, error, &world, list);
+  // Parameter computes can be collective even on ranks with no atoms.
+  if (!frame_compute_id.empty() || !atom_compute_id.empty()) {
+    prepare_parameter_computes(lmp);
+  }
+  if (!frame_compute_id.empty()) {
+    make_fparam_from_compute(lmp, frame_compute_id, deep_spin.dim_fparam(),
+                             fparam);
+  } else if (!frame_fix_id.empty()) {
+    make_fparam_from_fix(lmp, frame_fix_id, deep_spin.dim_fparam(),
+                         frame_fix_index, fparam);
+  }
+  std::vector<double> atomic_params;
+  if (!atom_compute_id.empty()) {
+    make_aparam_from_compute(lmp, atom_compute_id, deep_spin.dim_aparam(),
+                             atomic_params);
+  } else if (!atom_fix_id.empty()) {
+    make_aparam_from_fix(lmp, atom_fix_id, deep_spin.dim_aparam(),
+                         atomic_params);
+  } else if (!aparam.empty()) {
+    make_uniform_aparam(atomic_params, aparam, nlocal);
+  }
   if (nall == 0) {
     // A rank holding no atom at all contributes nothing to any output; at a
     // step that writes the model deviation it takes part in its reductions
@@ -572,10 +641,11 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
     if (eflag_atom || cvflag_atom) {
       deep_spin.compute(dener, dforce, dforce_mag, dvirial, deatom, dvatom,
                         dcoord, dspin, dtype, dbox, nghost, lmp_list,
-                        neighbor->ago);
+                        neighbor->ago, fparam, atomic_params);
     } else {
       deep_spin.compute(dener, dforce, dforce_mag, dvirial, dcoord, dspin,
-                        dtype, dbox, nghost, lmp_list, neighbor->ago);
+                        dtype, dbox, nghost, lmp_list, neighbor->ago, fparam,
+                        atomic_params);
     }
   } catch (deepmd_compat::deepmd_exception& e) {
     error->one(FLERR, e.what());
@@ -592,7 +662,7 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
       try {
         ensemble[kk].compute(energy, model_force, model_force_mag, model_virial,
                              dcoord, dspin, dtype, dbox, nghost, lmp_list,
-                             ensemble_ago);
+                             ensemble_ago, fparam, atomic_params);
       } catch (deepmd_compat::deepmd_exception& e) {
         error->one(FLERR, e.what());
       }

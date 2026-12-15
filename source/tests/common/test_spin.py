@@ -252,6 +252,8 @@ class SpinTest(unittest.TestCase):
     "scheme,mode",
     [
         ("deepspin", None),
+        ("native:soc", "orbit"),
+        ("native:nonsoc", "exchange"),
         ("native", "orbit"),
         ("native:orbit", "orbit"),
         ("native:exchange", "exchange"),
