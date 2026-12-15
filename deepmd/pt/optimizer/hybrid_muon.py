@@ -1086,6 +1086,12 @@ class HybridMuonOptimizer(Optimizer):
             Optimizer state returned by :meth:`state_dict`.
         """
         super().load_state_dict(state_dict)
+        # PyTorch casts restored buffers to the parameter dtype. Adam moments
+        # use float32 even when the model parameters use double precision.
+        for state in self.state.values():
+            for key in ("exp_avg", "exp_avg_sq"):
+                if key in state:
+                    state[key] = state[key].float()
         self._adam_signature = None
         self._per_parameter_adam_clock = False
         self._bias_corrections_migrated = False

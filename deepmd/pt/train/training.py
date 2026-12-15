@@ -185,6 +185,19 @@ from deepmd.utils.stat_file import (
 log = logging.getLogger(__name__)
 
 
+def _optimizer_has_updates(optimizer: dict[str, Any]) -> bool:
+    """Detect Adam and HybridMuon updates without counting preallocated LKF state."""
+    return any(
+        state.get("step", 0) > 0
+        or state.get("beta1_pow", 1.0) < 1.0
+        or state.get("bias_correction1", 0.0) > 0.0
+        for state in optimizer.get("state", {}).values()
+    ) or any(
+        group.get("beta1_pow_device", 1.0) < 1.0
+        for group in optimizer.get("param_groups", ())
+    )
+
+
 class Trainer:
     def __init__(
         self,
@@ -699,15 +712,10 @@ class Trainer:
                 if "completed_steps" in info:
                     self.start_step = info["completed_steps"]
                 else:
-                    # A zero-LR warmup update advances Adam counters. LKF can
-                    # allocate state before the first update.
-                    states = (optimizer_state_dict or {}).get("state", {})
                     initial = (
                         info["step"] == 0
                         and info.get("lr") == 0.0
-                        and not any(
-                            state.get("step", 0) > 0 for state in states.values()
-                        )
+                        and not _optimizer_has_updates(optimizer_state_dict or {})
                     )
                     self.start_step = 0 if initial else info["step"] + 1
             if self.rank == 0:

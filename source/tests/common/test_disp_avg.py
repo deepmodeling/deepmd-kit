@@ -30,7 +30,9 @@ from deepmd.utils.compat import (
 torch = pytest.importorskip("torch")
 
 
-def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any]:
+def _config(
+    multi_task: bool, validation: bool, disp_avg: bool, optimizer: str = "Adam"
+) -> dict[str, Any]:
     model = {
         "type_map": ["O", "H"],
         "descriptor": {
@@ -87,6 +89,7 @@ def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any
             del config["training"][key]
         config["training"]["data_dict"] = {"a": deepcopy(data), "b": deepcopy(data)}
         config["training"]["model_prob"] = {"a": 0.5, "b": 0.5}
+    config["optimizer"] = {"type": optimizer}
     return normalize(update_deepmd_input(config, warning=False), multi_task=multi_task)
 
 
@@ -292,13 +295,16 @@ def test_instantaneous_display_omits_final_partial_interval():
 
 
 @pytest.mark.parametrize("completed", [0, 1])
-def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed):
+@pytest.mark.parametrize("optimizer", ["Adam", "HybridMuon"])
+def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed, optimizer):
     from deepmd.pt.entrypoints.main import (
         get_trainer,
     )
 
     monkeypatch.chdir(tmp_path)
-    config = _config(multi_task=False, validation=False, disp_avg=True)
+    config = _config(
+        multi_task=False, validation=False, disp_avg=True, optimizer=optimizer
+    )
     config["training"].update(numb_steps=completed, save_freq=1)
     get_trainer(deepcopy(config)).run()
     checkpoint = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
@@ -311,5 +317,23 @@ def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed):
     resumed = get_trainer(config, restart_model=str(tmp_path / "legacy.pt"))
     assert resumed.start_step == completed
     resumed.run()
+    if optimizer == "HybridMuon":
+        assert any(
+            float(g.get("beta1_pow_device", 1.0)) == pytest.approx(0.9**3)
+            for g in resumed.optimizer.param_groups
+        )
+        return
     counters = [int(state["step"]) for state in resumed.optimizer.state.values()]
     assert counters and set(counters) == {3}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"), [("beta1_pow", 0.9), ("bias_correction1", 0.1)]
+)
+def test_legacy_per_parameter_clock(key, value):
+    from deepmd.pt.train.training import (
+        _optimizer_has_updates,
+    )
+
+    assert _optimizer_has_updates({"state": {0: {key: value}}})
+    assert not _optimizer_has_updates({"state": {0: {"P": torch.eye(1)}}})
