@@ -1249,22 +1249,33 @@ class TestPtExptLoadPtNativeSpinDPA4(unittest.TestCase):
             self.ref["mask_mag"].reshape(-1),
         )
 
-    def test_batched_native_spin_matches_single_frames(self) -> None:
-        dp = DeepPot(self.pt_path, auto_batch_size=False, neighbor_graph_method="dense")
-        coords = np.repeat(np.asarray(self.COORD).reshape(1, -1), 2, axis=0)
-        coords[1, 0] += 0.05
-        spin = np.repeat(np.asarray(self.SPIN).reshape(1, -1, 3), 2, axis=0)
-        spin[1] *= 0.8
-        boxes = np.repeat(np.asarray(self.BOX).reshape(1, 9), 2, axis=0)
-        batch = dp.eval(coords, boxes, self.ATYPE, spin=spin)
-        for i in range(2):
-            single = dp.eval(
-                coords[i : i + 1], boxes[i : i + 1], self.ATYPE, spin=spin[i : i + 1]
+        first = (energy, force, virial, force_mag, mask_mag)
+        types = np.asarray(self.ATYPE).reshape(-1)
+        order = np.roll(np.arange(types.size), 1)
+        coords = np.asarray(self.COORD).reshape(-1, 3)
+        spins = np.asarray(self.SPIN).reshape(-1, 3)
+        box = np.asarray(self.BOX).reshape(9)
+        other_coords = coords[order].copy()
+        other_coords[0, 0] += 0.05
+        other_spin = spins[order] * 0.8
+        other_box = box.copy()
+        other_box[0] = 13.2
+        second = dp.eval(other_coords, other_box, types[order], spin=other_spin)
+        batch = dp.eval(
+            np.stack([coords, other_coords]),
+            np.stack([box, other_box]),
+            np.stack([types, types[order]]),
+            spin=np.stack([spins, other_spin]),
+            mixed_type=True,
+        )
+        for actual, left, right in zip(batch, first, second, strict=True):
+            np.testing.assert_allclose(
+                actual,
+                np.concatenate([left, right]),
+                rtol=1e-9,
+                atol=1e-10,
+                equal_nan=False,
             )
-            for actual, expected in zip(batch, single, strict=True):
-                np.testing.assert_allclose(
-                    actual[i], expected[0], rtol=1e-9, atol=1e-10
-                )
 
 
 class _SpinFilesMixin:
