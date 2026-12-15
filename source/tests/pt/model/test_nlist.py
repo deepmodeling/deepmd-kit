@@ -296,45 +296,54 @@ class TestNeighList(unittest.TestCase):
 
 class TestNlistDistinguishTypesPT(unittest.TestCase):
     def test_torch_script_and_edge_cases(self) -> None:
+        from unittest.mock import (
+            patch,
+        )
+
         from deepmd.pt.utils.nlist import (
             nlist_distinguish_types,
         )
 
-        atype = torch.tensor(
-            [[0, 1, 0, 1, 1], [1, 0, 1, 0, 0]], dtype=torch.long, device=env.DEVICE
+        from ...common.dpmodel.case_single_frame_with_nlist import (
+            asymmetric_nlist_distinguish_types_cases,
         )
-        nlist = torch.tensor(
-            [
-                [[1, 2, 3, -1, 4], [0, 4, -1, -1, -1]],
-                [[2, 1, 0, 3, 4], [-1, -1, -1, -1, -1]],
-            ],
-            dtype=torch.long,
-            device=env.DEVICE,
-        )
-        expected = torch.tensor(
-            [
-                [[2, -1, 1, 3], [0, -1, 4, -1]],
-                [[1, 3, 2, 0], [-1, -1, -1, -1]],
-            ],
-            dtype=torch.long,
-            device=env.DEVICE,
-        )
-        got = nlist_distinguish_types(nlist, atype, [2, 2])
-        torch.testing.assert_close(got, expected)
 
+        primary, dynamic = asymmetric_nlist_distinguish_types_cases()
         scripted = torch.jit.script(nlist_distinguish_types)
-        torch.testing.assert_close(scripted(nlist, atype, [2, 2]), expected)
+        for nlist_np, atype_np, sel, expected_np in (primary, dynamic):
+            nlist = torch.tensor(nlist_np, dtype=torch.long, device=env.DEVICE)
+            atype = torch.tensor(atype_np, dtype=torch.long, device=env.DEVICE)
+            expected = torch.tensor(expected_np, dtype=torch.long, device=env.DEVICE)
+            torch.testing.assert_close(
+                nlist_distinguish_types(nlist, atype, sel), expected
+            )
+            torch.testing.assert_close(scripted(nlist, atype, sel), expected)
 
-        # Zero-sized edge cases
+        # Zero-sized edge cases (nloc=0, nnei=0, nf=0)
+        sel = primary[2]
         empty_nloc = nlist_distinguish_types(
-            torch.empty((2, 0, 4), dtype=torch.long, device=env.DEVICE),
+            torch.empty((2, 0, 6), dtype=torch.long, device=env.DEVICE),
             torch.empty((2, 0), dtype=torch.long, device=env.DEVICE),
-            [2, 2],
+            sel,
         )
-        self.assertEqual(tuple(empty_nloc.shape), (2, 0, 4))
+        self.assertEqual(tuple(empty_nloc.shape), (2, 0, sum(sel)))
 
-        # Large nall avoids O(nloc * nall) allocation on CPU/GPU
-        nloc, nall, nnei = 2048, 200000, 6
+        empty_nnei = nlist_distinguish_types(
+            torch.empty((2, 3, 0), dtype=torch.long, device=env.DEVICE),
+            torch.zeros((2, 5), dtype=torch.long, device=env.DEVICE),
+            [0, 0, 0],
+        )
+        self.assertEqual(tuple(empty_nnei.shape), (2, 3, 0))
+
+        empty_nf = nlist_distinguish_types(
+            torch.empty((0, 3, 6), dtype=torch.long, device=env.DEVICE),
+            torch.empty((0, 5), dtype=torch.long, device=env.DEVICE),
+            sel,
+        )
+        self.assertEqual(tuple(empty_nf.shape), (0, 3, sum(sel)))
+
+        # Verify large nall does not materialize an O(nloc * nall) tiled buffer
+        nloc, nall, nnei = 512, 65536, 6
         big_atype = (
             torch.arange(nall, dtype=torch.long, device=env.DEVICE) % 2
         ).unsqueeze(0)
@@ -342,7 +351,17 @@ class TestNlistDistinguishTypesPT(unittest.TestCase):
         big_nlist[0, :, 0] = 0
         big_nlist[0, :, 1] = nall - 1
         big_nlist[0, :, 2] = 2
-        out = nlist_distinguish_types(big_nlist, big_atype, [2, 2])
+        if env.DEVICE.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(env.DEVICE)
+            base_mem = torch.cuda.memory_allocated(env.DEVICE)
+        with patch(
+            "torch.tile",
+            side_effect=AssertionError("torch.tile should not be called"),
+        ):
+            out = nlist_distinguish_types(big_nlist, big_atype, [2, 2])
+        if env.DEVICE.type == "cuda":
+            peak_delta = torch.cuda.max_memory_allocated(env.DEVICE) - base_mem
+            self.assertLess(peak_delta, nloc * nall)
         self.assertEqual(tuple(out.shape), (1, nloc, 4))
         torch.testing.assert_close(
             out[0, 0],

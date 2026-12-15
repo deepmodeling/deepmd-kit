@@ -304,3 +304,91 @@ class TestNeighList(unittest.TestCase):
                 ].numpy(),
                 paddle.sort(nlist_full[0][1:2], descending=True, axis=-1).numpy(),
             )
+
+
+class _NlistDistinguishTypesPDModule(paddle.nn.Layer):
+    def __init__(self, sel: list[int]) -> None:
+        super().__init__()
+        self.sel = sel
+
+    def forward(self, nlist: paddle.Tensor, atype: paddle.Tensor) -> paddle.Tensor:
+        from deepmd.pd.utils.nlist import (
+            nlist_distinguish_types,
+        )
+
+        return nlist_distinguish_types(nlist, atype, self.sel)
+
+
+class TestNlistDistinguishTypesPD(unittest.TestCase):
+    def test_eager_and_avoids_tile(self) -> None:
+        from unittest.mock import (
+            patch,
+        )
+
+        from deepmd.pd.utils.nlist import (
+            nlist_distinguish_types,
+        )
+
+        from ...common.dpmodel.case_single_frame_with_nlist import (
+            asymmetric_nlist_distinguish_types_cases,
+        )
+
+        primary, dynamic = asymmetric_nlist_distinguish_types_cases()
+        for nlist_np, atype_np, sel, expected_np in (primary, dynamic):
+            nlist = paddle.to_tensor(nlist_np, dtype=paddle.int64, place=env.DEVICE)
+            atype = paddle.to_tensor(atype_np, dtype=paddle.int64, place=env.DEVICE)
+            got = nlist_distinguish_types(nlist, atype, sel)
+            np.testing.assert_array_equal(got.numpy(), expected_np)
+
+        # Deterministic guard: large nall must not call paddle.tile
+        nloc, nall, nnei = 512, 65536, 6
+        big_atype = (
+            paddle.arange(nall, dtype=paddle.int64).to(device=env.DEVICE) % 2
+        ).unsqueeze(0)
+        big_nlist = paddle.full((1, nloc, nnei), -1, dtype=paddle.int64).to(
+            device=env.DEVICE
+        )
+        big_nlist[0, :, 0] = 0
+        big_nlist[0, :, 1] = nall - 1
+        big_nlist[0, :, 2] = 2
+        with patch(
+            "paddle.tile",
+            side_effect=AssertionError("paddle.tile should not be called"),
+        ):
+            out = nlist_distinguish_types(big_nlist, big_atype, [2, 2])
+        self.assertEqual(tuple(out.shape), (1, nloc, 4))
+        np.testing.assert_array_equal(
+            out[0, 0].numpy(), np.array([0, 2, nall - 1, -1], dtype=np.int64)
+        )
+
+    def test_static_export_dynamic_shapes(self) -> None:
+        import tempfile
+        from pathlib import (
+            Path,
+        )
+
+        from paddle.static import (
+            InputSpec,
+        )
+
+        from ...common.dpmodel.case_single_frame_with_nlist import (
+            asymmetric_nlist_distinguish_types_cases,
+        )
+
+        primary, dynamic = asymmetric_nlist_distinguish_types_cases()
+        sel = primary[2]
+        module = _NlistDistinguishTypesPDModule(sel)
+        static_module = paddle.jit.to_static(module, full_graph=True)
+        input_spec = [
+            InputSpec([-1, -1, -1], dtype="int64"),
+            InputSpec([-1, -1], dtype="int64"),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            save_path = str(Path(tmpdir) / "nlist_distinguish_types")
+            paddle.jit.save(static_module, save_path, input_spec=input_spec)
+            loaded = paddle.jit.load(save_path)
+            for nlist_np, atype_np, _, expected_np in (primary, dynamic):
+                nlist = paddle.to_tensor(nlist_np, dtype=paddle.int64, place=env.DEVICE)
+                atype = paddle.to_tensor(atype_np, dtype=paddle.int64, place=env.DEVICE)
+                got = loaded(nlist, atype)
+                np.testing.assert_array_equal(got.numpy(), expected_np)

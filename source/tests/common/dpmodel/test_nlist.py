@@ -513,66 +513,65 @@ class TestNeighList(unittest.TestCase):
 
 class TestNlistDistinguishTypes(unittest.TestCase):
     def test_matches_reference_and_edge_cases(self) -> None:
-        from deepmd.dpmodel.utils.nlist import (
-            nlist_distinguish_types,
+        from .case_single_frame_with_nlist import (
+            asymmetric_nlist_distinguish_types_cases,
         )
 
-        # Standard multi-frame case with -1 padding and type truncation
-        atype = np.array([[0, 1, 0, 1, 1], [1, 0, 1, 0, 0]], dtype=np.int64)
-        nlist = np.array(
-            [
-                [[1, 2, 3, -1, 4], [0, 4, -1, -1, -1]],
-                [[2, 1, 0, 3, 4], [-1, -1, -1, -1, -1]],
-            ],
-            dtype=np.int64,
-        )
-        sel = [2, 2]
-        got = nlist_distinguish_types(nlist, atype, sel)
-        expected = np.array(
-            [
-                [[2, -1, 1, 3], [0, -1, 4, -1]],
-                [[1, 3, 2, 0], [-1, -1, -1, -1]],
-            ],
-            dtype=np.int64,
-        )
-        np.testing.assert_array_equal(got, expected)
+        primary, dynamic = asymmetric_nlist_distinguish_types_cases()
+        for nlist, atype, sel, expected in (primary, dynamic):
+            got = nlist_distinguish_types(nlist, atype, sel)
+            np.testing.assert_array_equal(got, expected)
 
         # Zero-sized edge cases (nloc=0, nnei=0, nf=0)
+        sel = primary[2]
         empty_nloc = nlist_distinguish_types(
-            np.empty((2, 0, 4), dtype=np.int64),
+            np.empty((2, 0, 6), dtype=np.int64),
             np.empty((2, 0), dtype=np.int64),
             sel,
         )
-        self.assertEqual(empty_nloc.shape, (2, 0, 4))
+        self.assertEqual(empty_nloc.shape, (2, 0, sum(sel)))
 
         empty_nnei = nlist_distinguish_types(
             np.empty((2, 3, 0), dtype=np.int64),
             np.zeros((2, 5), dtype=np.int64),
-            [0, 0],
+            [0, 0, 0],
         )
         self.assertEqual(empty_nnei.shape, (2, 3, 0))
 
         empty_nf = nlist_distinguish_types(
-            np.empty((0, 3, 4), dtype=np.int64),
+            np.empty((0, 3, 6), dtype=np.int64),
             np.empty((0, 5), dtype=np.int64),
             sel,
         )
-        self.assertEqual(empty_nf.shape, (0, 3, 4))
+        self.assertEqual(empty_nf.shape, (0, 3, sum(sel)))
 
     def test_large_nall_avoids_quadratic_allocation(self) -> None:
-        from deepmd.dpmodel.utils.nlist import (
-            nlist_distinguish_types,
+        import tracemalloc
+        from unittest.mock import (
+            patch,
         )
 
-        # With nloc=2048 and nall=200000, tiling (1, nloc, nall) int64 would
-        # require ~3.28 GB; direct gather only touches (1, nloc, nnei).
-        nloc, nall, nnei = 2048, 200000, 6
-        atype = np.arange(nall, dtype=np.int64) % 2
-        atype = atype[None, :]
+        # With nloc=512 and nall=65536, tiling (1, nloc, nall) int64 would
+        # allocate ~268 MB; direct gather only touches (1, nloc, nnei).
+        nloc, nall, nnei = 512, 65536, 6
+        atype = (np.arange(nall, dtype=np.int64) % 2)[None, :]
         nlist = np.full((1, nloc, nnei), -1, dtype=np.int64)
         nlist[0, :, 0] = 0
         nlist[0, :, 1] = nall - 1
         nlist[0, :, 2] = 2
-        out = nlist_distinguish_types(nlist, atype, [2, 2])
+
+        tracemalloc.start()
+        try:
+            with patch(
+                "numpy.tile",
+                side_effect=AssertionError("numpy.tile should not be called"),
+            ):
+                out = nlist_distinguish_types(nlist, atype, [2, 2])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
         self.assertEqual(out.shape, (1, nloc, 4))
         np.testing.assert_array_equal(out[0, 0], np.array([0, 2, nall - 1, -1]))
+        # Quadratic tiling would allocate nloc * nall * 8 bytes (~268 MB).
+        self.assertLess(peak, nloc * nall)
