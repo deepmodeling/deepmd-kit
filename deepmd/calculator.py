@@ -244,15 +244,14 @@ class DP(Calculator):
             )
         model_path = Path(model).resolve()
         probe = freeze and model_path.suffix == ".pt"
-        load_checkpoint = partial(
-            DeepPot,
+        self.dp = DeepPot(
             str(model_path),
+            neighbor_list=None if probe else neighbor_list,
             head=head,
             nlist_backend=nlist_backend,
             neighbor_graph_method=neighbor_graph_method,
             neighbor_skin=neighbor_skin,
         )
-        self.dp = load_checkpoint(neighbor_list=None if probe else neighbor_list)
         freezer = (
             _checkpoint_freezer(
                 self.dp.deep_eval,
@@ -291,9 +290,7 @@ class DP(Calculator):
                 weakref.finalize(self.dp.deep_eval, temporary.cleanup)
                 cleanup.pop_all()
         elif probe and neighbor_list is not None:
-            self.dp.close()
-            del self.dp
-            self.dp = load_checkpoint(neighbor_list=neighbor_list)
+            self.dp.deep_eval.set_external_neighbor_list(neighbor_list, nlist_backend)
         elif freezer is not None:
             log.warning(
                 "ASE inference directly from a .pt checkpoint can be SUBSTANTIALLY "

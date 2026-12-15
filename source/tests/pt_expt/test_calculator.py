@@ -202,6 +202,7 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     class FileEvaluator:
         def __init__(self, model_file: str) -> None:
             self.model_path = model_file
+            self.set_external_neighbor_list = mock.Mock()
 
         def serialize(self) -> str:
             return Path(self.model_path).read_text()
@@ -239,11 +240,17 @@ def test_external_list_reaches_only_the_final_evaluator(
     loader = mock.Mock(wraps=calculator_module.DeepPot)
     monkeypatch.setattr(calculator_module, "DeepPot", loader)
     neighbors = mock.sentinel.neighbors
-    DP(tmp_path / "model.pt", freeze=True, neighbor_list=neighbors)
-    assert [call.kwargs["neighbor_list"] for call in loader.call_args_list] == [
-        None,
-        neighbors,
-    ]
+    calculator = DP(tmp_path / "model.pt", freeze=True, neighbor_list=neighbors)
+    if exportable:
+        assert [call.kwargs["neighbor_list"] for call in loader.call_args_list] == [
+            None,
+            neighbors,
+        ]
+    else:
+        assert loader.call_count == 1
+        calculator.dp.deep_eval.set_external_neighbor_list.assert_called_once_with(
+            neighbors, "auto"
+        )
 
 
 @REQUIRES_SUPPORTED_COMPILE
@@ -254,7 +261,7 @@ def test_periodic_checkpoint_freeze_with_primitive_neighbors(tmp_path):
 
     checkpoint = _write_checkpoint(tmp_path / "model.pt", "pt")
     atoms = Atoms(
-        "OH2", positions=[[0, 0, 0], [7.1, 0, 0], [0, 0.8, 0]], cell=[8, 8, 8], pbc=True
+        "OH2", positions=[[0, 0, 0], [1.1, 0, 0], [0, 0.8, 0]], cell=[2, 2, 2], pbc=True
     )
     neighbors = NewPrimitiveNeighborList(cutoffs=5.0, bothways=True)
     atoms.calc = DP(checkpoint, freeze=True, neighbor_list=neighbors)
@@ -669,6 +676,21 @@ def test_ineligible_checkpoint_keeps_eager_inference(
     with caplog.at_level(logging.WARNING, logger="deepmd.calculator"):
         calculator = DP(checkpoint, freeze=freeze)
     assert calculator.dp.deep_eval.model_path == str(checkpoint)
+    if freeze and kind != "pt-dense":
+        from ase.neighborlist import (
+            NewPrimitiveNeighborList,
+        )
+
+        neighbors = NewPrimitiveNeighborList(cutoffs=5.0)
+        atoms = Atoms(
+            "OH2",
+            positions=[[0, 0, 0], [0.9, 0, 0], [0, 0.8, 0]],
+            cell=[10, 10, 10],
+            pbc=True,
+        )
+        atoms.calc = DP(checkpoint, freeze=True, neighbor_list=neighbors)
+        assert np.isfinite(atoms.get_potential_energy())
+        assert neighbors.nupdates > 0
     assert not any(record.name == "deepmd.calculator" for record in caplog.records)
     assert not checkpoint.with_name("model-ase_single.pt2").exists()
 

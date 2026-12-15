@@ -168,6 +168,14 @@ class DeepEvalBackend(ABC):
         "energy_derv_r_derv_r": "hessian",
     }
 
+    def set_external_neighbor_list(
+        self, neighbor_list: object, nlist_backend: str
+    ) -> None:
+        """Attach a supplied ASE list to an already loaded evaluator."""
+        raise NotImplementedError(
+            "This backend does not support an external ASE neighbor_list."
+        )
+
     @abstractmethod
     def __init__(
         self,
