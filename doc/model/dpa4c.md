@@ -566,7 +566,7 @@ reflections acting jointly on positions and moments, and under time reversal:
 reversing every moment leaves the energy unchanged and reverses the magnetic
 force.
 
-It represents two-body Heisenberg exchange, biquadratic exchange and
+With `native:soc`, it represents two-body Heisenberg exchange, biquadratic exchange and
 single-ion anisotropy exactly, together with symmetric anisotropic exchange and
 longitudinal terms in the magnitude of the moments. The
 Dzyaloshinskii-Moriya interaction is not representable at any order.
@@ -576,21 +576,27 @@ The spin part of the descriptor has no options of its own; its width follows
 
 ### Enabling native spin
 
-Native spin is requested at the model level, not on the descriptor. Set
-`model.spin.scheme` according to the training data:
+Choose `model.spin.scheme` based on whether spin–orbit coupling (SOC) was
+enabled in the DFT calculations that generated your training labels:
 
-| Scheme            | Use                                                                                                          |
-| ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| `native:orbit`    | Data with spin-orbit coupling (SOC). The energy can depend on moment directions relative to the lattice.     |
-| `native:exchange` | Data without SOC. Rotating all moments together while holding the lattice fixed leaves the energy unchanged. |
-| `native`          | Shorthand for `native:orbit`.                                                                                |
+| DFT calculations | Recommended `model.spin.scheme` | Equivalent spellings     |
+| ---------------- | ------------------------------- | ------------------------ |
+| SOC enabled      | `native:soc`                    | `native`, `native:orbit` |
+| SOC not enabled  | `native:nonsoc`                 | `native:exchange`        |
+
+With `native:soc`, the energy can depend on the directions of the magnetic
+moments relative to the lattice. With `native:nonsoc`, rotating all moments
+together while holding the lattice fixed leaves the energy unchanged.
+
+The spellings in each row are interchangeable; none is deprecated. `native`
+remains shorthand for `native:soc`.
 
 Both modes describe energies without an external magnetic field, and reversing
 all moments leaves the energy unchanged. DPA4C does not support the `deepspin`
 virtual-atom scheme.
 
 The `use_spin` list marks the magnetic types, either as booleans over the type
-map or by element name:
+map or by element name. For example, with SOC-enabled training data:
 
 ```json
 {
@@ -600,7 +606,7 @@ map or by element name:
       "O"
     ],
     "spin": {
-      "scheme": "native",
+      "scheme": "native:soc",
       "use_spin": [
         true,
         false
@@ -617,8 +623,7 @@ map or by element name:
 }
 ```
 
-The `native` scheme is required; the virtual-atom `deepspin` scheme is not
-supported by this descriptor. Training uses the `ener_spin` loss, whose
+Training uses the `ener_spin` loss, whose
 `start_pref_fm` and `limit_pref_fm` weight the magnetic force. A complete
 example is provided in `examples/spin/dpa4c/input.json`.
 

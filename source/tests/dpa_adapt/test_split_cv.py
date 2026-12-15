@@ -89,6 +89,22 @@ class TestExtractFormula:
 
 
 class TestBuildFoldGroups:
+    @pytest.mark.parametrize("other", ["test", "fold"])
+    def test_overlapping_formulas(self, tmp_path, other):
+        manifest = tmp_path / "split.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "co": {"parts": [["A"], ["B"]]},
+                    "ni": {"test": ["A"]}
+                    if other == "test"
+                    else {"parts": [[], ["A"]]},
+                }
+            )
+        )
+        with pytest.raises(ValueError, match=r"multiple splits.*A"):
+            _build_fold_groups(str(manifest))
+
     def test_three_folds(self):
         parts = [["A", "B"], ["C", "D"], ["E"]]
         path = _make_manifest(parts, test=["F"])
