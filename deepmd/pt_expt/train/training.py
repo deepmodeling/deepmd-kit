@@ -1911,6 +1911,24 @@ class _CompiledModel(torch.nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _trace_is_closed(path: Path) -> bool:
+    """Detect a truncated Chrome trace without deserializing the events."""
+    import re
+
+    strings = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
+    depth = 0
+    last = b""
+    with path.open("rb") as stream:
+        for line in stream:
+            tokens = strings.sub(b"", line).strip()
+            if b'"' in tokens:
+                return False
+            depth += tokens.count(b"{") - tokens.count(b"}")
+            if tokens:
+                last = tokens[-1:]
+    return depth == 0 and last == b"}"
+
+
 class Trainer(AbstractTrainer):
     """Training driver for the pt_expt backend.
 
@@ -3782,8 +3800,8 @@ class Trainer(AbstractTrainer):
         with tempfile.TemporaryDirectory(dir=target.parent) as staging:
             trace = Path(staging) / "trace.json"
             profiler.export_chrome_trace(str(trace))
-            if not trace.is_file() or trace.stat().st_size == 0:
-                raise OSError(f"Profiler did not write a trace for {target}")
+            if not _trace_is_closed(trace):
+                raise OSError(f"Profiler did not write a complete trace for {target}")
             if target.suffix == ".gz":
                 compressed = trace.with_suffix(".json.gz")
                 with trace.open("rb") as src, gzip.open(compressed, "wb") as dest:

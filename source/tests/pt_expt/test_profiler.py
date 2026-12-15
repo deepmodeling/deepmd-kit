@@ -112,7 +112,9 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
         profiler = Mock()
         profiler.export_chrome_trace.side_effect = lambda path, rank=rank: Path(
             path
-        ).write_text(str(rank))
+        ).write_text(
+            json.dumps({"rank": rank, "label": '{"'}, indent=2 if rank else None)
+        )
         Trainer._write_profile(trainer, profiler)
         outputs.append(
             (
@@ -127,7 +129,7 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
             content = path.read_bytes()
             if suffix == ".json.gz":
                 content = gzip.decompress(content)
-            assert content.decode() == str(rank)
+            assert json.loads(content)["rank"] == rank
 
 
 def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
@@ -158,7 +160,8 @@ def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("suffix", [".json", ".json.gz"])
-def test_profile_silent_export_does_not_reuse_previous_trace(tmp_path, suffix):
+@pytest.mark.parametrize("partial", ["", '{"traceEvents": [', '{"traceEvents": [{\n}'])
+def test_incomplete_export_preserves_previous_trace(tmp_path, suffix, partial):
     from types import (
         SimpleNamespace,
     )
@@ -170,7 +173,9 @@ def test_profile_silent_export_does_not_reuse_previous_trace(tmp_path, suffix):
         profile_file=trace, profile_log_dir=events, world_size=1, rank=0
     )
     profiler = Mock()
-    profiler.export_chrome_trace.side_effect = lambda path: Path(path).touch()
+    profiler.export_chrome_trace.side_effect = lambda path: Path(path).write_text(
+        partial
+    )
     with pytest.raises(OSError, match="did not write"):
         Trainer._write_profile(trainer, profiler)
     assert Path(profiler.export_chrome_trace.call_args.args[0]).suffix == ".json"
