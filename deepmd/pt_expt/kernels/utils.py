@@ -25,6 +25,9 @@ from __future__ import (
 )
 
 import os
+from functools import (
+    partial,
+)
 
 import torch
 
@@ -247,6 +250,17 @@ def cuda_infer_level() -> int:
             f"DP_CUDA_INFER must be one of {CUDA_INFER_LEVELS}, got {level}"
         )
     return level
+
+
+def set_dpa4_export_device(model: torch.nn.Module, device: torch.device) -> None:
+    """Select DPA4 kernels for the deployment device while tracing on CPU."""
+    for module in model.modules():
+        if hasattr(module, "_force_block_diag_matmul"):
+            module._force_block_diag_matmul = device.type != "cpu"
+        if hasattr(module, "_force_fused_scatter"):
+            module._force_fused_scatter = device.type == "cuda"
+        if (grid_pair := getattr(module, "_grid_pair_fn", None)) is not None:
+            module._grid_pair_fn = partial(grid_pair, target_device=device)
 
 
 def backend_device_type() -> str:

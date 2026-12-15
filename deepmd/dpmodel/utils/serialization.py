@@ -107,6 +107,11 @@ def array_to_record(value: Any) -> Any:
     }
 
 
+def model_to_array_records(model_dict: dict) -> dict:
+    """Encode array variables without mutating the model or duplicating its NumPy arrays."""
+    return traverse_model_dict(_copy_model_containers(model_dict), array_to_record)
+
+
 def record_to_array(value: Any) -> Any:
     """Decode a record of :func:`array_to_record`.
 
@@ -160,11 +165,7 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
         not modify it. Portable ``training`` records are omitted: optimizer and
         EMA state belong to backend training checkpoints, not inference models.
     """
-    # Give traversal an independent container tree while retaining references to
-    # potentially large or non-copyable variable objects.
-    model_dict = _copy_model_containers(
-        {key: value for key, value in model_dict.items() if key != "training"}
-    )
+    model_dict = {key: value for key, value in model_dict.items() if key != "training"}
     filename_extension = Path(filename).suffix
     extra_dict = {
         "software": "deepmd-kit",
@@ -176,7 +177,7 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
         variable_counter = Counter()
         with h5py.File(filename, "w") as f:
             model_dict = traverse_model_dict(
-                model_dict,
+                _copy_model_containers(model_dict),
                 lambda x: (
                     f.create_dataset(f"variable_{variable_counter():04d}", data=x).name
                 ),
@@ -187,7 +188,7 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
             }
             f.attrs["json"] = json.dumps(save_dict, separators=(",", ":"))
     elif filename_extension in {".yaml", ".yml"}:
-        model_dict = traverse_model_dict(model_dict, array_to_record)
+        model_dict = model_to_array_records(model_dict)
         with open(filename, "w") as f:
             yaml.safe_dump(
                 {
