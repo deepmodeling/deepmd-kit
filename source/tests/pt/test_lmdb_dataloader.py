@@ -1381,6 +1381,39 @@ class TestMergeLmdbSystemIds:
             merge_lmdb([str(lmdb_dir)], str(dst))
         assert marker.read_text() == "keep"
 
+    @pytest.mark.parametrize("count", ["not-a-count", -1, True, 0, 1])
+    def test_malformed_destination_is_preserved(self, tmp_path, lmdb_dir, count):
+        dst = str(tmp_path / "output")
+        with lmdb.open(dst) as env, env.begin(write=True) as txn:
+            txn.put(b"__metadata__", msgpack.packb({"nframes": count}))
+            txn.put(b"notes", b"keep")
+        with pytest.raises(ValueError, match="LMDB"):
+            merge_lmdb([str(lmdb_dir)], dst)
+        with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+            assert txn.get(b"notes") == b"keep"
+
+    def test_unrelated_key_cannot_replace_a_frame(self, tmp_path, lmdb_dir):
+        dst = str(tmp_path / "output")
+        _create_test_lmdb(dst, nframes=2)
+        with lmdb.open(dst) as env, env.begin(write=True) as txn:
+            txn.delete(b"000000000001")
+            txn.put(b"notes", b"keep")
+        with pytest.raises(ValueError, match="LMDB contents"):
+            merge_lmdb([str(lmdb_dir)], dst)
+        with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+            assert txn.get(b"notes") == b"keep"
+
+    def test_active_destination_is_preserved(self, tmp_path, lmdb_dir):
+        dst = str(tmp_path / "output")
+        _create_test_lmdb(dst, nframes=2)
+        reader = LmdbDataReader(dst, ["O", "H"])
+        try:
+            with pytest.raises(ValueError, match="open LMDB"):
+                merge_lmdb([str(lmdb_dir)], dst)
+        finally:
+            reader.close()
+        assert lmdb_data._read_metadata_of(dst)["nframes"] == 2
+
     def test_replace_existing_dataset(self, tmp_path):
         dst = str(tmp_path / "output")
         src = str(tmp_path / "input")
