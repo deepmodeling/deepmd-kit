@@ -560,11 +560,11 @@ def test_cuda_export_selects_the_fold(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(_TritonSO2ValuePath, "_radial_packed_weights", _spy)
     monkeypatch.setattr(_env, "DEVICE", torch.device("cuda"))
-    exported, _metadata, _json, _keys = _trace_and_export(
+    exported = _trace_and_export(
         data,
         lower_kind="graph",
         do_atomic_virial=True,
-    )
+    ).program
 
     assert calls, "the export must consult the folded-head guard"
     assert any(calls), "the pin must select the fold at the CUDA boundary"
@@ -644,11 +644,11 @@ def test_cpu_export_keeps_the_unfolded_head(monkeypatch: pytest.MonkeyPatch) -> 
         return result
 
     monkeypatch.setattr(_TritonSO2ValuePath, "_radial_packed_weights", _spy)
-    exported, _metadata, _json, _keys = _trace_and_export(
+    exported = _trace_and_export(
         data,
         lower_kind="graph",
         do_atomic_virial=True,
-    )
+    ).program
 
     assert not calls, "the CPU target must keep the value path out of the graph"
     shapes = _graph_tensor_shapes(exported)
@@ -685,7 +685,7 @@ def test_cuda_export_fold_matches_unfolded_outputs(
         data,
         lower_kind="graph",
         do_atomic_virial=True,
-    )[0]
+    ).program
 
     original_setattr = SO2Convolution.__setattr__
 
@@ -699,7 +699,7 @@ def test_cuda_export_fold_matches_unfolded_outputs(
         data,
         lower_kind="graph",
         do_atomic_virial=True,
-    )[0]
+    ).program
 
     sample = build_synthetic_graph_inputs(
         model,
