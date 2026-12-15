@@ -204,6 +204,13 @@ def _assemble_from_per_system_cache(
 # ---------------------------------------------------------------------------
 
 
+def _require_split(train: list | set, valid: list | set) -> None:
+    if not train or not valid:
+        raise ValueError(
+            "The manifest must select both training and validation systems."
+        )
+
+
 def train_test_split(
     systems: list,
     manifest: str | None = None,
@@ -258,6 +265,7 @@ def train_test_split(
         train = [s for s, g in zip(systems, grp, strict=True) if g in train_formulas]
         valid = [s for s, g in zip(systems, grp, strict=True) if g in valid_formulas]
         test = [s for s, g in zip(systems, grp, strict=True) if g in test_formulas]
+        _require_split(train, valid)
         return train, valid, test
 
     # --- group_by ---
@@ -460,8 +468,10 @@ def cross_validate(
             # Remove test formulas from both sides
             val_groups -= test_formulas
             train_groups -= test_formulas
-            if val_groups and train_groups:
-                fold_assignments.append((train_groups, val_groups))
+            _require_split(
+                train_groups.intersection(gmap), val_groups.intersection(gmap)
+            )
+            fold_assignments.append((train_groups, val_groups))
     else:
         # Deterministic GroupKFold: sort groups, split by index (no shuffle).
         # Reproducible given the same set of systems and groups.

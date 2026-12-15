@@ -107,6 +107,17 @@ class TestTrainTestSplit:
             str(tmp_path), formulas, nsets=2, label_key="energy"
         )
 
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_manifest_requires_present_groups(self, tmp_path, missing):
+        formulas = _formula_to_group(self.systems)
+        parts = [["absent"], formulas] if missing else [formulas]
+        path = tmp_path / "manifest.json"
+        path.write_text(json.dumps({"ni": {"parts": parts}}))
+        with pytest.raises(ValueError, match="training and validation"):
+            train_test_split(self.systems, manifest=str(path))
+        with pytest.raises(ValueError, match="training and validation"):
+            cross_validate(object(), self.systems, manifest=str(path))
+
     def test_manifest_split(self):
         parts = [
             ["Comp0", "Comp1"],
