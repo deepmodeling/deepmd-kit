@@ -160,7 +160,7 @@ def test_multitask_without_full_validation_has_no_default_loss(tmp_path: Path) -
         num_steps=2,
         rank=0,
         restart_training=False,
-        save_ckpt=str(tmp_path / "model"),
+        default_best_dir=tmp_path,
         model_ema=None,
         sharding=None,
         matmul_precision=None,

@@ -233,13 +233,11 @@ def spin_args() -> list[Argument]:
         "Required for the `deepspin` scheme; ignored by the `native` scheme."
     )
     doc_scheme = (
-        "The spin implementation scheme, only effective for descriptors that declare "
-        "native spin support (currently DPA4/SeZM and DPA4C). "
-        "`native:orbit` conditions the descriptor on time-even spin invariants "
-        "including spin-lattice coupling; `native:exchange` enforces independent "
-        "spin rotations. `native` is shorthand for `native:orbit`. Each native scheme "
-        "derives the magnetic force as the negative spin gradient of the energy, "
-        "without virtual atoms. Set this to `native` for DPA4/SeZM and DPA4C. "
+        "For DPA4/SeZM and DPA4C, choose the scheme from the DFT training labels: "
+        "use `native:soc` if spin-orbit coupling (SOC) was enabled in the DFT "
+        "calculations, or `native:nonsoc` if it was not. "
+        "`native:soc` is equivalent to `native` and `native:orbit`; "
+        "`native:nonsoc` is equivalent to `native:exchange`. "
         "Other models use the default `deepspin` virtual-atom representation."
     )
     doc_allow_missing_label = (
@@ -273,7 +271,7 @@ def spin_args() -> list[Argument]:
             str,
             optional=True,
             default="deepspin",
-            doc=supported_backends("pt", "pt_expt") + doc_scheme,
+            doc=supported_backends("pt", "pt_expt", "jax") + doc_scheme,
         ),
         Argument(
             "allow_missing_label",
@@ -4100,8 +4098,8 @@ def long_range_args() -> Argument:
         "A long-range module added to the atomic energy of the energy fitting. "
         "It reads the same descriptor and is evaluated on complete systems: "
         "non-periodic ones directly, periodic ones in reciprocal space when "
-        "the module serves them. Currently validated with the DPA4C "
-        "descriptor."
+        "the module serves them. Currently validated with the DPA4 and DPA4C "
+        "descriptors."
     )
     return Argument(
         "long_range",
@@ -4190,7 +4188,7 @@ def model_args(
     extra_model_types: "list[Argument] | None" = None,
 ) -> list[Argument]:
     doc_type_map = "A list of strings. Give the name to each type of atoms. It is noted that the number of atom type of training system must be less than 128 in a GPU environment. If not given, type.raw in each system should use the same type indexes, and type_map.raw will take no effect."
-    doc_data_stat_nbatch = "The model determines the normalization from the statistics of the data. This key specifies the number of `frames` in each `system` used for statistics."
+    doc_data_stat_nbatch = "Maximum number of batches sampled per system for normalization statistics in PyTorch."
     doc_data_stat_protect = "Protect parameter for atomic energy regression."
     doc_data_stat_full = (
         "Scan every frame of the training data to compute the output statistics "
@@ -4199,7 +4197,7 @@ def model_args(
         "for datasets containing rare elements, whose bias is otherwise fitted "
         "from too few frames. In PyTorch fine-tuning, the per-type bias correction "
         "uses the residuals of the current model on all eligible frames. "
-        "Input statistics still use `data_stat_nbatch`."
+        "Input statistics still use `data_stat_nbatch`. PyTorch virtual-atom spin models require sampled statistics."
     )
     doc_data_bias_nsample = "The number of training samples in a system to compute and change the energy bias."
     doc_type_embedding = "The type embedding. In other backends, the type embedding is already included in the descriptor."
@@ -4212,7 +4210,11 @@ def model_args(
     doc_compress_config = "Model compression configurations"
     doc_spin = "The settings for systems with spin."
     doc_atom_exclude_types = "Exclude the atomic contribution of the listed atom types"
-    doc_pair_exclude_types = "The atom pairs of the listed types are not treated to be neighbors, i.e. they do not see each other."
+    doc_pair_exclude_types = (
+        "The listed atom-type pairs are not treated as neighbors. No pairs are "
+        "excluded by default. DPA4/SeZM models and the `bridging_method` shorthand "
+        "inherit `descriptor.exclude_types` when this field is omitted."
+    )
     doc_preset_out_bias = (
         "Fix the atomic output bias of chosen elements instead of fitting it from the data, keyed by output name. "
         "For an energy model it is the energy of an isolated atom, so with `vacuum_ref` in the fitting net an atom "
@@ -4305,7 +4307,6 @@ def model_args(
                 "pair_exclude_types",
                 list,
                 optional=True,
-                default=[],
                 doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
                 + doc_pair_exclude_types,
             ),
@@ -4668,6 +4669,7 @@ def sezm_model_args() -> Argument:
                 default={},
                 doc=supported_backends("pt", "pt_expt") + doc_info,
             ),
+            long_range_args(),
             *_bridging_method_args(),
             Argument(
                 "lora",
@@ -6793,7 +6795,7 @@ def training_args(
         "Enable the backend profiler. TensorFlow and PyTorch write profiler data "
         "under `tensorboard_log_dir`; PaddlePaddle starts Nsight Systems profiling."
     )
-    doc_tensorboard = "Enable tensorboard"
+    doc_tensorboard = "Enable TensorBoard. PT Exportable training scalars are per-task arithmetic means of the metrics from participating ranks."
     doc_tensorboard_log_dir = "The log directory of tensorboard outputs"
     doc_tensorboard_freq = "The frequency of writing tensorboard events."
     doc_gradient_max_norm = (
@@ -7041,21 +7043,24 @@ def training_args(
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("tf", "pt", "pd", "tf2") + doc_tensorboard,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
+            + doc_tensorboard,
         ),
         Argument(
             "tensorboard_log_dir",
             str,
             optional=True,
             default="log",
-            doc=supported_backends("tf", "pt", "pd", "tf2") + doc_tensorboard_log_dir,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
+            + doc_tensorboard_log_dir,
         ),
         Argument(
             "tensorboard_freq",
             int,
             optional=True,
             default=1,
-            doc=supported_backends("tf", "pt", "pd", "tf2") + doc_tensorboard_freq,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
+            + doc_tensorboard_freq,
         ),
         Argument(
             "gradient_max_norm",
@@ -7270,7 +7275,7 @@ def validating_args() -> Argument:
         "`best_ema.ckpt` prefix when EMA full validation is enabled). It is "
         "created recursively if it does not exist. If not set, the best "
         "checkpoints are written to the directory determined by "
-        "`training.save_ckpt`."
+        "`training.save_ckpt`. When a separate `training.save_dir` is used, PyTorch Exportable stores best files in a `<checkpoint basename>.best` subdirectory. To resume an older run with existing best records, set `validating.save_best_dir` to the original best directory."
     )
     doc_ema_full_validation = (
         "Whether to run the full validation flow on the EMA-smoothed model. "

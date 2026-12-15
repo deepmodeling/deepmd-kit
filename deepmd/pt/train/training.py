@@ -38,6 +38,9 @@ from deepmd.dpmodel.train import (
 from deepmd.dpmodel.train.data import (
     add_training_data_requirements,
 )
+from deepmd.dpmodel.train.validation import (
+    resolve_best_checkpoint_dir,
+)
 from deepmd.dpmodel.utils.multi_task import (
     get_case_embd_config,
 )
@@ -122,7 +125,6 @@ from deepmd.pt_expt.train.gradient import (
 from deepmd.pt_expt.train.utils import (
     count_parameters,
     infer_env_defaults,
-    resolve_best_checkpoint_dir,
     scoped_env_defaults,
 )
 from deepmd.pt_expt.train.validation import (
@@ -972,6 +974,22 @@ class Trainer:
                         f"alpha={_lora_cfg.get('alpha', _lora_cfg['rank'])}"
                     )
 
+        self.bias_tasks = []
+        if self.change_bias_after_training and self.num_steps > self.start_step:
+            from deepmd.pt.model.model.spin_model import (
+                SpinModel,
+            )
+
+            for key, model in self.wrapper.model.items():
+                sampler = (
+                    self.get_sample_func[key]
+                    if self.multi_task
+                    else self.get_sample_func
+                )
+                if isinstance(model, SpinModel):
+                    model.validate_stat_sampler(sampler)
+                self.bias_tasks.append((model, sampler))
+
         if self.is_distributed:
             torch.cuda.set_device(LOCAL_RANK)
             if self.sharding.shards_parameters:
@@ -1771,21 +1789,12 @@ class Trainer:
                 self._discarded_training_batches,
             )
 
-        if self.change_bias_after_training and self.num_steps > self.start_step:
+        if self.bias_tasks:
             if self.rank == 0 or dist.get_rank() == 0:
-                if not self.multi_task:
-                    self.model = model_change_out_bias(
-                        self.model,
-                        self.get_sample_func,
-                        _bias_adjust_mode="change-by-statistic",
+                for model, sampler in self.bias_tasks:
+                    model_change_out_bias(
+                        model, sampler, _bias_adjust_mode="change-by-statistic"
                     )
-                else:
-                    for model_key in self.model_keys:
-                        self.model[model_key] = model_change_out_bias(
-                            self.model[model_key],
-                            self.get_sample_func[model_key],
-                            _bias_adjust_mode="change-by-statistic",
-                        )
             self._save_training_checkpoint(
                 step=self.num_steps - 1,
                 display_step=self.num_steps,

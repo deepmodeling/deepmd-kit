@@ -7,6 +7,12 @@
 > Each MPI rank can only use at most one GPU card.
 > See [How to control the parallelism of a job](../troubleshooting/howtoset_num_nodes.md) for details.
 
+Leave the pair Newton setting at its default. Omit `newton` from the input
+and omit Newton and neighbor-list overrides from `-pk kokkos`. Ordinary
+runs use Newton on. GPU Kokkos runs with `-k on g N -sf kk` use Newton off
+and a full neighbor list. Overriding pair Newton can give incorrect forces
+across MPI domains even when the energy is unchanged.
+
 ## CPU placement for a single GPU
 
 On a multi-socket Linux host, use `nvidia-smi topo -m` to find the CPUs nearest the GPU and `taskset -pc $$` to see the shell’s current CPU affinity. Check the scheduler allocation as well, since it may permit fewer CPUs than the affinity mask.
@@ -111,6 +117,8 @@ The model deviation evaluates the consistency of the force predictions from mult
 The unit follows [LAMMPS units](#units) and the [scale factor](https://docs.lammps.org/pair_hybrid.html) is not applied.
 Every element selected by `pair_coeff` must have the same index in every
 model's type map. Elements not selected by the simulation may differ.
+On CUDA, `deepmd/kk` and `dpa4spin/kk` load their models on the device selected by Kokkos. These Kokkos pair styles require a CUDA execution space.
+
 The Kokkos variant `deepmd/kk` computes the model deviation in the same way, for models of one cutoff frozen alike: either every model carries the compact canonical lower, which a compressed DPA4C model and a single-precision DPA4 model frozen with `dp --pt-expt freeze` on a CUDA device carry, or none does and all are frozen in the same precision; and either every model carries a long-range module or none does.
 
 By default, the model deviation is output in absolute value. If the keyword `relative` is set, then the relative model deviation of the force will be output, including values output by the keyword `atomic`. The relative model deviation of the force on atom $i$ is defined by
@@ -124,6 +132,7 @@ $$E_{v_i}=\frac{\left|D_{v_i}\right|}{\left|v_i\right|+l}$$
 
 If the keyword `fparam` is set, the given frame parameter(s) will be fed to the model.
 If the keyword `fparam_from_compute` is set, the global parameter(s) from compute command (e.g., temperature from [compute temp command](https://docs.lammps.org/compute_temp.html)) will be fed to the model as the frame parameter(s).
+During `minimize`, `fparam_from_compute` and `aparam_from_compute` are unsupported: line-search trials can change coordinates repeatedly within one timestep. Use literal `fparam` and `aparam` for known constants.
 If the keyword `fparam_from_fix` is set, the global parameter(s) from fix command will be fed to the model as the frame parameter(s). This is intended for generalized coordinates that are naturally carried by a fix, for example the potentiostat variable in `fix uvt`. See [compute `deepmd/fparam/dedn`](#compute-deepmdfparamdedn) for evaluating the corresponding energy derivative.
 If the keyword `aparam_from_compute` is set, the atomic parameter(s) from compute command (e.g., per-atom translational kinetic energy from [compute ke/atom command](https://docs.lammps.org/compute_ke_atom.html)) will be fed to the model as the atom parameter(s).
 If the keyword `aparam` is set, the given atomic parameter(s) will be fed to the model, where each atom is assumed to have the same atomic parameter(s).
@@ -230,9 +239,15 @@ pair_style dpa4spin models ... keyword value ...
 - models = frozen native-spin model(s) to compute the interaction.
   If multiple models are provided, then only the first model serves to provide energy, force and magnetic force prediction for each timestep of molecular dynamics,
   and the model deviation will be computed among all models every `out_freq` timesteps.
-- keyword = _charge_spin_ or _out_file_ or _out_freq_ or _atomic_ or _relative_ or _relative_v_
+- Only host `dpa4spin` accepts `fparam`, `aparam` and their compute or fix forms. Both styles accept _charge_spin_ or _out_file_ or _out_freq_ or _atomic_ or _relative_ or _relative_v_
 
 <pre>
+    <i>fparam</i> values or <i>aparam</i> values
+        Supply the model's frame parameters or the same atomic parameters for every atom.
+    <i>fparam_from_compute</i> ID or <i>aparam_from_compute</i> ID
+        Read parameters from a compute.
+    <i>fparam_from_fix</i> ID [index] or <i>aparam_from_fix</i> ID
+        Read parameters from a fix. The optional frame index is one-based.
     <i>charge_spin</i> value = parameters
         parameters = the dim_chg_spin charge/spin values that a model trained with a charge/spin embedding takes for the whole run. If omitted, the model's stored default_chg_spin is used.
     <i>out_file</i> value = filename
@@ -271,7 +286,9 @@ The model deviation of the force and the magnetic force is written as by [pair_s
 ### Restrictions
 
 - The `dpa4spin` pair style requires `units metal`, `atom_style spin`, and on a single MPI rank an atom map (`atom_modify map yes`).
-- The `dpa4spin` pair style passes no frame or atomic parameters, so a native-spin model with atomic parameters, or with frame parameters that have no default, runs with [pair_style `deepspin`](#pair_style-deepspin), as does a spin model of the virtual-atom scheme.
+- For virtual-atom spin models, use [pair_style `deepspin`](#pair_style-deepspin).
+- Use one source per frame or atomic parameter. Fix values must be available when pair forces are evaluated. An atomic fix must supply per-atom values every force step. A fix updated at the end of a step supplies its last stored value.
+- For compute-backed parameters during minimization, see the [`deepmd` minimization restriction](#pair_style-deepmd).
 - `dpa4spin/kk` requires archives of the compact canonical lower, which a compressed DPA4C model and a single-precision DPA4 model frozen with `dp --pt-expt freeze` on a CUDA device carry, for every model of an ensemble, and LAMMPS 4 Jul 2026 or newer with the KOKKOS package on the GPU backend. Earlier releases can corrupt ghost spin-field communication and migrated atom velocities.
 - In [plugin mode](../install/install-lammps.md#install-lammps-plugin-mode), `dpa4spin/kk` requires a DeePMD-kit plugin built with `DEEPMD_LAMMPS_KOKKOS=ON`.
 - The `fix nve/spin` of a stock LAMMPS build does not use the magnetic force of this pair style: the fix evaluates the magnetic force itself, through the pair styles whose names begin with `spin`. With no such pair style, the fix runs silently on a single MPI rank and stops with a sectoring error on several. Spin dynamics with this pair style uses the TSPIN fixes, which LAMMPS provides in its releases after 30 Sep 2026.

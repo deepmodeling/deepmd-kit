@@ -78,6 +78,11 @@ PairDeepMDKokkos<DeviceType>::PairDeepMDKokkos(LAMMPS* lmp)
 }
 
 template <class DeviceType>
+int PairDeepMDKokkos<DeviceType>::model_device() {
+  return kokkos_model_device<DeviceType>(error);
+}
+
+template <class DeviceType>
 int PairDeepMDKokkos<DeviceType>::pack_reverse_comm(int n,
                                                     int first,
                                                     double* buf) {
@@ -162,10 +167,6 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
   // Base setup and the full neighbor-list request.
   PairDeepMD::init_style();
 
-  // The device edge path requires a GPU execution space.
-  if (std::is_same<DeviceType, LMPHostType>::value) {
-    error->all(FLERR, "pair style deepmd/kk runs on the GPU backend only.");
-  }
   // The constructor runs before LAMMPS confirms that KOKKOS is enabled, so
   // the virial of the graph is allocated here, once: its address stays fixed
   // from run to run, as the replay of a graph without halo nodes keys on it.
@@ -518,6 +519,9 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   // from the same sources as the standalone pair (compute / fix / ttm or a
   // uniform setting). Empty vectors fall back to the model's stored defaults.
   std::vector<double> aparam_step;
+  if (do_compute_aparam || do_compute_fparam) {
+    prepare_parameter_computes(lmp);
+  }
   if (do_compute_aparam) {
     make_aparam_from_compute(aparam_step);
   } else if (aparam.size() > 0) {

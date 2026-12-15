@@ -136,6 +136,30 @@ def test_full_neighbor_requirement_is_independent_of_spin(
     assert BaseModel.deserialize(model.serialize()).uses_full_neighbor_list()
 
 
+@pytest.mark.parametrize(
+    "scheme,expected",
+    [
+        ("native:soc", "orbit"),
+        ("native:nonsoc", "exchange"),
+        ("native", "orbit"),
+        ("native:orbit", "orbit"),
+        ("native:exchange", "exchange"),
+    ],
+)
+@pytest.mark.parametrize("bridging", [False, True])
+def test_native_spin_scheme_builds_and_serializes(
+    scheme: str, expected: str, bridging: bool
+) -> None:
+    config = model_config(spin=True, bridging=bridging)
+    config["spin"]["scheme"] = scheme
+    model = get_model(config)
+    restored = BaseModel.deserialize(model.serialize())
+    for instance in (model, restored):
+        atomic = instance.atomic_model
+        learned = atomic.models[0] if bridging else atomic
+        assert learned.descriptor.spin_mode == expected
+
+
 def _reference(config: dict[str, Any]) -> Any:
     import torch
 
