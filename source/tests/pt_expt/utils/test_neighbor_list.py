@@ -646,12 +646,22 @@ def test_vesin_builder_deduplicates_periodic_ghosts() -> None:
 
 
 def test_vesin_deduplicate_ghosts_large_shift_fallback() -> None:
-    """Bit-packed fast path and 2D fallback must agree, including shifts >= 512."""
+    """Bit-packed fast path, 2D fallback, and empty-input guard must all agree."""
     from deepmd.pt_expt.utils.vesin_neighbor_list import (
         _deduplicate_ghosts,
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # Empty ghost tensors must return empty outputs cleanly without reducing max().
+    empty_j = torch.empty((0,), dtype=torch.int64, device=device)
+    empty_s = torch.empty((0, 3), dtype=torch.int64, device=device)
+    uj_e, us_e, inv_e = _deduplicate_ghosts(empty_j, empty_s, nloc=10)
+    assert uj_e.shape == (0,)
+    assert us_e.shape == (0, 3)
+    assert inv_e.shape == (0,)
+
+    # Out-of-range shifts (|s| >= 512) trigger the 2D fallback automatically.
     ghost_j = torch.tensor([0, 3, 0, 5, 3, 5], dtype=torch.int64, device=device)
     ghost_s = torch.tensor(
         [
@@ -670,16 +680,15 @@ def test_vesin_deduplicate_ghosts_large_shift_fallback() -> None:
     torch.testing.assert_close(uj[inv], ghost_j)
     torch.testing.assert_close(us[inv], ghost_s)
 
-    # Also verify exact agreement between bit-packed path and 2D fallback on normal shifts
+    # Verify exact agreement between bit-packed path and 2D fallback triggered via
+    # large logical nloc (>= 2^33) on normal shifts (without any test-only kwarg).
     ghost_s_small = torch.tensor(
         [[-1, 0, 1], [0, -1, 0], [-1, 0, 1], [1, -1, 2], [0, -1, 0], [1, -1, 2]],
         dtype=torch.int64,
         device=device,
     )
     uj_fast, us_fast, inv_fast = _deduplicate_ghosts(ghost_j, ghost_s_small, nloc=10)
-    uj_fb, us_fb, inv_fb = _deduplicate_ghosts(
-        ghost_j, ghost_s_small, nloc=10, shift_bias=0
-    )
+    uj_fb, us_fb, inv_fb = _deduplicate_ghosts(ghost_j, ghost_s_small, nloc=1 << 33)
     assert uj_fast.shape[0] == uj_fb.shape[0] == 3
     torch.testing.assert_close(uj_fast[inv_fast], ghost_j)
     torch.testing.assert_close(us_fast[inv_fast], ghost_s_small)

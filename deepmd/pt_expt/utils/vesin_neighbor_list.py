@@ -201,35 +201,46 @@ def _deduplicate_ghosts(
     ghost_j: torch.Tensor,
     ghost_s: torch.Tensor,
     nloc: int,
-    shift_bias: int = 512,
+    max_shift: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Deduplicate periodic ghost images by unique ``(j, sx, sy, sz)``.
 
     Returns ``(unique_j, unique_s, inverse_indices)`` where ``inverse_indices``
     maps each periodic edge to its unique ghost index in ``[0, n_unique)``.
     Uses 1D bit-packed ``int64`` keys when ``j`` and shifts fit within
-    ``33 + 3 * 10 = 63`` non-sign bits so ``torch.unique`` runs a 1D radix
-    sort rather than lexicographic 2D sorting.
+    ``33 + 3 * 10 = 63`` non-sign bits so ``torch.unique`` runs a 1D radix/int
+    sort rather than lexicographic 2D row sorting (which is 4-7x slower on CPU).
+
+    Callers that already synchronize another device scalar (such as
+    ``counts.max()`` in ``_build_single``) can pass a pre-fetched ``max_shift``
+    to avoid an extra device-to-host synchronization on CUDA.
     """
+    if ghost_j.numel() == 0:
+        return ghost_j, ghost_s, torch.empty_like(ghost_j)
+
+    shift_bias = 512
     shift_mask = 0x3FF
-    if shift_bias == 512 and nloc < (1 << 33) and int(ghost_s.abs().max()) < shift_bias:
-        keys = (
-            (ghost_j << 30)
-            | ((ghost_s[:, 0] + shift_bias) << 20)
-            | ((ghost_s[:, 1] + shift_bias) << 10)
-            | (ghost_s[:, 2] + shift_bias)
-        )
-        uniq_keys, inv = torch.unique(keys, return_inverse=True)
-        out_idx = uniq_keys >> 30
-        out_shifts = torch.stack(
-            [
-                ((uniq_keys >> 20) & shift_mask) - shift_bias,
-                ((uniq_keys >> 10) & shift_mask) - shift_bias,
-                (uniq_keys & shift_mask) - shift_bias,
-            ],
-            dim=1,
-        )
-        return out_idx, out_shifts, inv
+    if nloc < (1 << 33):
+        if max_shift is None:
+            max_shift = int(ghost_s.abs().max())
+        if max_shift < shift_bias:
+            keys = (
+                (ghost_j << 30)
+                | ((ghost_s[:, 0] + shift_bias) << 20)
+                | ((ghost_s[:, 1] + shift_bias) << 10)
+                | (ghost_s[:, 2] + shift_bias)
+            )
+            uniq_keys, inv = torch.unique(keys, return_inverse=True)
+            out_idx = uniq_keys >> 30
+            out_shifts = torch.stack(
+                [
+                    ((uniq_keys >> 20) & shift_mask) - shift_bias,
+                    ((uniq_keys >> 10) & shift_mask) - shift_bias,
+                    (uniq_keys & shift_mask) - shift_bias,
+                ],
+                dim=1,
+            )
+            return out_idx, out_shifts, inv
 
     ghost_js = torch.cat([ghost_j.unsqueeze(1), ghost_s], dim=1)
     uniq_js, inv = torch.unique(ghost_js, dim=0, return_inverse=True)
@@ -288,16 +299,25 @@ def _build_single(
     # stay minimal while keeping gradients mathematically identical.
     # Rebuild ghost coordinates from the grad-carrying ``positions``/``box`` via
     # a broadcast multiply-reduce rather than a (n_ghost, 3) @ (3, 3) GEMM.
+    # Count per-atom neighbors early so ``counts.max()`` and ``ghost_s.abs().max()``
+    # can be coalesced into a single device-to-host synchronization on CUDA.
+    counts = torch.bincount(ii, minlength=nloc)
     out_mask = torch.any(ss != 0, dim=1)
     ghost_j = jj[out_mask]
     ghost_s = ss[out_mask]
 
     if ghost_j.numel() == 0:
+        max_nn = int(counts.max()) if counts.numel() > 0 else 0
         out_idx = ghost_j
         out_shifts = ghost_s.to(positions.dtype)
         neigh_idx = jj
     else:
-        out_idx, out_shifts_i, inv = _deduplicate_ghosts(ghost_j, ghost_s, nloc)
+        max_nn, max_shift = torch.stack(
+            [counts.max().to(torch.int64), ghost_s.abs().max().to(torch.int64)]
+        ).tolist()
+        out_idx, out_shifts_i, inv = _deduplicate_ghosts(
+            ghost_j, ghost_s, nloc, max_shift=max_shift
+        )
         out_shifts = out_shifts_i.to(positions.dtype)
         # remap neighbor column indices: unique ghosts -> [nloc, nloc + nghost_unique)
         neigh_idx = jj.clone()
@@ -311,8 +331,6 @@ def _build_single(
     )
 
     # group pairs by center atom (vesin does not guarantee CSR ordering)
-    counts = torch.bincount(ii, minlength=nloc)
-    max_nn = int(counts.max()) if counts.numel() > 0 else 0
     order = torch.argsort(ii, stable=True)
     rows = ii[order]
     cols = torch.arange(ii.shape[0], dtype=torch.int64, device=device) - (
