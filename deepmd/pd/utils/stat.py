@@ -383,7 +383,9 @@ def compute_output_stats(
     if bias_atom_e is None:
         # only get data once, sampled is a list of dict[str, paddle.Tensor]
         sampled = merged() if callable(merged) else merged
-        type_mask = output_stat_mask(retained, sampled, ntypes, atom_exclude_types)
+        type_mask = retained
+        if type_mask is None and atom_exclude_types is not None:
+            type_mask = retained_type_mask(ntypes, atom_exclude_types)
         if model_forward is not None:
             model_pred = _compute_model_predict(sampled, keys, model_forward)
         else:
@@ -537,6 +539,7 @@ def _compute_output_stats_global(
     ):
         return {}, {}
 
+    type_mask = output_stat_mask(type_mask, sampled, ntypes)
     # get label dict from sample; for each key, only picking the system with global labels.
     outputs = {
         kk: [to_numpy_array(sampled[idx][kk]) for idx in global_sampled_idx.get(kk, [])]

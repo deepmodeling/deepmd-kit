@@ -224,13 +224,11 @@ def output_stat_mask(
     retained: np.ndarray | None,
     samples: list[dict],
     ntypes: int,
-    excluded: list[int] | None,
 ) -> np.ndarray | None:
-    """Return the fitted type mask, skipping arithmetic on unmasked counts."""
+    """Use sample exclusions only when the caller supplied no mask."""
     if retained is not None:
         return None if retained.all() else retained
-    if excluded is None and samples:
-        excluded = samples[0].get("atom_exclude_types")
+    excluded = samples[0].get("atom_exclude_types") if samples else None
     return retained_type_mask(ntypes, excluded) if excluded else None
 
 
