@@ -16,6 +16,7 @@ from __future__ import (
 )
 
 import logging
+import math
 from dataclasses import (
     dataclass,
 )
@@ -141,11 +142,11 @@ def resolve_step_schedule(
                 "Either training.numb_steps or training.num_epoch must be set."
             )
         num_epoch = float(num_epoch)
-        if not np.isfinite(num_epoch) or num_epoch <= 0.0:
-            raise ValueError("training.num_epoch must be positive.")
+        if not math.isfinite(num_epoch) or num_epoch <= 0.0:
+            raise ValueError("training.numb_epoch must be finite and positive.")
         (total_numb_batch,) = _epoch_lengths(keys, epoch_length, broadcast)
         target = num_epoch * total_numb_batch
-        if not np.isfinite(target):
+        if not math.isfinite(target):
             raise ValueError("Training step count must be finite.")
         steps = int(np.ceil(target))
         if is_node_main_process(rank):
