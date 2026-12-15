@@ -8,6 +8,12 @@
 #include <string>
 #include <vector>
 
+#if defined(_MSC_VER)
+#define DEEPMD_RESTRICT __restrict
+#else
+#define DEEPMD_RESTRICT __restrict__
+#endif
+
 /*
     This inline function was designed to get the table info and bias value for
    current input xx! lower:      indicate the lower boundary of the first table;
@@ -163,16 +169,19 @@ inline FPTYPE extrapolated_polynomial5(const FPTYPE& a0,
 namespace {
 
 template <typename FPTYPE, int NDESCRPT, bool ENABLE_SE_ATTEN>
-void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
-                                     const FPTYPE* __restrict__ table,
-                                     const FPTYPE* __restrict__ table_info,
-                                     const FPTYPE* __restrict__ em_x,
-                                     const FPTYPE* __restrict__ em,
-                                     const FPTYPE* __restrict__ two_embed,
+void tabulate_fusion_se_a_cpu_kernel(FPTYPE* DEEPMD_RESTRICT out,
+                                     const FPTYPE* DEEPMD_RESTRICT table,
+                                     const FPTYPE* DEEPMD_RESTRICT table_info,
+                                     const FPTYPE* DEEPMD_RESTRICT em_x,
+                                     const FPTYPE* DEEPMD_RESTRICT em,
+                                     const FPTYPE* DEEPMD_RESTRICT two_embed,
                                      const int nloc,
                                      const int nnei,
                                      const int last_layer_size,
                                      const bool is_sorted) {
+  if (nloc <= 0) {
+    return;
+  }
   const size_t out_atom_stride =
       static_cast<size_t>(NDESCRPT) * last_layer_size;
   if (nnei <= 0) {
@@ -190,11 +199,12 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
 
 #pragma omp parallel for
   for (int ii = 0; ii < nloc; ii++) {
-    FPTYPE* __restrict__ out_i =
+    FPTYPE* DEEPMD_RESTRICT out_i =
         out + static_cast<size_t>(ii) * out_atom_stride;
     memset(out_i, 0, sizeof(FPTYPE) * out_atom_stride);
-    const FPTYPE* __restrict__ em_x_i = em_x + static_cast<size_t>(ii) * nnei;
-    const FPTYPE* __restrict__ em_i =
+    const FPTYPE* DEEPMD_RESTRICT em_x_i =
+        em_x + static_cast<size_t>(ii) * nnei;
+    const FPTYPE* DEEPMD_RESTRICT em_i =
         em + static_cast<size_t>(ii) * nnei * NDESCRPT;
     const FPTYPE ago = em_x_i[nnei - 1];
     bool unloop = false;
@@ -202,7 +212,7 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
     alignas(64) FPTYPE a0[V], a1[V], a2[V], a3[V], a4[V], a5[V];
 
     for (int jj = 0; jj < nnei; jj++) {
-      const FPTYPE* __restrict__ em_ij =
+      const FPTYPE* DEEPMD_RESTRICT em_ij =
           em_i + static_cast<size_t>(jj) * NDESCRPT;
       FPTYPE xx = em_x_i[jj];
       if (is_sorted && ago == xx && em_ij[1] == (FPTYPE)0. &&
@@ -212,15 +222,15 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
       const FPTYPE rep =
           unloop ? static_cast<FPTYPE>(nnei - jj) : static_cast<FPTYPE>(1.);
       for (int mm = 0; mm < NDESCRPT; ++mm) {
-        ll[mm] = em_ij[mm] * rep;
+        ll[mm] = em_ij[mm];
       }
       int table_idx = 0;
       FPTYPE extrapolate_delta = (FPTYPE)0.;
       locate_xx(lower, upper, _max, stride0, stride1, xx, table_idx,
                 extrapolate_delta);
-      const FPTYPE* __restrict__ t_row =
+      const FPTYPE* DEEPMD_RESTRICT t_row =
           table + static_cast<size_t>(table_idx) * stride_tbl;
-      const FPTYPE* __restrict__ two_ij =
+      const FPTYPE* DEEPMD_RESTRICT two_ij =
           ENABLE_SE_ATTEN ? (two_embed + (static_cast<size_t>(ii) * nnei + jj) *
                                              last_layer_size)
                           : nullptr;
@@ -237,6 +247,9 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
           if (ENABLE_SE_ATTEN) {
             var = var * two_ij[kk] + var;
           }
+          if (unloop) {
+            var *= rep;
+          }
           for (int mm = 0; mm < NDESCRPT; ++mm) {
             out_i[mm * last_layer_size + kk] += var * ll[mm];
           }
@@ -247,28 +260,18 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
         continue;
       }
 
-      const FPTYPE x2 = xx * xx;
-      const FPTYPE x3 = x2 * xx;
-      const FPTYPE x4 = x2 * x2;
-      const FPTYPE x5 = x4 * xx;
-      const FPTYPE w1 = xx;
-      const FPTYPE w2 = x2;
-      const FPTYPE w3 = x3;
-      const FPTYPE w4 = x4;
-      const FPTYPE w5 = x5;
-
       if (NDESCRPT == 4) {
         const FPTYPE l0 = ll[0];
         const FPTYPE l1 = ll[1];
         const FPTYPE l2 = ll[2];
         const FPTYPE l3 = ll[3];
-        FPTYPE* __restrict__ o0 = out_i;
-        FPTYPE* __restrict__ o1 = out_i + last_layer_size;
-        FPTYPE* __restrict__ o2 = out_i + 2 * last_layer_size;
-        FPTYPE* __restrict__ o3 = out_i + 3 * last_layer_size;
+        FPTYPE* DEEPMD_RESTRICT o0 = out_i;
+        FPTYPE* DEEPMD_RESTRICT o1 = out_i + last_layer_size;
+        FPTYPE* DEEPMD_RESTRICT o2 = out_i + 2 * last_layer_size;
+        FPTYPE* DEEPMD_RESTRICT o3 = out_i + 3 * last_layer_size;
         int kk = 0;
         for (; kk + V <= last_layer_size; kk += V) {
-          const FPTYPE* __restrict__ tp = t_row + 6 * kk;
+          const FPTYPE* DEEPMD_RESTRICT tp = t_row + 6 * kk;
           for (int v = 0; v < V; ++v) {
             a0[v] = tp[6 * v + 0];
             a1[v] = tp[6 * v + 1];
@@ -279,10 +282,12 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
           }
 #pragma omp simd
           for (int v = 0; v < V; ++v) {
-            FPTYPE var = ((a0[v] + a1[v] * w1) + (a2[v] * w2 + a3[v] * w3)) +
-                         (a4[v] * w4 + a5[v] * w5);
+            FPTYPE var = a0[v] + (a1[v] + (a2[v] + (a3[v] + (a4[v] + a5[v] * xx) * xx) * xx) * xx) * xx;
             if (ENABLE_SE_ATTEN) {
               var = var * two_ij[kk + v] + var;
+            }
+            if (unloop) {
+              var *= rep;
             }
             o0[kk + v] += var * l0;
             o1[kk + v] += var * l1;
@@ -292,11 +297,14 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
         }
         for (; kk < last_layer_size; ++kk) {
           const int base = 6 * kk;
-          FPTYPE var = ((t_row[base + 0] + t_row[base + 1] * w1) +
-                        (t_row[base + 2] * w2 + t_row[base + 3] * w3)) +
-                       (t_row[base + 4] * w4 + t_row[base + 5] * w5);
+          FPTYPE var = polynomial5(t_row[base + 0], t_row[base + 1],
+                                   t_row[base + 2], t_row[base + 3],
+                                   t_row[base + 4], t_row[base + 5], xx);
           if (ENABLE_SE_ATTEN) {
             var = var * two_ij[kk] + var;
+          }
+          if (unloop) {
+            var *= rep;
           }
           o0[kk] += var * l0;
           o1[kk] += var * l1;
@@ -306,7 +314,7 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
       } else {
         int kk = 0;
         for (; kk + V <= last_layer_size; kk += V) {
-          const FPTYPE* __restrict__ tp = t_row + 6 * kk;
+          const FPTYPE* DEEPMD_RESTRICT tp = t_row + 6 * kk;
           for (int v = 0; v < V; ++v) {
             a0[v] = tp[6 * v + 0];
             a1[v] = tp[6 * v + 1];
@@ -318,15 +326,17 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
           alignas(64) FPTYPE var_v[V];
 #pragma omp simd
           for (int v = 0; v < V; ++v) {
-            FPTYPE var = ((a0[v] + a1[v] * w1) + (a2[v] * w2 + a3[v] * w3)) +
-                         (a4[v] * w4 + a5[v] * w5);
+            FPTYPE var = a0[v] + (a1[v] + (a2[v] + (a3[v] + (a4[v] + a5[v] * xx) * xx) * xx) * xx) * xx;
             if (ENABLE_SE_ATTEN) {
               var = var * two_ij[kk + v] + var;
+            }
+            if (unloop) {
+              var *= rep;
             }
             var_v[v] = var;
           }
           for (int mm = 0; mm < NDESCRPT; ++mm) {
-            FPTYPE* __restrict__ om = out_i + mm * last_layer_size + kk;
+            FPTYPE* DEEPMD_RESTRICT om = out_i + mm * last_layer_size + kk;
             const FPTYPE lm = ll[mm];
 #pragma omp simd
             for (int v = 0; v < V; ++v) {
@@ -336,11 +346,14 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* __restrict__ out,
         }
         for (; kk < last_layer_size; ++kk) {
           const int base = 6 * kk;
-          FPTYPE var = ((t_row[base + 0] + t_row[base + 1] * w1) +
-                        (t_row[base + 2] * w2 + t_row[base + 3] * w3)) +
-                       (t_row[base + 4] * w4 + t_row[base + 5] * w5);
+          FPTYPE var = polynomial5(t_row[base + 0], t_row[base + 1],
+                                   t_row[base + 2], t_row[base + 3],
+                                   t_row[base + 4], t_row[base + 5], xx);
           if (ENABLE_SE_ATTEN) {
             var = var * two_ij[kk] + var;
+          }
+          if (unloop) {
+            var *= rep;
           }
           for (int mm = 0; mm < NDESCRPT; ++mm) {
             out_i[mm * last_layer_size + kk] += var * ll[mm];
@@ -377,23 +390,24 @@ void tabulate_fusion_se_a_cpu_impl(FPTYPE* out,
 }
 
 template <typename FPTYPE, int NDESCRPT, bool ENABLE_SE_ATTEN>
-void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
-                                          FPTYPE* __restrict__ dy_dem,
-                                          FPTYPE* __restrict__ dy_dtwo,
-                                          const FPTYPE* __restrict__ table,
-                                          const FPTYPE* __restrict__ table_info,
-                                          const FPTYPE* __restrict__ em_x,
-                                          const FPTYPE* __restrict__ em,
-                                          const FPTYPE* __restrict__ two_embed,
-                                          const FPTYPE* __restrict__ dy,
-                                          const int nloc,
-                                          const int nnei,
-                                          const int last_layer_size,
-                                          const bool is_sorted) {
-  // Every gradient output has a zero-sized neighbor axis in this case.  Avoid
-  // both zero-length memory operations on potentially null tensor pointers and
-  // the last-neighbor lookup in the atom loop.
-  if (nnei <= 0) {
+void tabulate_fusion_se_a_grad_cpu_kernel(
+    FPTYPE* DEEPMD_RESTRICT dy_dem_x,
+    FPTYPE* DEEPMD_RESTRICT dy_dem,
+    FPTYPE* DEEPMD_RESTRICT dy_dtwo,
+    const FPTYPE* DEEPMD_RESTRICT table,
+    const FPTYPE* DEEPMD_RESTRICT table_info,
+    const FPTYPE* DEEPMD_RESTRICT em_x,
+    const FPTYPE* DEEPMD_RESTRICT em,
+    const FPTYPE* DEEPMD_RESTRICT two_embed,
+    const FPTYPE* DEEPMD_RESTRICT dy,
+    const int nloc,
+    const int nnei,
+    const int last_layer_size,
+    const bool is_sorted) {
+  // Every gradient output has a zero-sized atom or neighbor axis in this case.
+  // Avoid both zero-length memory operations on potentially null tensor
+  // pointers and the last-neighbor lookup in the atom loop.
+  if (nloc <= 0 || nnei <= 0) {
     return;
   }
   const FPTYPE lower = table_info[0];
@@ -407,8 +421,9 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
 
 #pragma omp parallel for
   for (int ii = 0; ii < nloc; ii++) {
-    FPTYPE* __restrict__ d_em_x_i = dy_dem_x + static_cast<size_t>(ii) * nnei;
-    FPTYPE* __restrict__ d_em_i =
+    FPTYPE* DEEPMD_RESTRICT d_em_x_i =
+        dy_dem_x + static_cast<size_t>(ii) * nnei;
+    FPTYPE* DEEPMD_RESTRICT d_em_i =
         dy_dem + static_cast<size_t>(ii) * nnei * NDESCRPT;
     memset(d_em_x_i, 0, sizeof(FPTYPE) * nnei);
     memset(d_em_i, 0, sizeof(FPTYPE) * nnei * NDESCRPT);
@@ -417,17 +432,18 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
              sizeof(FPTYPE) * nnei * last_layer_size);
     }
 
-    const FPTYPE* __restrict__ em_x_i = em_x + static_cast<size_t>(ii) * nnei;
-    const FPTYPE* __restrict__ em_i =
+    const FPTYPE* DEEPMD_RESTRICT em_x_i =
+        em_x + static_cast<size_t>(ii) * nnei;
+    const FPTYPE* DEEPMD_RESTRICT em_i =
         em + static_cast<size_t>(ii) * nnei * NDESCRPT;
-    const FPTYPE* __restrict__ dy_i =
+    const FPTYPE* DEEPMD_RESTRICT dy_i =
         dy + static_cast<size_t>(ii) * dy_atom_stride;
     const FPTYPE ago = em_x_i[nnei - 1];
     bool unloop = false;
     alignas(64) FPTYPE a0[V], a1[V], a2[V], a3[V], a4[V], a5[V];
 
     for (int jj = 0; jj < nnei; jj++) {
-      const FPTYPE* __restrict__ em_ij =
+      const FPTYPE* DEEPMD_RESTRICT em_ij =
           em_i + static_cast<size_t>(jj) * NDESCRPT;
       FPTYPE xx = em_x_i[jj];
       if (is_sorted && ago == xx && em_ij[1] == (FPTYPE)0. &&
@@ -440,24 +456,24 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
       FPTYPE extrapolate_delta = (FPTYPE)0.;
       locate_xx(lower, upper, _max, stride0, stride1, xx, table_idx,
                 extrapolate_delta);
-      const FPTYPE* __restrict__ t_row =
+      const FPTYPE* DEEPMD_RESTRICT t_row =
           table + static_cast<size_t>(table_idx) * stride_tbl;
-      const FPTYPE* __restrict__ two_ij =
+      const FPTYPE* DEEPMD_RESTRICT two_ij =
           ENABLE_SE_ATTEN ? (two_embed + (static_cast<size_t>(ii) * nnei + jj) *
                                              last_layer_size)
                           : nullptr;
-      FPTYPE* __restrict__ dtwo_ij =
+      FPTYPE* DEEPMD_RESTRICT dtwo_ij =
           ENABLE_SE_ATTEN ? (dy_dtwo + (static_cast<size_t>(ii) * nnei + jj) *
                                            last_layer_size)
                           : nullptr;
 
       FPTYPE grad = (FPTYPE)0.0;
-      FPTYPE* __restrict__ d_em_ij =
+      FPTYPE* DEEPMD_RESTRICT d_em_ij =
           d_em_i + static_cast<size_t>(jj) * NDESCRPT;
 
       if (extrapolate_delta != (FPTYPE)0.) {
         // Rare C1 linear extrapolation tail: evaluate directly with exact
-        // Horner.
+        // Horner and attenuate the slope before multiplying by dot_em_dy.
         for (int kk = 0; kk < last_layer_size; ++kk) {
           const int base = 6 * kk;
           const FPTYPE a0_s = t_row[base + 0];
@@ -471,10 +487,11 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
           FPTYPE var = polynomial5(a0_s, a1_s, a2_s, a3_s, a4_s, a5_s, xx) +
                        res_grad * extrapolate_delta;
           const FPTYPE oldvar = var;
-          FPTYPE t = (FPTYPE)0.;
+          FPTYPE g = res_grad;
           if (ENABLE_SE_ATTEN) {
-            t = two_ij[kk];
+            const FPTYPE t = two_ij[kk];
             var = var * t + var;
+            g += t * g;
           }
           FPTYPE dot_em_dy = (FPTYPE)0.;
           for (int mm = 0; mm < NDESCRPT; ++mm) {
@@ -482,8 +499,7 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
             d_em_ij[mm] += dy_val * var;
             dot_em_dy += em_ij[mm] * dy_val;
           }
-          grad += res_grad *
-                  (ENABLE_SE_ATTEN ? dot_em_dy * t + dot_em_dy : dot_em_dy);
+          grad += g * dot_em_dy;
           if (ENABLE_SE_ATTEN) {
             dtwo_ij[kk] = rep * oldvar * dot_em_dy;
           }
@@ -498,36 +514,22 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
         continue;
       }
 
-      const FPTYPE x2 = xx * xx;
-      const FPTYPE x3 = x2 * xx;
-      const FPTYPE x4 = x2 * x2;
-      const FPTYPE x5 = x4 * xx;
-      const FPTYPE dx2 = (FPTYPE)2. * xx;
-      const FPTYPE dx3 = (FPTYPE)3. * x2;
-      const FPTYPE dx4 = (FPTYPE)4. * x3;
-      const FPTYPE dx5 = (FPTYPE)5. * x4;
-      const FPTYPE w1 = xx;
-      const FPTYPE w2 = x2;
-      const FPTYPE w3 = x3;
-      const FPTYPE w4 = x4;
-      const FPTYPE w5 = x5;
-
       if (NDESCRPT == 4) {
         const FPTYPE l0 = em_ij[0];
         const FPTYPE l1 = em_ij[1];
         const FPTYPE l2 = em_ij[2];
         const FPTYPE l3 = em_ij[3];
-        const FPTYPE* __restrict__ dy0 = dy_i;
-        const FPTYPE* __restrict__ dy1 = dy_i + last_layer_size;
-        const FPTYPE* __restrict__ dy2 = dy_i + 2 * last_layer_size;
-        const FPTYPE* __restrict__ dy3 = dy_i + 3 * last_layer_size;
+        const FPTYPE* DEEPMD_RESTRICT dy0 = dy_i;
+        const FPTYPE* DEEPMD_RESTRICT dy1 = dy_i + last_layer_size;
+        const FPTYPE* DEEPMD_RESTRICT dy2 = dy_i + 2 * last_layer_size;
+        const FPTYPE* DEEPMD_RESTRICT dy3 = dy_i + 3 * last_layer_size;
         FPTYPE dm0 = (FPTYPE)0.;
         FPTYPE dm1 = (FPTYPE)0.;
         FPTYPE dm2 = (FPTYPE)0.;
         FPTYPE dm3 = (FPTYPE)0.;
         int kk = 0;
         for (; kk + V <= last_layer_size; kk += V) {
-          const FPTYPE* __restrict__ tp = t_row + 6 * kk;
+          const FPTYPE* DEEPMD_RESTRICT tp = t_row + 6 * kk;
           for (int v = 0; v < V; ++v) {
             a0[v] = tp[6 * v + 0];
             a1[v] = tp[6 * v + 1];
@@ -538,10 +540,18 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
           }
 #pragma omp simd reduction(+ : grad, dm0, dm1, dm2, dm3)
           for (int v = 0; v < V; ++v) {
-            FPTYPE g = ((a1[v] + a2[v] * dx2) + (a3[v] * dx3 + a4[v] * dx4)) +
-                       a5[v] * dx5;
-            FPTYPE res = ((a0[v] + a1[v] * w1) + (a2[v] * w2 + a3[v] * w3)) +
-                         (a4[v] * w4 + a5[v] * w5);
+            FPTYPE g = a1[v] +
+                       ((FPTYPE)2. * a2[v] +
+                        ((FPTYPE)3. * a3[v] +
+                         ((FPTYPE)4. * a4[v] + (FPTYPE)5. * a5[v] * xx) * xx) *
+                            xx) *
+                           xx;
+            FPTYPE res = a0[v] +
+                         (a1[v] +
+                          (a2[v] +
+                           (a3[v] + (a4[v] + a5[v] * xx) * xx) * xx) *
+                              xx) *
+                             xx;
             const FPTYPE resold = res;
             if (ENABLE_SE_ATTEN) {
               const FPTYPE t = two_ij[kk + v];
@@ -568,9 +578,8 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
           const FPTYPE c0 = t_row[base + 0], c1 = t_row[base + 1],
                        c2 = t_row[base + 2], c3 = t_row[base + 3],
                        c4 = t_row[base + 4], c5 = t_row[base + 5];
-          FPTYPE g = ((c1 + c2 * dx2) + (c3 * dx3 + c4 * dx4)) + c5 * dx5;
-          FPTYPE res =
-              ((c0 + c1 * w1) + (c2 * w2 + c3 * w3)) + (c4 * w4 + c5 * w5);
+          FPTYPE g = polynomial5_grad(c1, c2, c3, c4, c5, xx);
+          FPTYPE res = polynomial5(c0, c1, c2, c3, c4, c5, xx);
           const FPTYPE resold = res;
           if (ENABLE_SE_ATTEN) {
             const FPTYPE t = two_ij[kk];
@@ -600,9 +609,8 @@ void tabulate_fusion_se_a_grad_cpu_kernel(FPTYPE* __restrict__ dy_dem_x,
           const FPTYPE c0 = t_row[base + 0], c1 = t_row[base + 1],
                        c2 = t_row[base + 2], c3 = t_row[base + 3],
                        c4 = t_row[base + 4], c5 = t_row[base + 5];
-          FPTYPE g = ((c1 + c2 * dx2) + (c3 * dx3 + c4 * dx4)) + c5 * dx5;
-          FPTYPE res =
-              ((c0 + c1 * w1) + (c2 * w2 + c3 * w3)) + (c4 * w4 + c5 * w5);
+          FPTYPE g = polynomial5_grad(c1, c2, c3, c4, c5, xx);
+          FPTYPE res = polynomial5(c0, c1, c2, c3, c4, c5, xx);
           const FPTYPE resold = res;
           if (ENABLE_SE_ATTEN) {
             const FPTYPE t = two_ij[kk];

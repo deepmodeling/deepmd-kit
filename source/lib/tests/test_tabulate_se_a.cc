@@ -1293,3 +1293,485 @@ TEST_F(TestTabulateSeASortedPaddingTwoEmbed,
   EXPECT_NEAR(actual[0], 1.0, 1e-12);
 }
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+
+namespace {
+
+template <typename FPTYPE>
+void ref_tabulate_se_a_forward_and_grad(
+    std::vector<FPTYPE>& out,
+    std::vector<FPTYPE>& dy_dem_x,
+    std::vector<FPTYPE>& dy_dem,
+    std::vector<FPTYPE>& dy_dtwo,
+    const std::vector<FPTYPE>& table,
+    const std::vector<FPTYPE>& info,
+    const std::vector<FPTYPE>& em_x,
+    const std::vector<FPTYPE>& em,
+    const std::vector<FPTYPE>* two_embed,
+    const std::vector<FPTYPE>& dy,
+    int nloc,
+    int nnei,
+    int last_layer_size,
+    bool is_sorted,
+    int ndescrpt) {
+  const FPTYPE lower = info[0];
+  const FPTYPE upper = info[1];
+  const FPTYPE stride0 = info[3];
+  const FPTYPE stride1 = info[4];
+  out.assign(static_cast<std::size_t>(nloc) * ndescrpt * last_layer_size,
+             static_cast<FPTYPE>(0));
+  dy_dem_x.assign(static_cast<std::size_t>(nloc) * nnei,
+                  static_cast<FPTYPE>(0));
+  dy_dem.assign(static_cast<std::size_t>(nloc) * nnei * ndescrpt,
+                static_cast<FPTYPE>(0));
+  if (two_embed != nullptr) {
+    dy_dtwo.assign(static_cast<std::size_t>(nloc) * nnei * last_layer_size,
+                   static_cast<FPTYPE>(0));
+  }
+  for (int ii = 0; ii < nloc; ++ii) {
+    const FPTYPE ago = em_x[static_cast<std::size_t>(ii) * nnei + nnei - 1];
+    bool unloop = false;
+    for (int jj = 0; jj < nnei; ++jj) {
+      const std::size_t em_base =
+          (static_cast<std::size_t>(ii) * nnei + jj) * ndescrpt;
+      FPTYPE xx = em_x[static_cast<std::size_t>(ii) * nnei + jj];
+      if (is_sorted && ago == xx && em[em_base + 1] == static_cast<FPTYPE>(0) &&
+          em[em_base + 2] == static_cast<FPTYPE>(0) &&
+          em[em_base + 3] == static_cast<FPTYPE>(0)) {
+        unloop = true;
+      }
+      const FPTYPE rep =
+          unloop ? static_cast<FPTYPE>(nnei - jj) : static_cast<FPTYPE>(1);
+      int table_idx = 0;
+      if (xx < upper) {
+        table_idx = static_cast<int>((xx - lower) / stride0);
+        xx -= (table_idx * stride0 + lower);
+      } else {
+        const int first_stride = static_cast<int>((upper - lower) / stride0);
+        table_idx = first_stride + static_cast<int>((xx - upper) / stride1);
+        xx -= ((table_idx - first_stride) * stride1 + upper);
+      }
+      FPTYPE grad = static_cast<FPTYPE>(0);
+      for (int kk = 0; kk < last_layer_size; ++kk) {
+        const std::size_t tb =
+            (static_cast<std::size_t>(table_idx) * last_layer_size + kk) * 6;
+        const FPTYPE a0 = table[tb + 0], a1 = table[tb + 1], a2 = table[tb + 2],
+                     a3 = table[tb + 3], a4 = table[tb + 4], a5 = table[tb + 5];
+        FPTYPE p = a0 + (a1 + (a2 + (a3 + (a4 + a5 * xx) * xx) * xx) * xx) * xx;
+        FPTYPE dp = a1 + (static_cast<FPTYPE>(2) * a2 +
+                          (static_cast<FPTYPE>(3) * a3 +
+                           (static_cast<FPTYPE>(4) * a4 +
+                            static_cast<FPTYPE>(5) * a5 * xx) *
+                               xx) *
+                              xx) *
+                             xx;
+        const FPTYPE oldp = p;
+        if (two_embed != nullptr) {
+          const FPTYPE t =
+              (*two_embed)[(static_cast<std::size_t>(ii) * nnei + jj) *
+                               last_layer_size +
+                           kk];
+          p = p * t + p;
+          dp = dp + t * dp;
+        }
+        FPTYPE dot_em_dy = static_cast<FPTYPE>(0);
+        for (int mm = 0; mm < ndescrpt; ++mm) {
+          const std::size_t out_idx =
+              (static_cast<std::size_t>(ii) * ndescrpt + mm) * last_layer_size +
+              kk;
+          out[out_idx] += (rep * p) * em[em_base + mm];
+          const FPTYPE dy_val = dy[out_idx];
+          dy_dem[em_base + mm] += rep * dy_val * p;
+          dot_em_dy += em[em_base + mm] * dy_val;
+        }
+        grad += rep * dp * dot_em_dy;
+        if (two_embed != nullptr) {
+          dy_dtwo[(static_cast<std::size_t>(ii) * nnei + jj) * last_layer_size +
+                  kk] = rep * oldp * dot_em_dy;
+        }
+      }
+      dy_dem_x[static_cast<std::size_t>(ii) * nnei + jj] = grad;
+      if (unloop) {
+        break;
+      }
+    }
+  }
+}
+
+template <typename FPTYPE>
+std::vector<FPTYPE> make_synthetic_table(int n_rows, int last_layer_size) {
+  std::vector<FPTYPE> table(static_cast<std::size_t>(n_rows) * last_layer_size *
+                            6);
+  for (int r = 0; r < n_rows; ++r) {
+    for (int k = 0; k < last_layer_size; ++k) {
+      const std::size_t b =
+          (static_cast<std::size_t>(r) * last_layer_size + k) * 6;
+      const double s = 0.05 * ((r * 7 + k * 13) % 19 - 9);
+      table[b + 0] = static_cast<FPTYPE>(0.4 + s);
+      table[b + 1] = static_cast<FPTYPE>(-0.15 + 0.1 * s);
+      table[b + 2] = static_cast<FPTYPE>(0.08 - 0.05 * s);
+      table[b + 3] = static_cast<FPTYPE>(-0.03 + 0.02 * s);
+      table[b + 4] = static_cast<FPTYPE>(0.01 - 0.01 * s);
+      table[b + 5] = static_cast<FPTYPE>(-0.004 + 0.002 * s);
+    }
+  }
+  return table;
+}
+
+}  // namespace
+
+TEST(TestTabulateSeAKernelCoverage, empty_nloc_zero_is_safe_cpu) {
+  const std::vector<double> info = {0.0, 0.2, 0.4, 0.01, 0.1, -1.0};
+  // Zero nloc with null outputs must return without dereferencing or memset UB.
+  deepmd::tabulate_fusion_se_a_cpu<double>(nullptr, nullptr, info.data(),
+                                           nullptr, nullptr, nullptr, 0, 0, 11,
+                                           false, 4);
+  deepmd::tabulate_fusion_se_a_grad_cpu<double>(
+      nullptr, nullptr, nullptr, nullptr, info.data(), nullptr, nullptr,
+      nullptr, nullptr, 0, 0, 11, false, 4);
+}
+
+TEST(TestTabulateSeAKernelCoverage, non_multiple_last_layer_and_ndescrpt_cpu) {
+  const std::vector<double> info = {0.0, 0.2, 0.4, 0.01, 0.1, -1.0};
+  const int nloc = 3;
+  const int nnei = 6;
+  const int last_layer_size = 11;  // Not a multiple of V=4 (exercises tail)
+  const std::vector<double> table =
+      make_synthetic_table<double>(22, last_layer_size);
+
+  for (int ndescrpt : {4, 9, 16}) {
+    std::vector<double> em_x(nloc * nnei);
+    std::vector<double> em(nloc * nnei * ndescrpt);
+    std::vector<double> two_embed(nloc * nnei * last_layer_size);
+    std::vector<double> dy(nloc * ndescrpt * last_layer_size);
+    for (int i = 0; i < nloc; ++i) {
+      for (int j = 0; j < nnei; ++j) {
+        em_x[i * nnei + j] = 0.015 + 0.025 * ((i * 5 + j * 3) % 7);
+        for (int m = 0; m < ndescrpt; ++m) {
+          em[(i * nnei + j) * ndescrpt + m] =
+              0.1 + 0.03 * ((i + j * 2 + m * 5) % 11);
+        }
+        for (int k = 0; k < last_layer_size; ++k) {
+          two_embed[(i * nnei + j) * last_layer_size + k] =
+              -0.2 + 0.05 * ((i + j + k) % 9);
+        }
+      }
+      for (int m = 0; m < ndescrpt; ++m) {
+        for (int k = 0; k < last_layer_size; ++k) {
+          dy[(i * ndescrpt + m) * last_layer_size + k] =
+              0.2 - 0.04 * ((i * 3 + m + k * 2) % 13);
+        }
+      }
+    }
+
+    for (bool use_atten : {false, true}) {
+      std::vector<double> ref_out, ref_dx, ref_dem, ref_dtwo;
+      ref_tabulate_se_a_forward_and_grad<double>(
+          ref_out, ref_dx, ref_dem, ref_dtwo, table, info, em_x, em,
+          use_atten ? &two_embed : nullptr, dy, nloc, nnei, last_layer_size,
+          false, ndescrpt);
+
+      std::vector<double> out(nloc * ndescrpt * last_layer_size, 99.0);
+      std::vector<double> dy_dem_x(nloc * nnei, 99.0);
+      std::vector<double> dy_dem(nloc * nnei * ndescrpt, 99.0);
+      std::vector<double> dy_dtwo(nloc * nnei * last_layer_size, 99.0);
+
+      deepmd::tabulate_fusion_se_a_cpu<double>(
+          out.data(), table.data(), info.data(), em_x.data(), em.data(),
+          use_atten ? two_embed.data() : nullptr, nloc, nnei, last_layer_size,
+          false, ndescrpt);
+      deepmd::tabulate_fusion_se_a_grad_cpu<double>(
+          dy_dem_x.data(), dy_dem.data(), use_atten ? dy_dtwo.data() : nullptr,
+          table.data(), info.data(), em_x.data(), em.data(),
+          use_atten ? two_embed.data() : nullptr, dy.data(), nloc, nnei,
+          last_layer_size, false, ndescrpt);
+
+      for (std::size_t idx = 0; idx < ref_out.size(); ++idx) {
+        EXPECT_NEAR(out[idx], ref_out[idx], 1e-12);
+      }
+      for (std::size_t idx = 0; idx < ref_dx.size(); ++idx) {
+        EXPECT_NEAR(dy_dem_x[idx], ref_dx[idx], 1e-12);
+      }
+      for (std::size_t idx = 0; idx < ref_dem.size(); ++idx) {
+        EXPECT_NEAR(dy_dem[idx], ref_dem[idx], 1e-12);
+      }
+      if (use_atten) {
+        for (std::size_t idx = 0; idx < ref_dtwo.size(); ++idx) {
+          EXPECT_NEAR(dy_dtwo[idx], ref_dtwo[idx], 1e-12);
+        }
+      }
+    }
+  }
+}
+
+TEST(TestTabulateSeAKernelCoverage, fp32_cpu_and_gpu_match_reference) {
+  const std::vector<float> info = {0.0f, 0.2f, 0.4f, 0.01f, 0.1f, -1.0f};
+  const int nloc = 3;
+  const int nnei = 10;
+  const int last_layer_size = 13;  // Not a multiple of V=8 (exercises tail)
+  const int ndescrpt = 4;
+  const std::vector<float> table =
+      make_synthetic_table<float>(22, last_layer_size);
+
+  std::vector<float> em_x(nloc * nnei);
+  std::vector<float> em(nloc * nnei * ndescrpt);
+  std::vector<float> dy(nloc * ndescrpt * last_layer_size);
+  for (int i = 0; i < nloc; ++i) {
+    for (int j = 0; j < nnei; ++j) {
+      const bool pad = (i == 1 && j >= 6);
+      em_x[i * nnei + j] =
+          pad ? 0.18f : (0.015f + 0.018f * static_cast<float>((i + j) % 9));
+      em[(i * nnei + j) * 4 + 0] = em_x[i * nnei + j];
+      em[(i * nnei + j) * 4 + 1] = pad ? 0.0f : (0.05f + 0.02f * (j % 5));
+      em[(i * nnei + j) * 4 + 2] = pad ? 0.0f : (0.04f + 0.01f * (i + j % 3));
+      em[(i * nnei + j) * 4 + 3] = pad ? 0.0f : (0.03f + 0.015f * (j % 4));
+    }
+    for (int m = 0; m < ndescrpt; ++m) {
+      for (int k = 0; k < last_layer_size; ++k) {
+        dy[(i * ndescrpt + m) * last_layer_size + k] =
+            0.15f - 0.02f * static_cast<float>((i * 3 + m + k) % 11);
+      }
+    }
+  }
+
+  std::vector<float> ref_out, ref_dx, ref_dem, ref_dtwo;
+  ref_tabulate_se_a_forward_and_grad<float>(
+      ref_out, ref_dx, ref_dem, ref_dtwo, table, info, em_x, em, nullptr, dy,
+      nloc, nnei, last_layer_size, true, ndescrpt);
+
+  std::vector<float> out_cpu(nloc * ndescrpt * last_layer_size);
+  std::vector<float> dx_cpu(nloc * nnei);
+  std::vector<float> dem_cpu(nloc * nnei * ndescrpt);
+  deepmd::tabulate_fusion_se_a_cpu<float>(out_cpu.data(), table.data(),
+                                          info.data(), em_x.data(), em.data(),
+                                          nullptr, nloc, nnei, last_layer_size,
+                                          true, ndescrpt);
+  deepmd::tabulate_fusion_se_a_grad_cpu<float>(
+      dx_cpu.data(), dem_cpu.data(), nullptr, table.data(), info.data(),
+      em_x.data(), em.data(), nullptr, dy.data(), nloc, nnei, last_layer_size,
+      true, ndescrpt);
+
+  for (std::size_t idx = 0; idx < ref_out.size(); ++idx) {
+    EXPECT_NEAR(out_cpu[idx], ref_out[idx], 1e-5f);
+  }
+  for (std::size_t idx = 0; idx < ref_dx.size(); ++idx) {
+    EXPECT_NEAR(dx_cpu[idx], ref_dx[idx], 1e-5f);
+  }
+  for (std::size_t idx = 0; idx < ref_dem.size(); ++idx) {
+    EXPECT_NEAR(dem_cpu[idx], ref_dem[idx], 1e-5f);
+  }
+
+#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+  std::vector<float> out_gpu(nloc * ndescrpt * last_layer_size, 0.0f);
+  std::vector<float> dx_gpu(nloc * nnei, 0.0f);
+  std::vector<float> dem_gpu(nloc * nnei * ndescrpt, 0.0f);
+  float *out_dev = nullptr, *dx_dev = nullptr, *dem_dev = nullptr,
+        *table_dev = nullptr, *em_x_dev = nullptr, *em_dev = nullptr,
+        *dy_dev = nullptr;
+  deepmd::malloc_device_memory_sync(out_dev, out_gpu);
+  deepmd::malloc_device_memory_sync(dx_dev, dx_gpu);
+  deepmd::malloc_device_memory_sync(dem_dev, dem_gpu);
+  deepmd::malloc_device_memory_sync(table_dev, table);
+  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
+  deepmd::malloc_device_memory_sync(em_dev, em);
+  deepmd::malloc_device_memory_sync(dy_dev, dy);
+
+  deepmd::tabulate_fusion_se_a_gpu<float>(out_dev, table_dev, info.data(),
+                                          em_x_dev, em_dev, nullptr, nloc, nnei,
+                                          last_layer_size, true, ndescrpt);
+  deepmd::tabulate_fusion_se_a_grad_gpu<float>(
+      dx_dev, dem_dev, nullptr, table_dev, info.data(), em_x_dev, em_dev,
+      nullptr, dy_dev, nloc, nnei, last_layer_size, true, ndescrpt);
+  deepmd::memcpy_device_to_host(out_dev, out_gpu);
+  deepmd::memcpy_device_to_host(dx_dev, dx_gpu);
+  deepmd::memcpy_device_to_host(dem_dev, dem_gpu);
+
+  deepmd::delete_device_memory(out_dev);
+  deepmd::delete_device_memory(dx_dev);
+  deepmd::delete_device_memory(dem_dev);
+  deepmd::delete_device_memory(table_dev);
+  deepmd::delete_device_memory(em_x_dev);
+  deepmd::delete_device_memory(em_dev);
+  deepmd::delete_device_memory(dy_dev);
+
+  for (std::size_t idx = 0; idx < ref_out.size(); ++idx) {
+    EXPECT_NEAR(out_gpu[idx], ref_out[idx], 1e-5f);
+  }
+  for (std::size_t idx = 0; idx < ref_dx.size(); ++idx) {
+    EXPECT_NEAR(dx_gpu[idx], ref_dx[idx], 1e-5f);
+  }
+  for (std::size_t idx = 0; idx < ref_dem.size(); ++idx) {
+    EXPECT_NEAR(dem_gpu[idx], ref_dem[idx], 1e-5f);
+  }
+#endif
+}
+
+TEST(TestTabulateSeAKernelCoverage, fp32_horner_cancellation_preserved) {
+  // Exact FP32 cancellation regression: at local x=0.5, coefficients
+  // [0, 1, 3*2^25, -2^27, 0, 0] have p'(0.5)=1 with weighted Horner evaluation.
+  const std::vector<float> info = {0.0f, 1.0f, 2.0f, 1.0f, 1.0f, -1.0f};
+  const int nloc = 1;
+  const int nnei = 1;
+  const int last_layer_size = 8;
+  std::vector<float> table(2 * last_layer_size * 6, 0.0f);
+  for (int k = 0; k < last_layer_size; ++k) {
+    table[6 * k + 0] = 0.0f;
+    table[6 * k + 1] = 1.0f;
+    table[6 * k + 2] = 3.0f * static_cast<float>(1 << 25);
+    table[6 * k + 3] = -static_cast<float>(1 << 27);
+  }
+  const std::vector<float> em_x = {0.5f};
+  const std::vector<float> em = {1.0f, 0.0f, 0.0f, 0.0f};
+  std::vector<float> dy(4 * last_layer_size, 0.0f);
+  dy[0] = 1.0f;  // only channel 0 contributes with unit weight
+
+  std::vector<float> dx_cpu(1, 0.0f), dem_cpu(4, 0.0f);
+  deepmd::tabulate_fusion_se_a_grad_cpu<float>(
+      dx_cpu.data(), dem_cpu.data(), nullptr, table.data(), info.data(),
+      em_x.data(), em.data(), nullptr, dy.data(), nloc, nnei, last_layer_size,
+      false, 4);
+  EXPECT_FLOAT_EQ(dx_cpu[0], 1.0f);
+
+#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+  std::vector<float> dx_gpu(1, 0.0f), dem_gpu(4, 0.0f);
+  float *dx_dev = nullptr, *dem_dev = nullptr, *table_dev = nullptr,
+        *em_x_dev = nullptr, *em_dev = nullptr, *dy_dev = nullptr;
+  deepmd::malloc_device_memory_sync(dx_dev, dx_gpu);
+  deepmd::malloc_device_memory_sync(dem_dev, dem_gpu);
+  deepmd::malloc_device_memory_sync(table_dev, table);
+  deepmd::malloc_device_memory_sync(em_x_dev, em_x);
+  deepmd::malloc_device_memory_sync(em_dev, em);
+  deepmd::malloc_device_memory_sync(dy_dev, dy);
+  deepmd::tabulate_fusion_se_a_grad_gpu<float>(
+      dx_dev, dem_dev, nullptr, table_dev, info.data(), em_x_dev, em_dev,
+      nullptr, dy_dev, nloc, nnei, last_layer_size, false, 4);
+  deepmd::memcpy_device_to_host(dx_dev, dx_gpu);
+  deepmd::delete_device_memory(dx_dev);
+  deepmd::delete_device_memory(dem_dev);
+  deepmd::delete_device_memory(table_dev);
+  deepmd::delete_device_memory(em_x_dev);
+  deepmd::delete_device_memory(em_dev);
+  deepmd::delete_device_memory(dy_dev);
+  EXPECT_FLOAT_EQ(dx_gpu[0], 1.0f);
+#endif
+}
+
+#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+TEST(TestTabulateSeAKernelCoverage, warp_ballot_sentinel_beyond_warp_size_gpu) {
+  // Exercise the CUDA warp-ballot sorted-padding scan across multiple
+  // WARP_SIZE (32) iterations:
+  //   atom 0: sentinel at ii = 37 (>= 32, second ballot iteration)
+  //   atom 1: no sentinel present (all 48 entries non-padding)
+  //   atom 2: sentinel at ii = 31 (last lane of first ballot iteration)
+  //   atom 3: sentinel at ii = 32 (first lane of second ballot iteration)
+  const std::vector<double> info = {0.0, 0.2, 0.4, 0.01, 0.1, -1.0};
+  const int nloc = 4;
+  const int nnei = 48;
+  const int last_layer_size = 12;
+  const int ndescrpt = 4;
+  const int sentinels[4] = {37, nnei, 31, 32};
+  const std::vector<double> table =
+      make_synthetic_table<double>(22, last_layer_size);
+
+  std::vector<double> em_x(nloc * nnei);
+  std::vector<double> em(nloc * nnei * ndescrpt);
+  std::vector<double> two_embed(nloc * nnei * last_layer_size);
+  std::vector<double> dy(nloc * ndescrpt * last_layer_size);
+  for (int i = 0; i < nloc; ++i) {
+    for (int j = 0; j < nnei; ++j) {
+      const bool is_pad = (j >= sentinels[i]);
+      em_x[i * nnei + j] =
+          is_pad ? 0.185 : (0.01 + 0.0035 * static_cast<double>(j));
+      em[(i * nnei + j) * 4 + 0] = em_x[i * nnei + j];
+      em[(i * nnei + j) * 4 + 1] = is_pad ? 0.0 : (0.04 + 0.005 * (j % 7));
+      em[(i * nnei + j) * 4 + 2] = is_pad ? 0.0 : (0.03 + 0.004 * (j % 5));
+      em[(i * nnei + j) * 4 + 3] = is_pad ? 0.0 : (0.02 + 0.003 * (j % 6));
+      for (int k = 0; k < last_layer_size; ++k) {
+        two_embed[(i * nnei + j) * last_layer_size + k] =
+            0.15 - 0.02 * static_cast<double>((i + j + k) % 9);
+      }
+    }
+    for (int m = 0; m < ndescrpt; ++m) {
+      for (int k = 0; k < last_layer_size; ++k) {
+        dy[(i * ndescrpt + m) * last_layer_size + k] =
+            0.12 - 0.015 * static_cast<double>((i * 5 + m + k) % 13);
+      }
+    }
+  }
+
+  for (bool use_atten : {false, true}) {
+    std::vector<double> out_cpu(nloc * ndescrpt * last_layer_size);
+    std::vector<double> dx_cpu(nloc * nnei);
+    std::vector<double> dem_cpu(nloc * nnei * ndescrpt);
+    std::vector<double> dtwo_cpu(nloc * nnei * last_layer_size, 0.0);
+    deepmd::tabulate_fusion_se_a_cpu<double>(
+        out_cpu.data(), table.data(), info.data(), em_x.data(), em.data(),
+        use_atten ? two_embed.data() : nullptr, nloc, nnei, last_layer_size,
+        true, ndescrpt);
+    deepmd::tabulate_fusion_se_a_grad_cpu<double>(
+        dx_cpu.data(), dem_cpu.data(), use_atten ? dtwo_cpu.data() : nullptr,
+        table.data(), info.data(), em_x.data(), em.data(),
+        use_atten ? two_embed.data() : nullptr, dy.data(), nloc, nnei,
+        last_layer_size, true, ndescrpt);
+
+    std::vector<double> out_gpu(nloc * ndescrpt * last_layer_size, 0.0);
+    std::vector<double> dx_gpu(nloc * nnei, 7.0);
+    std::vector<double> dem_gpu(nloc * nnei * ndescrpt, 7.0);
+    std::vector<double> dtwo_gpu(nloc * nnei * last_layer_size, 7.0);
+    double *out_dev = nullptr, *dx_dev = nullptr, *dem_dev = nullptr,
+           *dtwo_dev = nullptr, *table_dev = nullptr, *em_x_dev = nullptr,
+           *em_dev = nullptr, *two_dev = nullptr, *dy_dev = nullptr;
+    deepmd::malloc_device_memory_sync(out_dev, out_gpu);
+    deepmd::malloc_device_memory_sync(dx_dev, dx_gpu);
+    deepmd::malloc_device_memory_sync(dem_dev, dem_gpu);
+    deepmd::malloc_device_memory_sync(table_dev, table);
+    deepmd::malloc_device_memory_sync(em_x_dev, em_x);
+    deepmd::malloc_device_memory_sync(em_dev, em);
+    deepmd::malloc_device_memory_sync(dy_dev, dy);
+    if (use_atten) {
+      deepmd::malloc_device_memory_sync(two_dev, two_embed);
+      deepmd::malloc_device_memory_sync(dtwo_dev, dtwo_gpu);
+    }
+
+    deepmd::tabulate_fusion_se_a_gpu<double>(
+        out_dev, table_dev, info.data(), em_x_dev, em_dev, two_dev, nloc, nnei,
+        last_layer_size, true, ndescrpt);
+    deepmd::tabulate_fusion_se_a_grad_gpu<double>(
+        dx_dev, dem_dev, dtwo_dev, table_dev, info.data(), em_x_dev, em_dev,
+        two_dev, dy_dev, nloc, nnei, last_layer_size, true, ndescrpt);
+
+    deepmd::memcpy_device_to_host(out_dev, out_gpu);
+    deepmd::memcpy_device_to_host(dx_dev, dx_gpu);
+    deepmd::memcpy_device_to_host(dem_dev, dem_gpu);
+    if (use_atten) {
+      deepmd::memcpy_device_to_host(dtwo_dev, dtwo_gpu);
+    }
+
+    deepmd::delete_device_memory(out_dev);
+    deepmd::delete_device_memory(dx_dev);
+    deepmd::delete_device_memory(dem_dev);
+    deepmd::delete_device_memory(table_dev);
+    deepmd::delete_device_memory(em_x_dev);
+    deepmd::delete_device_memory(em_dev);
+    deepmd::delete_device_memory(dy_dev);
+    if (use_atten) {
+      deepmd::delete_device_memory(two_dev);
+      deepmd::delete_device_memory(dtwo_dev);
+    }
+
+    for (std::size_t idx = 0; idx < out_cpu.size(); ++idx) {
+      EXPECT_NEAR(out_gpu[idx], out_cpu[idx], 1e-11);
+    }
+    for (std::size_t idx = 0; idx < dx_cpu.size(); ++idx) {
+      EXPECT_NEAR(dx_gpu[idx], dx_cpu[idx], 1e-11);
+    }
+    for (std::size_t idx = 0; idx < dem_cpu.size(); ++idx) {
+      EXPECT_NEAR(dem_gpu[idx], dem_cpu[idx], 1e-11);
+    }
+    if (use_atten) {
+      for (std::size_t idx = 0; idx < dtwo_cpu.size(); ++idx) {
+        EXPECT_NEAR(dtwo_gpu[idx], dtwo_cpu[idx], 1e-11);
+      }
+    }
+  }
+}
+#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM

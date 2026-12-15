@@ -277,15 +277,25 @@ __forceinline__ __device__ FPTYPE polynomial5_grad(const FPTYPE var[6],
                       xx;
 }
 
-template <typename FPTYPE>
-__forceinline__ __device__ void polynomial5_with_grad(const FPTYPE var[6],
-                                                      const FPTYPE& xx,
-                                                      FPTYPE& res,
-                                                      FPTYPE& res_grad) {
-  // Simultaneous Horner-Briot-Ruffini evaluation of p(x) and p'(x):
-  // 9 FMAs total (eliminates 4 constant multiplications & extra x^k registers).
-  FPTYPE p = var[5];
-  FPTYPE dp = p;
+__forceinline__ __device__ void polynomial5_with_grad(const float var[6],
+                                                      const float& xx,
+                                                      float& res,
+                                                      float& res_grad) {
+  // In FP32, keep separate weighted Horner evaluation of p'(x) so severe
+  // cancellation in p(x) cannot round away lower-order coefficients needed
+  // for p'(x) (FP32 throughput on GPUs is not FMA-bound).
+  res = polynomial5(var, xx);
+  res_grad = polynomial5_grad(var, xx);
+}
+
+__forceinline__ __device__ void polynomial5_with_grad(const double var[6],
+                                                      const double& xx,
+                                                      double& res,
+                                                      double& res_grad) {
+  // Simultaneous Horner-Briot-Ruffini evaluation of p(x) and p'(x) in FP64:
+  // 9 FMAs total (eliminates 4 constant multiplications & extra registers).
+  double p = var[5];
+  double dp = p;
   p = p * xx + var[4];
   dp = dp * xx + p;
   p = p * xx + var[3];
@@ -366,7 +376,7 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
   FPTYPE var[6];
   for (int ii = 0; ii < nnei; ii++) {
     FPTYPE xx = em_x[block_idx * nnei + ii];
-    const int em_base = block_idx * nnei * MTILE + ii * MTILE;
+    const int_64 em_base = block_idx * nnei * MTILE + ii * MTILE;
     if (is_sorted && xx == ago && em[em_base + 1] == 0. &&
         em[em_base + 2] == 0. && em[em_base + 3] == 0.) {
       unloop = true;
@@ -387,8 +397,21 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
       res = res * t + res;
     }
 
-    const FPTYPE scaled_res =
-        unloop ? static_cast<FPTYPE>(nnei - breakpoint) * res : res;
+    if (unloop) {
+      const FPTYPE rep_f = static_cast<FPTYPE>(nnei - breakpoint);
+#pragma unroll
+      for (int kk = 0; kk < MTILE; kk++) {
+#if GOOGLE_CUDA
+        sum[kk]
+#elif TENSORFLOW_USE_ROCM
+        iteratorC[kk * last_layer_size + thread_idx]
+#else
+#error "should not touch here"
+#endif
+            += (rep_f * em[em_base + kk]) * res;
+      }
+      break;
+    }
 #pragma unroll
     for (int kk = 0; kk < MTILE; kk++) {
 #if GOOGLE_CUDA
@@ -398,10 +421,7 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
 #else
 #error "should not touch here"
 #endif
-          += em[em_base + kk] * scaled_res;
-    }
-    if (unloop) {
-      break;
+          += em[em_base + kk] * res;
     }
     mark_table_idx = table_idx;
   }
@@ -470,7 +490,7 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
         const int ii = base + thread_idx;
         bool is_pad = false;
         if (ii < nnei) {
-          const int em_base = block_idx * nnei * MTILE + ii * MTILE;
+          const int_64 em_base = block_idx * nnei * MTILE + ii * MTILE;
           is_pad =
               (ago == em_x[block_idx * nnei + ii] &&
                em[em_base + 1] == (FPTYPE)0. && em[em_base + 2] == (FPTYPE)0. &&
@@ -495,7 +515,7 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
     if (is_sorted) {
       const FPTYPE ago = em_x[block_idx * nnei + nnei - 1];
       for (int ii = 0; ii < nnei; ++ii) {
-        const int em_base = block_idx * nnei * MTILE + ii * MTILE;
+        const int_64 em_base = block_idx * nnei * MTILE + ii * MTILE;
         if (ago == em_x[block_idx * nnei + ii] && em[em_base + 1] == 0. &&
             em[em_base + 2] == 0. && em[em_base + 3] == 0.) {
           breakpoint = ii;
@@ -513,9 +533,10 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
   for (int tile = 0; tile < nnei && tile <= breakpoint; tile += KTILE) {
     const int ii = tile + warp_idx;
     const bool active = ii < nnei && ii <= breakpoint;
-    const int em_base = block_idx * nnei * MTILE + ii * MTILE;
+    const int_64 em_base = block_idx * nnei * MTILE + ii * MTILE;
+    const bool is_folded = (ii == breakpoint);
     const FPTYPE rep_f =
-        static_cast<FPTYPE>(ii == breakpoint ? nnei - breakpoint : 1);
+        static_cast<FPTYPE>(is_folded ? nnei - breakpoint : 1);
     FPTYPE Csub = (FPTYPE)0.;
     FPTYPE sum[MTILE] = {(FPTYPE)0.};
     if (active) {
@@ -531,36 +552,71 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
                      extrapolate_delta);
 
       FPTYPE var[6];
-      for (int jj = lane_idx; jj < last_layer_size; jj += WARP_SIZE) {
-        load_polynomial_params(var, table, table_idx, jj, last_layer_size);
-        FPTYPE res, res_grad;
-        polynomial5_with_grad(var, xx, res, res_grad);
-        res += res_grad * extrapolate_delta;
+      if (!is_folded) {
+        for (int jj = lane_idx; jj < last_layer_size; jj += WARP_SIZE) {
+          load_polynomial_params(var, table, table_idx, jj, last_layer_size);
+          FPTYPE res, res_grad;
+          polynomial5_with_grad(var, xx, res, res_grad);
+          res += res_grad * extrapolate_delta;
 
-        if (ENABLE_SE_ATTEN) {
-          const FPTYPE oldres = res;
-          const FPTYPE t = two_embed[block_idx * nnei * last_layer_size +
-                                     ii * last_layer_size + jj];
-          res = res * t + res;
-          FPTYPE dot_em_dy = (FPTYPE)0.;
+          if (ENABLE_SE_ATTEN) {
+            const FPTYPE oldres = res;
+            const FPTYPE t = two_embed[block_idx * nnei * last_layer_size +
+                                       ii * last_layer_size + jj];
+            res = res * t + res;
+            FPTYPE dot_em_dy = (FPTYPE)0.;
 #pragma unroll
-          for (int kk = 0; kk < MTILE; kk++) {
-            const FPTYPE dy_val = iteratorA[kk * last_layer_size + jj];
-            sum[kk] += dy_val * res;
-            dot_em_dy += reg_em[kk] * dy_val;
-          }
-          Csub += res_grad * (dot_em_dy * t + dot_em_dy);
-          dy_dtwo[block_idx * nnei * last_layer_size + ii * last_layer_size +
-                  jj] = rep_f * oldres * dot_em_dy;
-        } else {
-          FPTYPE dot_em_dy = (FPTYPE)0.;
+            for (int kk = 0; kk < MTILE; kk++) {
+              const FPTYPE dy_val = iteratorA[kk * last_layer_size + jj];
+              sum[kk] += dy_val * res;
+              dot_em_dy += reg_em[kk] * dy_val;
+            }
+            Csub += res_grad * (dot_em_dy * t + dot_em_dy);
+            dy_dtwo[block_idx * nnei * last_layer_size + ii * last_layer_size +
+                    jj] = oldres * dot_em_dy;
+          } else {
+            FPTYPE dot_em_dy = (FPTYPE)0.;
 #pragma unroll
-          for (int kk = 0; kk < MTILE; kk++) {
-            const FPTYPE dy_val = iteratorA[kk * last_layer_size + jj];
-            sum[kk] += dy_val * res;
-            dot_em_dy += reg_em[kk] * dy_val;
+            for (int kk = 0; kk < MTILE; kk++) {
+              const FPTYPE dy_val = iteratorA[kk * last_layer_size + jj];
+              sum[kk] += dy_val * res;
+              dot_em_dy += reg_em[kk] * dy_val;
+            }
+            Csub += res_grad * dot_em_dy;
           }
-          Csub += res_grad * dot_em_dy;
+        }
+      } else {
+        for (int jj = lane_idx; jj < last_layer_size; jj += WARP_SIZE) {
+          load_polynomial_params(var, table, table_idx, jj, last_layer_size);
+          FPTYPE res, res_grad;
+          polynomial5_with_grad(var, xx, res, res_grad);
+          res += res_grad * extrapolate_delta;
+
+          if (ENABLE_SE_ATTEN) {
+            const FPTYPE oldres = res;
+            const FPTYPE t = two_embed[block_idx * nnei * last_layer_size +
+                                       ii * last_layer_size + jj];
+            res = res * t + res;
+            FPTYPE dot_em_dy = (FPTYPE)0.;
+#pragma unroll
+            for (int kk = 0; kk < MTILE; kk++) {
+              const FPTYPE dy_val = rep_f * iteratorA[kk * last_layer_size + jj];
+              sum[kk] += dy_val * res;
+              dot_em_dy += reg_em[kk] * dy_val;
+            }
+            Csub += res_grad * (dot_em_dy * t + dot_em_dy);
+            dy_dtwo[block_idx * nnei * last_layer_size + ii * last_layer_size +
+                    jj] = oldres * dot_em_dy;
+          } else {
+            FPTYPE dot_em_dy = (FPTYPE)0.;
+#pragma unroll
+            for (int kk = 0; kk < MTILE; kk++) {
+              const FPTYPE dy_val = rep_f * iteratorA[kk * last_layer_size + jj];
+              sum[kk] += dy_val * res;
+              dot_em_dy += reg_em[kk] * dy_val;
+            }
+            Csub += res_grad * dot_em_dy;
+          }
         }
       }
     }
@@ -574,9 +630,9 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
       if (lane_idx == 0) {
 #pragma unroll
         for (int kk = 0; kk < MTILE; kk++) {
-          dy_dem[em_base + kk] = sum[kk] * rep_f;
+          dy_dem[em_base + kk] = sum[kk];
         }
-        dy_dem_x[block_idx * nnei + ii] = Csub * rep_f;
+        dy_dem_x[block_idx * nnei + ii] = Csub;
       }
     }
   }
