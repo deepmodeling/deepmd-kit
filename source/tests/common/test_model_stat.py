@@ -31,6 +31,7 @@ from deepmd.utils.data_system import (
     DeepmdDataSystem,
 )
 from deepmd.utils.model_stat import (
+    _append_missing_type_frames_for_pool,
     collect_batches,
     make_stat_input,
     select_missing_type_batches,
@@ -973,6 +974,204 @@ class TestModelStatSamplingCoverage(unittest.TestCase):
         np.testing.assert_array_equal(
             batch["real_natoms_vec"].reshape(-1), frame["real_natoms_vec"]
         )
+
+    def test_real_npy_nbatches2_counts_bias_label_coverage_per_batch_in_both_orders(
+        self,
+    ) -> None:
+        """nbatches=2 counts bias-label coverage per batch in both sample orders."""
+        cc_labeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+            "energy": [7.0],
+        }
+        oo_unlabeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.2, 0.0, 0.0]],
+            "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+            "energy": None,
+        }
+        oo_labeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.4, 0.0, 0.0]],
+            "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+            "energy": [13.0],
+        }
+        for order_name, first_two in (
+            ("labeled_first", [cc_labeled, oo_unlabeled]),
+            ("unlabeled_first", [oo_unlabeled, cc_labeled]),
+        ):
+            sys_dir = write_mixed_npy_system(
+                self.tmpdir / f"npy_nb2_{order_name}",
+                [*first_two, oo_labeled],
+                type_map=["C", "O"],
+                type_raw=[0, 0],
+            )
+            for batch_size in (1, "mixed:1"):
+                for entry_name in ("make_stat_input", "collect_batches"):
+                    with self.subTest(
+                        order=order_name,
+                        batch_size=batch_size,
+                        entry=entry_name,
+                    ):
+                        data = DeepmdDataSystem(
+                            [str(sys_dir)],
+                            batch_size=batch_size,
+                            test_size=1,
+                            type_map=["C", "O"],
+                        )
+                        data.add("energy", 1, atomic=False, must=False, high_prec=True)
+
+                        source_scans = 0
+                        orig_cov = data.data_systems[0].get_mixed_type_coverage
+
+                        def _count_cov(fn=orig_cov):
+                            nonlocal source_scans
+                            source_scans += 1
+                            return fn()
+
+                        data.data_systems[0].get_mixed_type_coverage = _count_cov  # type: ignore[method-assign]
+
+                        if entry_name == "make_stat_input":
+                            sampled = make_stat_input(data, nbatches=2)
+                        else:
+                            all_stat = collect_batches(
+                                data, nbatches=2, merge_sys=False
+                            )
+                            sampled = _pack_collected_batches(all_stat)
+
+                        self.assertEqual(source_scans, 1)
+                        _assert_counts_match_types(sampled, ntypes=2)
+                        self.assertEqual(
+                            collect_observed_types(sampled, ["C", "O"]), ["C", "O"]
+                        )
+                        bias, _ = compute_output_stats(
+                            sampled, ntypes=2, keys=["energy"]
+                        )
+                        np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])
+
+    def test_mixed_pool_nbatches2_scans_once_and_counts_per_batch_labels(
+        self,
+    ) -> None:
+        """Multi-system mixed:1 pool with nbatches=2 scans once and fits both types."""
+        cc_labeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+            "energy": [7.0],
+        }
+        oo_unlabeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.2, 0.0, 0.0]],
+            "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+            "energy": None,
+        }
+        sys_oo_labeled = write_mixed_npy_system(
+            self.tmpdir / "pool_nb2_oo_labeled",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.4, 0.0, 0.0]],
+                    "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+                    "energy": [13.0],
+                }
+            ],
+            type_map=["C", "O"],
+            type_raw=[0, 0],
+        )
+        for order_name, sets in (
+            ("labeled_first", [cc_labeled, oo_unlabeled]),
+            ("unlabeled_first", [oo_unlabeled, cc_labeled]),
+        ):
+            sys_sampled = write_mixed_npy_system(
+                self.tmpdir / f"pool_nb2_sampled_{order_name}",
+                sets,
+                type_map=["C", "O"],
+                type_raw=[0, 0],
+            )
+            for entry_name in ("make_stat_input", "collect_batches"):
+                with self.subTest(order=order_name, entry=entry_name):
+                    data = DeepmdDataSystem(
+                        [str(sys_sampled), str(sys_oo_labeled)],
+                        batch_size="mixed:1",
+                        test_size=1,
+                        type_map=["C", "O"],
+                        sys_probs=[1.0, 0.0],
+                    )
+                    data.add("energy", 1, atomic=False, must=False, high_prec=True)
+
+                    source_scans = 0
+                    for child in data.data_systems:
+                        orig_cov = child.get_mixed_type_coverage
+
+                        def _count_cov(fn=orig_cov):
+                            nonlocal source_scans
+                            source_scans += 1
+                            return fn()
+
+                        child.get_mixed_type_coverage = _count_cov  # type: ignore[method-assign]
+
+                    if entry_name == "make_stat_input":
+                        sampled = make_stat_input(data, nbatches=2)
+                    else:
+                        all_stat = collect_batches(data, nbatches=2, merge_sys=False)
+                        sampled = _pack_collected_batches(all_stat)
+
+                    # Two child systems in one shared pool -> scanned once each.
+                    self.assertEqual(source_scans, 2)
+                    _assert_counts_match_types(sampled, ntypes=2)
+                    self.assertEqual(
+                        collect_observed_types(sampled, ["C", "O"]), ["C", "O"]
+                    )
+                    bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+                    np.testing.assert_allclose(bias["energy"].ravel(), [3.5, 6.5])
+
+    def test_append_missing_type_frames_for_pool_counts_multi_batch_entry_per_batch(
+        self,
+    ) -> None:
+        """Direct multi-batch sys_stat entry counts each batch's own label mask."""
+        sys_dir = write_mixed_npy_system(
+            self.tmpdir / "direct_multi_batch_entry",
+            [
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+                    "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+                    "energy": [7.0],
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.2, 0.0, 0.0]],
+                    "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+                    "energy": None,
+                },
+                {
+                    "coord": [[0.0, 0.0, 0.0, 2.4, 0.0, 0.0]],
+                    "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+                    "energy": [13.0],
+                },
+            ],
+            type_map=["C", "O"],
+            type_raw=[0, 0],
+        )
+        data = DeepmdDataSystem(
+            [str(sys_dir)], batch_size=1, test_size=1, type_map=["C", "O"]
+        )
+        data.add("energy", 1, atomic=False, must=False, high_prec=True)
+        b_cc = data.get_stat_frame_batch(0, (0, 0))
+        b_oo_unlabeled = data.get_stat_frame_batch(0, (0, 1))
+
+        for order_name, pair in (
+            ("labeled_first", [b_cc, b_oo_unlabeled]),
+            ("unlabeled_first", [b_oo_unlabeled, b_cc]),
+        ):
+            with self.subTest(order=order_name):
+                stacked = {key: [b[key] for b in pair] for key in pair[0]}
+                extras = _append_missing_type_frames_for_pool(
+                    data, [(0, stacked)], normalized=False
+                )
+                # The stacked entry mixes labeled and unlabeled batches, so
+                # coverage must detect that O lacks energy and return the
+                # labeled O-O frame as a separate batch without mutating it.
+                self.assertEqual(len(extras), 1)
+                self.assertEqual(len(stacked["real_natoms_vec"]), 2)
+                self.assertTrue(bool(float(extras[0]["find_energy"]) > 0.5))
+                np.testing.assert_allclose(extras[0]["energy"], [[13.0]])
+                np.testing.assert_array_equal(
+                    extras[0]["real_natoms_vec"][:, 2:], [[0, 2]]
+                )
 
     def test_unsupported_mixed_source_logs_warning(self) -> None:
         """Sources without coverage hooks warn instead of skipping silently."""

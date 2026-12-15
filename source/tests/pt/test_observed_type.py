@@ -528,6 +528,69 @@ class TestStatSamplingCoverage(unittest.TestCase):
         bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
         np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [5.0, 5.0])
 
+    def test_real_npy_pt_nbatches2_counts_bias_label_coverage_per_batch_in_both_orders(
+        self,
+    ) -> None:
+        """PT nbatches=2 preserves per-batch find_energy masks and fits both biases."""
+        cc_labeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+            "energy": [7.0],
+        }
+        oo_unlabeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.2, 0.0, 0.0]],
+            "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+            "energy": None,
+        }
+        oo_labeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.4, 0.0, 0.0]],
+            "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+            "energy": [13.0],
+        }
+        reqs = [
+            DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True),
+        ]
+        for order_name, first_two in (
+            ("labeled_first", [cc_labeled, oo_unlabeled]),
+            ("unlabeled_first", [oo_unlabeled, cc_labeled]),
+        ):
+            with self.subTest(order=order_name):
+                sys_dir = write_mixed_npy_system(
+                    self.tmpdir / f"pt_nb2_{order_name}",
+                    [*first_two, oo_labeled],
+                    type_map=["C", "O"],
+                    type_raw=[0, 0],
+                )
+                loader = DpLoaderSet(
+                    [str(sys_dir)],
+                    batch_size=1,
+                    type_map=["C", "O"],
+                    shuffle=False,
+                )
+                loader.add_data_requirement(reqs)
+
+                source_scans = 0
+                orig_cov = loader.systems[0].data_system.get_mixed_type_coverage
+
+                def _count_cov(fn=orig_cov):
+                    nonlocal source_scans
+                    source_scans += 1
+                    return fn()
+
+                loader.systems[0].data_system.get_mixed_type_coverage = _count_cov  # type: ignore[method-assign]
+
+                sampled = make_stat_input(
+                    loader.systems, loader.dataloaders, nbatches=2
+                )
+                self.assertEqual(source_scans, 1)
+                self.assertEqual(
+                    collect_observed_types(sampled, ["C", "O"]), ["C", "O"]
+                )
+                bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+                np.testing.assert_allclose(
+                    bias["energy"].cpu().numpy().ravel(), [3.5, 6.5]
+                )
+
 
 class TestObservedTypeStatFile(unittest.TestCase):
     """Test stat file save/load round-trip for observed_type."""

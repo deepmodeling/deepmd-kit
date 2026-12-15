@@ -204,7 +204,7 @@ def make_stat_input(
             if filter_enabled_by_system is None
             else filter_enabled_by_system[system_index]
         )
-        sys_stat = {}
+        sys_stats: list[dict[str, Any]] = []
         with torch.device("cpu"):
             dataloader = dataloaders[system_index]
             dataloader_size = len(dataloader)
@@ -229,16 +229,36 @@ def make_stat_input(
                 if frame_mask is not None:
                     stat_data = select_batch_frames(stat_data, frame_mask)
                 accepted_batches += 1
-                _append_stat_data(sys_stat, stat_data)
-            extra_batches = _append_missing_type_frames(
-                sys_stat,
+                normalized_batch = _normalize_pt_stat_batch(stat_data)
+                # Keep batches with differing layouts or find_* masks in separate
+                # accumulators so a later batch never overwrites an earlier
+                # batch's scalar find_* flag.
+                target_stat = next(
+                    (
+                        bucket
+                        for bucket in sys_stats
+                        if _is_compatible_pt_batch(
+                            bucket,
+                            normalized_batch,
+                            require_real_natoms=False,
+                            exact_keys=True,
+                        )
+                    ),
+                    None,
+                )
+                if target_stat is None:
+                    target_stat = {}
+                    sys_stats.append(target_stat)
+                _append_stat_data(target_stat, normalized_batch)
+            extra_batches = _append_missing_type_frames_for_entries(
+                sys_stats,
                 datasets[system_index],
                 filter_enabled=filter_enabled,
                 dataloader=dataloader,
                 stat_keys=stat_keys,
             )
 
-        if not sys_stat:
+        if not sys_stats:
             if min_pair_dist > 0.0:
                 log.info(
                     "Skipping data system %d in statistics because no frame "
@@ -252,9 +272,10 @@ def make_stat_input(
                     system_index,
                 )
             continue
-        _finalize_stat_system(sys_stat)
-        dict_to_device(sys_stat)
-        lst.append(sys_stat)
+        for sys_stat in sys_stats:
+            _finalize_stat_system(sys_stat)
+            dict_to_device(sys_stat)
+            lst.append(sys_stat)
         for extra_batch in extra_batches:
             extra_sys: dict[str, Any] = {}
             _append_stat_data(extra_sys, extra_batch)
@@ -305,12 +326,20 @@ def _append_stat_data(sys_stat: dict[str, Any], stat_data: dict[str, Any]) -> No
 
 
 def _is_compatible_pt_batch(
-    sys_stat: dict[str, Any], extra_batch: dict[str, Any]
+    sys_stat: dict[str, Any],
+    extra_batch: dict[str, Any],
+    *,
+    require_real_natoms: bool = True,
+    exact_keys: bool = False,
 ) -> bool:
     """Check whether ``extra_batch`` matches ``sys_stat`` in layout and labels."""
-    if "real_natoms_vec" not in extra_batch or extra_batch["real_natoms_vec"] is None:
+    if require_real_natoms and (
+        "real_natoms_vec" not in extra_batch or extra_batch["real_natoms_vec"] is None
+    ):
         return False
     if label_availability(sys_stat) != label_availability(extra_batch):
+        return False
+    if exact_keys and set(sys_stat.keys()) != set(extra_batch.keys()):
         return False
     for key, ref_entry in sys_stat.items():
         if key not in extra_batch:
@@ -342,48 +371,59 @@ def _is_compatible_pt_batch(
     return True
 
 
-def _append_missing_type_frames(
-    sys_stat: dict[str, Any],
+def _append_missing_type_frames_for_entries(
+    sys_stats: Sequence[dict[str, Any]],
     dataset: Any,
     filter_enabled: bool = False,
     *,
     dataloader: Any = None,
     stat_keys: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Add representative mixed-type frames for atom types missed by sampling.
+    """Add representative mixed-type frames across one system's stat buckets.
 
     Global output statistics solve a per-type linear regression from the sampled
     frame compositions. In mixed-type datasets a random small sample can miss a
-    type that exists elsewhere in the dataset, making that type's bias
-    unconstrained. Ask the dataset for candidate frames through its own
-    validated type-remapping and collation hooks. Compatible candidates are
-    appended directly to ``sys_stat``; valid candidates whose label availability
-    (``find_*``) or tensor layout differs from ``sys_stat`` are returned as
+    type or a bias label that exists elsewhere in the dataset, making that
+    type's bias unconstrained. Coverage is accumulated per bucket using each
+    bucket's own ``real_natoms_vec`` and ``find_*`` flags, and the dataset is
+    scanned at most once for the system. Compatible candidates are appended
+    directly to a matching bucket; valid candidates whose label availability
+    (``find_*``) or tensor layout differs from every bucket are returned as
     separate single-frame batches so system-wide ``find_*`` flags are never
     overwritten.
     """
-    if "real_natoms_vec" not in sys_stat or sys_stat["real_natoms_vec"] is None:
+    mixed_entries = [
+        sys_stat
+        for sys_stat in sys_stats
+        if "real_natoms_vec" in sys_stat
+        and sys_stat["real_natoms_vec"] is not None
+        and len(sys_stat["real_natoms_vec"]) > 0
+    ]
+    if not mixed_entries:
         return []
-    sampled_natoms_vec = sys_stat["real_natoms_vec"]
-    if len(sampled_natoms_vec) == 0:
-        return []
-    sampled_counts = (
-        torch.cat(sampled_natoms_vec, dim=0)[:, 2:]
-        .sum(dim=0)
-        .detach()
-        .cpu()
-        .numpy()
-        .astype(np.int64, copy=False)
+    target_keys = resolve_stat_label_keys(mixed_entries, stat_keys)
+    ntypes = max(
+        int(batch.shape[-1]) - 2
+        for sys_stat in mixed_entries
+        for batch in sys_stat["real_natoms_vec"]
     )
-    target_keys = resolve_stat_label_keys([sys_stat], stat_keys)
+    sampled_counts = np.zeros(ntypes, dtype=np.int64)
     sampled_label_counts = {
-        key: (
-            sampled_counts.copy()
-            if batch_has_output_label(sys_stat, key)
-            else np.zeros_like(sampled_counts)
-        )
-        for key in target_keys
+        key: np.zeros(ntypes, dtype=np.int64) for key in target_keys
     }
+    for sys_stat in mixed_entries:
+        entry_counts = (
+            torch.cat(sys_stat["real_natoms_vec"], dim=0)[:, 2:]
+            .sum(dim=0)
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.int64, copy=False)
+        )
+        sampled_counts[: len(entry_counts)] += entry_counts
+        for key in target_keys:
+            if batch_has_output_label(sys_stat, key):
+                sampled_label_counts[key][: len(entry_counts)] += entry_counts
     has_label_hook = getattr(dataset, "has_stat_label", None)
     active_stat_keys: list[str] = []
     for key in target_keys:
@@ -454,23 +494,51 @@ def _append_missing_type_frames(
             )
             return normalized_batch, frame_counts
 
+    def _find_compatible_entry(
+        candidate_batch: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        for sys_stat in mixed_entries:
+            if _is_compatible_pt_batch(sys_stat, candidate_batch):
+                return sys_stat
+        return None
+
     def _append_to_base(candidate_batch: dict[str, Any]) -> None:
-        for key in sys_stat:
+        target = _find_compatible_entry(candidate_batch)
+        assert target is not None
+        for key in target:
             value = candidate_batch[key]
-            if isinstance(sys_stat[key], list):
-                sys_stat[key].append(value)
+            if isinstance(target[key], list):
+                target[key].append(value)
 
     return select_missing_type_batches(
         sampled_counts,
         dataset_counts,
         candidate_frames,
         load_candidate=_load_candidate,
-        is_compatible=lambda batch: _is_compatible_pt_batch(sys_stat, batch),
+        is_compatible=lambda batch: _find_compatible_entry(batch) is not None,
         append_to_base=_append_to_base,
         stat_keys=active_stat_keys,
         sampled_label_counts=sampled_label_counts,
         logger=log,
         warning_context=f"filter_enabled={filter_enabled}",
+    )
+
+
+def _append_missing_type_frames(
+    sys_stat: dict[str, Any],
+    dataset: Any,
+    filter_enabled: bool = False,
+    *,
+    dataloader: Any = None,
+    stat_keys: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Add representative mixed-type frames for atom types missed by sampling."""
+    return _append_missing_type_frames_for_entries(
+        [sys_stat],
+        dataset,
+        filter_enabled=filter_enabled,
+        dataloader=dataloader,
+        stat_keys=stat_keys,
     )
 
 
