@@ -282,7 +282,11 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* DEEPMD_RESTRICT out,
           }
 #pragma omp simd
           for (int v = 0; v < V; ++v) {
-            FPTYPE var = a0[v] + (a1[v] + (a2[v] + (a3[v] + (a4[v] + a5[v] * xx) * xx) * xx) * xx) * xx;
+            FPTYPE var =
+                a0[v] +
+                (a1[v] +
+                 (a2[v] + (a3[v] + (a4[v] + a5[v] * xx) * xx) * xx) * xx) *
+                    xx;
             if (ENABLE_SE_ATTEN) {
               var = var * two_ij[kk + v] + var;
             }
@@ -326,7 +330,11 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* DEEPMD_RESTRICT out,
           alignas(64) FPTYPE var_v[V];
 #pragma omp simd
           for (int v = 0; v < V; ++v) {
-            FPTYPE var = a0[v] + (a1[v] + (a2[v] + (a3[v] + (a4[v] + a5[v] * xx) * xx) * xx) * xx) * xx;
+            FPTYPE var =
+                a0[v] +
+                (a1[v] +
+                 (a2[v] + (a3[v] + (a4[v] + a5[v] * xx) * xx) * xx) * xx) *
+                    xx;
             if (ENABLE_SE_ATTEN) {
               var = var * two_ij[kk + v] + var;
             }
@@ -540,18 +548,17 @@ void tabulate_fusion_se_a_grad_cpu_kernel(
           }
 #pragma omp simd reduction(+ : grad, dm0, dm1, dm2, dm3)
           for (int v = 0; v < V; ++v) {
-            FPTYPE g = a1[v] +
-                       ((FPTYPE)2. * a2[v] +
-                        ((FPTYPE)3. * a3[v] +
-                         ((FPTYPE)4. * a4[v] + (FPTYPE)5. * a5[v] * xx) * xx) *
-                            xx) *
-                           xx;
-            FPTYPE res = a0[v] +
-                         (a1[v] +
-                          (a2[v] +
-                           (a3[v] + (a4[v] + a5[v] * xx) * xx) * xx) *
-                              xx) *
-                             xx;
+            FPTYPE g =
+                a1[v] + ((FPTYPE)2. * a2[v] +
+                         ((FPTYPE)3. * a3[v] +
+                          ((FPTYPE)4. * a4[v] + (FPTYPE)5. * a5[v] * xx) * xx) *
+                             xx) *
+                            xx;
+            FPTYPE res =
+                a0[v] +
+                (a1[v] +
+                 (a2[v] + (a3[v] + (a4[v] + a5[v] * xx) * xx) * xx) * xx) *
+                    xx;
             const FPTYPE resold = res;
             if (ENABLE_SE_ATTEN) {
               const FPTYPE t = two_ij[kk + v];

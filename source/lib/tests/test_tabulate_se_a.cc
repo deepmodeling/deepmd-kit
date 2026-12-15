@@ -1297,22 +1297,21 @@ TEST_F(TestTabulateSeASortedPaddingTwoEmbed,
 namespace {
 
 template <typename FPTYPE>
-void ref_tabulate_se_a_forward_and_grad(
-    std::vector<FPTYPE>& out,
-    std::vector<FPTYPE>& dy_dem_x,
-    std::vector<FPTYPE>& dy_dem,
-    std::vector<FPTYPE>& dy_dtwo,
-    const std::vector<FPTYPE>& table,
-    const std::vector<FPTYPE>& info,
-    const std::vector<FPTYPE>& em_x,
-    const std::vector<FPTYPE>& em,
-    const std::vector<FPTYPE>* two_embed,
-    const std::vector<FPTYPE>& dy,
-    int nloc,
-    int nnei,
-    int last_layer_size,
-    bool is_sorted,
-    int ndescrpt) {
+void ref_tabulate_se_a_forward_and_grad(std::vector<FPTYPE>& out,
+                                        std::vector<FPTYPE>& dy_dem_x,
+                                        std::vector<FPTYPE>& dy_dem,
+                                        std::vector<FPTYPE>& dy_dtwo,
+                                        const std::vector<FPTYPE>& table,
+                                        const std::vector<FPTYPE>& info,
+                                        const std::vector<FPTYPE>& em_x,
+                                        const std::vector<FPTYPE>& em,
+                                        const std::vector<FPTYPE>* two_embed,
+                                        const std::vector<FPTYPE>& dy,
+                                        int nloc,
+                                        int nnei,
+                                        int last_layer_size,
+                                        bool is_sorted,
+                                        int ndescrpt) {
   const FPTYPE lower = info[0];
   const FPTYPE upper = info[1];
   const FPTYPE stride0 = info[3];
@@ -1357,13 +1356,14 @@ void ref_tabulate_se_a_forward_and_grad(
         const FPTYPE a0 = table[tb + 0], a1 = table[tb + 1], a2 = table[tb + 2],
                      a3 = table[tb + 3], a4 = table[tb + 4], a5 = table[tb + 5];
         FPTYPE p = a0 + (a1 + (a2 + (a3 + (a4 + a5 * xx) * xx) * xx) * xx) * xx;
-        FPTYPE dp = a1 + (static_cast<FPTYPE>(2) * a2 +
-                          (static_cast<FPTYPE>(3) * a3 +
-                           (static_cast<FPTYPE>(4) * a4 +
-                            static_cast<FPTYPE>(5) * a5 * xx) *
-                               xx) *
-                              xx) *
-                             xx;
+        FPTYPE dp =
+            a1 +
+            (static_cast<FPTYPE>(2) * a2 +
+             (static_cast<FPTYPE>(3) * a3 +
+              (static_cast<FPTYPE>(4) * a4 + static_cast<FPTYPE>(5) * a5 * xx) *
+                  xx) *
+                 xx) *
+                xx;
         const FPTYPE oldp = p;
         if (two_embed != nullptr) {
           const FPTYPE t =
@@ -1541,10 +1541,9 @@ TEST(TestTabulateSeAKernelCoverage, fp32_cpu_and_gpu_match_reference) {
   std::vector<float> out_cpu(nloc * ndescrpt * last_layer_size);
   std::vector<float> dx_cpu(nloc * nnei);
   std::vector<float> dem_cpu(nloc * nnei * ndescrpt);
-  deepmd::tabulate_fusion_se_a_cpu<float>(out_cpu.data(), table.data(),
-                                          info.data(), em_x.data(), em.data(),
-                                          nullptr, nloc, nnei, last_layer_size,
-                                          true, ndescrpt);
+  deepmd::tabulate_fusion_se_a_cpu<float>(
+      out_cpu.data(), table.data(), info.data(), em_x.data(), em.data(),
+      nullptr, nloc, nnei, last_layer_size, true, ndescrpt);
   deepmd::tabulate_fusion_se_a_grad_cpu<float>(
       dx_cpu.data(), dem_cpu.data(), nullptr, table.data(), info.data(),
       em_x.data(), em.data(), nullptr, dy.data(), nloc, nnei, last_layer_size,

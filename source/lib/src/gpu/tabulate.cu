@@ -535,8 +535,7 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
     const bool active = ii < nnei && ii <= breakpoint;
     const int_64 em_base = block_idx * nnei * MTILE + ii * MTILE;
     const bool is_folded = (ii == breakpoint);
-    const FPTYPE rep_f =
-        static_cast<FPTYPE>(is_folded ? nnei - breakpoint : 1);
+    const FPTYPE rep_f = static_cast<FPTYPE>(is_folded ? nnei - breakpoint : 1);
     FPTYPE Csub = (FPTYPE)0.;
     FPTYPE sum[MTILE] = {(FPTYPE)0.};
     if (active) {
@@ -600,7 +599,8 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
             FPTYPE dot_em_dy = (FPTYPE)0.;
 #pragma unroll
             for (int kk = 0; kk < MTILE; kk++) {
-              const FPTYPE dy_val = rep_f * iteratorA[kk * last_layer_size + jj];
+              const FPTYPE dy_val =
+                  rep_f * iteratorA[kk * last_layer_size + jj];
               sum[kk] += dy_val * res;
               dot_em_dy += reg_em[kk] * dy_val;
             }
@@ -611,7 +611,8 @@ __global__ void tabulate_fusion_se_a_grad_fifth_order_polynomial(
             FPTYPE dot_em_dy = (FPTYPE)0.;
 #pragma unroll
             for (int kk = 0; kk < MTILE; kk++) {
-              const FPTYPE dy_val = rep_f * iteratorA[kk * last_layer_size + jj];
+              const FPTYPE dy_val =
+                  rep_f * iteratorA[kk * last_layer_size + jj];
               sum[kk] += dy_val * res;
               dot_em_dy += reg_em[kk] * dy_val;
             }
