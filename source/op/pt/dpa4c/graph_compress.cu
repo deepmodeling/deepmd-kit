@@ -12,6 +12,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAEvent.h>
 #include <ATen/ops/_assert_async.h>
+#include <ATen/record_function.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -39,6 +40,8 @@
 #include "block_launch.h"
 #include "graph_compress.cuh"
 #include "graph_compress_launch.h"
+#include "local_node_extent.h"
+#include "node_type_summary.h"
 
 namespace {
 
@@ -655,19 +658,6 @@ struct NodeTypeWords {
   unsigned type_present[kTypeWords];
 };
 
-/// Set the bit of `type` in a bitmap of node types. A negative type, and a
-/// type beyond the words of the bitmap, which a launch of more types never
-/// reads, set none.
-__device__ __forceinline__ void mark_type(long type,
-                                          unsigned (&present)[kTypeWords]) {
-#pragma unroll
-  for (int word = 0; word < kTypeWords; ++word) {
-    if (type >> 5 == word) {
-      present[word] |= 1u << (type & 31);
-    }
-  }
-}
-
 /// Fold the node types that the threads of a block have scanned into `words`.
 /// Every thread of the block takes part: `same` tells whether all of the
 /// thread's nodes carry the type of node zero, and `present` the bitmap of
@@ -701,8 +691,7 @@ __global__ void node_type_kernel(long count,
   for (long node = blockIdx.x * static_cast<long>(blockDim.x) + threadIdx.x;
        node < count; node += static_cast<long>(blockDim.x) * gridDim.x) {
     const long type = atype[node];
-    same &= type == first;
-    mark_type(type, present);
+    same &= deepmd::dpa4c::scan_node_type(type, first, present);
   }
   publish_node_types(same, present, words);
 }
@@ -1233,8 +1222,7 @@ __global__ void energy_force_prologue_kernel(
     const long raw = atype[node];
     const long type = raw < 0 ? 0 : raw;
     node_type[node] = type;
-    same &= type == first;
-    mark_type(type, present);
+    same &= deepmd::dpa4c::scan_node_type(raw, first, present);
     long frame = 0;
     long frame_begin = 0;
     if (frame_count > 1) {
@@ -2764,7 +2752,10 @@ dpa4c_canonical_compress_energy_force(
   // A node set with halo rows evaluates its owned rows: the halo rows carry
   // no edges, and every feature of theirs that an edge reads arrives from the
   // rank that owns them.
-  const long owned = halo.owned;
+  const long owned =
+      block_count == 0 && frame_count == 1
+          ? deepmd::LocalNodeExtent::lookup(n_local.data_ptr(), halo.owned)
+          : halo.owned;
   const auto f32 = edge_vec.options().dtype(torch::kFloat32);
   const auto f64 = edge_vec.options().dtype(torch::kFloat64);
   const auto i64 = edge_vec.options().dtype(torch::kInt64);
@@ -2786,20 +2777,24 @@ dpa4c_canonical_compress_energy_force(
   // With further blocks the runs cover the owned rows alone, and every node
   // backward adds its on-site magnetic gradient, so the node buffers the
   // epilogue reads start cleared.
-  auto raw_energy = node_buffer(block_count, {node_count}, f64);
+  const bool clear_rows = block_count > 0 || owned < node_count;
+  auto raw_energy = node_buffer(clear_rows, {node_count}, f64);
   auto seed = torch::empty({node_count}, f64);
   auto node_type = torch::empty({node_count}, i64);
   auto force_fixed = torch::empty({node_count, kForceWords}, i64);
-  auto node_virial = node_buffer(block_count, {node_count, 9}, f32);
+  auto node_virial = node_buffer(clear_rows, {node_count, 9}, f32);
   // The on-site magnetic gradient is node local, so a run writes only its own
   // rows. The neighbour part belongs to source nodes that other runs own and
   // accumulates in fixed point like the force.
-  auto spin_gradient = has_spin ? node_buffer(block_count, {node_count, 3}, f32)
+  auto spin_gradient = has_spin ? node_buffer(clear_rows, {node_count, 3}, f32)
                                 : torch::Tensor();
   auto spin_fixed =
       has_spin ? torch::empty({node_count, kForceWords}, i64) : torch::Tensor();
   auto edge_gradient =
       atom_virial ? torch::empty_like(edge_vec_float) : torch::Tensor();
+  if (atom_virial && owned == 0) {
+    edge_gradient.zero_();
+  }
   const int blocks_of_epilogue = epilogue_blocks(node_count);
   auto words =
       torch::zeros({static_cast<long>(sizeof(EvaluationWords) / sizeof(int))},
@@ -2939,6 +2934,9 @@ dpa4c_canonical_compress_energy_force(
     for (long begin = 0; begin < owned; begin += run) {
       const long count = std::min(run, owned - begin);
       Arguments arguments = first_arguments(begin, count);
+      RECORD_USER_SCOPE_WITH_INPUTS(
+          "deepmd::canonical_local_run",
+          c10::ArrayRef<c10::IValue>({arguments.node_count}));
       dispatch(channels, false, arguments, stream);
 
       // The cotangent replaces the descriptor, which the run no longer needs.
@@ -3021,8 +3019,11 @@ dpa4c_canonical_compress_energy_force(
 // ``prefactor``, ``order`` and ``spacing`` are those of
 // deepmd::latent_charge_sum, whose charged nodes are the owned real nodes of
 // the frames. The per-atom virial and the source CSR follow
-// dpa4c_canonical_compress_energy_force; the descriptor carries no spin
-// condition and the model no analytical pair potential.
+// dpa4c_canonical_compress_energy_force, and the descriptor carries no spin
+// condition. When ``pair_table`` is not empty, the edge backward of every run
+// also evaluates the analytical pair potential of a bridged model, whose
+// energy joins the node energy and whose slope joins the edge gradient
+// exactly as in dpa4c_canonical_compress_energy_force.
 std::tuple<torch::Tensor,
            torch::Tensor,
            torch::Tensor,
@@ -3091,7 +3092,8 @@ dpa4c_canonical_compress_long_range_energy_force(
     std::optional<torch::Tensor> blocks,
     std::optional<torch::Tensor> halo_send,
     std::optional<torch::Tensor> halo_swaps,
-    std::optional<std::vector<double>> block_rcut) {
+    std::optional<std::vector<double>> block_rcut,
+    std::optional<torch::Tensor> pair_table) {
   constexpr const char* kOp =
       "dpa4c_canonical_compress_long_range_energy_force";
   const bool atom_virial = check_energy_force_inputs(
@@ -3356,6 +3358,11 @@ dpa4c_canonical_compress_long_range_energy_force(
       arguments.edge_gradient =
           atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
       arguments.clear_padding = begin + count == owned;
+      if (pair_table.has_value() && pair_table->numel() != 0) {
+        attach_pair_term(arguments, *pair_table, edge_vec.device(),
+                         seed.data_ptr<double>() + begin,
+                         raw_energy.data_ptr<double>() + begin);
+      }
     };
     const EdgeGraph graph{destination_row_ptr, source, edge_vec_float};
     const BlockHead head{nullptr, form_cotangent};
@@ -3400,6 +3407,10 @@ dpa4c_canonical_compress_long_range_energy_force(
     arguments.edge_gradient =
         atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
     arguments.clear_padding = true;
+    if (pair_table.has_value() && pair_table->numel() != 0) {
+      attach_pair_term(arguments, *pair_table, edge_vec.device(),
+                       seed.data_ptr<double>(), raw_energy.data_ptr<double>());
+    }
     dispatch(channels, true, arguments, stream);
   }
 

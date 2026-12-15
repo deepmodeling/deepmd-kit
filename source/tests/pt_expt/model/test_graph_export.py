@@ -186,12 +186,11 @@ def test_graph_export_aparam_flat_node_axis():
     model = get_model(config).to("cpu")
     model.eval()
 
-    exported, _meta, _dj, _keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
-        model_json_override=None,
         lower_kind="graph",
     )
-    loaded = exported.module()
+    loaded = lower.program.module()
     # ``_trace_and_export`` moves the exported program to ``env.DEVICE``; run the
     # eager reference there too so both sides use matching-device inputs.
     model.to(env.DEVICE)

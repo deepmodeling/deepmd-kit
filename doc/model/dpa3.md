@@ -175,6 +175,8 @@ DPA3 supports both the [standard data format](../data/system.md) and the [mixed 
 
 Type embedding is within this descriptor with the same dimension as the node embedding: {ref}`n_dim <model[standard]/descriptor[dpa3]/repflow/n_dim>` argument.
 
+For systems with different total charges or spin multiplicities, see [frame charge and spin multiplicity](train-energy-spin.md#frame-charge-and-spin-multiplicity).
+
 ## Model compression
 
 Model compression is not supported in this descriptor.

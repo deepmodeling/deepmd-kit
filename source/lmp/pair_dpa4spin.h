@@ -32,18 +32,10 @@ namespace deepmd_compat = deepmd::hpp;
 #include <string>
 #include <vector>
 
-#include "comm_brick.h"
 #include "model_deviation.h"
 #include "pair.h"
 
 namespace LAMMPS_NS {
-
-// Opens the ghost-swap metadata that CommBrick keeps protected. The host
-// neighbor-list interface of the model carries it so that a domain-decomposed
-// run can describe its halo to the backend.
-class CommBrickDPA4Spin : public CommBrick {
-  friend class PairDPA4Spin;
-};
 
 // Host pair style for native-spin models, where the magnetic moment enters the
 // descriptor as an equivariant input and there are no virtual atoms. Either
@@ -58,9 +50,8 @@ class CommBrickDPA4Spin : public CommBrick {
 //
 // The first model drives the dynamics; the further models of an ensemble are
 // evaluated on the same neighbor list at the steps that write the model
-// deviation. The style passes no frame or atomic parameters, so a model that
-// requires one must carry its default. A charge state, being fixed for the
-// whole run, is named once on the pair_style line and handed to every model.
+// deviation. All models use the same frame and atomic parameters and charge
+// state.
 //
 // The device-resident variant is ``dpa4spin/kk``; it needs the compact
 // canonical artifact and evaluates it without the per-step host marshaling.
@@ -94,6 +85,7 @@ class PairDPA4Spin : public Pair {
   void read_restart(FILE*) override { is_restart = true; }
 
  protected:
+  virtual int model_device() { return get_node_rank(); }
   void allocate();
   // Emit the DeePMD-kit and LAMMPS module banner through the LAMMPS logger.
   void print_summary(const std::string& pre) const;
@@ -106,6 +98,9 @@ class PairDPA4Spin : public Pair {
 
   // The first model of the ensemble, which drives the dynamics, and the
   // others, evaluated at the steps that write the model deviation.
+  std::vector<double> fparam, aparam;
+  std::string frame_compute_id, frame_fix_id, atom_compute_id, atom_fix_id;
+  int frame_fix_index = -1;
   deepmd_compat::DeepSpin deep_spin;
   std::deque<deepmd_compat::DeepSpin> ensemble;
   ModelDeviation model_deviation;
@@ -121,9 +116,6 @@ class PairDPA4Spin : public Pair {
   double ener_unit_cvt_factor, dist_unit_cvt_factor, force_unit_cvt_factor;
   // The run continues a restart, whose model-deviation file it appends to.
   bool is_restart;
-
- private:
-  CommBrickDPA4Spin* commdata_;
 };
 
 }  // namespace LAMMPS_NS

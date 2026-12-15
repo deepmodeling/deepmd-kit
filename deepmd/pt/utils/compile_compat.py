@@ -26,6 +26,7 @@ from __future__ import (
 import logging
 import os
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -33,6 +34,15 @@ import torch
 from packaging.version import (
     Version,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
+    from torch._inductor.codegen.cpp_wrapper_cpu import (
+        CppWrapperCpu,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +58,7 @@ __all__ = [
     "get_task_buffer_values",
     "is_prime",
     "next_safe_prime",
+    "patch_aoti_int_array_cache",
     "patch_inductor_autotune_benchmark_tolerance",
     "patch_inductor_force_int64_indexing",
     "patch_inductor_stable_sort_fallback",
@@ -170,6 +181,40 @@ def apply_global_compile_patches() -> None:
     # patched.
     if _torch_release() in _DIVISIBILITY_REGRESSION_TORCH:
         patch_inductor_symbolic_divisibility()
+
+
+def _codegen_int_array_var(
+    self: CppWrapperCpu,
+    int_array: str,
+    writeline: Callable[[str], None],
+    known_statically: bool = False,
+    graph: object | None = None,
+) -> str:
+    # Bound methods of the same writer compare equal across attribute lookups.
+    # Retaining the callable also prevents two temporary writers from aliasing.
+    key = (int_array, writeline, known_statically, id(graph))
+    cache = self.codegen_int_array_var_cache
+    if key not in cache:
+        cache[key] = self._codegen_int_array_var_impl(
+            int_array, writeline, known_statically
+        )
+    return cache[key]
+
+
+def patch_aoti_int_array_cache() -> None:
+    """Scope C++ size/stride declarations to their output writer on PyTorch 2.10-2.12.
+
+    Inductor keys this cache on the id of a temporary bound method. Python
+    may reuse that id for a different buffer, leaving generated C++ with a
+    reference to an array declared in another scope (pytorch/pytorch#178147).
+    CPU and CUDA AOTI wrappers share the declaration emitter.
+    """
+    if (2, 10) <= _torch_release() < (2, 13):
+        from torch._inductor.codegen.cpp_wrapper_cpu import (
+            CppWrapperCpu,
+        )
+
+        CppWrapperCpu.codegen_int_array_var = _codegen_int_array_var
 
 
 def patch_inductor_force_int64_indexing() -> None:

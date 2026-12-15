@@ -18,7 +18,11 @@ from unittest import (
 import pytest
 import torch
 
+from deepmd.pt_expt.model.get_model import (
+    get_model,
+)
 from deepmd.pt_expt.utils import (
+    aoti,
     serialization,
 )
 
@@ -278,12 +282,16 @@ def test_communication_artifact_is_optional(
     """The default includes communication; a single-process export omits it."""
     data = {"model": {"type": "dpa4"}}
 
-    def trace(*args: object, **kwargs: object) -> tuple:
-        return (
+    def trace(*args: object, **kwargs: object) -> serialization._TracedLower:
+        assert kwargs["aoti"] is True
+        return serialization._TracedLower(
             None,
-            {"has_comm_artifact": True, "has_chg_spin_ebd": False},
-            data,
-            ["energy"],
+            {
+                "has_comm_artifact": True,
+                "has_chg_spin_ebd": False,
+                "output_keys": ["energy"],
+            },
+            aoti.CUDAFreezeProfile(sample_atoms=19),
         )
 
     def compile_package(exported: object, package_path: str, **kwargs: object) -> None:
@@ -297,13 +305,109 @@ def test_communication_artifact_is_optional(
         "torch._inductor.aoti_compile_and_package", side_effect=compile_package
     ) as compile_mock:
         serialization.deserialize_to_file(
-            str(output), data, lower_kind="graph", **kwargs
+            str(output),
+            data,
+            model_json_override={"model": {"compressed": True}},
+            lower_kind="graph",
+            **kwargs,
         )
 
     assert compile_mock.call_count == (1 if single_process else 2)
+    for call in compile_mock.call_args_list:
+        options = call.kwargs["inductor_configs"]
+        assert options["realize_opcount_threshold"] == 0
+        assert not options.get("max_autotune_gemm")
     with zipfile.ZipFile(output) as archive:
+        assert json.loads(archive.read("model/extra/model.json")) == {
+            "model": {"compressed": True}
+        }
         metadata = json.loads(archive.read("model/extra/metadata.json"))
+        assert metadata["freeze_profile"] == [19, 0]
+        assert not metadata["autotune_gemm"]
         assert metadata["has_comm_artifact"] is (not single_process)
         assert ("model/extra/forward_lower_with_comm.pt2" in archive.namelist()) is (
             not single_process
         )
+
+
+def test_hybrid_freeze_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The widest trace and the most conservative fusion policy win independently."""
+    leaf = {
+        "type": "se_e2_a",
+        "sel": [4],
+        "rcut": 4.0,
+        "rcut_smth": 3.5,
+        "neuron": [4, 8],
+        "axis_neuron": 2,
+    }
+    model = get_model(
+        {
+            "type_map": ["H"],
+            "descriptor": {"type": "hybrid", "list": [leaf.copy(), leaf.copy()]},
+            "fitting_net": {"neuron": [4]},
+        }
+    )
+    children = model.atomic_model.descriptor.descrpt_list
+    tuned = aoti.CUDAFreezeProfile(
+        sample_atoms=127, realize_opcount_threshold=30, autotune_gemm=True
+    )
+    prepare = mock.Mock(return_value=tuned)
+    monkeypatch.setattr(children[0], "prepare_cuda_freeze", prepare, raising=False)
+    assert aoti.prepare_cuda_freeze(model, graph=True) == aoti.CUDAFreezeProfile(
+        sample_atoms=127
+    )
+    prepare.assert_called_once_with()
+
+    children[1] = children[0]
+    prepare.reset_mock()
+    shared = torch.nn.ModuleList([model.atomic_model.descriptor, children[0]])
+    assert aoti.prepare_cuda_freeze(shared, graph=True) == tuned
+    prepare.assert_called_once_with()
+    assert not aoti.prepare_cuda_freeze(model, graph=False).autotune_gemm
+
+    # A different trace size alone does not opt the model into GEMM tuning.
+    prepare.return_value = aoti.CUDAFreezeProfile(sample_atoms=19)
+    assert not aoti.prepare_cuda_freeze(model, graph=True).autotune_gemm
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_gemm_epilogue_retry(monkeypatch: pytest.MonkeyPatch, wrapped: bool) -> None:
+    """A failed epilogue retries once with the same GEMM candidates."""
+    from torch._inductor import (
+        exc,
+    )
+
+    if wrapped:
+        if not hasattr(exc, "InductorError"):
+            pytest.skip("this PyTorch version reports compiler errors directly")
+        failure = exc.InductorError(AssertionError("range"), None)
+    else:
+        monkeypatch.delattr(exc, "InductorError", raising=False)
+        failure = exc.CppWrapperCodegenError("epilogue")
+    compiler = mock.Mock(side_effect=[failure, None])
+    monkeypatch.setattr("torch._inductor.aoti_compile_and_package", compiler)
+    options = {
+        "epilogue_fusion": True,
+        "max_autotune_gemm": True,
+        "max_autotune_gemm_backends": "ATEN,TRITON",
+    }
+    aoti.compile_lower_package(None, "unused.pt2", options)
+    assert [call.kwargs["inductor_configs"] for call in compiler.call_args_list] == [
+        options,
+        {**options, "epilogue_fusion": False},
+    ]
+    assert options["epilogue_fusion"]
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("invalid package"), AssertionError("inputs")]
+)
+def test_gemm_epilogue_does_not_retry_packaging(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    compiler = mock.Mock(side_effect=failure)
+    monkeypatch.setattr("torch._inductor.aoti_compile_and_package", compiler)
+    with pytest.raises(type(failure)) as caught:
+        aoti.compile_lower_package(None, "unused.pt2", {"epilogue_fusion": True})
+    assert caught.value is failure
+    compiler.assert_called_once()

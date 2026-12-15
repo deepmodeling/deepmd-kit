@@ -524,6 +524,92 @@ def test_automatic_freeze_reuses_kernel_policy(
     )
 
 
+def _assert_pt_expt_freeze_handoff(
+    checkpoint: Path,
+    head: str | None,
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def write_artifact(source: str, output: str, **kwargs: object) -> None:
+        Path(output).write_bytes(b"export")
+
+    exporter = mock.Mock(side_effect=write_artifact)
+    monkeypatch.setattr("deepmd.pt_expt.entrypoints.main.freeze", exporter)
+
+    def load(model_file: str, **kwargs: object) -> object:
+        if model_file.endswith(".pt"):
+            result = DeepPot(model_file, **kwargs)
+            assert result.deep_eval.metadata["lower_input_kind"] == "graph"
+            assert result.deep_eval._selected_head == expected
+            return result
+        result = mock.Mock()
+        result.get_type_map.return_value = ["O", "H"]
+        result.get_ntypes.return_value = 2
+        return result
+
+    # Exercise real eager selection and DP(freeze=True), replacing the exporter
+    # exactly at the handoff. No export graph or .pt2 compilation is performed.
+    with mock.patch("deepmd.calculator.DeepPot", side_effect=load):
+        DP(checkpoint, head=head, freeze=True)
+    exporter.assert_called_once_with(
+        str(checkpoint),
+        mock.ANY,
+        head=expected,
+        lower_kind="graph",
+        with_comm=False,
+        compress=False,
+    )
+    assert checkpoint.with_name("model-ase_single.pt2").read_bytes() == b"export"
+
+
+@pytest.mark.parametrize(
+    ("head", "expected"),
+    [
+        ("MaterialAlias", "first"),
+        ("materialalias", "first"),
+        ("FIRST", "first"),
+        ("SECOND", "second"),
+        ("Default", "second"),
+        (None, "second"),
+    ],
+)
+def test_pt_expt_freeze_reuses_resolved_head(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    head: str | None,
+    expected: str,
+) -> None:
+    """Named aliases and Default target different graph-eligible branches."""
+    from deepmd.pt_expt.model.get_model import (
+        get_model,
+    )
+    from deepmd.pt_expt.train.wrapper import (
+        ModelWrapper,
+    )
+
+    first = _config("dpa1")
+    first["model_branch_alias"] = ["MaterialAlias"]
+    second = copy.deepcopy(first)
+    second["model_branch_alias"] = ["Default"]
+    params = {"model_dict": {"first": first, "second": second}}
+    models = {
+        name: get_model(copy.deepcopy(config)).to("cpu").eval()
+        for name, config in params["model_dict"].items()
+    }
+    wrapper = ModelWrapper(models, model_params=params)
+    checkpoint = tmp_path / "model.pt"
+    torch.save({"model": wrapper.state_dict()}, checkpoint)
+    _assert_pt_expt_freeze_handoff(checkpoint, head, expected, monkeypatch)
+
+
+@pytest.mark.parametrize("head", [None, "Default"])
+def test_single_task_pt_expt_freeze_keeps_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head: str | None
+) -> None:
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa1")
+    _assert_pt_expt_freeze_handoff(checkpoint, head, None, monkeypatch)
+
+
 @pytest.mark.parametrize("kind", ["pt-dense", "dense", "dpa3"])
 @pytest.mark.parametrize("freeze", [False, True])
 def test_ineligible_checkpoint_keeps_eager_inference(

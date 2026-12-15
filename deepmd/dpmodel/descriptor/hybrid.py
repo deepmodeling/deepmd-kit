@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import math
+from collections.abc import (
+    Iterator,
+)
 from typing import (
     Any,
     NoReturn,
@@ -131,6 +134,10 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         return any(
             descriptor.requires_full_neighbor_list() for descriptor in self.descrpt_list
         )
+
+    def iter_leaf_descriptors(self) -> Iterator[BaseDescriptor]:
+        for descriptor in self.descrpt_list:
+            yield from descriptor.iter_leaf_descriptors()
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""

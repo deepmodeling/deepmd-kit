@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Older LAMMPS style generators only copy guards inside PAIR_CLASS.
+// The device pair style is available when the LAMMPS Kokkos package is enabled.
 #ifdef PAIR_CLASS
 #ifdef LMP_KOKKOS
 // clang-format off
@@ -7,8 +7,9 @@ PairStyle(deepmd/kk,PairDeepMDKokkos<LMPDeviceType>);
 PairStyle(deepmd/kk/device,PairDeepMDKokkos<LMPDeviceType>);
 PairStyle(deepmd/kk/host,PairDeepMDKokkos<LMPHostType>);
 // clang-format on
-#endif  // LMP_KOKKOS
+#endif
 #else
+
 #ifdef LMP_KOKKOS
 
 #ifndef LAMMPS_VERSION_NUMBER
@@ -96,6 +97,7 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
   std::vector<double> output_virial();
 
  protected:
+  int model_device() override;
   // Model node set and, for a compact canonical artifact, the graph itself.
   CompactCanonicalGraphKokkos<DeviceType> compact_graph;
   Kokkos::View<int*, DeviceType>
@@ -147,4 +149,5 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
 
 #endif
 #endif  // LMP_KOKKOS
-#endif  // PAIR_CLASS
+
+#endif

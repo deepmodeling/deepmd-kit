@@ -227,13 +227,12 @@ def test_with_comm_export_traces_the_exchange(config: dict) -> None:
     ensure_comm_registered()
     model = _perturb(get_model(copy.deepcopy(config)).to("cpu").eval())
     assert _needs_with_comm_artifact(model, lower_kind="graph")
-    exported, _metadata, _model_json, _keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
-        model_json_override=None,
         with_comm_dict=True,
         lower_kind="graph",
     )
-    assert "deepmd_export.border_op" in str(exported.module().code)
+    assert "deepmd_export.border_op" in str(lower.program.module().code)
 
 
 def test_single_block_needs_no_with_comm_artifact() -> None:

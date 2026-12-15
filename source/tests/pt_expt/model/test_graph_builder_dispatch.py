@@ -3,6 +3,10 @@
 perf-only equivalent of 'dense' (same energy + force); dpmodel/jax fail-fast.
 """
 
+import sys
+from types import (
+    ModuleType,
+)
 from unittest.mock import (
     patch,
 )
@@ -34,6 +38,15 @@ from deepmd.pt_expt.utils.vesin_neighbor_list import (
 )
 
 GLOBAL_SEED = 20240101
+
+
+def test_vesin_torch_availability(monkeypatch):
+    module = ModuleType("vesin_torch")
+    monkeypatch.setitem(sys.modules, "vesin.torch", None)
+    monkeypatch.setitem(sys.modules, "vesin_torch", module)
+    assert not is_vesin_torch_available()
+    monkeypatch.setattr(module, "NeighborList", object, raising=False)
+    assert is_vesin_torch_available()
 
 
 def _make_model():

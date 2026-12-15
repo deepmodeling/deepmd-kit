@@ -4239,7 +4239,7 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
         ("rules", []),
     ):
         fitting_routes._ROUTE_TABLES[(fingerprint, key)] = tuple(table)
-        exported, _metadata, _model_json, _output_keys = _trace_and_export(
+        lower = _trace_and_export(
             {"model": model.serialize()},
             lower_kind="dpa_canonical",
             do_atomic_virial=True,
@@ -4254,7 +4254,7 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
             node.args[position]
             if len(node.args) > position
             else node.kwargs.get("fitting_routes")
-            for node in exported.graph_module.graph.nodes
+            for node in lower.program.graph_module.graph.nodes
             if "dpa4c_canonical_compress_energy_force" in str(node.target)
         ]
         archive = os.path.join(directory, f"{name}.pt2")

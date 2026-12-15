@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Older LAMMPS style generators only copy guards inside PAIR_CLASS.
+// The device pair style is available when the LAMMPS Kokkos package is enabled.
 #ifdef PAIR_CLASS
 #ifdef LMP_KOKKOS
 // clang-format off
@@ -7,8 +7,9 @@ PairStyle(dpa4spin/kk,PairDPA4SpinKokkos<LMPDeviceType>);
 PairStyle(dpa4spin/kk/device,PairDPA4SpinKokkos<LMPDeviceType>);
 PairStyle(dpa4spin/kk/host,PairDPA4SpinKokkos<LMPHostType>);
 // clang-format on
-#endif  // LMP_KOKKOS
+#endif
 #else
+
 #ifdef LMP_KOKKOS
 
 #ifndef LAMMPS_VERSION_NUMBER
@@ -88,9 +89,10 @@ class PairDPA4SpinKokkos : public PairDPA4Spin, public KokkosBase {
   // Gather the per-node magnetic moment from the Kokkos ``sp`` array. Public
   // because it launches an extended device lambda, which CUDA forbids inside
   // non-public members.
-  void gather_moment_device();
+  void gather_moment_device(int rows);
 
  protected:
+  int model_device() override;
   // Model node set and the compact canonical graph over it.
   CompactCanonicalGraphKokkos<DeviceType> compact_graph;
   bool multi_rank;  // domain-decomposed run -> extended (local+ghost) node set
@@ -131,4 +133,5 @@ class PairDPA4SpinKokkos : public PairDPA4Spin, public KokkosBase {
 
 #endif
 #endif  // LMP_KOKKOS
-#endif  // PAIR_CLASS
+
+#endif
