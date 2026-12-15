@@ -31,7 +31,7 @@ def test_kokkos_pressure(tmp_path, base):
     with zipfile.ZipFile(model) as archive:
         species = json.loads(archive.read("model/extra/metadata.json"))["type_map"][0]
 
-    def pressure(style, newton, per_atom, ranks=1, *, scaled=False):
+    def pressure(style, newton, per_atom, ranks=1, *, scale=None):
         args = [lmp]
         if style.endswith("/kk"):
             args += [
@@ -53,6 +53,7 @@ def test_kokkos_pressure(tmp_path, base):
                     if newton
                     else []
                 ),
+                *(["comm/pair/forward", "host"] if scale == "atom" else []),
                 "gpu/aware",
                 "off",
             ]
@@ -68,8 +69,8 @@ def test_kokkos_pressure(tmp_path, base):
             + ("set atom * spin/atom 1.2 0 0 1\n" if base == "dpa4spin" else "")
             + "velocity all set 0 0 0\n"
             + (
-                f"variable scale atom 0.5\npair_style hybrid/scaled v_scale {style} {model}\npair_coeff * * {style} {species}\n"
-                if scaled
+                f"variable scale {scale} 0.5\npair_style hybrid/scaled/kk v_scale {style} {model}\npair_coeff * * {style} {species}\n"
+                if scale
                 else f"pair_style {style} {model}\npair_coeff * * {species}\n"
             )
             + (
@@ -115,12 +116,21 @@ def test_kokkos_pressure(tmp_path, base):
     reference_forces = np.loadtxt(tmp_path / "forces", skiprows=9)
     # LAMMPS hybrid/scaled does not support atom_style spin.
     if base == "deepmd":
-        np.testing.assert_allclose(
-            pressure(base, "on", False, scaled=True),
-            0.5 * reference,
-            rtol=1e-4,
-            atol=1e-5,
-        )
+        for scale in ("equal", "atom"):
+            # Atom-style weights scale forces but contribute no explicit global virial.
+            actual = pressure("deepmd/kk", "on", False, scale=scale)
+            np.testing.assert_allclose(
+                actual,
+                0.5 * reference if scale == "equal" else 0.0,
+                rtol=1e-4,
+                atol=1e-5,
+            )
+            np.testing.assert_allclose(
+                np.loadtxt(tmp_path / "forces", skiprows=9)[:, 1:],
+                0.5 * reference_forces[:, 1:],
+                rtol=1e-4,
+                atol=1e-5,
+            )
     default = pressure(f"{base}/kk", None, False, ranks=2)
     np.testing.assert_allclose(default, reference, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(
