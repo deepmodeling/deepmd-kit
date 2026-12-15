@@ -157,6 +157,7 @@ from deepmd.calculator import DP, SpinFilter
 
 atoms = bulk("Fe", "bcc", a=2.87)
 atoms.calc = DP(model="spin.pt2")
+atoms.set_initial_magnetic_moments(None)
 atoms.set_initial_magnetic_moments([[0.0, 0.0, 2.2]])
 BFGS(SpinFilter(atoms)).run(fmax=0.01)
 print(atoms.get_initial_magnetic_moments())
