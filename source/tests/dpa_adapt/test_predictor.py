@@ -473,6 +473,46 @@ class TestRfUncertainty:
             "RF tree-level std should be > 0 for some samples"
         )
 
+    def test_multioutput_committee(self, tmp_path):
+        system = tmp_path / "sys"
+        system.mkdir()
+        _make_multi_npy_system(system, n_frames=20)
+        pred = DPAPredictor(_make_multioutput_rf_bundle(tmp_path), n_committee=3)
+        labels = np.arange(40).reshape(20, 2)
+        with (
+            patch.object(
+                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
+            ),
+            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
+        ):
+            pred.fit(str(system), labels=labels)
+            result = pred.predict(str(system), return_uncertainty=True)
+        assert np.all(np.any(result.uncertainty > 0, axis=0))
+        assert [member[-1].estimator.random_state for member in pred.estimators_] == [
+            0,
+            1,
+            2,
+        ]
+
+    def test_interrupted_committee_fit(self, tmp_path):
+        system = tmp_path / "sys"
+        system.mkdir()
+        _make_npy_system(system, n_frames=20)
+        pred = DPAPredictor(_make_rf_bundle(tmp_path), n_committee=3)
+        with (
+            patch.object(
+                DPAFineTuner, "_load_descriptor_model", _mock_load_descriptor_model
+            ),
+            patch.object(DPAFineTuner, "_extract_features", _mock_extract_features),
+            patch.object(
+                type(pred._predictor), "fit", side_effect=[None, RuntimeError("stop")]
+            ),
+            pytest.raises(RuntimeError, match="stop"),
+        ):
+            pred.fit(str(system), target_key="energy")
+        with pytest.raises(RuntimeError, match="fit"):
+            pred.predict(str(system), return_uncertainty=True)
+
     def test_multioutput_rf_uncertainty(self, tmp_path):
         system = tmp_path / "sys"
         system.mkdir()

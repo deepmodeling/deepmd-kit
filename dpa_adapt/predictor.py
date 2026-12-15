@@ -220,21 +220,24 @@ class DPAPredictor:
 
         y_flat = y.ravel() if y.ndim == 1 or y.shape[-1] == 1 else y
 
-        self.estimators_ = []
+        members = []
         for seed in range(self.n_committee):
             est = clone(self._predictor)
-            try:
-                est[-1].set_params(random_state=seed)
-            except ValueError:
-                # Estimator does not support random_state (e.g. KNeighborsRegressor);
-                # training with the default clone is fine — no ensemble diversity needed.
-                pass
+            head = est[-1]
+            params = {
+                k: seed
+                for k in head.get_params()
+                if k.split("__")[-1] == "random_state"
+            }
+            head.set_params(**params)
             est.fit(features, y_flat)
-            self.estimators_.append(est)
+            members.append(est)
 
-        preds = np.array([e.predict(features) for e in self.estimators_])
+        preds = np.stack([member.predict(features) for member in members])
         preds = preds.reshape(self.n_committee, -1, self._task_dim)
         self.uncertainty_threshold_ = float(np.percentile(np.std(preds, axis=0), 95))
+
+        self.estimators_ = members
 
     def _extract_and_condition(
         self, data: str | list[str], fmt: str | None
