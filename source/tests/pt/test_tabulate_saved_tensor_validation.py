@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.utils.tabulate import tabulate_fusion as dpmodel_tabulate_fusion
 from deepmd.pt.cxx_op import (
     ENABLE_CUSTOMIZED_OP,
 )
@@ -178,7 +179,7 @@ def test_forward_rejects_mismatched_em_rank(op_name: str) -> None:
 
 
 class _DummyTabulate(BaseTabulate):
-    """Minimal concrete BaseTabulate for testing producer row sizing."""
+    """Minimal concrete BaseTabulate for testing producer grid alignment."""
 
     def __init__(
         self,
@@ -205,15 +206,35 @@ class _DummyTabulate(BaseTabulate):
             [self._upper_bound], dtype=np.float64
         )
 
+    @staticmethod
+    def eval_embedding(xx: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Channel 0: identity x; channel 1: smooth nonlinear tanh(0.3x) + 0.1x.
+
+        Channel 0 catches any row-index shift at region boundaries immediately,
+        while channel 1 catches wrong Hermite step widths (``tt``) at interval
+        midpoints on both sides of each fine/coarse boundary.
+        """
+        x = np.asarray(xx, dtype=np.float64)
+        t = np.tanh(0.3 * x)
+        sech2 = 1.0 - t * t
+        v0, d1_0, d2_0 = x, np.ones_like(x), np.zeros_like(x)
+        v1 = t + 0.1 * x
+        d1_1 = 0.3 * sech2 + 0.1
+        d2_1 = -0.18 * t * sech2
+        vals = np.stack([v0, v1], axis=-1)
+        d1 = np.stack([d1_0, d1_1], axis=-1)
+        d2 = np.stack([d2_0, d2_1], axis=-1)
+        return vals, d1, d2
+
     def _make_data(
         self, xx: np.ndarray, idx: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        vals = np.broadcast_to(xx[:, None], (len(xx), self.last_layer_size)).astype(
-            self.data_type, copy=True
+        vals, d1, d2 = self.eval_embedding(xx)
+        return (
+            vals.astype(self.data_type, copy=True),
+            d1.astype(self.data_type, copy=True),
+            d2.astype(self.data_type, copy=True),
         )
-        d1 = np.ones_like(vals)
-        d2 = np.zeros_like(vals)
-        return vals, d1, d2
 
     def _get_descrpt_type(self) -> str:
         return self.descrpt_type
@@ -231,19 +252,116 @@ class _DummyTabulate(BaseTabulate):
         self._convert_numpy_float_to_int()
 
 
+def _expected_extrapolated_values(
+    xs: np.ndarray, min_bound: float, max_bound: float
+) -> np.ndarray:
+    """Reference embedding values with C1 linear extrapolation outside [min, max]."""
+    vals, _, _ = _DummyTabulate.eval_embedding(xs)
+    v_min, d_min, _ = _DummyTabulate.eval_embedding(np.array([min_bound]))
+    v_max, d_max, _ = _DummyTabulate.eval_embedding(np.array([max_bound]))
+    out = vals.copy()
+    low_mask = xs < min_bound
+    if np.any(low_mask):
+        out[low_mask] = v_min[0] + d_min[0] * (xs[low_mask, None] - min_bound)
+    high_mask = xs >= max_bound
+    if np.any(high_mask):
+        out[high_mask] = v_max[0] + d_max[0] * (xs[high_mask, None] - max_bound)
+    return out
+
+
+def _eval_native_op_per_sample(
+    op_name: str,
+    table: torch.Tensor,
+    table_info: torch.Tensor,
+    xs: np.ndarray,
+    torch_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Evaluate a native PyTorch tabulate op at scalar inputs ``xs``."""
+    n = len(xs)
+    if op_name == "se_r":
+        em = torch.tensor(xs, dtype=torch_dtype, device=env.DEVICE).reshape(n, 1)
+        out = torch.ops.deepmd.tabulate_fusion_se_r(table, table_info, em, 2)[0]
+        return out[:, 0, :]
+    if op_name in ("se_a", "se_atten"):
+        em_x = torch.tensor(xs, dtype=torch_dtype, device=env.DEVICE).reshape(n, 1)
+        em = torch.zeros((n, 1, 4), dtype=torch_dtype, device=env.DEVICE)
+        em[:, 0, 0] = 1.0
+        if op_name == "se_a":
+            out = torch.ops.deepmd.tabulate_fusion_se_a(table, table_info, em_x, em, 2)[
+                0
+            ]
+        else:
+            # se_atten computes var * two_embed + var; zeros recover var directly.
+            two_embed = torch.zeros((n, 2), dtype=torch_dtype, device=env.DEVICE)
+            out = torch.ops.deepmd.tabulate_fusion_se_atten(
+                table, table_info, em_x, em, two_embed, 2, False
+            )[0]
+        return out[:, 0, :]
+    em_x = torch.tensor(xs, dtype=torch_dtype, device=env.DEVICE).reshape(n, 1)
+    em = torch.ones((n, 1, 1), dtype=torch_dtype, device=env.DEVICE)
+    op = getattr(torch.ops.deepmd, f"tabulate_fusion_{op_name}")
+    out = op(table, table_info, em_x, em, 2)[0]
+    return out.reshape(n, 2)
+
+
+@pytest.mark.parametrize(
+    ("descrpt_type", "lower", "upper", "extrapolate", "stride0", "dtype"),
+    [
+        # Documented non-divisible step: 1 / 0.009 = 111.111... collides at x = 1.
+        ("A", 0.0, 1.0, 5.0, 0.009, np.float64),
+        ("R", 0.0, 1.0, 5.0, 0.009, np.float64),
+        ("Atten", 0.0, 1.0, 5.0, 0.009, np.float64),
+        # Float32 rounding truncates (1 - 0) / float32(0.001) to 999 (< 1000).
+        ("A", 0.0, 1.0, 5.0, 0.001, np.float32),
+        # Float64 rounding truncates (5 - (-2)) / 0.07 to 99 (< 100);
+        # non-divisible span (7 - (-3)) / 0.07 = 142.857... collides in float32.
+        ("A", -2.0, 5.0, 5.0, 0.07, np.float64),
+        ("A", -3.0, 7.0, 5.0, 0.07, np.float32),
+        # Symmetric SE-T / SE-T-TEBD lower coarse mismatch: (-21 - (-105)) / 10 = 8.4.
+        ("T", -21.0, 21.0, 5.0, 1.0, np.float64),
+        ("T_TEBD", -21.0, 21.0, 5.0, 1.0, np.float64),
+        # Symmetric fine region mismatch.
+        ("T", -2.0, 2.0, 5.0, 0.09, np.float64),
+    ],
+)
+def test_producer_rejects_misaligned_grids(
+    descrpt_type: str,
+    lower: float,
+    upper: float,
+    extrapolate: float,
+    stride0: float,
+    dtype: type,
+) -> None:
+    """BaseTabulate.build must reject grids that collide under native locators."""
+    tab = _DummyTabulate(descrpt_type, lower, upper, dtype, last_layer_size=2)
+    with pytest.raises(ValueError, match="Unsupported tabulation grid"):
+        tab.build(
+            min_nbor_dist=0.5,
+            extrapolate=extrapolate,
+            stride0=stride0,
+            stride1=10.0 * stride0,
+        )
+
+
 @pytest.mark.parametrize(
     ("descrpt_type", "op_name", "lower", "upper", "extrapolate", "stride0", "dtype"),
     [
-        ("A", "se_a", 0.0, 1.0, 5.0, 0.009, np.float64),
-        ("A", "se_a", -2.0, 5.0, 5.0, 0.07, np.float32),
+        ("A", "se_a", 0.0, 1.0, 5.0, 0.01, np.float64),
+        ("A", "se_a", 0.0, 1.0, 5.0, 0.01, np.float32),
+        ("A", "se_a", -2.0, 5.0, 5.0, 0.01, np.float32),
         ("A", "se_a", 0.0, 1.0, 1.0, 0.01, np.float64),
+        ("A", "se_a", 0.0, 1.0, 2.5, 0.1, np.float64),
+        ("R", "se_r", 0.0, 1.0, 5.0, 0.01, np.float64),
         ("R", "se_r", 0.0, 1.0, 1.0, 0.01, np.float64),
-        ("Atten", "se_atten", 0.0, 1.0, 5.0, 0.009, np.float64),
-        ("T", "se_t", -21.0, 21.0, 5.0, 1.0, np.float64),
+        ("Atten", "se_atten", 0.0, 1.0, 5.0, 0.01, np.float64),
+        ("T", "se_t", -2.0, 2.0, 5.0, 0.1, np.float64),
+        ("T", "se_t", -2.0, 2.0, 5.0, 0.1, np.float32),
+        ("T", "se_t", -2.0, 2.0, 1.0, 0.1, np.float64),
+        ("T_TEBD", "se_t_tebd", -2.0, 2.0, 5.0, 0.1, np.float64),
         ("T_TEBD", "se_t_tebd", -21.0, 21.0, 1.0, 0.1, np.float64),
     ],
 )
-def test_producer_tables_satisfy_native_op_validation(
+def test_producer_to_native_op_boundary_accuracy(
     descrpt_type: str,
     op_name: str,
     lower: float,
@@ -252,41 +370,79 @@ def test_producer_tables_satisfy_native_op_validation(
     stride0: float,
     dtype: type,
 ) -> None:
-    """Tables produced by BaseTabulate.build must pass native op validation."""
+    """Compressed tables must agree numerically across every region boundary."""
     stride1 = 10.0 * stride0
+    symmetric = descrpt_type in ("T", "T_TEBD")
     tab = _DummyTabulate(descrpt_type, lower, upper, dtype, last_layer_size=2)
     lowers, uppers = tab.build(
         min_nbor_dist=0.5, extrapolate=extrapolate, stride0=stride0, stride1=stride1
     )
     net = next(iter(tab.data))
+    max_bound = float(uppers[net] * extrapolate)
+    min_bound = -max_bound if symmetric else float(lowers[net])
     torch_dtype = torch.float32 if dtype is np.float32 else torch.float64
     table = torch.as_tensor(tab.data[net], dtype=torch_dtype, device=env.DEVICE)
     table_info = torch.tensor(
-        [lowers[net], uppers[net], uppers[net] * extrapolate, stride0, stride1, -1.0],
+        [lowers[net], uppers[net], max_bound, stride0, stride1, -1.0],
         dtype=torch_dtype,
         device="cpu",
     )
-    high_x = uppers[net] * extrapolate + 0.5
-    if op_name == "se_r":
-        em = torch.tensor([[high_x]], dtype=torch_dtype, device=env.DEVICE)
-        out = torch.ops.deepmd.tabulate_fusion_se_r(table, table_info, em, 2)[0]
-        assert out.shape == (1, 1, 2)
-    elif op_name in ("se_a", "se_atten"):
-        em_x = torch.tensor([[high_x]], dtype=torch_dtype, device=env.DEVICE)
-        em = torch.ones((1, 1, 4), dtype=torch_dtype, device=env.DEVICE)
-        if op_name == "se_a":
-            out = torch.ops.deepmd.tabulate_fusion_se_a(table, table_info, em_x, em, 2)[
-                0
+
+    # Probe both sides of every region boundary (lower extrapolation, lower
+    # coarse/fine boundary for symmetric ops, fine/upper coarse boundary, and
+    # upper/high-tail extrapolation).
+    probes = [
+        min_bound - 0.35,
+        min_bound,
+        lower + 0.35 * stride0,
+        upper - 0.5 * stride0,
+        upper - 1e-4 * stride0,
+        upper,
+        max_bound,
+        max_bound + 0.45,
+    ]
+    if symmetric and lower > min_bound:
+        probes.extend(
+            [
+                lower - 0.35 * stride1,
+                lower - 1e-4 * stride1,
+                lower,
             ]
-        else:
-            two_embed = torch.ones((1, 2), dtype=torch_dtype, device=env.DEVICE)
-            out = torch.ops.deepmd.tabulate_fusion_se_atten(
-                table, table_info, em_x, em, two_embed, 2, False
-            )[0]
-        assert out.shape == (1, 4, 2)
-    else:
-        em_x = torch.tensor([[high_x]], dtype=torch_dtype, device=env.DEVICE)
-        em = torch.ones((1, 1, 1), dtype=torch_dtype, device=env.DEVICE)
-        op = getattr(torch.ops.deepmd, f"tabulate_fusion_{op_name}")
-        out = op(table, table_info, em_x, em, 2)[0]
-        assert out.shape[-1] == 2
+        )
+    if max_bound > upper:
+        probes.extend(
+            [
+                upper + 0.35 * stride1,
+                max_bound - 0.35 * stride1,
+            ]
+        )
+    xs = np.array(probes, dtype=dtype)
+    expected_np = _expected_extrapolated_values(xs, min_bound, max_bound)
+    expected_op_np = (
+        expected_np * xs.astype(np.float64)[:, None]
+        if op_name == "se_t"
+        else expected_np
+    )
+    expected = torch.tensor(
+        expected_op_np,
+        dtype=torch_dtype,
+        device=env.DEVICE,
+    )
+    actual = _eval_native_op_per_sample(op_name, table, table_info, xs, torch_dtype)
+    atol = 2e-4 if dtype is np.float32 else 1e-7
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=1e-5)
+
+    # Non-symmetric producer tables must also match the dpmodel Array API path.
+    if not symmetric:
+        dp_out = dpmodel_tabulate_fusion(
+            tab.data[net],
+            table_info.numpy(),
+            xs.reshape(-1, 1),
+            2,
+        )[:, 0, :]
+        np.testing.assert_allclose(
+            dp_out,
+            expected_np,
+            atol=atol,
+            rtol=1e-5,
+        )

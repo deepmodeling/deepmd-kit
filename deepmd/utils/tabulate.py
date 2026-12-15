@@ -67,19 +67,131 @@ def _required_table_rows(
     return max_reachable_index + 1
 
 
-def _extend_tabulate_grid(
-    xx: np.ndarray,
-    nspline: int,
+def _validate_region_alignment(
+    start: np.floating,
+    end: np.floating,
+    stride: np.floating,
+    count: int,
+    region_name: str,
+    dtype: np.dtype,
+) -> None:
+    """Validate that a non-final region aligns with the native row locator.
+
+    The native C++/CUDA locators start the next region at the truncated row
+    index ``int((end - start) / stride)`` in ``dtype`` precision.  If
+    ``start + count * stride`` does not land on ``end`` (for example,
+    ``lower=0, upper=1, stride0=0.009`` yields ``count=111`` ending at
+    ``0.999``), inputs in the leftover gap ``[start + count * stride, end)``
+    collide with the first row of the next region.  Reject such grids at
+    compression time rather than emitting a misaligned table.
+    """
+    if end <= start:
+        return
+    fp = dtype.type
+    region_end = fp(start + fp(count) * stride)
+    tol = (
+        4.0 * float(np.finfo(dtype).eps) * max(1.0, abs(float(start)), abs(float(end)))
+    )
+    if count <= 0 or abs(float(end) - float(region_end)) > tol:
+        raise ValueError(
+            f"Unsupported tabulation grid for {region_name} region "
+            f"[{float(start)}, {float(end)}] with stride {float(stride)} in "
+            f"{dtype.name}: native locator truncates to {count} intervals "
+            f"ending at {float(region_end)} instead of {float(end)}. "
+            "Choose a stride that evenly divides the region width in "
+            f"{dtype.name} precision."
+        )
+
+
+def _build_tabulate_grid(
+    lower: float,
+    upper: float,
+    max_val: float,
+    stride0: float,
     stride1: float,
+    symmetric_range: bool,
     dtype: Any,
-) -> np.ndarray:
-    """Ensure ``xx`` has at least ``nspline + 1`` knots for spline intervals."""
-    missing = (nspline + 1) - len(xx)
-    if missing <= 0:
-        return xx
-    step = np.dtype(dtype).type(stride1)
-    tail = xx[-1] + step * np.arange(1, missing + 1, dtype=dtype)
-    return np.append(xx, tail)
+) -> tuple[np.ndarray, int, int, int]:
+    """Build spline knots and row counts aligned with the native row locators.
+
+    Validates that every non-final region width evenly divides by its stride
+    in ``dtype`` precision (preventing boundary row collisions under
+    ``locate_xx`` / ``locate_xx_se_t``) and constructs uniformly spaced knots
+    for each region so every spline interval ``[xx[k], xx[k + 1]]`` matches
+    both the native locator's row origin and step width ``tt[k]``.
+
+    Returns
+    -------
+    tuple[np.ndarray, int, int, int]
+        ``(xx, nspline, lower_count, middle_count)`` with ``len(xx) == nspline + 1``.
+    """
+    np_dtype = np.dtype(dtype)
+    fp = np_dtype.type
+    lower_val = fp(lower)
+    upper_val = fp(upper)
+    max_fp = fp(max_val)
+    stride0_val = fp(stride0)
+    stride1_val = fp(stride1)
+    min_val = fp(-max_fp) if symmetric_range else lower_val
+
+    if not all(
+        np.isfinite(float(v))
+        for v in (min_val, lower_val, upper_val, max_fp, stride0_val, stride1_val)
+    ):
+        raise ValueError("Tabulation bounds and strides must be finite.")
+    if stride0_val <= fp(0.0) or stride1_val <= fp(0.0):
+        raise ValueError("Tabulation strides must be positive.")
+    if min_val > lower_val or lower_val > upper_val or upper_val > max_fp:
+        bound_order = (
+            "-max <= lower <= upper <= max"
+            if symmetric_range
+            else "lower <= upper <= max"
+        )
+        raise ValueError(
+            f"Tabulation bounds must satisfy {bound_order} "
+            f"(got lower={float(lower_val)}, upper={float(upper_val)}, max={float(max_fp)})."
+        )
+    if (
+        (float(lower_val) - float(min_val))
+        + (float(upper_val) - float(lower_val))
+        + (float(max_fp) - float(upper_val))
+    ) <= 0.0:
+        raise ValueError("Tabulation bounds must span at least one interval.")
+
+    lower_count = int(fp((lower_val - min_val) / stride1_val)) if symmetric_range else 0
+    middle_count = int(fp((upper_val - lower_val) / stride0_val))
+
+    if symmetric_range:
+        _validate_region_alignment(
+            min_val, lower_val, stride1_val, lower_count, "lower coarse", np_dtype
+        )
+    _validate_region_alignment(
+        lower_val, upper_val, stride0_val, middle_count, "fine", np_dtype
+    )
+
+    nspline = _required_table_rows(
+        lower, upper, max_val, stride0, stride1, symmetric_range, np_dtype
+    )
+    first_upper = lower_count + middle_count
+    upper_count = nspline - first_upper
+    if upper_count <= 0:
+        raise ValueError(
+            "Unsupported tabulation grid: upper coarse stride "
+            f"{float(stride1_val)} is too small for upper={float(upper_val)} "
+            f"in {np_dtype.name} precision."
+        )
+
+    parts: list[np.ndarray] = []
+    if symmetric_range and lower_count > 0:
+        parts.append(min_val + stride1_val * np.arange(lower_count, dtype=np_dtype))
+    if middle_count > 0:
+        parts.append(lower_val + stride0_val * np.arange(middle_count, dtype=np_dtype))
+    # Generate upper_count + 1 uniformly spaced coarse knots starting at upper so
+    # even a fractional final interval [upper + k*stride1, max] or extrapolate==1
+    # (max == upper) has exact Hermite interval width stride1.
+    parts.append(upper_val + stride1_val * np.arange(upper_count + 1, dtype=np_dtype))
+    xx = np.concatenate(parts)
+    return xx, nspline, lower_count, middle_count
 
 
 class BaseTabulate(ABC):
@@ -132,6 +244,12 @@ class BaseTabulate(ABC):
     ) -> tuple[dict[str, int], dict[str, int]]:
         r"""Build the tables for model compression.
 
+        Non-final spline regions (``[lower, upper]`` for all descriptors and
+        ``[-max, lower]`` for symmetric ``T``/``T_TEBD`` descriptors) must be
+        evenly divisible by their strides in ``self.data_type`` precision so
+        the generated knot grid matches the native C++/CUDA row locators;
+        misaligned grids raise ``ValueError``.
+
         Parameters
         ----------
         min_nbor_dist
@@ -160,18 +278,21 @@ class BaseTabulate(ABC):
         if self.descrpt_type in ("Atten", "AEbdV2"):
             uu = np.max(upper)
             ll = np.min(lower)
-            nspline = _required_table_rows(
+            xx, nspline, lower_count, middle_count = _build_tabulate_grid(
                 ll, uu, extrapolate * uu, stride0, stride1, False, self.data_type
             )
-            xx = np.arange(ll, uu, stride0, dtype=self.data_type)
-            xx = np.append(
-                xx,
-                np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
-            )
-            xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
-            xx = _extend_tabulate_grid(xx, nspline, stride1, self.data_type)
             self._build_lower(
-                "filter_net", xx, 0, uu, ll, stride0, stride1, extrapolate, nspline
+                "filter_net",
+                xx,
+                0,
+                uu,
+                ll,
+                stride0,
+                stride1,
+                extrapolate,
+                nspline,
+                lower_count=lower_count,
+                middle_count=middle_count,
             )
         elif self.descrpt_type == "A":
             for ii in range(self.table_size):
@@ -196,7 +317,7 @@ class BaseTabulate(ABC):
                         )
                         uu = upper[ielement]
                         ll = lower[ielement]
-                    nspline = _required_table_rows(
+                    xx, nspline, lower_count, middle_count = _build_tabulate_grid(
                         ll,
                         uu,
                         extrapolate * uu,
@@ -205,64 +326,54 @@ class BaseTabulate(ABC):
                         False,
                         self.data_type,
                     )
-                    xx = np.arange(ll, uu, stride0, dtype=self.data_type)
-                    xx = np.append(
-                        xx,
-                        np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
-                    )
-                    xx = np.append(
-                        xx, np.array([extrapolate * uu], dtype=self.data_type)
-                    )
-                    xx = _extend_tabulate_grid(xx, nspline, stride1, self.data_type)
                     self._build_lower(
-                        net, xx, ii, uu, ll, stride0, stride1, extrapolate, nspline
+                        net,
+                        xx,
+                        ii,
+                        uu,
+                        ll,
+                        stride0,
+                        stride1,
+                        extrapolate,
+                        nspline,
+                        lower_count=lower_count,
+                        middle_count=middle_count,
                     )
         elif self.descrpt_type == "T":
-            xx_all = []
-            nspline_all = []
+            grid_all = []
             for ii in range(self.ntypes):
                 ll = lower[ii]
                 uu = upper[ii]
-                nspline_ii = _required_table_rows(
-                    ll,
-                    uu,
-                    extrapolate * uu,
-                    stride0,
-                    stride1,
-                    True,
-                    self.data_type,
-                )
-                xx = np.arange(extrapolate * ll, ll, stride1, dtype=self.data_type)
-                xx = np.append(xx, np.arange(ll, uu, stride0, dtype=self.data_type))
-                xx = np.append(
-                    xx,
-                    np.arange(
+                grid_all.append(
+                    _build_tabulate_grid(
+                        ll,
                         uu,
                         extrapolate * uu,
+                        stride0,
                         stride1,
-                        dtype=self.data_type,
-                    ),
+                        True,
+                        self.data_type,
+                    )
                 )
-                xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
-                xx = _extend_tabulate_grid(xx, nspline_ii, stride1, self.data_type)
-                xx_all.append(xx)
-                nspline_all.append(nspline_ii)
             idx = 0
             for ii in range(self.ntypes):
                 ll = lower[ii]
                 uu = upper[ii]
+                xx_ii, nspline_ii, lower_count_ii, middle_count_ii = grid_all[ii]
                 for jj in range(ii, self.ntypes):
                     net = "filter_" + str(ii) + "_net_" + str(jj)
                     self._build_lower(
                         net,
-                        xx_all[ii],
+                        xx_ii,
                         idx,
                         uu,
                         ll,
                         stride0,
                         stride1,
                         extrapolate,
-                        nspline_all[ii],
+                        nspline_ii,
+                        lower_count=lower_count_ii,
+                        middle_count=middle_count_ii,
                     )
                     idx += 1
         elif self.descrpt_type == "T_TEBD":
@@ -270,30 +381,12 @@ class BaseTabulate(ABC):
             uu = np.max(upper)
             ll = np.min(lower)
 
-            # 2. Calculate the number of spline rows reachable by native locators
-            nspline = _required_table_rows(
+            # 2. Validate alignment and build knots for this shared geometric network
+            xx, nspline, lower_count, middle_count = _build_tabulate_grid(
                 ll, uu, extrapolate * uu, stride0, stride1, True, self.data_type
             )
 
-            # 3. Create a unique input grid xx for this shared geometric network based on the global range
-            xx = np.arange(extrapolate * ll, ll, stride1, dtype=self.data_type)
-            xx = np.append(
-                xx,
-                np.arange(ll, uu, stride0, dtype=self.data_type),
-            )
-            xx = np.append(
-                xx,
-                np.arange(
-                    uu,
-                    extrapolate * uu,
-                    stride1,
-                    dtype=self.data_type,
-                ),
-            )
-            xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
-            xx = _extend_tabulate_grid(xx, nspline, stride1, self.data_type)
-
-            # 4. Call _build_lower only once to generate the table for this shared network
+            # 3. Call _build_lower only once to generate the table for this shared network
             geometric_net_name = "filter_net"
             self._build_lower(
                 geometric_net_name,
@@ -305,6 +398,8 @@ class BaseTabulate(ABC):
                 stride1,
                 extrapolate,
                 nspline,
+                lower_count=lower_count,
+                middle_count=middle_count,
             )
         elif self.descrpt_type == "R":
             for ii in range(self.table_size):
@@ -329,7 +424,7 @@ class BaseTabulate(ABC):
                         )
                         uu = upper[ielement]
                         ll = lower[ielement]
-                    nspline = _required_table_rows(
+                    xx, nspline, lower_count, middle_count = _build_tabulate_grid(
                         ll,
                         uu,
                         extrapolate * uu,
@@ -338,17 +433,18 @@ class BaseTabulate(ABC):
                         False,
                         self.data_type,
                     )
-                    xx = np.arange(ll, uu, stride0, dtype=self.data_type)
-                    xx = np.append(
-                        xx,
-                        np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
-                    )
-                    xx = np.append(
-                        xx, np.array([extrapolate * uu], dtype=self.data_type)
-                    )
-                    xx = _extend_tabulate_grid(xx, nspline, stride1, self.data_type)
                     self._build_lower(
-                        net, xx, ii, uu, ll, stride0, stride1, extrapolate, nspline
+                        net,
+                        xx,
+                        ii,
+                        uu,
+                        ll,
+                        stride0,
+                        stride1,
+                        extrapolate,
+                        nspline,
+                        lower_count=lower_count,
+                        middle_count=middle_count,
                     )
         else:
             raise RuntimeError("Unsupported descriptor")
@@ -364,27 +460,43 @@ class BaseTabulate(ABC):
         idx: int,
         upper: float,
         lower: float,
-        stride0: int,
-        stride1: int,
-        extrapolate: bool,
+        stride0: float,
+        stride1: float,
+        extrapolate: float,
         nspline: int,
+        lower_count: int | None = None,
+        middle_count: int | None = None,
     ) -> None:
         vv, dd, d2 = self._make_data(xx, idx)
         self.data[net] = np.zeros(
             [nspline, 6 * self.last_layer_size], dtype=self.data_type
         )
 
+        # Match the exact region partition used by the native C++/CUDA locators
+        # in self.data_type precision so every row's Hermite interval width tt[k]
+        # equals its knot spacing xx[k + 1] - xx[k].
+        fp = np.dtype(self.data_type).type
+        if lower_count is None or middle_count is None:
+            lower_val = fp(lower)
+            upper_val = fp(upper)
+            max_fp = fp(extrapolate * upper)
+            stride0_val = fp(stride0)
+            stride1_val = fp(stride1)
+            if self.descrpt_type in ("Atten", "A", "AEbdV2", "R"):
+                lower_count = 0
+                middle_count = int(fp((upper_val - lower_val) / stride0_val))
+            elif self.descrpt_type in ("T", "T_TEBD"):
+                min_val = fp(-max_fp)
+                lower_count = int(fp((lower_val - min_val) / stride1_val))
+                middle_count = int(fp((upper_val - lower_val) / stride0_val))
+            else:
+                raise RuntimeError("Unsupported descriptor")
+
         # tt.shape: [nspline, self.last_layer_size]
-        if self.descrpt_type in ("Atten", "A", "AEbdV2", "R"):
-            tt = np.full((nspline, self.last_layer_size), stride1)  # pylint: disable=no-explicit-dtype
-            tt[: int((upper - lower) / stride0), :] = stride0
-        elif self.descrpt_type in ("T", "T_TEBD"):
-            tt = np.full((nspline, self.last_layer_size), stride1)  # pylint: disable=no-explicit-dtype
-            start_index = int((lower - extrapolate * lower) / stride1) + 1
-            end_index = start_index + int((upper - lower) / stride0)
-            tt[start_index:end_index, :] = stride0
-        else:
-            raise RuntimeError("Unsupported descriptor")
+        tt = np.full(
+            (nspline, self.last_layer_size), float(fp(stride1)), dtype=np.float64
+        )
+        tt[lower_count : lower_count + middle_count, :] = float(fp(stride0))
 
         # hh.shape: [nspline, self.last_layer_size]
         hh = (

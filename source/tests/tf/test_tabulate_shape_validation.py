@@ -7,6 +7,70 @@ from deepmd.tf.env import (
     op_module,
     tf,
 )
+from deepmd.utils.tabulate import (
+    BaseTabulate,
+)
+
+
+class _TfDummyTabulate(BaseTabulate):
+    """Minimal concrete BaseTabulate for TF producer-to-op numerical tests."""
+
+    def __init__(
+        self,
+        descrpt_type: str,
+        lower: float,
+        upper: float,
+        data_type: type = np.float64,
+    ) -> None:
+        super().__init__(descrpt=None, neuron=[2], type_one_side=True, exclude_types=[])
+        self.descrpt_type = descrpt_type
+        self.ntypes = 1
+        self.sel_a = [1]
+        self.table_size = 1
+        self.data_type = data_type
+        self.last_layer_size = 2
+        self._lower_bound = lower
+        self._upper_bound = upper
+
+    def _get_env_mat_range(self, min_nbor_dist: float) -> tuple[np.ndarray, np.ndarray]:
+        return np.array([self._lower_bound], dtype=np.float64), np.array(
+            [self._upper_bound], dtype=np.float64
+        )
+
+    @staticmethod
+    def eval_embedding(xx: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        x = np.asarray(xx, dtype=np.float64)
+        t = np.tanh(0.3 * x)
+        sech2 = 1.0 - t * t
+        vals = np.stack([x, t + 0.1 * x], axis=-1)
+        d1 = np.stack([np.ones_like(x), 0.3 * sech2 + 0.1], axis=-1)
+        d2 = np.stack([np.zeros_like(x), -0.18 * t * sech2], axis=-1)
+        return vals, d1, d2
+
+    def _make_data(
+        self, xx: np.ndarray, idx: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        vals, d1, d2 = self.eval_embedding(xx)
+        return (
+            vals.astype(self.data_type, copy=True),
+            d1.astype(self.data_type, copy=True),
+            d2.astype(self.data_type, copy=True),
+        )
+
+    def _get_descrpt_type(self) -> str:
+        return self.descrpt_type
+
+    def _get_layer_size(self) -> int:
+        return 1
+
+    def _get_bias(self) -> dict:
+        return {}
+
+    def _get_matrix(self) -> dict:
+        return {}
+
+    def _convert_numpy_to_tensor(self) -> None:
+        self._convert_numpy_float_to_int()
 
 
 class TestTabulateShapeValidation(unittest.TestCase):
@@ -243,6 +307,95 @@ class TestTabulateShapeValidation(unittest.TestCase):
             tf.Session() as sess,
         ):
             sess.run(bad_rank_op)
+
+    def test_producer_to_tf_op_boundary_accuracy(self) -> None:
+        """Tables from BaseTabulate.build must match analytically across boundaries."""
+        cases = [
+            ("A", 0.0, 1.0, 5.0, 0.01),
+            ("A", 0.0, 1.0, 1.0, 0.01),
+            ("R", 0.0, 1.0, 5.0, 0.01),
+            ("T", -2.0, 2.0, 5.0, 0.1),
+        ]
+        for descrpt_type, lower, upper, extrapolate, stride0 in cases:
+            stride1 = 10.0 * stride0
+            symmetric = descrpt_type == "T"
+            tab = _TfDummyTabulate(descrpt_type, lower, upper, np.float64)
+            lowers, uppers = tab.build(
+                min_nbor_dist=0.5,
+                extrapolate=extrapolate,
+                stride0=stride0,
+                stride1=stride1,
+            )
+            net = next(iter(tab.data))
+            max_bound = float(uppers[net] * extrapolate)
+            min_bound = -max_bound if symmetric else float(lowers[net])
+            probes = [
+                min_bound - 0.3,
+                lower + 0.35 * stride0,
+                upper - 0.5 * stride0,
+                upper - 1e-4 * stride0,
+                upper,
+                max_bound,
+                max_bound + 0.4,
+            ]
+            if symmetric:
+                probes.extend([lower - 0.35 * stride1, lower])
+            if max_bound > upper:
+                probes.extend([upper + 0.35 * stride1, max_bound - 0.35 * stride1])
+            xs = np.array(probes, dtype=np.float64)
+            v, _, _ = _TfDummyTabulate.eval_embedding(xs)
+            v_min, d_min, _ = _TfDummyTabulate.eval_embedding(np.array([min_bound]))
+            v_max, d_max, _ = _TfDummyTabulate.eval_embedding(np.array([max_bound]))
+            expected = v.copy()
+            low_mask = xs < min_bound
+            if np.any(low_mask):
+                expected[low_mask] = v_min[0] + d_min[0] * (
+                    xs[low_mask, None] - min_bound
+                )
+            high_mask = xs >= max_bound
+            if np.any(high_mask):
+                expected[high_mask] = v_max[0] + d_max[0] * (
+                    xs[high_mask, None] - max_bound
+                )
+
+            n = len(xs)
+            table_tf = tf.constant(tab.data[net], dtype=tf.float64)
+            info_tf = tf.constant(
+                [lowers[net], uppers[net], max_bound, stride0, stride1, -1.0],
+                dtype=tf.float64,
+            )
+            if descrpt_type == "A":
+                em_np = np.zeros((n, 1, 4), dtype=np.float64)
+                em_np[:, 0, 0] = 1.0
+                op = op_module.tabulate_fusion_se_a(
+                    table_tf,
+                    info_tf,
+                    tf.constant(xs.reshape(n, 1), dtype=tf.float64),
+                    tf.constant(em_np, dtype=tf.float64),
+                    last_layer_size=2,
+                )[:, 0, :]
+            elif descrpt_type == "R":
+                op = op_module.tabulate_fusion_se_r(
+                    table_tf,
+                    info_tf,
+                    tf.constant(xs.reshape(n, 1), dtype=tf.float64),
+                    last_layer_size=2,
+                )[:, 0, :]
+            else:
+                op = op_module.tabulate_fusion_se_t(
+                    table_tf,
+                    info_tf,
+                    tf.constant(xs.reshape(n, 1), dtype=tf.float64),
+                    tf.constant(np.ones((n, 1, 1), dtype=np.float64), dtype=tf.float64),
+                    last_layer_size=2,
+                )
+                expected = expected * xs[:, None]
+            with (
+                self.subTest(descrpt_type=descrpt_type, extrapolate=extrapolate),
+                tf.Session() as sess,
+            ):
+                actual = sess.run(op)
+                np.testing.assert_allclose(actual, expected, atol=1e-7, rtol=1e-6)
 
 
 if __name__ == "__main__":

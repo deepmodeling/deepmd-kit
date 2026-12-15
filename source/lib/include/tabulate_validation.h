@@ -22,7 +22,17 @@ inline bool tabulate_checked_product(const int64_t lhs,
 }
 
 // Validate the five table metadata values consumed by the native tabulation
-// kernels and reproduce the spline-row count used by the table generator.
+// kernels and compute the minimum row count required so every row index
+// reachable by locate_xx / locate_xx_se_t stays in bounds.
+//
+// Legacy serialized tables whose stored row count satisfies required_rows
+// remain accepted with unchanged native locator indexing semantics; legacy
+// tables that are short of required_rows (e.g., older extrapolate==1 or
+// truncated-sum fractional-stride artifacts that could read past the buffer
+// on high-tail inputs) are rejected and must be re-compressed. Compression-time
+// region-boundary alignment is enforced by BaseTabulate.build() when creating
+// new tables.
+//
 // Keeping this calculation shared prevents the TensorFlow and PyTorch wrappers
 // from accepting different raw-buffer contracts.
 template <typename FPTYPE>
