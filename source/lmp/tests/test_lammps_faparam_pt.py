@@ -10,6 +10,9 @@ from pathlib import (
 import numpy as np
 import pytest
 from lammps import lammps as Lammps
+from lammps_test_utils import (
+    atomic_lammps_commands,
+)
 from write_lmp_data import (
     write_lmp_data,
 )
@@ -88,19 +91,7 @@ def teardown_module() -> None:
 
 def _lammps(data_file) -> Lammps:
     lmp = Lammps(cmdargs=["-log", "none", "-screen", "none"])
-    lmp.commands_list(
-        [
-            "units metal",
-            "boundary p p p",
-            "atom_style atomic",
-            "neighbor 2.0 bin",
-            "neigh_modify every 10 delay 0 check no",
-            f"read_data {data_file.resolve()}",
-            "mass 1 16",
-            "timestep 0.0005",
-            "fix 1 all nve",
-        ]
-    )
+    lmp.commands_list(atomic_lammps_commands(data_file, masses=(16,)))
     return lmp
 
 
@@ -142,25 +133,33 @@ def test_pair_deepmd_default_fparam_explicit(lammps) -> None:
 @pytest.mark.parametrize("source", ["compute", "fix", "atom_compute"])
 def test_parameter_source_lookup(lammps, source) -> None:
     """Read fix/compute parameters through the supported LAMMPS API."""
-    value = 0.25852028
-    lammps.command(
-        "unfix 1"
-    )  # Keep coordinates fixed while ave/time samples its input.
+    from deepmd.infer import (
+        DeepPot,
+    )
+
+    # A missing global source must not silently pass via default_fparam.
+    fparam = 0.5
+    aparam = np.full(len(coord), 0.25852028)
+    # Keep coordinates fixed while ave/time samples its input.
+    lammps.command("unfix 1")
     if source == "compute":
-        lammps.command(f"variable atom_parameter atom {value}")
+        lammps.command(f"variable atom_parameter atom {fparam}")
         lammps.command("compute parameter all reduce ave v_atom_parameter")
-        options = f"fparam_from_compute parameter aparam {value}"
+        options = f"fparam_from_compute parameter aparam {aparam[0]}"
         derivative_source = "c_parameter"
     elif source == "fix":
-        lammps.command(f"variable parameter equal {value}")
+        lammps.command(f"variable parameter equal {fparam}")
         lammps.command("fix parameter all ave/time 1 1 1 v_parameter")
-        options = f"fparam_from_fix parameter aparam {value}"
+        options = f"fparam_from_fix parameter aparam {aparam[0]}"
         derivative_source = "f_parameter"
     else:
+        # Assign by atom ID so a broadcast or reordering changes the result.
+        aparam = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
         lammps.command("fix values all property/atom d_parameter")
-        lammps.command(f"set atom * d_parameter {value}")
+        for atom_id, value in enumerate(aparam, start=1):
+            lammps.command(f"set atom {atom_id} d_parameter {value}")
         lammps.command("compute parameter all property/atom d_parameter")
-        options = f"fparam {value} aparam_from_compute parameter"
+        options = f"fparam {fparam} aparam_from_compute parameter"
         derivative_source = None
     lammps.command(f"pair_style deepmd {pth_file.resolve()} {options}")
     lammps.command("pair_coeff * *")
@@ -169,25 +168,24 @@ def test_parameter_source_lookup(lammps, source) -> None:
         lammps.command(f"compute dedn all deepmd/fparam/dedn {derivative_source}")
         lammps.command("thermo_style custom step pe c_dedn")
     lammps.command("run 0")
-    assert lammps.get_thermo("pe") == pytest.approx(expected_e)
-    np.testing.assert_allclose(_forces(lammps), expected_f, rtol=1.0e-6, atol=1.0e-8)
-    if derivative_source is not None:
-        from deepmd.infer import (
-            DeepPot,
+
+    potential = DeepPot(str(pth_file))
+
+    def evaluate(frame_parameter):
+        return potential.eval(
+            coord.reshape(1, -1),
+            np.diag(box[1:6:2]).reshape(1, -1),
+            type_OH - 1,
+            fparam=np.array([[frame_parameter]]),
+            aparam=aparam.reshape(1, -1),
         )
 
-        potential = DeepPot(str(pth_file))
+    energy, force, _ = evaluate(fparam)
+    assert lammps.get_thermo("pe") == pytest.approx(energy.item())
+    np.testing.assert_allclose(_forces(lammps), force[0], rtol=1.0e-6, atol=1.0e-8)
+    if derivative_source is not None:
         eps = 1.0e-6
-        energies = [
-            potential.eval(
-                coord.reshape(1, -1),
-                np.diag([13.0, 13.0, 13.0]).reshape(1, -1),
-                np.zeros(6, dtype=int),
-                fparam=np.array([[value + offset]]),
-                aparam=np.full((1, 6), value),
-            )[0].item()
-            for offset in [-eps, eps]
-        ]
+        energies = [evaluate(fparam + offset)[0].item() for offset in [-eps, eps]]
         reference = (energies[1] - energies[0]) / (2.0 * eps)
         assert lammps.extract_compute("dedn", 0, 0) == pytest.approx(
             reference, rel=1.0e-4, abs=1.0e-4
