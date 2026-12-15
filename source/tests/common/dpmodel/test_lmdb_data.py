@@ -1097,6 +1097,54 @@ class TestLmdbDataReader(unittest.TestCase):
             keys.__getitem__.assert_not_called()
             np.testing.assert_array_equal(groups[0], [1, 0])
 
+    def test_merge_label_availability(self):
+        for legacy in (True, False):
+            paths = []
+            for i in (0, 1):
+                path = _create_lmdb(
+                    f"{self._tmpdir.name}/source-{legacy}-{i}", nframes=2
+                )
+                paths.append(path)
+                rows = [["energy"], ["force"]]
+                if i:
+                    rows.reverse()
+                with lmdb.open(path) as env, env.begin(write=True) as txn:
+                    for j, row in enumerate(rows):
+                        frame = _make_frame()
+                        del frame["forces" if row == ["energy"] else "energies"]
+                        txn.put(
+                            format(j, "012d").encode(),
+                            msgpack.packb(frame, use_bin_type=True),
+                        )
+                    if not (legacy and i):
+                        meta = lmdb_data_module._read_metadata(txn)
+                        meta["label_availability"] = {
+                            "version": 1,
+                            "signatures": rows,
+                            "frame_ids": bytes([0, 1]),
+                        }
+                        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+            dst = lmdb_data_module.merge_lmdb(
+                paths, f"{self._tmpdir.name}/merge-{legacy}"
+            )
+            self.assertEqual(
+                "label_availability" in lmdb_data_module._read_metadata_of(dst),
+                not legacy,
+            )
+            reader = LmdbDataReader(dst, self._type_map)
+            try:
+                reader.add_data_requirement(
+                    [DataRequirementItem("force", 3, atomic=True, must=False)]
+                )
+                groups = reader.availability_groups(np.arange(4))
+                self.assertEqual(sorted(sorted(g) for g in groups), [[0, 3], [1, 2]])
+                for group in groups:
+                    self.assertEqual(
+                        len({float(reader[i]["find_force"]) for i in group}), 1
+                    )
+            finally:
+                reader.close()
+
     def test_stored_index_uses_original_frame_positions(self):
         path = _create_mixed_sid_nloc_lmdb(
             f"{self._tmpdir.name}/filtered-index.lmdb", [(2, 6), (2, 12), (2, 6)]
