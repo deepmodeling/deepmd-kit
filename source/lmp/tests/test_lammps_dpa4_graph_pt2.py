@@ -281,9 +281,6 @@ def test_pair_deepmd_graph_matches_nlist_ref() -> None:
 )
 def test_hybrid_global_pressure(lammps, style: str) -> None:
     scaled = style.startswith("hybrid/scaled")
-    if scaled:
-        # Keep the interacting atoms in the same periodic image for the force tally.
-        lammps.displace_atoms("all move 4 0 0 units box")
     lammps.thermo_style("custom step pe pxx pyy pzz pxy pxz pyz")
 
     def pressure():
@@ -297,8 +294,11 @@ def test_hybrid_global_pressure(lammps, style: str) -> None:
     standalone = pressure()
     assert np.linalg.norm(standalone) > 0
     if scaled:
-        lammps.variable("scale atom 0.5")
-        lammps.pair_style(f"{style} v_scale deepmd {pb_file.resolve()}")
+        factor = "0.5"
+        if style.endswith("/omp"):
+            lammps.variable("scale equal 0.5")
+            factor = "v_scale"
+        lammps.pair_style(f"{style} {factor} deepmd {pb_file.resolve()}")
         lammps.pair_coeff("* * deepmd")
     else:
         lammps.pair_style(f"{style} deepmd {pb_file.resolve()} zero 4.0")

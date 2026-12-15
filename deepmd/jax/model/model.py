@@ -43,6 +43,7 @@ from deepmd.utils.bridging import (
 from deepmd.utils.spin import (
     Spin,
     normalize_spin_use_spin,
+    parse_spin_scheme,
 )
 
 _model_factory = BackendModelFactory(
@@ -71,6 +72,10 @@ def get_standard_model(data: dict) -> BaseModel:
 
 def get_sezm_model(data: dict) -> BaseModel:
     """Construct the DPA4 descriptor and gated energy fitting contract."""
+    if data.get("long_range") is not None:
+        raise NotImplementedError(
+            "long-range modules are not supported in the JAX backend"
+        )
     data = copy.deepcopy(data)
     if "spin" in data:
         return get_native_spin_model(data)
@@ -133,15 +138,19 @@ def _get_dpa4_property_model(data: dict) -> BaseModel:
     )
 
 
-def _spin_config(data: dict) -> Spin:
+def _spin_config(data: dict) -> tuple[Spin, str]:
     """Resolve the native-spin configuration against the model type map."""
     spin_cfg = data.pop("spin")
-    if spin_cfg.get("scheme", "deepspin") != "native":
-        raise NotImplementedError("JAX DPA4 supports spin scheme 'native'.")
-    return Spin(
+    mode = parse_spin_scheme(spin_cfg.get("scheme", "deepspin"))
+    if mode is None:
+        raise NotImplementedError(
+            "JAX DPA4 requires a native spin scheme ('native:soc' or 'native:nonsoc')."
+        )
+    spin = Spin(
         use_spin=normalize_spin_use_spin(spin_cfg["use_spin"], data["type_map"]),
         allow_missing_label=spin_cfg.get("allow_missing_label", False),
     )
+    return spin, mode
 
 
 def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
@@ -149,8 +158,10 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
     data = copy.deepcopy(data)
     if data.get("fitting_net", {}).get("type") == "property":
         raise ValueError("Native-spin DPA4 models require an energy fitting net.")
-    spin = _spin_config(data)
-    data.setdefault("descriptor", {})["use_spin"] = spin.use_spin.tolist()
+    spin, mode = _spin_config(data)
+    data.setdefault("descriptor", {}).update(
+        use_spin=spin.use_spin.tolist(), spin_mode=mode
+    )
     builder = (
         get_sezm_model
         if str(data.get("type")).lower() in ("dpa4", "sezm")
@@ -177,11 +188,14 @@ def get_linear_model(data: dict) -> BaseModel:
     data = copy.deepcopy(data)
     # Adapter injection belongs to get_model after the composition is built.
     data.pop("lora", None)
-    spin = _spin_config(data) if "spin" in data else None
-    if spin is not None:
+    spin = None
+    if "spin" in data:
+        spin, mode = _spin_config(data)
         for sub in data["models"]:
             if "descriptor" in sub:
-                sub["descriptor"]["use_spin"] = spin.use_spin.tolist()
+                sub["descriptor"].update(
+                    use_spin=spin.use_spin.tolist(), spin_mode=mode
+                )
     atomic_model = _model_factory.get_linear_atomic_model(
         data, descriptor_child_builder=_dpa4_child
     )

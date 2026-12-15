@@ -12,7 +12,14 @@ concurrency:
   cancel-in-progress: true
 name: Test Python
 jobs:
+  changes:
+    uses: ./.github/workflows/docs_only.yml
+    permissions:
+      contents: read
+
   testpython:
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     name: Test Python
     runs-on: ubuntu-22.04
     strategy:
@@ -33,7 +40,7 @@ jobs:
           source/install/uv_with_retry.sh pip install --system openmpi --group pin_tensorflow_cpu --group pin_pytorch_cpu --torch-backend cpu
           export TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
-          source/install/uv_with_retry.sh pip install --system -e .[test,jax,torch] mpi4py --group pin_jax_cpu
+          source/install/uv_with_retry.sh pip install --system -e .[test,jax,torch] mpi4py tensorboard --group pin_jax_cpu
           source/install/uv_with_retry.sh pip install --system --find-links "https://www.paddlepaddle.org.cn/packages/nightly/cpu/paddlepaddle/" --index-url https://pypi.org/simple --trusted-host www.paddlepaddle.org.cn --trusted-host paddlepaddle.org.cn paddlepaddle==3.4.0.dev20260310
         env:
           # Please note that uv has some issues with finding
@@ -162,7 +169,7 @@ jobs:
         run: jq -s 'reduce .[] as $durations ({}; . * $durations)' .test_durations_* > .test_durations
   pass:
     name: Pass testing Python
-    needs: [testpython, update_durations]
+    needs: [changes, testpython, update_durations]
     runs-on: ubuntu-slim
     if: always()
     steps:
@@ -170,3 +177,4 @@ jobs:
         uses: re-actors/alls-green@release/v1
         with:
           jobs: ${{ toJSON(needs) }}
+          allowed-skips: ${{ needs.changes.outputs.docs_only == 'true' && 'testpython, update_durations' || '' }}

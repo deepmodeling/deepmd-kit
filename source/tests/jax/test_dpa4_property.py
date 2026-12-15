@@ -59,6 +59,13 @@ def _property_config(intensive: bool) -> dict[str, Any]:
     return config
 
 
+def test_property_model_rejects_long_range() -> None:
+    config = _property_config(False)
+    config["long_range"] = {"type": "latent_charge"}
+    with pytest.raises(NotImplementedError, match="long-range"):
+        get_model(config)
+
+
 @pytest.mark.parametrize("intensive", [False, True])
 def test_property_reduction_gradients_and_padding(intensive: bool) -> None:
     config = _property_config(intensive)

@@ -4,9 +4,10 @@
 ``pair_style deepmd/kk`` evaluates a compressed long-range model through the
 device-resident compact canonical lower: it gathers the positions of the
 model nodes relative to the origin of the box, passes the cell of a periodic
-system, and joins the exchange of the long range on every rank. Run
-source/install/test_lammps_kokkos.sh after test_cc_local.sh on a CUDA host:
-that job supplies the compressed fixtures of
+system, and joins the exchange of the long range on every rank. A bridged
+archive adds the analytical ZBL term in the edge scan of the same operator.
+Run source/install/test_lammps_kokkos.sh after test_cc_local.sh on a CUDA
+host: that job supplies the compressed fixtures of
 source/tests/infer/gen_dpa4c_long_range.py and a Kokkos LAMMPS library and
 plugin, and sets DPA4C_LONG_RANGE_KOKKOS_REQUIRED=1, so that no missing
 prerequisite skips the test silently.
@@ -100,6 +101,18 @@ def _translated(box: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         ),
         ("deeppot_dpa4c_long_range_periodic_compressed", "p p p", "periodic", ""),
         ("deeppot_dpa4c_long_range_periodic_compressed", "f f f", "cluster", ""),
+        (
+            "deeppot_dpa4c_long_range_periodic_bridged_compressed",
+            "p p p",
+            "periodic",
+            "",
+        ),
+        (
+            "deeppot_dpa4c_long_range_periodic_bridged_compressed",
+            "f f f",
+            "cluster",
+            "",
+        ),
     ],
 )
 def test_pair_deepmd_kokkos_long_range(

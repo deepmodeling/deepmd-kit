@@ -41,6 +41,11 @@ PairDPA4SpinKokkos<DeviceType>::PairDPA4SpinKokkos(LAMMPS* lmp)
 }
 
 template <class DeviceType>
+int PairDPA4SpinKokkos<DeviceType>::model_device() {
+  return kokkos_model_device<DeviceType>(error);
+}
+
+template <class DeviceType>
 int PairDPA4SpinKokkos<DeviceType>::pack_reverse_comm(int n,
                                                       int first,
                                                       double* buf) {
@@ -150,11 +155,6 @@ void PairDPA4SpinKokkos<DeviceType>::init_style() {
                "DeePMD-kit plugin against that LAMMPS build.");
   }
 
-  // The device-resident entry point runs the model on an accelerator, so the
-  // Kokkos host execution space has nothing to hand it.
-  if (std::is_same<DeviceType, LMPHostType>::value) {
-    error->all(FLERR, "pair style dpa4spin/kk runs on the GPU backend only.");
-  }
   // The constructor runs before LAMMPS confirms that KOKKOS is enabled, so
   // the virial of the graph is allocated here, once: its address stays fixed
   // from run to run, as the replay of a graph without halo nodes keys on it.

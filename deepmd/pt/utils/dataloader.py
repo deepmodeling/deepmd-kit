@@ -133,8 +133,11 @@ class DpLoaderSet(Dataset):
         global_rank = dist.get_rank() if dist.is_initialized() else 0
         if global_rank == 0:
             log.info(f"Constructing DataLoaders from {len(systems)} systems")
-            with Pool(max(1, env.NUM_WORKERS)) as pool:
-                self.systems = pool.map(construct_dataset, systems)
+            if env.NUM_WORKERS == 0:
+                self.systems = [construct_dataset(system) for system in systems]
+            else:
+                with Pool(env.NUM_WORKERS) as pool:
+                    self.systems = pool.map(construct_dataset, systems)
         else:
             self.systems = [None] * len(systems)  # type: ignore
         if dist.is_initialized():

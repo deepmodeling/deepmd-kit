@@ -22,10 +22,12 @@ def is_native_spin_scheme(scheme: str | None) -> bool:
 def parse_spin_scheme(scheme: str) -> str | None:
     """Return the native interaction mode, or None for virtual-atom DeepSpin.
 
-    ``native`` selects ``orbit``. Explicit native schemes are
-    ``native:orbit`` and ``native:exchange``; all other suffixes are invalid.
+    The public names describe how the DFT training labels were generated.
+    Keep the internal mode names unchanged for serialized models.
     """
     schemes = {
+        "native:soc": "orbit",
+        "native:nonsoc": "exchange",
         "native": "orbit",
         "native:orbit": "orbit",
         "native:exchange": "exchange",
@@ -34,8 +36,8 @@ def parse_spin_scheme(scheme: str) -> str | None:
     scheme = str(scheme).lower()
     if scheme not in schemes:
         raise ValueError(
-            f"Unknown spin scheme {scheme!r}; expected deepspin, native, "
-            "native:orbit, or native:exchange"
+            f"Unknown spin scheme {scheme!r}; expected deepspin, native:soc, "
+            "or native:nonsoc (aliases: native, native:orbit, native:exchange)"
         )
     return schemes[scheme]
 

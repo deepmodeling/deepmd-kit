@@ -200,6 +200,9 @@ double PairDeepMD::eval_energy_with_fparam(
     }
   }
 
+  if (do_compute_aparam || do_compute_fparam) {
+    prepare_parameter_computes(lmp);
+  }
   if (do_compute_aparam) {
     make_aparam_from_compute(daparam);
   } else if (aparam.size() > 0) {
@@ -313,6 +316,9 @@ void PairDeepMD::compute(int eflag, int vflag) {
     }
   }
 
+  if (do_compute_aparam || do_compute_fparam) {
+    prepare_parameter_computes(lmp);
+  }
   if (do_compute_aparam) {
     make_aparam_from_compute(daparam);
   } else if (aparam.size() > 0) {
@@ -494,7 +500,7 @@ void PairDeepMD::settings(int narg, char** arg) {
       models, deep_pot, ensemble,
       [&](deepmd_compat::DeepPot& model, const string& path) {
         try {
-          model.init(path, get_node_rank(), get_file_content(path));
+          model.init(path, model_device(), get_file_content(path));
         } catch (deepmd_compat::deepmd_exception& e) {
           error->one(FLERR, e.what());
         }

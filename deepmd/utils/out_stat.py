@@ -382,7 +382,9 @@ class ReduStatScanner:
     ----------
     scan_fn
         Backend function performing one pass, called as
-        ``scan_fn(ntypes, keys, intensive)``.
+        ``scan_fn(ntypes, keys, intensive)``. Residual scans additionally pass
+        the keyword arguments ``model_forward`` and ``type_mask`` and do not
+        populate the absolute-statistics cache.
     """
 
     def __init__(self, scan_fn: Callable[..., ReduScanResult]) -> None:
@@ -397,6 +399,23 @@ class ReduStatScanner:
         if cache_key not in self._cache:
             self._cache[cache_key] = self._scan_fn(ntypes, tuple(keys), bool(intensive))
         return self._cache[cache_key]
+
+    def scan_residual(
+        self,
+        ntypes: int,
+        keys: Sequence[str],
+        intensive: bool,
+        model_forward: Callable,
+        type_mask: np.ndarray | None = None,
+    ) -> ReduScanResult:
+        """Evaluate the current model without caching parameter-dependent residuals."""
+        return self._scan_fn(
+            ntypes,
+            tuple(keys),
+            intensive,
+            model_forward=model_forward,
+            type_mask=type_mask,
+        )
 
     def natoms_total(self, ntypes: int) -> np.ndarray:
         """Return the per-type atom counts, reusing any scan already performed."""
