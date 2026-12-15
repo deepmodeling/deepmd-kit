@@ -519,7 +519,8 @@ class EnerTester(ModelTester):
         )
 
         real_atoms = _real_atom_mask(atype, nframes, natoms)
-        has_real_atoms = bool(np.any(real_atoms))
+        atom_counts = real_atoms.sum(axis=1)
+        has_real_atoms = bool(np.any(atom_counts))
         metric_force = force
         metric_reference_force = test_data["force"]
         if self.reports_plain_force:
@@ -551,21 +552,24 @@ class EnerTester(ModelTester):
                     else {}
                 ),
             },
-            natoms=natoms,
+            natoms=atom_counts,
             has_pbc=data.pbc,
         )
         errors.update(
             shared_metrics.as_weighted_average_errors(DP_TEST_WEIGHTED_METRIC_KEYS)
         )
         if find_energy == 1 and (
-            shared_metrics.energy is None or shared_metrics.energy_per_atom is None
+            shared_metrics.energy is None
+            or (has_real_atoms and shared_metrics.energy_per_atom is None)
         ):
             raise RuntimeError("Energy metrics are unavailable for dp test.")
 
         prediction_stress = None
         reference_stress = None
         if reports_virial:
-            if shared_metrics.virial is None or shared_metrics.virial_per_atom is None:
+            if shared_metrics.virial is None or (
+                has_real_atoms and shared_metrics.virial_per_atom is None
+            ):
                 raise RuntimeError("Virial metrics are unavailable for dp test.")
             # Stress sigma = -virial / volume, in eV/Å³ (tensile-positive
             # convention). The errors come from the shared metrics; the
@@ -607,7 +611,7 @@ class EnerTester(ModelTester):
                 detail_path=context.detail_path,
                 system=context.system,
                 symm_virial=self.symm_virial,
-                atom_counts=real_atoms.sum(axis=1),
+                atom_counts=atom_counts,
                 append_detail=context.append_detail,
                 reference_energy=test_data["energy"],
                 prediction_energy=energy,

@@ -30,6 +30,12 @@ columns and filenames are unchanged. The option is off by default and is not
 inferred from the model or its training input. It works with every backend
 supported by energy-model testing.
 
+## Compare energy and virial per atom
+
+With `-d detail`, `dp test` writes per-atom energies to `detail.e_peratom.out` and per-atom virials to `detail.v_peratom.out` when available.
+For each frame, the divisor is the number of real atoms, excluding padding.
+Frames with no real atoms have `NaN` rows and do not contribute to per-atom errors.
+
 ## Evaluate stress
 
 For periodic energy-model test systems with reference virials, `dp test` reports stress MAE and RMSE in eV/Å³. It computes both tensors as $\sigma=-\mathrm{virial}/V$ using each frame's cell volume, with positive stress in tension. The final summary pools the component errors across systems. Each nonsingular frame contributes nine components: MAE averages their absolute errors, and RMSE takes the square root of their mean squared error.

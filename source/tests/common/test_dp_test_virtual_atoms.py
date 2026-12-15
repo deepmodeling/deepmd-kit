@@ -48,9 +48,9 @@ class _Evaluator:
         """Return controlled predictions in the energy-model output order."""
         nframes = len(coord)
         return (
-            np.zeros((nframes, 1)),
+            np.full((nframes, 1), 2.0),
             self.force,
-            np.zeros((nframes, 9)),
+            np.full((nframes, 9), 1.0),
             self.hessian,
         )
 
@@ -87,7 +87,7 @@ def _evaluate(
         "force": np.zeros_like(force),
         "hessian": np.zeros((nframes, (natoms * 3) ** 2)),
         "atom_pref": atom_pref,
-        "find_energy": 0.0,
+        "find_energy": float(periodic),
         "find_force": find_force,
         "find_virial": float(periodic),
         "find_atom_pref": 1.0,
@@ -179,20 +179,25 @@ def test_missing_force_labels_do_not_report_force():
     assert errors.keys() == {"mae_h", "rmse_h"}
 
 
-def test_padding_keeps_detail_file_layout(tmp_path):
-    """Detail files retain the padded force and Hessian row counts."""
-    detail = str(tmp_path / "details")
-    _evaluate([[0, -1], [-1, 0]], 10.0, detail_file=detail)
-    assert np.loadtxt(detail + ".f.out").shape == (4, 6)
-    assert np.loadtxt(detail + ".h.out").shape == (72, 2)
-
-
-def test_per_atom_details_use_real_counts(tmp_path):
+def test_per_atom_metrics_match_details(tmp_path):
     detail = str(tmp_path / "counts")
-    _evaluate([[0, -1], [0, 1], [-1, -1]], 10.0, detail_file=detail, periodic=True)
-    np.testing.assert_allclose(
-        np.loadtxt(detail + ".e_peratom.out")[:, 0], [6, 3, np.nan]
+    errors, chunks, *_ = _evaluate(
+        [[0, -1], [0, 1], [-1, -1]], 10.0, detail_file=detail, periodic=True
     )
-    np.testing.assert_allclose(
-        np.loadtxt(detail + ".v_peratom.out")[:, 0], [4, 2, np.nan]
-    )
+    assert np.loadtxt(detail + ".f.out").shape == (6, 6)
+    assert np.loadtxt(detail + ".h.out").shape == (108, 2)
+    for key, ref, pred, size in [("e", 6, 2, 1), ("v", 4, 1, 9)]:
+        rows = np.loadtxt(f"{detail}.{key}_peratom.out")
+        expected = np.repeat(
+            [[ref, pred], [ref / 2, pred / 2], [np.nan, np.nan]], size, axis=1
+        )
+        np.testing.assert_allclose(rows, expected)
+        diff = rows[:2, 0] - rows[:2, size]
+        for result in (errors, merge_weighted_errors(chunks)):
+            np.testing.assert_allclose(
+                result[f"mae_{key}a"], (np.mean(abs(diff)), 2 * size)
+            )
+            np.testing.assert_allclose(
+                result[f"rmse_{key}a"], (np.sqrt(np.mean(diff**2)), 2 * size)
+            )
+            np.testing.assert_allclose(result[f"rmse_{key}"], (ref - pred, 3 * size))
