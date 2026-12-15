@@ -17,9 +17,6 @@ from torch.utils.data import (
     DataLoader,
 )
 
-from deepmd.pt.utils import (
-    AtomExcludeMask,
-)
 from deepmd.pt.utils.auto_batch_size import (
     AutoBatchSize,
 )
@@ -47,6 +44,7 @@ from deepmd.utils.preset_out_bias import (
 )
 from deepmd.utils.stat_file import (
     load_output_stats,
+    output_stat_mask,
     resolve_stat_exclusions,
     retained_type_mask,
     save_output_stats,
@@ -643,7 +641,7 @@ def compute_output_stats(
     if model_forward is not None:
         stat_file_path = None
 
-    if intensive and stat_file_path is not None:
+    if intensive:
         merged, atom_exclude_types = resolve_stat_exclusions(merged, atom_exclude_types)
     retained = retained_type_mask(ntypes, atom_exclude_types) if intensive else None
     bias_atom_e, std_atom_e = load_output_stats(
@@ -657,11 +655,7 @@ def compute_output_stats(
     if bias_atom_e is None:
         # only get data once, sampled is a list of dict[str, torch.Tensor]
         sampled = merged() if callable(merged) else merged
-        if atom_exclude_types is not None:
-            sampled = [
-                dict(system, atom_exclude_types=atom_exclude_types)
-                for system in sampled
-            ]
+        type_mask = output_stat_mask(retained, sampled, ntypes, atom_exclude_types)
         if not sampled:
             raise ValueError(
                 "Output statistics require at least one sampled system with a "
@@ -682,12 +676,6 @@ def compute_output_stats(
             model_pred = None
             model_mask = []
 
-        excluded_types = sampled[0].get("atom_exclude_types")
-        type_mask = (
-            to_numpy_array(AtomExcludeMask(ntypes, excluded_types).get_type_mask())
-            if intensive and excluded_types is not None
-            else None
-        )
         residual_scan = (
             redu_scanner.scan_residual(
                 ntypes, keys, intensive, model_forward, type_mask
@@ -776,6 +764,7 @@ def compute_output_stats(
             model_pred_g,
             redu_scanner,
             residual_scan,
+            type_mask=type_mask,
         )
         bias_atom_a, std_atom_a = _compute_output_stats_atomic(
             sampled,
@@ -833,6 +822,7 @@ def _compute_output_stats_global(
     model_pred: dict[str, np.ndarray] | None = None,
     redu_scanner: ReduStatScanner | None = None,
     residual_scan: ReduScanResult | None = None,
+    type_mask: np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """This function only handle stat computation from reduced global labels.
 
@@ -860,12 +850,9 @@ def _compute_output_stats_global(
         kk_natoms = []
         for idx in global_sampled_idx.get(kk, []):
             nn = to_numpy_array(sampled[idx][natoms_key])
-            if "atom_exclude_types" in sampled[idx]:
+            if type_mask is not None:
                 nn = nn.copy()
-                type_mask = AtomExcludeMask(
-                    ntypes, sampled[idx]["atom_exclude_types"]
-                ).get_type_mask()
-                nn[:, 2:] *= to_numpy_array(type_mask).reshape(1, -1)
+                nn[:, 2:] *= type_mask
             kk_natoms.append(nn)
         input_natoms[kk] = kk_natoms
     # shape: (nframes, ndim)
@@ -892,17 +879,6 @@ def _compute_output_stats_global(
             for kk in keys
             if kk in merged_output
         }
-
-    # one model-level source writes atom_exclude_types onto every sample, so
-    # the first one carries the mask the whole scan needs
-    type_mask = (
-        to_numpy_array(
-            AtomExcludeMask(ntypes, sampled[0]["atom_exclude_types"]).get_type_mask()
-        )
-        if (residual_scan is not None or redu_scanner is not None)
-        and "atom_exclude_types" in sampled[0]
-        else None
-    )
 
     scan = residual_scan
     if (

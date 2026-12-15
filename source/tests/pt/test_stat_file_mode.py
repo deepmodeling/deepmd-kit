@@ -735,8 +735,48 @@ def test_partial_intensive_refit_preserves_legacy_outputs(tmp_path, monkeypatch,
             np.testing.assert_allclose(fit(path, ["p"], excluded), cold)
 
     with open_stat_file(StatFileSpec(str(cache))) as path:
+        np.testing.assert_allclose(fit(None, ["p"], from_sample=True), [[2, 0]])
         np.testing.assert_allclose(fit(path, ["p"], from_sample=True), [[2, 0]])
     with open_stat_file(StatFileSpec(str(cache), "read")) as path:
         np.testing.assert_allclose(fit(path, ["p"]), [[2, 0]])
         with pytest.raises(ValueError, match="recompute statistics for 'p'"):
             fit(path, ["p"], [], from_sample=True)
+
+
+@pytest.mark.parametrize("name", ["legacy", "legacy.h5"])
+def test_legacy_sampled_intensive_mask(tmp_path, name):
+    from deepmd.pt.utils.stat import (
+        compute_output_stats,
+    )
+
+    batch = {
+        "find_p": 1.0,
+        "natoms": torch.tensor([[2, 2, 1, 1], [2, 2, 2, 0]], device="cpu"),
+        "p": torch.tensor([[3.0], [4.0]], device="cpu"),
+        "atom_exclude_types": [1],
+    }
+    cache = str(tmp_path / name)
+
+    def fit(path):
+        bias, _ = compute_output_stats(
+            [batch],
+            2,
+            ["p"],
+            stat_file_path=path,
+            intensive=True,
+            atom_exclude_types=[],
+        )
+        return bias["p"].flatten().cpu().numpy()
+
+    with open_stat_file(StatFileSpec(cache)) as path:
+        path.mkdir(exist_ok=True, parents=True)
+        (path / "bias_atom_p").save_numpy(np.array([[3.5], [0.0]]))
+        (path / "std_atom_p").save_numpy(np.ones((2, 1)))
+        (path / "preset_bias_p").save_numpy(np.array([]))
+    with open_stat_file(StatFileSpec(cache, "read")) as path:
+        with pytest.raises(ValueError, match="recompute statistics for 'p'"):
+            fit(path)
+    with open_stat_file(StatFileSpec(cache)) as path:
+        np.testing.assert_allclose(fit(path), [4, 2])
+    with open_stat_file(StatFileSpec(cache, "read")) as path:
+        np.testing.assert_allclose(fit(path), fit(None))

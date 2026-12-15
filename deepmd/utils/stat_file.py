@@ -220,6 +220,20 @@ def resolve_stat_exclusions(
     return sampled, sampled[0].get("atom_exclude_types") if sampled else None
 
 
+def output_stat_mask(
+    retained: np.ndarray | None,
+    samples: list[dict],
+    ntypes: int,
+    excluded: list[int] | None,
+) -> np.ndarray | None:
+    """Return the fitted type mask, skipping arithmetic on unmasked counts."""
+    if retained is not None:
+        return None if retained.all() else retained
+    if excluded is None and samples:
+        excluded = samples[0].get("atom_exclude_types")
+    return retained_type_mask(ntypes, excluded) if excluded else None
+
+
 def retained_type_mask(ntypes: int, excluded: list[int] | None) -> np.ndarray:
     """Return one flag per atom type, independent of exclusion order."""
     mask = np.ones(ntypes, dtype=bool)
@@ -406,15 +420,13 @@ def load_output_stats(
     if path is not None and (full_scan or type_mask is not None):
         versions = _output_scan_versions(path, cached_keys)
         readonly = getattr(path, "mode", None) == "r"
-        for key, version in versions.items():
+        for key in versions:
             if type_mask is None:
                 continue
             stored = path / f"output_type_mask_{key}"
-            if stored.is_file():
-                compatible = np.array_equal(stored.load_numpy(), type_mask)
-            else:
-                compatible = version == 0 and bool(type_mask.all())
-            if not compatible:
+            if not stored.is_file() or not np.array_equal(
+                stored.load_numpy(), type_mask
+            ):
                 if readonly:
                     raise ValueError(
                         f"Set stat_file_mode='update' to recompute statistics for {key!r}."

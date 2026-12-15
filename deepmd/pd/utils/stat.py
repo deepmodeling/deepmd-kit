@@ -18,9 +18,6 @@ from paddle.io import (
     DataLoader,
 )
 
-from deepmd.pd.utils import (
-    AtomExcludeMask,
-)
 from deepmd.pd.utils.auto_batch_size import (
     AutoBatchSize,
 )
@@ -48,6 +45,7 @@ from deepmd.utils.preset_out_bias import (
 )
 from deepmd.utils.stat_file import (
     load_output_stats,
+    output_stat_mask,
     resolve_stat_exclusions,
     retained_type_mask,
     save_output_stats,
@@ -371,7 +369,7 @@ def compute_output_stats(
     if model_forward is not None:
         stat_file_path = None
 
-    if intensive and stat_file_path is not None:
+    if intensive:
         merged, atom_exclude_types = resolve_stat_exclusions(merged, atom_exclude_types)
     retained = retained_type_mask(ntypes, atom_exclude_types) if intensive else None
     bias_atom_e, std_atom_e = load_output_stats(
@@ -385,11 +383,7 @@ def compute_output_stats(
     if bias_atom_e is None:
         # only get data once, sampled is a list of dict[str, paddle.Tensor]
         sampled = merged() if callable(merged) else merged
-        if atom_exclude_types is not None:
-            sampled = [
-                dict(system, atom_exclude_types=atom_exclude_types)
-                for system in sampled
-            ]
+        type_mask = output_stat_mask(retained, sampled, ntypes, atom_exclude_types)
         if model_forward is not None:
             model_pred = _compute_model_predict(sampled, keys, model_forward)
         else:
@@ -471,6 +465,7 @@ def compute_output_stats(
             intensive,
             model_pred_g,
             redu_scanner,
+            type_mask=type_mask,
         )
         bias_atom_a, std_atom_a = _compute_output_stats_atomic(
             sampled,
@@ -527,6 +522,7 @@ def _compute_output_stats_global(
     intensive: bool = False,
     model_pred: dict[str, np.ndarray] | None = None,
     redu_scanner: ReduStatScanner | None = None,
+    type_mask: np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """This function only handle stat computation from reduced global labels.
 
@@ -554,12 +550,9 @@ def _compute_output_stats_global(
         kk_natoms = []
         for idx in global_sampled_idx.get(kk, []):
             nn = to_numpy_array(sampled[idx][natoms_key])
-            if "atom_exclude_types" in sampled[idx]:
+            if type_mask is not None:
                 nn = nn.copy()
-                type_mask = AtomExcludeMask(
-                    ntypes, sampled[idx]["atom_exclude_types"]
-                ).get_type_mask()
-                nn[:, 2:] *= to_numpy_array(type_mask).reshape(1, -1)
+                nn[:, 2:] *= type_mask
             kk_natoms.append(nn)
         input_natoms[kk] = kk_natoms
     # shape: (nframes, ndim)
@@ -587,15 +580,6 @@ def _compute_output_stats_global(
             if kk in merged_output
         }
 
-    # one model-level source writes atom_exclude_types onto every sample, so
-    # the first one carries the mask the whole scan needs
-    type_mask = (
-        to_numpy_array(
-            AtomExcludeMask(ntypes, sampled[0]["atom_exclude_types"]).get_type_mask()
-        )
-        if redu_scanner is not None and sampled and "atom_exclude_types" in sampled[0]
-        else None
-    )
     scan = (
         redu_scanner.scan(ntypes, keys, intensive, type_mask=type_mask)
         if redu_scanner is not None and model_pred is None and stats_distinguish_types
