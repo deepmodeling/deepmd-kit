@@ -598,7 +598,7 @@ def get_sezm_spin_model(model_params: dict) -> BaseModel:
     if not is_native_spin_scheme(scheme):
         raise ValueError(
             "DPA4/SeZM spin models require model.spin.scheme='native' "
-            "('native:orbit' or 'native:exchange' select the mode)."
+            "('native:soc' or 'native:nonsoc' select the mode)."
         )
     model_params_old = model_params
     model_params = copy.deepcopy(model_params)

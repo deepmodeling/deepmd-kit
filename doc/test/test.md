@@ -30,11 +30,20 @@ columns and filenames are unchanged. The option is off by default and is not
 inferred from the model or its training input. It works with every backend
 supported by energy-model testing.
 
-## Compare energy and virial per atom
+## Compare energy and force errors across systems
 
-With `-d detail`, `dp test` writes per-atom energies to `detail.e_peratom.out` and per-atom virials to `detail.v_peratom.out` when available.
-For each frame, the divisor is the number of real atoms, excluding padding.
-Frames with no real atoms have `NaN` rows and do not contribute to per-atom errors.
+```bash
+dp test -m graph.pb -s /path/to/system -d run_sysA
+```
+
+Plot only frames with reference labels. A zero can be a real value or a placeholder. Match labels and atom counts to the output rows. Store periodic and nonperiodic frames in separate LMDB datasets, even when their atom counts differ. Each dataset uses the periodicity of its first retained frame for all atom-count groups.
+
+For mixed atom counts, `dp test` appends groups to the same energy and force files in increasing order of atom count. Without `--shuffle-test`, frames within each group retain their input order.
+
+- **Energy:** Plot column 2 (predicted total energy) against column 1 (reference) in `run_sysA.e.out`. Compare offsets from the equality line within each system. Use `run_sysA.e_peratom.out` to compare energies per atom.
+- **Force (non-spin models):** In `run_sysA.f.out`, plot each predicted component (columns 4–6) against its reference (columns 1–3). Exclude atoms with input type `-1` (padding).
+- **Per-atom values:** `run_sysA.e_peratom.out` and `run_sysA.v_peratom.out` divide each frame’s totals by its real atom count, excluding padding. Frames with no real atoms have `NaN` rows and do not contribute to per-atom errors.
+- **Multiple systems:** One invocation appends all systems to the same files. Use distinct suffix-free prefixes such as `run_sysA` and `run_sysB` for separate invocations. Both `run.A` and `run.B` write to `run.e.out`.
 
 ## Evaluate stress
 

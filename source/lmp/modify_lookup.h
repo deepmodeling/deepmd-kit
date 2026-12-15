@@ -23,6 +23,14 @@ inline Compute* deepmd_compute_by_id(Modify* modify, const std::string& id) {
 #endif
 }
 
+inline Compute* deepmd_compute_by_index(Modify* modify, int index) {
+#if LAMMPS_VERSION_NUMBER >= 20220623
+  return modify->get_compute_by_index(index);
+#else
+  return index < modify->ncompute ? modify->compute[index] : nullptr;
+#endif
+}
+
 inline Fix* deepmd_fix_by_id(Modify* modify, const std::string& id) {
 #if LAMMPS_VERSION_NUMBER >= 20220107
   return modify->get_fix_by_id(id);

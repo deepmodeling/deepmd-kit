@@ -585,6 +585,7 @@ class AbstractTrainer(ABC):
         start_step = self.trainer_config.start_step
         num_steps = self.trainer_config.num_steps
         fout: TextIO | None = None
+        self._training_failed = False
         try:
             if self.metric_accumulator is not None:
                 self.metric_accumulator.reset()
@@ -672,10 +673,20 @@ class AbstractTrainer(ABC):
             if self._should_save_final_checkpoint():
                 self.save_checkpoint(num_steps)
             self._log_average_step_time(timer)
+        except BaseException:
+            self._training_failed = True
+            raise
         finally:
-            if fout is not None:
-                fout.close()
-            self.on_train_end(tasks)
+            try:
+                if fout is not None:
+                    fout.close()
+            except Exception:
+                if not self._training_failed:
+                    self._training_failed = True
+                    raise
+                log.exception("Could not close the learning curve")
+            finally:
+                self.on_train_end(tasks)
 
     def select_task(self, tasks: TrainingTaskCollection) -> TrainingTask:
         """Select the task for the next optimizer step."""
