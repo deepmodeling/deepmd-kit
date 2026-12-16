@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """forbidden_dims_from_model accessor handling (CodeRabbit #5779)."""
 
+from itertools import (
+    count,
+)
+
 import pytest
 import torch
 
@@ -66,6 +70,32 @@ def test_torch_211_inference_keeps_default_cpp_parallelism(monkeypatch) -> None:
     assert "cpp.dynamic_threads" not in inference_options
     assert inference_options["cpp.simdlen"] == 1
     assert "cpp.simdlen" not in build_inductor_compile_options()
+
+
+@pytest.mark.skipif(
+    not (2, 10) <= compile_compat._torch_release() < (2, 13),
+    reason="regression in the PyTorch 2.10-2.12 AOTI wrapper",
+)
+def test_aoti_int_arrays_are_declared_in_each_output_buffer() -> None:
+    """A size used in two C++ scopes needs a declaration in both."""
+    from torch._inductor.codegen.cpp_wrapper_cpu import (
+        CppWrapperCpu,
+    )
+    from torch._inductor.utils import (
+        IndentedBuffer,
+    )
+
+    compile_compat.patch_aoti_int_array_cache()
+    wrapper = object.__new__(CppWrapperCpu)
+    wrapper.int_array_id = count()
+    wrapper.declared_int_array_vars = set()
+    wrapper.codegen_int_array_var_cache = {}
+    first, second = IndentedBuffer(), IndentedBuffer()
+    for buffer in (first, second):
+        write, write_again = buffer.writeline, buffer.writeline
+        name = wrapper.codegen_int_array_var("{2, 3}", write, True)
+        assert name in buffer.getvalue()
+        assert wrapper.codegen_int_array_var("{2, 3}", write_again, True) == name
 
 
 def test_inductor_kernels_write_separate_output_buffers() -> None:

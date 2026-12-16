@@ -367,7 +367,7 @@ inline void copy_results(const std::vector<torch::Tensor>& targets,
  * in turn and the evaluations and replays of other threads proceed
  * meanwhile. CUDA work outside the backend that waits for the whole device
  * while a capture is under way invalidates that capture, and the replay then
- * evaluates eagerly from there on.
+ * evaluates eagerly if the stream cannot finish capture.
  */
 class GraphReplay {
  public:
@@ -389,20 +389,22 @@ class GraphReplay {
       graph_->replay();
       return;
     }
-    if (key != key_ || !capturable_) {
+    if (key != key_) {
       // The key is recorded once the evaluation has completed, so that a
       // capture always follows an eager evaluation under the same key, which
       // has run every one-time step of the program (such as the folding of
       // its constants) outside the graph.
       release();
       key_.clear();
+      failed_key_ = false;
       evaluate();
       key_ = key;
       return;
     }
-    if (capture(device, evaluate)) {
+    if (!failed_key_ && !abandoned_ && capture(device, evaluate)) {
       graph_->replay();
     } else {
+      failed_key_ = true;
       evaluate();
     }
 #else
@@ -442,13 +444,10 @@ class GraphReplay {
    * @brief Capture ``evaluate`` into a graph, which becomes the graph of the
    * current key only once its capture has ended.
    *
-   * A capture that fails at any stage -- its beginning, the evaluation, its
-   * end or the instantiation of the graph -- leaves no graph behind and turns
-   * capturing off for this replay, and the caller evaluates eagerly: an
-   * evaluation that has run eagerly under the same key fails in a capture for
-   * a reason of the capture, which a retry would meet again while holding
-   * another private memory pool. An error of the evaluation itself recurs in
-   * the eager evaluation, which reports it.
+   * If the evaluation fails but the stream finishes capture, the partial
+   * graph can release its private pool before the eager retry. Another key
+   * can capture after its eager warmup. If CUDA cannot finish capture, the
+   * allocator may still refer to its graph, which stays alive for the model.
    *
    * @return Whether the capture succeeded.
    */
@@ -461,6 +460,7 @@ class GraphReplay {
     c10::cuda::device_synchronize();
     c10::cuda::CUDACachingAllocator::emptyCache();
     auto graph = std::make_unique<at::cuda::CUDAGraph>();
+    bool partial_graph_ended = false;
     try {
       // A capture needs a stream other than the legacy default one, on which
       // a caller may evaluate; the graph replays on the caller's stream.
@@ -475,25 +475,30 @@ class GraphReplay {
         // capture mode; the failure of the evaluation is the one reported.
         try {
           graph->capture_end();
+          partial_graph_ended = true;
         } catch (const c10::Error&) {
         }
         throw;
       }
       graph->capture_end();
     } catch (const std::exception& error) {
-      // The graph of a failed capture is kept for the lifetime of the
-      // replay, since the caching allocator may still refer to it, and the
-      // memory its partial evaluation allocated may stay reserved in its
-      // private pool for the rest of the process. Capturing is off from here
-      // on, so at most one is kept.
-      abandoned_ = std::move(graph);
-      capturable_ = false;
+      if (partial_graph_ended) {
+        // No replay of this graph was enqueued. Its pool can be released
+        // immediately; holding it alongside the eager buffers doubles the
+        // live allocation near the capacity limit.
+        graph.reset();
+        c10::cuda::CUDACachingAllocator::emptyCache();
+      } else {
+        abandoned_ = std::move(graph);
+      }
       const auto* const c10_error = dynamic_cast<const c10::Error*>(&error);
       std::cerr << "WARNING: deepmd-kit could not capture the evaluation into "
                    "a CUDA graph ("
                 << (c10_error != nullptr ? c10_error->what_without_backtrace()
                                          : error.what())
-                << "); later evaluations run without graph replay."
+                << (partial_graph_ended
+                        ? "); evaluating this buffer layout without replay."
+                        : "); later evaluations run without graph replay.")
                 << std::endl;
       return false;
     }
@@ -504,7 +509,7 @@ class GraphReplay {
 
   Key key_;
   int device_ = 0;
-  bool capturable_ = true;
+  bool failed_key_ = false;
   std::unique_ptr<at::cuda::CUDAGraph> graph_;
   std::unique_ptr<at::cuda::CUDAGraph> abandoned_;
 #endif
