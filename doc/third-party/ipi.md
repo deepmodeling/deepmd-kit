@@ -59,3 +59,8 @@ incomplete read and exits with an error. Bytes received before EOF have already
 been read from the socket, and verbose mode may have printed earlier complete
 INIT chunks. To request a successful client shutdown, send the standard `EXIT`
 message rather than closing the socket without it.
+
+The socket protocol uses atomic units: bohr for positions and cell vectors,
+Hartree for energy and virial, and Hartree/bohr for forces. The driver converts
+these to the model units internally. Forces are returned in the atom order
+defined by the coordinate file, including when the model groups atoms by type.
