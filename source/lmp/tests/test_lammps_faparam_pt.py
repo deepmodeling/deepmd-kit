@@ -2,7 +2,6 @@
 """Test LAMMPS with default_fparam (PyTorch backend)."""
 
 import importlib
-import os
 from pathlib import (
     Path,
 )
@@ -12,6 +11,8 @@ import pytest
 from lammps import lammps as Lammps
 from lammps_test_utils import (
     atomic_lammps_commands,
+    remove_test_files,
+    require_backend,
 )
 from write_lmp_data import (
     write_lmp_data,
@@ -75,18 +76,14 @@ type_OH = np.array([1, 1, 1, 1, 1, 1])
 
 
 def setup_module() -> None:
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip(
-            "Skip test because PyTorch support is not enabled.",
-        )
+    require_backend("ENABLE_PYTORCH", "PyTorch")
     # Initialize Python autograd before the LAMMPS C++ backend uses it.
     importlib.import_module("torch")
     write_lmp_data(box, coord, type_OH, data_file)
 
 
 def teardown_module() -> None:
-    if data_file.exists():
-        os.remove(data_file)
+    remove_test_files(data_file)
 
 
 def _lammps(data_file) -> Lammps:
@@ -108,35 +105,58 @@ def lammps():
     lmp.close()
 
 
-def test_pair_deepmd_default_fparam(lammps) -> None:
-    """Test that model with default_fparam works without providing fparam."""
-    lammps.command(f"pair_style deepmd {pth_file.resolve()} aparam 0.25852028")
-    lammps.command("pair_coeff * *")
-    lammps.command("run 0")
-    assert lammps.get_thermo("pe") == pytest.approx(expected_e)
-    np.testing.assert_allclose(_forces(lammps), expected_f, rtol=1.0e-6, atol=1.0e-8)
-    lammps.command("run 1")
-
-
-def test_pair_deepmd_default_fparam_explicit(lammps) -> None:
-    """Test that explicit fparam still works with default_fparam model."""
-    lammps.command(
-        f"pair_style deepmd {pth_file.resolve()} fparam 0.25852028 aparam 0.25852028"
+def _check_parameters(lammps, fparam, aparam, derivative_source=None) -> None:
+    """Compare LAMMPS with direct model evaluation on the initial coordinates."""
+    from deepmd.infer import (
+        DeepPot,
     )
+
+    potential = DeepPot(str(pth_file))
+
+    def evaluate(frame_parameter):
+        return potential.eval(
+            coord.reshape(1, -1),
+            np.diag(box[1:6:2]).reshape(1, -1),
+            type_OH - 1,
+            fparam=np.array([[frame_parameter]]),
+            aparam=aparam.reshape(1, -1),
+        )
+
+    energy, force, _ = evaluate(fparam)
+    assert lammps.get_thermo("pe") == pytest.approx(energy.item())
+    np.testing.assert_allclose(_forces(lammps), force[0], rtol=1.0e-6, atol=1.0e-8)
+    if derivative_source is not None:
+        eps = 1.0e-6
+        energies = [evaluate(fparam + offset)[0].item() for offset in [-eps, eps]]
+        reference = (energies[1] - energies[0]) / (2.0 * eps)
+        assert lammps.extract_compute("dedn", 0, 0) == pytest.approx(
+            reference, rel=1.0e-4, abs=1.0e-4
+        )
+
+
+@pytest.mark.parametrize("fparam", [None, 0.5], ids=["default", "explicit"])
+def test_pair_deepmd_default_fparam(lammps, fparam) -> None:
+    """Check the model default and a constant override with the same aparam."""
+    aparam = 0.25852028
+    options = f"aparam {aparam}"
+    if fparam is not None:
+        options = f"fparam {fparam} {options}"
+    lammps.command(f"pair_style deepmd {pth_file.resolve()} {options}")
     lammps.command("pair_coeff * *")
     lammps.command("run 0")
-    assert lammps.get_thermo("pe") == pytest.approx(expected_e)
-    np.testing.assert_allclose(_forces(lammps), expected_f, rtol=1.0e-6, atol=1.0e-8)
+    if fparam is None:
+        assert lammps.get_thermo("pe") == pytest.approx(expected_e)
+        np.testing.assert_allclose(
+            _forces(lammps), expected_f, rtol=1.0e-6, atol=1.0e-8
+        )
+    else:
+        _check_parameters(lammps, fparam, np.full(len(coord), aparam))
     lammps.command("run 1")
 
 
 @pytest.mark.parametrize("source", ["compute", "fix", "atom_compute"])
 def test_parameter_source_lookup(lammps, source) -> None:
     """Read fix/compute parameters through the supported LAMMPS API."""
-    from deepmd.infer import (
-        DeepPot,
-    )
-
     # A missing global source must not silently pass via default_fparam.
     fparam = 0.5
     aparam = np.full(len(coord), 0.25852028)
@@ -168,25 +188,4 @@ def test_parameter_source_lookup(lammps, source) -> None:
         lammps.command(f"compute dedn all deepmd/fparam/dedn {derivative_source}")
         lammps.command("thermo_style custom step pe c_dedn")
     lammps.command("run 0")
-
-    potential = DeepPot(str(pth_file))
-
-    def evaluate(frame_parameter):
-        return potential.eval(
-            coord.reshape(1, -1),
-            np.diag(box[1:6:2]).reshape(1, -1),
-            type_OH - 1,
-            fparam=np.array([[frame_parameter]]),
-            aparam=aparam.reshape(1, -1),
-        )
-
-    energy, force, _ = evaluate(fparam)
-    assert lammps.get_thermo("pe") == pytest.approx(energy.item())
-    np.testing.assert_allclose(_forces(lammps), force[0], rtol=1.0e-6, atol=1.0e-8)
-    if derivative_source is not None:
-        eps = 1.0e-6
-        energies = [evaluate(fparam + offset)[0].item() for offset in [-eps, eps]]
-        reference = (energies[1] - energies[0]) / (2.0 * eps)
-        assert lammps.extract_compute("dedn", 0, 0) == pytest.approx(
-            reference, rel=1.0e-4, abs=1.0e-4
-        )
+    _check_parameters(lammps, fparam, aparam, derivative_source)
