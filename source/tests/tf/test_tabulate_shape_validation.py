@@ -311,21 +311,29 @@ class TestTabulateShapeValidation(unittest.TestCase):
     def test_producer_to_tf_op_boundary_accuracy(self) -> None:
         """Tables from BaseTabulate.build must match analytically across boundaries."""
         cases = [
-            ("A", 0.0, 1.0, 5.0, 0.01),
-            ("A", 0.0, 1.0, 1.0, 0.01),
-            ("R", 0.0, 1.0, 5.0, 0.01),
-            ("T", -2.0, 2.0, 5.0, 0.1),
+            ("A", 0.0, 1.0, 5.0, 0.01, np.float64),
+            ("A", 0.0, 1.0, 5.0, 0.001, np.float32),
+            ("A", 0.0, 1.0, 1.0, 0.001, np.float32),
+            ("A", 0.0, 1.0, 1.0, 0.01, np.float64),
+            ("R", 0.0, 1.0, 5.0, 0.01, np.float64),
+            ("R", 0.0, 1.0, 5.0, 0.001, np.float32),
+            ("T", -2.0, 2.0, 5.0, 0.1, np.float64),
+            ("T", -2.0, 2.0, 5.0, 0.001, np.float32),
         ]
-        for descrpt_type, lower, upper, extrapolate, stride0 in cases:
+        for descrpt_type, lower, upper, extrapolate, stride0, dtype in cases:
             stride1 = 10.0 * stride0
             symmetric = descrpt_type == "T"
-            tab = _TfDummyTabulate(descrpt_type, lower, upper, np.float64)
+            tf_dtype = tf.float32 if dtype is np.float32 else tf.float64
+            fp = np.dtype(dtype).type
+            tab = _TfDummyTabulate(descrpt_type, lower, upper, dtype)
             lowers, uppers = tab.build(
                 min_nbor_dist=0.5,
                 extrapolate=extrapolate,
                 stride0=stride0,
                 stride1=stride1,
             )
+            self.assertGreater(tab.stride0, 0.0)
+            self.assertGreater(tab.stride1, 0.0)
             net = next(iter(tab.data))
             max_bound = float(uppers[net] * extrapolate)
             min_bound = -max_bound if symmetric else float(lowers[net])
@@ -333,16 +341,22 @@ class TestTabulateShapeValidation(unittest.TestCase):
                 min_bound - 0.3,
                 lower + 0.35 * stride0,
                 upper - 0.5 * stride0,
-                upper - 1e-4 * stride0,
+                float(np.nextafter(fp(upper), fp(lower), dtype=fp)),
                 upper,
                 max_bound,
                 max_bound + 0.4,
             ]
             if symmetric:
-                probes.extend([lower - 0.35 * stride1, lower])
+                probes.extend(
+                    [
+                        lower - 0.35 * stride1,
+                        float(np.nextafter(fp(lower), fp(min_bound), dtype=fp)),
+                        lower,
+                    ]
+                )
             if max_bound > upper:
                 probes.extend([upper + 0.35 * stride1, max_bound - 0.35 * stride1])
-            xs = np.array(probes, dtype=np.float64)
+            xs = np.array(probes, dtype=dtype)
             v, _, _ = _TfDummyTabulate.eval_embedding(xs)
             v_min, d_min, _ = _TfDummyTabulate.eval_embedding(np.array([min_bound]))
             v_max, d_max, _ = _TfDummyTabulate.eval_embedding(np.array([max_bound]))
@@ -359,43 +373,60 @@ class TestTabulateShapeValidation(unittest.TestCase):
                 )
 
             n = len(xs)
-            table_tf = tf.constant(tab.data[net], dtype=tf.float64)
+            table_tf = tf.constant(tab.data[net], dtype=tf_dtype)
             info_tf = tf.constant(
-                [lowers[net], uppers[net], max_bound, stride0, stride1, -1.0],
-                dtype=tf.float64,
+                [lowers[net], uppers[net], max_bound, tab.stride0, tab.stride1, -1.0],
+                dtype=tf_dtype,
             )
             if descrpt_type == "A":
-                em_np = np.zeros((n, 1, 4), dtype=np.float64)
+                em_np = np.zeros((n, 1, 4), dtype=dtype)
                 em_np[:, 0, 0] = 1.0
                 op = op_module.tabulate_fusion_se_a(
                     table_tf,
                     info_tf,
-                    tf.constant(xs.reshape(n, 1), dtype=tf.float64),
-                    tf.constant(em_np, dtype=tf.float64),
+                    tf.constant(xs.reshape(n, 1), dtype=tf_dtype),
+                    tf.constant(em_np, dtype=tf_dtype),
                     last_layer_size=2,
                 )[:, 0, :]
             elif descrpt_type == "R":
                 op = op_module.tabulate_fusion_se_r(
                     table_tf,
                     info_tf,
-                    tf.constant(xs.reshape(n, 1), dtype=tf.float64),
+                    tf.constant(xs.reshape(n, 1), dtype=tf_dtype),
                     last_layer_size=2,
                 )[:, 0, :]
             else:
                 op = op_module.tabulate_fusion_se_t(
                     table_tf,
                     info_tf,
-                    tf.constant(xs.reshape(n, 1), dtype=tf.float64),
-                    tf.constant(np.ones((n, 1, 1), dtype=np.float64), dtype=tf.float64),
+                    tf.constant(xs.reshape(n, 1), dtype=tf_dtype),
+                    tf.constant(np.ones((n, 1, 1), dtype=dtype), dtype=tf_dtype),
                     last_layer_size=2,
                 )
-                expected = expected * xs[:, None]
+                expected = expected * xs.astype(np.float64)[:, None]
+            atol = 2e-4 if dtype is np.float32 else 1e-7
+            rtol = 1e-5 if dtype is np.float32 else 1e-6
             with (
-                self.subTest(descrpt_type=descrpt_type, extrapolate=extrapolate),
+                self.subTest(
+                    descrpt_type=descrpt_type,
+                    extrapolate=extrapolate,
+                    stride0=stride0,
+                    dtype=dtype.__name__,
+                ),
                 tf.Session() as sess,
             ):
                 actual = sess.run(op)
-                np.testing.assert_allclose(actual, expected, atol=1e-7, rtol=1e-6)
+                np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
+
+    def test_producer_rejects_nondivisible_grid_in_float32(self) -> None:
+        tab = _TfDummyTabulate("A", 0.0, 1.0, np.float32)
+        with self.assertRaisesRegex(ValueError, "Unsupported tabulation grid"):
+            tab.build(
+                min_nbor_dist=0.5,
+                extrapolate=5.0,
+                stride0=0.009,
+                stride1=0.09,
+            )
 
 
 if __name__ == "__main__":

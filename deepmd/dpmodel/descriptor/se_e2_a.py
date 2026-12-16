@@ -408,7 +408,7 @@ class DescrptSeA(NativeOP, BaseDescriptor):
         )
         self._store_compress_data(
             table.data,
-            [table_extrapolate, table_stride_1, table_stride_2, check_frequency],
+            [table_extrapolate, table.stride0, table.stride1, check_frequency],
             lower,
             upper,
         )

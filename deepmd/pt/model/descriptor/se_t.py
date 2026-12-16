@@ -327,15 +327,15 @@ class DescrptSeT(BaseDescriptor, torch.nn.Module):
         )
         stride_1_scaled = table_stride_1 * 10
         stride_2_scaled = table_stride_2 * 10
-        self.table_config = [
-            table_extrapolate,
-            stride_1_scaled,
-            stride_2_scaled,
-            check_frequency,
-        ]
         self.lower, self.upper = self.table.build(
             min_nbor_dist, table_extrapolate, stride_1_scaled, stride_2_scaled
         )
+        self.table_config = [
+            table_extrapolate,
+            self.table.stride0,
+            self.table.stride1,
+            check_frequency,
+        ]
         self.seat.enable_compression(
             self.table.data, self.table_config, self.lower, self.upper
         )

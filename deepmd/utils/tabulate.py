@@ -67,6 +67,110 @@ def _required_table_rows(
     return max_reachable_index + 1
 
 
+def _region_alignment_tol(
+    start: np.floating,
+    end: np.floating,
+    dtype: np.dtype,
+) -> float:
+    """Return floating-point tolerance for matching a region's upper boundary."""
+    return (
+        4.0 * float(np.finfo(dtype).eps) * max(1.0, abs(float(start)), abs(float(end)))
+    )
+
+
+def _is_region_aligned(
+    start: np.floating,
+    end: np.floating,
+    stride: np.floating,
+    dtype: np.dtype,
+) -> bool:
+    """Return whether ``int((end - start) / stride)`` lands on ``end`` in ``dtype``."""
+    if end <= start:
+        return True
+    fp = dtype.type
+    if (
+        not np.isfinite(float(start))
+        or not np.isfinite(float(end))
+        or not np.isfinite(float(stride))
+        or stride <= fp(0.0)
+    ):
+        return False
+    ratio = fp((end - start) / stride)
+    if (
+        not np.isfinite(float(ratio))
+        or ratio < fp(0.0)
+        or float(ratio) > float(np.iinfo(np.int32).max)
+    ):
+        return False
+    count = int(ratio)
+    if count <= 0:
+        return False
+    region_end = fp(start + fp(count) * stride)
+    return abs(float(end) - float(region_end)) <= _region_alignment_tol(
+        start, end, dtype
+    )
+
+
+def _resolve_aligned_stride(
+    regions: list[tuple[float, float]],
+    stride: float,
+    dtype: np.dtype,
+) -> float:
+    """Resolve a mathematically divisible stride against IEEE-754 upward rounding.
+
+    Standard decimal strides such as ``0.001`` in ``float32`` (or ``0.07`` in
+    ``float64``) round slightly *above* the exact decimal value in binary
+    floating point, causing the native C++/CUDA locator's truncation
+    ``int((end - start) / stride)`` to fall one interval short even when
+    ``end - start`` is an exact integer multiple of ``stride`` (for example,
+    ``1.0f / 0.001f == 999.99994f`` truncates to ``999`` instead of ``1000``).
+
+    When every non-empty region in ``regions`` is genuinely divisible by the
+    requested ``stride`` yet fails alignment due to upward rounding in ``dtype``,
+    stepping down by 1 ULP in ``dtype`` yields the largest representable stride
+    strictly below the exact decimal value. That restores consistent
+    producer/consumer interval ownership across all unchanged native and Array
+    API consumers without reinterpreting legacy serialized tables. Genuinely
+    non-divisible strides (such as ``0.009`` on ``[0, 1]``) are returned
+    unchanged so ``_validate_region_alignment`` rejects them.
+    """
+    fp = dtype.type
+    stride_fp = fp(stride)
+    if not np.isfinite(float(stride_fp)) or stride_fp <= fp(0.0):
+        return float(stride)
+    nonempty = [
+        (fp(start), fp(end))
+        for start, end in regions
+        if np.isfinite(float(start)) and np.isfinite(float(end)) and fp(end) > fp(start)
+    ]
+    if not nonempty:
+        return float(stride)
+    if all(_is_region_aligned(start, end, stride_fp, dtype) for start, end in nonempty):
+        return float(stride)
+
+    stride_down = np.nextafter(stride_fp, fp(0.0), dtype=fp)
+    if not np.isfinite(float(stride_down)) or stride_down <= fp(0.0):
+        return float(stride)
+    for start, end in nonempty:
+        if not _is_region_aligned(start, end, stride_down, dtype):
+            return float(stride)
+        count = int(fp((end - start) / stride_down))
+        # Verify the region width is genuinely divisible by the requested stride
+        # before accepting the 1-ULP downward step.
+        if abs(
+            float(end) - (float(start) + count * float(stride))
+        ) > _region_alignment_tol(start, end, dtype):
+            return float(stride)
+    log.info(
+        "Adjusted tabulation stride %.17g -> %.17g (-1 ULP in %s) so native "
+        "locator truncation preserves exact region interval counts.",
+        float(stride),
+        float(stride_down),
+        dtype.name,
+    )
+    return float(stride_down)
+
+
 def _validate_region_alignment(
     start: np.floating,
     end: np.floating,
@@ -89,9 +193,7 @@ def _validate_region_alignment(
         return
     fp = dtype.type
     region_end = fp(start + fp(count) * stride)
-    tol = (
-        4.0 * float(np.finfo(dtype).eps) * max(1.0, abs(float(start)), abs(float(end)))
-    )
+    tol = _region_alignment_tol(start, end, dtype)
     if count <= 0 or abs(float(end) - float(region_end)) > tol:
         raise ValueError(
             f"Unsupported tabulation grid for {region_name} region "
@@ -238,6 +340,10 @@ class BaseTabulate(ABC):
 
         self.upper = {}
         self.lower = {}
+        # Effective strides written into table_info after resolving any 1-ULP
+        # IEEE-754 upward-rounding truncation in self.data_type.
+        self.stride0: float = 0.0
+        self.stride1: float = 0.0
 
     def build(
         self, min_nbor_dist: float, extrapolate: float, stride0: float, stride1: float
@@ -246,9 +352,15 @@ class BaseTabulate(ABC):
 
         Non-final spline regions (``[lower, upper]`` for all descriptors and
         ``[-max, lower]`` for symmetric ``T``/``T_TEBD`` descriptors) must be
-        evenly divisible by their strides in ``self.data_type`` precision so
-        the generated knot grid matches the native C++/CUDA row locators;
-        misaligned grids raise ``ValueError``.
+        evenly divisible by their strides so the generated knot grid matches the
+        native C++/CUDA row locators; genuinely non-divisible grids raise
+        ``ValueError``.
+
+        When a mathematically divisible decimal stride rounds slightly upward in
+        ``self.data_type`` (for example ``0.001`` in ``float32``), ``build()``
+        steps the effective stride down by 1 ULP in ``self.data_type`` and
+        exposes the resolved values via ``self.stride0`` and ``self.stride1`` so
+        descriptors serialize matching strides into ``table_info``.
 
         Parameters
         ----------
@@ -275,26 +387,19 @@ class BaseTabulate(ABC):
         if lower.ndim > 1:
             lower = np.min(lower, axis=tuple(range(1, lower.ndim)))
             upper = np.max(upper, axis=tuple(range(1, upper.ndim)))
+
         if self.descrpt_type in ("Atten", "AEbdV2"):
             uu = np.max(upper)
             ll = np.min(lower)
-            xx, nspline, lower_count, middle_count = _build_tabulate_grid(
-                ll, uu, extrapolate * uu, stride0, stride1, False, self.data_type
-            )
-            self._build_lower(
-                "filter_net",
-                xx,
-                0,
-                uu,
-                ll,
-                stride0,
-                stride1,
-                extrapolate,
-                nspline,
-                lower_count=lower_count,
-                middle_count=middle_count,
-            )
-        elif self.descrpt_type == "A":
+            symmetric = False
+            regions_0 = [(ll, uu)]
+            regions_1: list[tuple[float, float]] = []
+            specs = [("filter_net", 0, ll, uu)]
+        elif self.descrpt_type in ("A", "R"):
+            symmetric = False
+            regions_0 = []
+            regions_1 = []
+            specs = []
             for ii in range(self.table_size):
                 if (self.type_one_side and not self._all_excluded(ii)) or (
                     not self.type_one_side
@@ -317,29 +422,43 @@ class BaseTabulate(ABC):
                         )
                         uu = upper[ielement]
                         ll = lower[ielement]
-                    xx, nspline, lower_count, middle_count = _build_tabulate_grid(
-                        ll,
-                        uu,
-                        extrapolate * uu,
-                        stride0,
-                        stride1,
-                        False,
-                        self.data_type,
-                    )
-                    self._build_lower(
-                        net,
-                        xx,
-                        ii,
-                        uu,
-                        ll,
-                        stride0,
-                        stride1,
-                        extrapolate,
-                        nspline,
-                        lower_count=lower_count,
-                        middle_count=middle_count,
-                    )
+                    regions_0.append((ll, uu))
+                    specs.append((net, ii, ll, uu))
         elif self.descrpt_type == "T":
+            symmetric = True
+            regions_0 = [(lower[ii], upper[ii]) for ii in range(self.ntypes)]
+            regions_1 = [
+                (-extrapolate * upper[ii], lower[ii]) for ii in range(self.ntypes)
+            ]
+            specs = []
+        elif self.descrpt_type == "T_TEBD":
+            # 1. Find the global range [ll, uu] of cos(theta) across all types
+            uu = np.max(upper)
+            ll = np.min(lower)
+            symmetric = True
+            regions_0 = [(ll, uu)]
+            regions_1 = [(-extrapolate * uu, ll)]
+            specs = [("filter_net", 0, ll, uu)]
+        else:
+            raise RuntimeError("Unsupported descriptor")
+
+        # Resolve effective strides once across all active nets so every net
+        # shares one consistent (stride0, stride1) pair in table_config.
+        if self.data_type is not None:
+            np_dtype = np.dtype(self.data_type)
+            resolved_stride0 = _resolve_aligned_stride(regions_0, stride0, np_dtype)
+            resolved_stride1 = (
+                _resolve_aligned_stride(regions_1, stride1, np_dtype)
+                if symmetric
+                else float(stride1)
+            )
+        else:
+            resolved_stride0 = float(stride0)
+            resolved_stride1 = float(stride1)
+        self.stride0 = resolved_stride0
+        self.stride1 = resolved_stride1
+
+        if self.descrpt_type == "T":
             grid_all = []
             for ii in range(self.ntypes):
                 ll = lower[ii]
@@ -349,8 +468,8 @@ class BaseTabulate(ABC):
                         ll,
                         uu,
                         extrapolate * uu,
-                        stride0,
-                        stride1,
+                        resolved_stride0,
+                        resolved_stride1,
                         True,
                         self.data_type,
                     )
@@ -368,86 +487,38 @@ class BaseTabulate(ABC):
                         idx,
                         uu,
                         ll,
-                        stride0,
-                        stride1,
+                        resolved_stride0,
+                        resolved_stride1,
                         extrapolate,
                         nspline_ii,
                         lower_count=lower_count_ii,
                         middle_count=middle_count_ii,
                     )
                     idx += 1
-        elif self.descrpt_type == "T_TEBD":
-            # 1. Find the global range [ll, uu] of cos(theta) across all types
-            uu = np.max(upper)
-            ll = np.min(lower)
-
-            # 2. Validate alignment and build knots for this shared geometric network
-            xx, nspline, lower_count, middle_count = _build_tabulate_grid(
-                ll, uu, extrapolate * uu, stride0, stride1, True, self.data_type
-            )
-
-            # 3. Call _build_lower only once to generate the table for this shared network
-            geometric_net_name = "filter_net"
-            self._build_lower(
-                geometric_net_name,
-                xx,
-                0,
-                uu,
-                ll,
-                stride0,
-                stride1,
-                extrapolate,
-                nspline,
-                lower_count=lower_count,
-                middle_count=middle_count,
-            )
-        elif self.descrpt_type == "R":
-            for ii in range(self.table_size):
-                if (self.type_one_side and not self._all_excluded(ii)) or (
-                    not self.type_one_side
-                    and (ii // self.ntypes, ii % self.ntypes) not in self.exclude_types
-                ):
-                    if self.type_one_side:
-                        net = "filter_-1_net_" + str(ii)
-                        # upper and lower should consider all types which are not excluded and sel>0
-                        idx = [
-                            (type_i, ii) not in self.exclude_types
-                            and self.sel_a[type_i] > 0
-                            for type_i in range(self.ntypes)
-                        ]
-                        uu = np.max(upper[idx])
-                        ll = np.min(lower[idx])
-                    else:
-                        ielement = ii // self.ntypes
-                        net = (
-                            "filter_" + str(ielement) + "_net_" + str(ii % self.ntypes)
-                        )
-                        uu = upper[ielement]
-                        ll = lower[ielement]
-                    xx, nspline, lower_count, middle_count = _build_tabulate_grid(
-                        ll,
-                        uu,
-                        extrapolate * uu,
-                        stride0,
-                        stride1,
-                        False,
-                        self.data_type,
-                    )
-                    self._build_lower(
-                        net,
-                        xx,
-                        ii,
-                        uu,
-                        ll,
-                        stride0,
-                        stride1,
-                        extrapolate,
-                        nspline,
-                        lower_count=lower_count,
-                        middle_count=middle_count,
-                    )
         else:
-            raise RuntimeError("Unsupported descriptor")
+            for net, ii, ll, uu in specs:
+                xx, nspline, lower_count, middle_count = _build_tabulate_grid(
+                    ll,
+                    uu,
+                    extrapolate * uu,
+                    resolved_stride0,
+                    resolved_stride1,
+                    symmetric,
+                    self.data_type,
+                )
+                self._build_lower(
+                    net,
+                    xx,
+                    ii,
+                    uu,
+                    ll,
+                    resolved_stride0,
+                    resolved_stride1,
+                    extrapolate,
+                    nspline,
+                    lower_count=lower_count,
+                    middle_count=middle_count,
+                )
 
         self._convert_numpy_to_tensor()
         return self.lower, self.upper
