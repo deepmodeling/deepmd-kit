@@ -131,19 +131,13 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         The default frame parameter. If set, when `fparam.npy` files are not included in the data system,
         this value will be used as the default value for the frame parameter in the fitting net.
     moe: dict, optional
-        Mixture of experts (MoE) of the fitting network (see
-        :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`), as
-        ``{"n_experts": K, "element": ..., "mat_prob": p, "router":
-        {...}}`` with the defaults of
-        :func:`~deepmd.dpmodel.utils.expert_route.normalize_moe`. Every layer
-        computes the atom ``i`` with the weight
-        ``W + V_task + U_element(i) + sum_k c_k A_k``: the shared weight, the
-        increment of the task of the model, the increment of the element of
-        the atom and ``K`` experts mixed by a router that reads the task and
-        the element of the atom. The increments of the task and the task
-        embedding of the router belong to the fitting of a model, so that
-        models sharing the network are tasks of it. MoE requires
-        ``mixed_types`` and excludes the case embedding.
+        Linear experts on the fitting layers, configured by
+        :func:`~deepmd.dpmodel.utils.expert_route.normalize_moe`. Selected
+        layers mix weights before activation. The element embedding of
+        the router can be used with or without per-element weight increments.
+        Each branch can keep its own task increments and embedding. Set
+        ``task`` to false for element-only routing. MoE requires ``mixed_types``
+        and excludes the case embedding.
     """
 
     # Deployment constants kept out of checkpoints; see
@@ -215,7 +209,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         self.vacuum_ref = vacuum_ref
         self.eval_return_middle_output = False
         # === Mixture of experts of the fitting network ===
-        self._init_moe(moe, charge_spin=False)
+        self._init_moe(moe, charge_spin=False, selection="layers")
         if self.moe is not None and not self.mixed_types:
             raise ValueError(
                 "MoE selects the weights of an atom by its element, so the "
@@ -267,7 +261,14 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             + (0 if self.use_aparam_as_mask else self.numb_aparam)
             + self.dim_case_embd
         )
-        net_kwargs = {} if self.moe is None else {"experts": self._expert_counts()}
+        net_kwargs = (
+            {}
+            if self.moe is None
+            else {
+                "experts": self._expert_counts(),
+                "expert_layers": self.moe.get("layers"),
+            }
+        )
         self.nets = NetworkCollection(
             1 if not self.mixed_types else 0,
             self.ntypes,

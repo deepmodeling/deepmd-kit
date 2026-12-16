@@ -11,9 +11,9 @@ the weight
 where :math:`W` is shared, :math:`V_\mathrm{task}` is the increment of the
 task of the model, :math:`U_z` the increment of the element :math:`z` of the
 atom of the row, and the :math:`A_k` are experts mixed by the coefficients
-:math:`c` of a router. The task and the element are discrete conditions that
-select an increment; the router reads the conditions of the frame, the task
-and the element. None of the conditions depends on the coordinates, so the
+:math:`c` of a router. The task and element increments are optional.
+The router can read the element even without an element increment.
+None of the conditions depends on the coordinates, so the
 weights are constant along a trajectory and the energy keeps the smoothness of
 the model.
 
@@ -83,6 +83,9 @@ from deepmd.dpmodel.utils.expert_linear import (
     pair_task_increments,
     task_variables,
 )
+from deepmd.dpmodel.utils.seed import (
+    child_seed,
+)
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -108,7 +111,10 @@ ALL_ELEMENTS = "all"
 
 
 def normalize_moe(
-    moe: dict[str, Any] | None, *, charge_spin: bool = True
+    moe: dict[str, Any] | None,
+    *,
+    charge_spin: bool = True,
+    selection: str | None = None,
 ) -> dict[str, Any] | None:
     """
     Normalize the mixture-of-experts configuration of a descriptor or a fitting.
@@ -120,10 +126,13 @@ def normalize_moe(
 
         - ``n_experts`` (8): number of experts mixed by the router; ``0``
           builds no router.
-        - ``element`` (true): the elements with an increment of their own.
-          ``true`` gives every atom type one, ``false`` none, and a list of
-          element symbols gives the listed types one. With element increments
-          the router also reads the element of the atom.
+        - ``rank``: optional rank of each routed weight matrix.
+        - ``top_k``: optional number of experts selected by each head.
+        - ``task`` (true): include task increments and a task embedding.
+        - ``element`` (true): give every atom type its own routing slot.
+          A list of symbols selects a subset. Other types use slot zero.
+        - ``element_delta`` (true): also learn a weight and bias increment
+          per element slot. False keeps only the router embedding.
         - ``mat_prob`` (0.37): probability of merge-aware training (MAT),
           with which a training frame is evaluated as the model merged
           without elements evaluates it, with no weight specific to an
@@ -137,13 +146,14 @@ def normalize_moe(
 
     charge_spin : bool
         Whether the router reads the charge and spin multiplicity of the
-        frame. A router without them reads the task and the element, so it
-        requires element increments.
+        frame. A router without them requires element slots.
+    selection : str or None
+        Optional component-specific list (``modules`` or ``layers``).
 
     Returns
     -------
     dict or None
-        The configuration with every key present; None without ``moe``.
+        The configuration with defaults applied, or None without ``moe``.
 
     Raises
     ------
@@ -153,15 +163,30 @@ def normalize_moe(
     """
     if moe is None:
         return None
-    unknown = sorted(set(moe) - {"n_experts", "element", "mat_prob", "router"})
+    flags = ("task", "element_delta")
+    options = {"n_experts", "element", "mat_prob", "router", "rank", "top_k", *flags}
+    if selection:
+        options.add(selection)
+    unknown = sorted(set(moe) - options)
     if unknown:
-        raise ValueError(
-            "`moe` takes `n_experts`, `element`, `mat_prob` and `router`; "
-            f"got {unknown}"
-        )
+        raise ValueError(f"unknown `moe` options: {unknown}")
     n_experts = int(moe.get("n_experts", 8))
     if n_experts < 0:
         raise ValueError(f"`n_experts` is non-negative; got {n_experts}")
+    for key in ("top_k", "rank"):
+        if key not in moe:
+            continue
+        value = moe[key]
+        if (
+            type(value) is not int
+            or value < 1
+            or not n_experts
+            or (key == "top_k" and value > n_experts)
+        ):
+            raise ValueError(f"invalid moe.{key}={value} for {n_experts} experts")
+    for key in flags:
+        if not isinstance(moe.get(key, True), bool):
+            raise ValueError(f"moe.{key} must be a boolean")
     element = moe.get("element", True)
     if isinstance(element, (list, tuple)):
         element = [str(name) for name in element]
@@ -175,6 +200,10 @@ def normalize_moe(
     mat_prob = float(moe.get("mat_prob", 0.37))
     if not 0.0 <= mat_prob < 1.0:
         raise ValueError(f"`mat_prob` is in [0, 1); got {mat_prob}")
+    if element and not n_experts and not moe.get("element_delta", True):
+        raise ValueError("moe.element_delta=false needs a router for element slots")
+    if not element and not moe.get("task", True):
+        raise ValueError("task-free MoE needs `element`")
     if n_experts and not (charge_spin or element):
         raise ValueError(
             "the router of this component reads the task and the element of the "
@@ -192,6 +221,7 @@ def normalize_moe(
             f"router `dim` and `layers` are positive; got {dim} and {layers}"
         )
     return {
+        **moe,
         "n_experts": n_experts,
         "element": element,
         "mat_prob": mat_prob,
@@ -227,7 +257,7 @@ def element_names(
     element: bool | list[str], type_map: list[str] | None
 ) -> list[str] | None:
     """
-    Elements with an increment of their own, in the order of their slots.
+    Elements with a routing slot of their own, in slot order.
 
     Parameters
     ----------
@@ -255,7 +285,7 @@ def element_slots(
     """
     Element slot of every atom type.
 
-    Slot 0 holds no increment; the elements with an increment take the slots
+    Slot 0 is shared. Elements with their own routing slots take the indices
     ``1, 2, ...`` in the order of ``element``, or of the types for ``True``.
     A type whose element is not listed takes slot 0, and a listed element
     that is not in the type map keeps its slot, which no atom takes.
@@ -272,7 +302,7 @@ def element_slots(
     Returns
     -------
     list[int] or None
-        The slot of every atom type; None without element increments.
+        The slot of every atom type, or None without element conditioning.
 
     Raises
     ------
@@ -289,7 +319,7 @@ def element_slots(
 
 
 def n_element_increments(element: bool | list[str], ntypes: int) -> int:
-    """Number of element increments that the ``element`` option builds."""
+    """Number of element slots excluding the shared slot zero."""
     if element is False:
         return 0
     return ntypes if element is True else len(element)
@@ -522,7 +552,14 @@ def merged_moe(moe: dict[str, Any], kept: list[str]) -> dict[str, Any] | None:
         The configuration with the kept elements and no router; None when no
         element is kept, which is the plain component.
     """
-    return {**moe, "n_experts": 0, "element": list(kept)} if kept else None
+    if not kept:
+        return None
+    merged = {**moe, "n_experts": 0, "element": list(kept)}
+    # Retained slots now hold materialized weight differences, even if
+    # training used only element embeddings in the router.
+    for key in ("top_k", "rank", "element_delta"):
+        merged.pop(key, None)
+    return merged
 
 
 @dataclasses.dataclass(frozen=True)
@@ -841,6 +878,8 @@ class ConditionRouter(NativeOP):
         Number of units, each with coefficients of its own.
     n_experts
         Number of experts ``K`` of a unit.
+    top_k
+        Select this many experts per head. None mixes all experts.
     dim
         Width of the condition embedding.
     layers
@@ -874,6 +913,7 @@ class ConditionRouter(NativeOP):
         *,
         n_units: int,
         n_experts: int,
+        top_k: int | None = None,
         dim: int = 64,
         layers: int = 1,
         chg_spin_dim: int = 0,
@@ -883,6 +923,7 @@ class ConditionRouter(NativeOP):
         trainable: bool = True,
     ) -> None:
         self.n_units = int(n_units)
+        self.top_k = top_k
         self.n_experts = int(n_experts)
         self.dim = int(dim)
         self.layers = int(layers)
@@ -924,7 +965,7 @@ class ConditionRouter(NativeOP):
 
     def call(
         self,
-        task_embedding: Array,
+        task_embedding: Array | None,
         frame: Array | None = None,
         slot: Array | None = None,
         chg_spin_embedding: Array | None = None,
@@ -935,7 +976,7 @@ class ConditionRouter(NativeOP):
         Parameters
         ----------
         task_embedding
-            Task embedding of the model with shape (dim,).
+            Task embedding of the model with shape (dim,), or None for an element-only route.
         frame
             A frame of every group with shape (G,), whose charge/spin state
             the group has; required when the router reads the charge/spin of
@@ -953,15 +994,20 @@ class ConditionRouter(NativeOP):
             Coefficients with shape (G, n_units, n_experts), with one group
             when the router reads neither.
         """
-        xp = array_api_compat.array_namespace(task_embedding)
-        device = array_api_compat.device(task_embedding)
+        ref = slot if task_embedding is None else task_embedding
+        xp = array_api_compat.array_namespace(ref)
+        device = array_api_compat.device(ref)
         dtype = get_xp_precision(xp, self.precision)
 
         def parameter(value: Any) -> Array:
             return xp_asarray_nodetach(xp, value[...], device=device)
 
         # === Step 1. Condition embedding ===
-        u = xp.astype(task_embedding, dtype)[None, :]
+        u = (
+            xp.zeros((1, self.dim), dtype=dtype, device=device)
+            if task_embedding is None
+            else xp.astype(task_embedding, dtype)[None, :]
+        )
         if self.adamw_chg_spin is not None:
             state = xp_matmul(
                 xp.astype(chg_spin_embedding, dtype), parameter(self.adamw_chg_spin)
@@ -986,9 +1032,15 @@ class ConditionRouter(NativeOP):
         logits = xp_matmul(hidden, parameter(self.adamw_head)) + parameter(
             self.head_bias
         )
-        return xp_softmax(
-            xp.reshape(logits, (logits.shape[0], self.n_units, self.n_experts))
-        )
+        logits = xp.reshape(logits, (logits.shape[0], self.n_units, self.n_experts))
+        if self.top_k is not None and self.top_k < self.n_experts:
+            order = xp.argsort(-logits, axis=-1, stable=True)
+            selected = xp.argsort(order, axis=-1) < self.top_k
+            # Normalizing a single logit would give the router no gradient.
+            if self.top_k == 1:
+                return xp.where(selected, xp_softmax(logits), xp.zeros_like(logits))
+            logits = xp.where(selected, logits, xp.full_like(logits, -xp.inf))
+        return xp_softmax(logits)
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the router to a dict."""
@@ -1001,6 +1053,7 @@ class ConditionRouter(NativeOP):
             "@version": 1,
             "config": {
                 "n_units": self.n_units,
+                **({} if self.top_k is None else {"top_k": self.top_k}),
                 "n_experts": self.n_experts,
                 "dim": self.dim,
                 "layers": self.layers,
@@ -1057,7 +1110,13 @@ class ExpertComponent:
 
     # === Configuration ===
 
-    def _init_moe(self, moe: dict[str, Any] | None, *, charge_spin: bool) -> None:
+    def _init_moe(
+        self,
+        moe: dict[str, Any] | None,
+        *,
+        charge_spin: bool,
+        selection: str | None = None,
+    ) -> None:
         """
         Take the ``moe`` option and assign every atom type its element slot.
 
@@ -1067,8 +1126,10 @@ class ExpertComponent:
             The ``moe`` option of the component (see :func:`normalize_moe`).
         charge_spin
             Whether the router reads the charge/spin state of the frames.
+        selection
+            Optional name of the component-specific module or layer list.
         """
-        self.moe = normalize_moe(moe, charge_spin=charge_spin)
+        self.moe = normalize_moe(moe, charge_spin=charge_spin, selection=selection)
         # Element slot of every atom type; slot 0 takes no element increment.
         self.element_slot = (
             None
@@ -1083,7 +1144,11 @@ class ExpertComponent:
 
     def _expert_counts(self) -> list[int] | None:
         """Number of experts and of element increments of every map; None without MoE."""
-        return None if self.moe is None else [self.moe["n_experts"], self.n_elements]
+        if self.moe is None:
+            return None
+        # Keep self.n_elements for the router, row layout and merge scenarios.
+        deltas = self.n_elements if self.moe.get("element_delta", True) else 0
+        return [self.moe["n_experts"], deltas]
 
     # === Units and maps ===
 
@@ -1107,9 +1172,13 @@ class ExpertComponent:
 
     # === Task and router ===
 
+    def _task_maps(self) -> list[Any]:
+        """Only components with task increments allocate or load them."""
+        return self._expert_maps() if self.moe and self.moe.get("task", True) else []
+
     def _reset_task_and_router(self) -> None:
         """Give every expert map a zero task increment and remove the router."""
-        self.task_weight, self.task_bias = init_task_increments(self._expert_maps())
+        self.task_weight, self.task_bias = init_task_increments(self._task_maps())
         self.expert_router: ConditionRouter | None = None
         self.adam_task_embedding = None
 
@@ -1139,9 +1208,14 @@ class ExpertComponent:
         self._reset_task_and_router()
         if self.moe is None or not self.moe["n_experts"]:
             return
+        if "rank" in self.moe:
+            rng = np.random.default_rng(child_seed(seed, 0))
+            for layer in self._expert_maps():
+                layer.init_low_rank(self.moe["rank"], rng)
         dim = self.moe["router"]["dim"]
         self.expert_router = ConditionRouter(
             n_units=len(self._expert_units()),
+            top_k=self.moe.get("top_k"),
             n_experts=self.moe["n_experts"],
             dim=dim,
             layers=self.moe["router"]["layers"],
@@ -1151,9 +1225,10 @@ class ExpertComponent:
             seed=seed,
             trainable=trainable,
         )
-        self.adam_task_embedding = np.zeros(
-            (dim,), dtype=PRECISION_DICT[precision.lower()]
-        )
+        if self.moe.get("task", True):
+            self.adam_task_embedding = np.zeros(
+                (dim,), dtype=PRECISION_DICT[precision.lower()]
+            )
 
     def has_experts(self) -> bool:
         """Whether the component has MoE (``moe``)."""
@@ -1218,9 +1293,9 @@ class ExpertComponent:
         Returns
         -------
         list[str]
-            One pattern naming the task increments, or nothing without MoE.
+            One pattern naming task increments if the component has any.
         """
-        return [] if self.moe is None else ["task_weight."]
+        return ["task_weight."] if len(self.task_weight) else []
 
     # === Charge/spin state of the frames ===
 
@@ -1334,7 +1409,11 @@ class ExpertComponent:
         coeff = None
         if self.expert_router is not None:
             coeff = self.expert_router(
-                xp_asarray_nodetach(xp, self.adam_task_embedding[...], device=device),
+                None
+                if self.adam_task_embedding is None
+                else xp_asarray_nodetach(
+                    xp, self.adam_task_embedding[...], device=device
+                ),
                 xp.take(state_frame, chunk_state, axis=0) if reads_state else None,
                 chunk_slot,
                 self._state_embedding(condition.charge_spin) if reads_state else None,
@@ -1474,7 +1553,10 @@ class ExpertComponent:
         if self.expert_router is not None:
             for key, value in self.expert_router.serialize()["@variables"].items():
                 variables[f"expert_router.{key}"] = value
-            variables["adam_task_embedding"] = to_numpy_array(self.adam_task_embedding)
+            if self.adam_task_embedding is not None:
+                variables["adam_task_embedding"] = to_numpy_array(
+                    self.adam_task_embedding
+                )
         return variables
 
     def _load_task_and_router(self, variables: dict[str, Any]) -> dict[str, Any]:
@@ -1494,7 +1576,7 @@ class ExpertComponent:
         """
         own = set(self._task_and_router_variables())
         self.task_weight, self.task_bias = load_task_variables(
-            self._expert_maps(), variables
+            self._task_maps(), variables
         )
         if self.expert_router is not None:
             prefix = "expert_router."
@@ -1505,10 +1587,11 @@ class ExpertComponent:
                 if key.startswith(prefix)
             }
             self.expert_router = type(self.expert_router).deserialize(record)
-            self.adam_task_embedding = np.asarray(
-                variables["adam_task_embedding"],
-                dtype=PRECISION_DICT[self.expert_router.precision.lower()],
-            )
+            if self.adam_task_embedding is not None:
+                self.adam_task_embedding = np.asarray(
+                    variables["adam_task_embedding"],
+                    dtype=PRECISION_DICT[self.expert_router.precision.lower()],
+                )
         return {key: value for key, value in variables.items() if key not in own}
 
 

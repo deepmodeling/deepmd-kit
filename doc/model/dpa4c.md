@@ -199,6 +199,108 @@ Explicit settings override the preset: `type_map` is replaced as a whole,
 while `descriptor` and `fitting_net` are merged key by key. See the
 [DPA4 preset rules](dpa4.md#presets) for expansion details and multi-task use.
 
+### Element-routed linear experts
+
+DPA4C and [DPA4](dpa4.md#mixture-of-experts-moe) share the `moe` option
+and `dp --pt-expt moe-merge` command. Both mix linear experts (MoLE).
+This single-task example routes five descriptor projections and the three
+hidden layers of the energy fitting. Omit either `moe` section to leave that
+component unchanged.
+
+```json
+{
+  "model": {
+    "preset": "dpa4c-neo-v20261111",
+    "type_map": [
+      "H",
+      "C",
+      "O"
+    ],
+    "descriptor": {
+      "moe": {
+        "element_delta": false,
+        "n_experts": 8,
+        "top_k": 4,
+        "rank": 8,
+        "modules": [
+          "type",
+          "pair",
+          "radial",
+          "moment",
+          "invariant"
+        ]
+      }
+    },
+    "fitting_net": {
+      "moe": {
+        "task": false,
+        "element_delta": false,
+        "n_experts": 8,
+        "top_k": 4,
+        "rank": 8,
+        "layers": [
+          1,
+          2,
+          3
+        ]
+      }
+    }
+  }
+}
+```
+
+The original descriptor and fitting supply the shared path. The descriptor
+router reads only element identities. Setting `task` to `false` on the fitting
+also removes its task embedding and task increments.
+
+With `element_delta` set to `false`, the router learns an embedding per
+element without allocating a separate matrix and bias per element per layer.
+For a fitting layer the example mixes weights before activation,
+
+$$
+W(z) = W + \sum_{k \in \mathrm{TopK}(z)} p_k(z) A_k B_k .
+$$
+
+The bias follows the same mixture. A descriptor projection adds only the
+routed update to the existing computation. Keeping the default
+`element_delta` adds a learned increment $U_z$ to each routed matrix.
+Omitting `rank` gives each expert a full matrix. Both forms use the same
+linear operation and merge.
+
+Omitting `top_k` mixes all experts. Top-k masks logits before softmax.
+For top-1 the selected expert keeps its original softmax probability so the
+router can learn. The implementation mixes weights densely.
+
+- `type` updates the type table before the node and pair lookups.
+- `pair` updates the ordered pair pre-activation. `radial` projects the radial
+  basis into the edge amplitude before the cutoff. Each update sums two
+  projections, $W_c(z_i)x + W_n(z_j)x$, with independent endpoint heads.
+  This distinguishes the two roles while keeping one bank per role.
+- `moment` reads scalars and gates every magnetic component of a channel by
+  the same factor. `invariant` updates the calibrated invariant features.
+- `layers` selects one-based hidden layers. They share the fitting router and
+  mix weights before activation. Omit `layers` to route the whole fitting,
+  including the output. Omit `modules` to use all five descriptor sites.
+
+#### Merging a checkpoint
+
+```bash
+dp --pt-expt moe-merge model.pt --elements all -o retained.pt
+dp --pt-expt moe-merge model.pt -o plain.pt
+```
+
+The first command folds the router into per-element weights and preserves
+the full prediction up to rounding. Even when `element_delta` is false in
+training, this export materializes the per-element matrices and can increase
+checkpoint size. The second command exports the shared branch
+trained by merge-aware training (`mat_prob`, default 0.37). Use the same
+probability for descriptor and fitting so they select the same frames.
+On these frames the descriptor bypasses the extra projections except
+`type`, and the fitting uses its shared slot. The plain merge folds `type`
+directly into the embedding table. A type-only descriptor needs no MAT.
+A plain merge can change predictions for the other sites. Compression
+requires a plain merge for `radial`, `moment` and `invariant`.
+
 ## Training
 
 The recommended objective is the standard conservative energy loss:

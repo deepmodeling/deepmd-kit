@@ -1047,7 +1047,7 @@ def charge_state_artifacts(
         If a charge-conditioned descriptor is given no condition.
     """
     device = descriptor.stddev.device
-    type_embedding = descriptor.type_embedding.call().to(
+    type_embedding = descriptor.effective_type_embedding().to(
         device=device,
         dtype=torch.float32,
     )
@@ -1067,15 +1067,11 @@ def charge_state_artifacts(
     # the condition as a pre-activation bias, while the centre type tail
     # carries it as an additive shift on its real rows. Both mirror the
     # portable path exactly.
-    (
-        pair_scale,
-        pair_shift,
-        pair_mixing,
-        spin_scale,
-        spin_shift,
-    ) = descriptor.pair_film.call(
-        type_embedding,
-        hidden_bias=None if pair_hidden_bias is None else pair_hidden_bias[0],
+    pre, shift = descriptor.effective_pair_latent(type_embedding)
+    if pair_hidden_bias is not None:
+        pre = pre + pair_hidden_bias[0]
+    pair_scale, pair_shift, pair_mixing, spin_scale, spin_shift = (
+        descriptor.pair_film.heads(pre, shift)
     )
     if type_shift is not None:
         # The padding row keeps its zero embedding: the portable path masks

@@ -489,10 +489,16 @@ network, or to both, of a DPA4.5 preset:
 }
 ```
 
-Every element of `type_map` gets element weights of its own, so the model
-grows with the number of elements; the `element` option restricts them to a
-list of elements. The other defaults suit most data; the
-{ref}`argument reference <model[dpa4]/descriptor[dpa4]/moe>` lists the options.
+By default, each element has a router embedding and its own weight increments.
+The `element` option can restrict both to a list of elements. Set
+`element_delta` to `false` to keep the embeddings and omit the per-element
+weight and bias increments during training. A merge with `--elements` then
+materializes the increments for the selected elements.
+
+The router mixes linear maps before activation. Use `top_k` to select the
+highest-scoring experts and `rank` to factor their matrices. Both options
+are independent. Omitting them mixes all full matrices. See the
+{ref}`argument reference <model[dpa4]/descriptor[dpa4]/moe>` for all options.
 A fitting network with `moe` takes no case embedding (`dim_case_embd`). See
 the
 [multi-task MoE example](../../examples/water/dpa4/input_dpa45_moe_multitask.json)
