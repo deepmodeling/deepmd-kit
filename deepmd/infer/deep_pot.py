@@ -49,6 +49,31 @@ class DeepPot(DeepEval):
     where `e`, `f` and `v` are predicted energy, force and virial of the system, respectively.
     """
 
+    def __init__(
+        self,
+        model_file: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(model_file, *args, **kwargs)
+        if self.deep_eval.get_has_electronic_entropy():
+            self._add_electronic_thermo_to_output_def()
+
+    @property
+    def has_electronic_entropy(self) -> bool:
+        """Whether the model returns electronic thermodynamic outputs."""
+        return "ele_entropy" in self.deep_eval.output_def.var_defs
+
+    def _add_electronic_thermo_to_output_def(self) -> None:
+        if "ele_entropy" in self.deep_eval.output_def.var_defs:
+            return
+        old_fit = list(self.deep_eval.output_def.def_outp.var_defs.values())
+        old_fit.extend(
+            OutputVariableDef(name, [1], atomic=False)
+            for name in ("ele_entropy", "internal_energy")
+        )
+        self.deep_eval.output_def = ModelOutputDef(FittingOutputDef(old_fit))
+
     @property
     def output_def(self) -> ModelOutputDef:
         """Get the output definition of this model."""
@@ -187,6 +212,22 @@ class DeepPot(DeepEval):
         hessian
             The Hessian matrix of the system, in shape (nframes, 3 * natoms, 3 * natoms). Returned when available.
         """
+        result, _ = self._eval_with_outputs(
+            coords, cells, atom_types, atomic, fparam, aparam, mixed_type, **kwargs
+        )
+        return result
+
+    def _eval_with_outputs(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: list[int] | np.ndarray,
+        atomic: bool = False,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        mixed_type: bool = False,
+        **kwargs: Any,
+    ) -> tuple[tuple[np.ndarray, ...], dict[str, np.ndarray]]:
         # This method has been used by:
         # documentation python.md
         # dp model_devi: +fparam, +aparam, +mixed_type
@@ -252,7 +293,29 @@ class DeepPot(DeepEval):
                 nframes, 3 * natoms, 3 * natoms
             )
             result = (*list(result), hessian)
-        return result
+        return result, results
+
+    def eval_full(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: list[int] | np.ndarray,
+        atomic: bool = False,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        mixed_type: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, np.ndarray]:
+        """Evaluate named outputs, including electronic thermodynamics when available.
+
+        For an electronic-temperature model, `energy_redu` is the frame free
+        energy in eV, `ele_entropy` is the frame entropy in eV/K, and
+        `internal_energy` is the frame internal energy in eV.
+        """
+        _, outputs = self._eval_with_outputs(
+            coords, cells, atom_types, atomic, fparam, aparam, mixed_type, **kwargs
+        )
+        return outputs
 
 
 __all__ = ["DeepPot"]

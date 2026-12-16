@@ -48,6 +48,7 @@ DP_TEST_SPIN_WEIGHTED_METRIC_KEYS = {
 }
 DP_TEST_WEIGHTED_FORCE_METRIC_KEYS = ("mae_fw", "rmse_fw")
 DP_TEST_HESSIAN_METRIC_KEYS = ("mae_h", "rmse_h")
+DP_TEST_ELECTRONIC_ENTROPY_METRIC_KEYS = ("mae_se", "rmse_se")
 
 
 def metric_family_label(family: str, *, symm_virial: bool = False) -> str:

@@ -512,6 +512,9 @@ class DeepEval(DeepEvalBackend):
             return model.spin.use_spin.tolist()
         return []
 
+    def get_has_electronic_entropy(self) -> bool:
+        return "ele_entropy" in self.dp.model["Default"].model_output_type()
+
     def get_has_hessian(self) -> bool:
         """Check if the model has hessian."""
         return self._has_hessian
@@ -1090,6 +1093,9 @@ class DeepEval(DeepEvalBackend):
             return [nframes, *odef.shape[:-1], natoms, 3]
         elif odef.category == OutputVariableCategory.OUT:
             # atom_energy, atom_tensor
+            if not odef.atomic:
+                # frame-level non-atomic output (e.g. ele_entropy)
+                return [nframes, *odef.shape, 1]
             # Something wrong here?
             # return [nframes, *shape, natoms, 1]
             return [nframes, natoms, *odef.shape, 1]

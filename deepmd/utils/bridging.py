@@ -140,6 +140,7 @@ _TRAINER_KEYS = ("lora",)
 _LEARNED_CHILD_KEYS = (
     "descriptor",
     "fitting_net",
+    "electronic_temperature",
     # A long-range module belongs to the learned energy; the composition then
     # rejects it beside the bridging term.
     "long_range",

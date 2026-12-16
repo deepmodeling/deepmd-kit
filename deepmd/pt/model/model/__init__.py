@@ -175,6 +175,8 @@ def _normalize_spin_use_spin(model_params: dict) -> None:
 
 
 def get_spin_model(model_params: dict) -> SpinModel:
+    if model_params.get("electronic_temperature"):
+        raise ValueError("Electronic temperature is not supported with spin.")
     model_params = copy.deepcopy(model_params)
     if model_params["spin"].get("allow_missing_label", False):
         raise ValueError(
@@ -211,6 +213,10 @@ def get_spin_model(model_params: dict) -> SpinModel:
 
 def get_linear_model(model_params: dict) -> BaseModel:
     for sub in model_params.get("models", []):
+        if sub.get("electronic_temperature"):
+            raise ValueError(
+                "Electronic temperature is not supported in linear_ener sub-models."
+            )
         if str(sub.get("bridging_method", "none")).lower() not in ("none", ""):
             raise ValueError(
                 "`bridging_method` is not supported on a linear_ener "
@@ -379,6 +385,8 @@ def _get_bridged_linear_model(model_params: dict) -> BaseModel:
 
 
 def get_zbl_model(model_params: dict) -> DPZBLModel:
+    if model_params.get("electronic_temperature"):
+        raise ValueError("Electronic temperature is not supported with use_srtab.")
     _reject_long_range(model_params)
     model_params = copy.deepcopy(model_params)
     ntypes = len(model_params["type_map"])
@@ -459,6 +467,10 @@ def get_standard_model(model_params: dict) -> BaseModel:
         preset_out_bias=preset_out_bias,
         data_stat_protect=data_stat_protect,
     )
+    if model_params.get("electronic_temperature"):
+        if not isinstance(model, EnergyModel):
+            raise ValueError("Electronic temperature requires a standard energy model.")
+        model.enable_electronic_temperature()
     if model_params.get("hessian_mode"):
         model.enable_hessian()
     model.model_def_script = json.dumps(model_params_old)

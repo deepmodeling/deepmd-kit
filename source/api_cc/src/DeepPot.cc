@@ -821,6 +821,20 @@ void DeepPot::set_charge_spin(const std::vector<double>& charge_spin) {
   dp->set_charge_spin(charge_spin);
 }
 
+bool DeepPot::has_ele_entropy() const { return dp->has_ele_entropy(); }
+
+const std::vector<double>& DeepPot::get_ele_entropy() const {
+  return dp->get_ele_entropy();
+}
+
+const std::vector<double>& DeepPot::get_free_energy() const {
+  return dp->get_free_energy();
+}
+
+const std::vector<double>& DeepPot::get_internal_energy() const {
+  return dp->get_internal_energy();
+}
+
 DeepPotModelDevi::DeepPotModelDevi() {
   inited = false;
   numb_models = 0;

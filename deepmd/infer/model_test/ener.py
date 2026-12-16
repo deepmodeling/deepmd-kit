@@ -25,6 +25,7 @@ from deepmd.utils.data import (
     DeepmdData,
 )
 from deepmd.utils.eval_metrics import (
+    DP_TEST_ELECTRONIC_ENTROPY_METRIC_KEYS,
     DP_TEST_HESSIAN_METRIC_KEYS,
     DP_TEST_SPIN_WEIGHTED_METRIC_KEYS,
     DP_TEST_WEIGHTED_FORCE_METRIC_KEYS,
@@ -392,6 +393,8 @@ class EnerTester(ModelTester):
         ("rmse_ae", "Atomic ener RMSE   : {} eV"),
         ("mae_h", "Hessian MAE        : {} eV/Å^2"),
         ("rmse_h", "Hessian RMSE       : {} eV/Å^2"),
+        ("mae_se", "Ele entropy MAE    : {} eV/K"),
+        ("rmse_se", "Ele entropy RMSE   : {} eV/K"),
     )
     per_system_only = ("mae_ae", "rmse_ae")
 
@@ -439,6 +442,8 @@ class EnerTester(ModelTester):
             data.add("force_mag", 3, atomic=True, must=False, high_prec=False)
         if dp.has_hessian:
             data.add("hessian", 1, atomic=True, must=True, high_prec=False)
+        if dp.has_electronic_entropy:
+            data.add("ele_entropy", 1, atomic=False, must=False, high_prec=True)
 
     def evaluate_chunk(
         self,
@@ -453,6 +458,7 @@ class EnerTester(ModelTester):
         find_force = test_data.get("find_force")
         find_virial = test_data.get("find_virial")
         find_atom_pref = test_data.get("find_atom_pref")
+        find_ele_entropy = test_data.get("find_ele_entropy", 0.0)
         mixed_type = data.mixed_type
         natoms = len(test_data["type"][0])
         nframes = test_data["box"].shape[0]
@@ -477,18 +483,21 @@ class EnerTester(ModelTester):
             else None
         )
 
-        ret = dp.eval(
-            coord,
-            box,
-            atype,
-            fparam=fparam,
-            aparam=aparam,
-            atomic=self.atomic,
-            efield=efield,
-            mixed_type=mixed_type,
-            spin=spin,
-            charge_spin=charge_spin,
-        )
+        eval_options = {
+            "fparam": fparam,
+            "aparam": aparam,
+            "atomic": self.atomic,
+            "efield": efield,
+            "mixed_type": mixed_type,
+            "spin": spin,
+            "charge_spin": charge_spin,
+        }
+        ele_entropy = None
+        if find_ele_entropy == 1 and dp.has_electronic_entropy:
+            ret, outputs = dp._eval_with_outputs(coord, box, atype, **eval_options)
+            ele_entropy = outputs["ele_entropy"]
+        else:
+            ret = dp.eval(coord, box, atype, **eval_options)
         energy = ret[0].reshape([nframes, 1])
         force = ret[1].reshape([nframes, -1])
         virial = ret[2].reshape([nframes, 9])
@@ -504,7 +513,6 @@ class EnerTester(ModelTester):
             has_hessian=dp.has_hessian,
             numb_test=nframes,
         )
-
         force_details = self.force_errors(
             errors,
             data=data,
@@ -592,6 +600,13 @@ class EnerTester(ModelTester):
                     optional_outputs.hessian[real_pairs],
                     test_data["hessian"].reshape(nframes, -1)[real_pairs],
                 ).as_weighted_average_errors(*DP_TEST_HESSIAN_METRIC_KEYS)
+            )
+        if find_ele_entropy == 1 and ele_entropy is not None:
+            errors.update(
+                compute_error_stat(
+                    ele_entropy.reshape([-1]),
+                    test_data["ele_entropy"].reshape([-1]),
+                ).as_weighted_average_errors(*DP_TEST_ELECTRONIC_ENTROPY_METRIC_KEYS)
             )
         if self.atomic:
             errors.update(

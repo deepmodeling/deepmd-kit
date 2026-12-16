@@ -38,7 +38,7 @@ target_include_directories(
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
          $<INSTALL_INTERFACE:include>)
-target_precompile_headers(${libname} PUBLIC [["common.h"]])
+target_precompile_headers(${libname} PRIVATE [["common.h"]])
 
 if(Protobuf_LIBRARY)
   target_link_libraries(${libname} PRIVATE ${Protobuf_LIBRARY})
