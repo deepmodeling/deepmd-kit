@@ -509,15 +509,15 @@ class DescrptSeAtten(DescrptSeA):
             self.compress_activation_fn,
             suffix=suffix,
         )
-        self.table_config = [
-            table_extrapolate,
-            table_stride_1,
-            table_stride_2,
-            check_frequency,
-        ]
         self.lower, self.upper = self.table.build(
             min_nbor_dist, table_extrapolate, table_stride_1, table_stride_2
         )
+        self.table_config = [
+            table_extrapolate,
+            self.table.stride0,
+            self.table.stride1,
+            check_frequency,
+        ]
 
         self.final_type_embedding = get_two_side_type_embedding(
             self, graph, suffix=tebd_suffix

@@ -1090,15 +1090,15 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
                 self.se_atten.exclude_types,
                 self.se_atten.activation_function,
             )
-            table_config = [
-                table_extrapolate,
-                table_stride_1,
-                table_stride_2,
-                check_frequency,
-            ]
             lower, upper = table.build(
                 min_nbor_dist, table_extrapolate, table_stride_1, table_stride_2
             )
+            table_config = [
+                table_extrapolate,
+                table.stride0,
+                table.stride1,
+                check_frequency,
+            ]
             self.se_atten.enable_compression(
                 table.data,
                 table_config,

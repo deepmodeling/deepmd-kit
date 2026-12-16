@@ -493,6 +493,12 @@ class DescrptDPA1(DescrptDPA1DP):
             self.lower, self.upper = self.table.build(
                 min_nbor_dist, table_extrapolate, table_stride_1, table_stride_2
             )
+            self.table_config = [
+                table_extrapolate,
+                self.table.stride0,
+                self.table.stride1,
+                check_frequency,
+            ]
             self._store_compress_data()
             self.geo_compress = True
         else:

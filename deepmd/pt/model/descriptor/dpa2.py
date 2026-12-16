@@ -955,15 +955,15 @@ class DescrptDPA2(BaseDescriptor, torch.nn.Module):
                 data["exclude_types"],
                 ActivationFn(data["repinit_args"]["activation_function"]),
             )
-            self.table_config = [
-                table_extrapolate,
-                table_stride_1,
-                table_stride_2,
-                check_frequency,
-            ]
             self.lower, self.upper = self.table.build(
                 min_nbor_dist, table_extrapolate, table_stride_1, table_stride_2
             )
+            self.table_config = [
+                table_extrapolate,
+                self.table.stride0,
+                self.table.stride1,
+                check_frequency,
+            ]
 
             self.repinit.enable_compression(
                 self.table.data, self.table_config, self.lower, self.upper
