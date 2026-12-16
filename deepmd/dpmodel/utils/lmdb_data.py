@@ -5072,15 +5072,15 @@ def merge_lmdb(
         if type(nframes) is not int or nframes < 0:
             raise ValueError(f"Invalid LMDB frame count: {dst_path}")
         with lmdb.open(dst_path, readonly=True, lock=False) as env, env.begin() as txn:
-            cursor = txn.cursor()
-            if txn.stat()["entries"] != nframes + 1 or not all(
-                cursor.set_key(format(i, fmt).encode()) for i in range(nframes)
-            ):
+            if txn.stat()["entries"] != nframes + 1:
                 raise ValueError(f"Unexpected LMDB contents: {dst_path}")
-            if nframes:
-                frame = msgpack.unpackb(cursor.value(), raw=False)
+            for i in range(nframes):
+                payload = txn.get(format(i, fmt).encode())
+                if payload is None:
+                    raise ValueError(f"Unexpected LMDB contents: {dst_path}")
+                frame = msgpack.unpackb(payload, raw=False)
                 if not isinstance(frame, dict) or "coord" not in _remap_keys(frame):
-                    raise ValueError(f"Invalid LMDB frame: {dst_path}")
+                    raise ValueError(f"Invalid LMDB frame {i}: {dst_path}")
     if os.path.exists(dst_path):
         shutil.rmtree(dst_path)
     dst_env = lmdb.open(dst_path, map_size=map_size)

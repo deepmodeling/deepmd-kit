@@ -1403,6 +1403,17 @@ class TestMergeLmdbSystemIds:
         with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
             assert txn.get(b"notes") == b"keep"
 
+    def test_non_frame_before_valid_frame_is_preserved(self, tmp_path, lmdb_dir):
+        dst = str(tmp_path / "output")
+        _create_test_lmdb(dst, nframes=2)
+        payload = msgpack.packb({"notes": "keep"})
+        with lmdb.open(dst) as env, env.begin(write=True) as txn:
+            txn.put(b"000000000000", payload)
+        with pytest.raises(ValueError, match="Invalid LMDB frame"):
+            merge_lmdb([str(lmdb_dir)], dst)
+        with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+            assert txn.get(b"000000000000") == payload
+
     def test_active_destination_is_preserved(self, tmp_path, lmdb_dir):
         dst = str(tmp_path / "output")
         _create_test_lmdb(dst, nframes=2)
