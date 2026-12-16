@@ -3808,7 +3808,10 @@ class Trainer(AbstractTrainer):
                     shutil.copyfileobj(src, dest)
                 trace = compressed
             if self.profile_log_dir is not None and path is not None:
-                shutil.copyfile(trace, event)
+                with tempfile.TemporaryDirectory(dir=event.parent) as event_dir:
+                    staged_event = Path(event_dir) / trace.name
+                    shutil.copyfile(trace, staged_event)
+                    staged_event.replace(event)
             trace.replace(target)
 
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:

@@ -159,28 +159,48 @@ def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
     assert trace.read_bytes() != previous
 
 
-@pytest.mark.parametrize("suffix", [".json", ".json.gz"])
-@pytest.mark.parametrize("partial", ["", '{"traceEvents": [', '{"traceEvents": [{\n}'])
-def test_incomplete_export_preserves_previous_trace(tmp_path, suffix, partial):
+@pytest.fixture(params=[".json", ".json.gz"])
+def profile_outputs(tmp_path, request):
     from types import (
         SimpleNamespace,
     )
 
-    trace = tmp_path / f"trace{suffix}"
+    trace = tmp_path / f"trace{request.param}"
     trace.write_text("previous")
     events = tmp_path / "events"
     trainer = SimpleNamespace(
         profile_file=trace, profile_log_dir=events, world_size=1, rank=0
     )
+    return trainer
+
+
+@pytest.mark.parametrize("partial", ["", '{"traceEvents": [', '{"traceEvents": [{\n}'])
+def test_incomplete_export_preserves_previous_trace(profile_outputs, partial):
     profiler = Mock()
     profiler.export_chrome_trace.side_effect = lambda path: Path(path).write_text(
         partial
     )
     with pytest.raises(OSError, match="did not write"):
-        Trainer._write_profile(trainer, profiler)
+        Trainer._write_profile(profile_outputs, profiler)
     assert Path(profiler.export_chrome_trace.call_args.args[0]).suffix == ".json"
-    assert trace.read_text() == "previous"
-    assert not list(events.iterdir())
+    assert profile_outputs.profile_file.read_text() == "previous"
+    assert not list(profile_outputs.profile_log_dir.iterdir())
+
+
+def test_failed_event_copy_preserves_outputs(profile_outputs, monkeypatch):
+    def partial_copy(src, dst):
+        Path(dst).write_bytes(b"partial")
+        raise OSError("copy interrupted")
+
+    profiler = Mock()
+    profiler.export_chrome_trace.side_effect = lambda path: Path(path).write_text(
+        '{"traceEvents":[]}'
+    )
+    monkeypatch.setattr("shutil.copyfile", partial_copy)
+    with pytest.raises(OSError, match="copy interrupted"):
+        Trainer._write_profile(profile_outputs, profiler)
+    assert profile_outputs.profile_file.read_text() == "previous"
+    assert not list(profile_outputs.profile_log_dir.iterdir())
 
 
 def test_successful_training_reports_profiler_error_inside_except(
