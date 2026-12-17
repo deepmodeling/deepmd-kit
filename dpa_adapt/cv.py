@@ -15,6 +15,7 @@ from pathlib import (
     Path,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -30,6 +31,11 @@ from dpa_adapt.data.loader import (
     _get_source,
     _resolve_label_key,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
 
 _LOG = logging.getLogger("dpa_adapt.cv")
 
@@ -132,77 +138,48 @@ def _load_system_labels(system: Any, label_key: str) -> np.ndarray:
     return np.asarray(system.data[resolved])
 
 
-def _assemble_from_per_system_cache(
-    systems: list,
-    groups: list[str],
-    selected_groups: set[str],
-    label_key: str,
-    granularity: str,
-    pretrained: str,
-    model_branch: str | None,
-    pooling: str,
-    type_map: list[str] | tuple[str, ...] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build X, y for systems whose group is in *selected_groups*.
-
-    Reads one system's descriptors at a time from the per-system cache.
-    Peak memory is proportional to the fold, not the full dataset.
-
-    Parameters
-    ----------
-    systems : list[dpdata.System]
-        All systems (same order as *groups*).
-    groups : list[str]
-        Group label per system.
-    selected_groups : set[str]
-        Which groups to include.
-    label_key : str
-        Label key in system data (e.g. ``"energies"``).
-    granularity : str
-        ``"frame"`` or ``"composition"``.
-    pretrained : str
-        Path to the pretrained model checkpoint.
-    model_branch : str or None
-        Model branch name for descriptor extraction.
-    pooling : str
-        Pooling strategy for descriptor aggregation.
-    type_map : list[str] or tuple[str, ...] or None
-        Optional type map for the system.
-
-    Returns
-    -------
-    X : np.ndarray
-    y : np.ndarray (1D)
-    """
+def _fold_reader(
+    systems: list, groups: list[str], label_key: str, granularity: str, model: Any
+) -> Callable[[set[str]], tuple[np.ndarray, np.ndarray]]:
+    """Pool compositions once or read frame descriptors on demand."""
     from dpa_adapt.data.desc_cache import (
         get_per_system_descriptor,
     )
 
-    X_list, y_list = [], []
-
-    for system, grp in zip(systems, groups, strict=True):
-        if grp not in selected_groups:
-            continue
+    def read(system: Any) -> tuple[np.ndarray, np.ndarray]:
         desc = get_per_system_descriptor(
             system,
-            pretrained=pretrained,
-            model_branch=model_branch,
-            pooling=pooling,
-            type_map=type_map,
-        )  # (n_frames, feat_dim)
-        lab = _load_system_labels(system, label_key)  # (n_frames, ...)
+            pretrained=model.pretrained,
+            model_branch=model.model_branch,
+            pooling=model.pooling,
+            type_map=getattr(model, "type_map", None),
+        )
+        return desc, _load_system_labels(system, label_key).ravel()
+
+    pooled = {}
+    if granularity == "composition":
+        for group, indices in _group_indices(groups).items():
+            features, target, count = 0, 0, 0
+            for index in indices:
+                x, y = read(systems[index])
+                features = features + x.sum(axis=0, keepdims=True)
+                target += y.sum()
+                count += len(x)
+            pooled[group] = (features / count, np.array([target / count]))
+
+    def assemble(selected: set[str]) -> tuple[np.ndarray, np.ndarray]:
         if granularity == "composition":
-            desc = desc.mean(axis=0, keepdims=True)
-            lab = lab.mean(axis=0, keepdims=True)
-        X_list.append(desc)
-        y_list.append(lab)
+            rows = [pooled[group] for group in sorted(selected)]
+        else:
+            rows = [
+                read(system)
+                for system, group in zip(systems, groups, strict=True)
+                if group in selected
+            ]
+        x, y = zip(*rows, strict=True)
+        return np.concatenate(x), np.concatenate(y)
 
-    if not X_list:
-        return np.empty((0, 0)), np.empty((0,))
-
-    X = np.concatenate(X_list, axis=0)
-    y = np.concatenate(y_list, axis=0).ravel()
-    return X, y
+    return assemble
 
 
 # ---------------------------------------------------------------------------
@@ -509,34 +486,16 @@ def cross_validate(
             type_map=getattr(model, "type_map", None),
         )
 
+        assemble = _fold_reader(systems, groups, label_key, granularity, model)
+
     # ---- per-fold loop (reads per-system cache on demand) ----
     train_mae_list, test_mae_list = [], []
     test_rmse_list, test_r2_list = [], []
 
     for train_groups, val_groups in fold_assignments:
         if is_cheap:
-            Xtr, ytr = _assemble_from_per_system_cache(
-                systems,
-                groups,
-                train_groups,
-                label_key,
-                granularity,
-                pretrained=model.pretrained,
-                model_branch=model.model_branch,
-                pooling=model.pooling,
-                type_map=getattr(model, "type_map", None),
-            )
-            Xva, yva = _assemble_from_per_system_cache(
-                systems,
-                groups,
-                val_groups,
-                label_key,
-                granularity,
-                pretrained=model.pretrained,
-                model_branch=model.model_branch,
-                pooling=model.pooling,
-                type_map=getattr(model, "type_map", None),
-            )
+            Xtr, ytr = assemble(train_groups)
+            Xva, yva = assemble(val_groups)
             if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
                 continue
 

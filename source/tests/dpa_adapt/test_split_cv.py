@@ -308,7 +308,10 @@ class TestDeterministicCV:
     def test_deterministic_folds_same_result_twice(self, tmp_path, monkeypatch):
         raise pytest.skip("needs real DPA checkpoint to extract descriptors")
 
-    def test_manifest_folds(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        ("granularity", "expected"), [("frame", [6, 3, 0]), ("composition", [3, 3, 0])]
+    )
+    def test_manifest_folds(self, tmp_path, monkeypatch, granularity, expected):
         from types import (
             SimpleNamespace,
         )
@@ -317,6 +320,8 @@ class TestDeterministicCV:
             train_test_split([], group_by="formula")
         systems = _write_oer_tree(str(tmp_path), ["A", "B", "C", "D"], nsets=2)
         manifest = _make_manifest([["A"], ["B"], ["C"]], test=["D"])
+        for system, value in zip(systems, [0, 2, 4, 0, 12, 2, 4, 0], strict=True):
+            system.data["energies"] = np.full(3, value)
         cached = []
         monkeypatch.setattr(
             "dpa_adapt.finetuner.ensure_per_system_cache",
@@ -327,8 +332,14 @@ class TestDeterministicCV:
             lambda system, **kwargs: np.arange(6).reshape(3, 2),
         )
         model = SimpleNamespace(pretrained="model", model_branch=None, pooling="mean")
-        result = cross_validate(model, systems, manifest=manifest, min_groups_warn=4)
+        result = cross_validate(
+            model,
+            systems,
+            manifest=manifest,
+            min_groups_warn=4,
+            granularity=granularity,
+        )
         assert sorted(_formula_to_group(cached)) == ["A", "A", "B", "B", "C", "C"]
         assert result["n_independent"] == 3
         assert any("Only 3 independent" in warning for warning in result["warnings"])
-        assert len(result["test_mae"]) == 3
+        np.testing.assert_allclose(result["test_mae"], expected, atol=1e-12)
