@@ -8,6 +8,10 @@ from pathlib import (
 )
 
 import pytest
+from kokkos_test_utils import (
+    dpa4c_model,
+    run_lammps,
+)
 
 
 @pytest.mark.parametrize(
@@ -85,17 +89,8 @@ def test_two_rank_graph_communication(tmp_path, style, model_name, comm):
 @pytest.mark.parametrize("spin", [False, True], ids=["deepmd", "dpa4spin"])
 def test_single_block_kokkos_tiled(tmp_path, spin):
     import numpy as np
-    import torch
 
-    model = (
-        Path(__file__).resolve().parents[2]
-        / "tests/infer"
-        / (
-            "deeppot_dpa4c_spin_lmp_kokkos.pt2"
-            if spin
-            else "deeppot_dpa4c_canonical.pt2"
-        )
-    )
+    model, _ = dpa4c_model(spin)
     snapshots = []
     for comm in ("brick", "tiled"):
         infile = tmp_path / f"{comm}.in"
@@ -120,35 +115,8 @@ thermo_style custom step pe
 thermo_modify format float %.17g
 run 0
 """)
-        result = subprocess.run(
-            [
-                os.environ.get("DPA4SPIN_KOKKOS_MPIEXEC", "mpirun"),
-                "-np",
-                "2",
-                os.environ["DEEPMD_KOKKOS_LMP"],
-                "-k",
-                "on",
-                "g",
-                str(min(torch.cuda.device_count(), 2)),
-                "-sf",
-                "kk",
-                "-pk",
-                "kokkos",
-                "newton",
-                "off",
-                "neigh",
-                "full",
-                "comm",
-                "host",
-                "gpu/aware",
-                "off",
-                "-in",
-                str(infile),
-            ],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            timeout=180,
+        result = run_lammps(
+            infile, ranks=2, package=("newton", "off", "neigh", "full", "comm", "host")
         )
         assert result.returncode == 0, result.stdout + result.stderr
         lines = result.stdout.splitlines()
