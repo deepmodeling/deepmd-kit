@@ -22,6 +22,7 @@ reference:
    lowering the resulting graph through AOTAutograd's forward-only compiler.
 """
 
+import contextlib
 import math
 import typing
 import unittest
@@ -872,6 +873,7 @@ class TestSeZMTritonValuePath(unittest.TestCase):
             lmax,
             n_focus,
             rank,
+            0,  # CPU tensors take the reference path; level 0 keeps it
         )
         (grad_fused,) = torch.autograd.grad(fused, basis_fused, grad_out)
 
@@ -2435,6 +2437,783 @@ class TestParityTileConfigs(_TileConfigRuntimeIsolation):
                 "stack_fp16x3_parity", {key: config}
             )
             self.assertTrue(selects_fp16x3(True))
+
+
+@_GPU_KERNELS
+class TestSeZMTritonRotMixBwdFused(unittest.TestCase):
+    """Cross-check the fused rotate+mix backward against the unfused pair.
+
+    The fused kernel replaces ``_rotate_mix_bwd_*`` + ``_segment_sum`` and
+    must not materialize ``gxe``.  ``grad_wigner``/``grad_kc`` use the same
+    per-edge math but are scheduled differently (shared-row broadcast vs
+    per-edge tile), so all three outputs are compared at fp32-rounding
+    tolerance; ``grad_x`` additionally changes its per-segment
+    accumulation order.  The dispatch checks count the launches of every
+    backward operator, so the fused path is proven to run the fused kernel
+    alone.
+    """
+
+    CASES: typing.ClassVar[list[tuple]] = [
+        # (lmax, channels, n_focus, rank)
+        (1, 32, 1, 0),
+        (2, 32, 1, 1),
+        (3, 64, 2, 1),  # production shape (C_wide = 128, lmax = 3)
+        (4, 64, 1, 1),
+        # non-power-of-two C_wide exercises the PADDED channel lanes
+        (2, 24, 2, 1),  # C_wide = 48
+        (1, 40, 1, 0),
+        # rank 2 exercises the rank-indexed cb/cb and flattened kc addressing
+        (2, 32, 1, 2),
+    ]
+
+    # Launch counts the dispatch checks compare (see ``_record_backward``).
+    FUSED_ONLY: typing.ClassVar[dict] = {"fused": 1, "bwd": 0, "segment_sum": 0}
+    UNFUSED_PAIR: typing.ClassVar[dict] = {"fused": 0, "bwd": 1, "segment_sum": 1}
+
+    N_NODE = 512
+    N_EDGE = 20000
+
+    def _inputs(self, lmax, channels, n_focus, rank, wigner_lmax=None):
+        """Random operands; ``wigner_lmax`` builds a wider Wigner cache.
+
+        A block below the working degree of its descriptor receives Wigner
+        matrices built at the working degree and reads their leading
+        ``(lmax + 1) ** 2`` rows and columns; ``wigner_lmax > lmax`` builds
+        such a cache, higher-degree blocks populated.
+        """
+        generator = torch.Generator(device="cuda").manual_seed(1234 + lmax)
+        dim = (lmax + 1) ** 2
+        c_wide = channels * n_focus
+        row = (3 * lmax + 1) * channels
+        x = torch.randn(self.N_NODE, dim, c_wide, device="cuda", generator=generator)
+        src = torch.randint(
+            0, self.N_NODE, (self.N_EDGE,), device="cuda", generator=generator
+        )
+        grad_u = (
+            torch.randn(n_focus, self.N_EDGE, row, device="cuda", generator=generator)
+            * 0.3
+        )
+        if rank == 0:
+            kc = (
+                torch.randn(
+                    self.N_EDGE, lmax + 1, c_wide, device="cuda", generator=generator
+                )
+                * 0.2
+            )
+            cb = torch.zeros(1, c_wide, device="cuda")
+        else:
+            # rank-R factorized kernel: kc is (E, KSZ * rank) flattened and
+            # cb is (rank, C_wide); the kernels index both by the leading
+            # rank, so undersized rank-1 buffers would read/write out of
+            # bounds (the reference reshape rejects the element count).
+            ksz = (lmax + 1) ** 2 + lmax**2
+            kc = (
+                torch.randn(self.N_EDGE, ksz * rank, device="cuda", generator=generator)
+                * 0.2
+            )
+            cb = torch.randn(rank, c_wide, device="cuda", generator=generator) * 0.1
+        # Structural block-diagonal Wigner-D values (zeros elsewhere), so
+        # the gw comparison covers exactly the stored entries.
+        wigner = _block_diagonal_wigner(
+            self.N_EDGE,
+            lmax if wigner_lmax is None else wigner_lmax,
+            "cuda",
+            torch.float32,
+            generator,
+        )
+        return grad_u, x, src, wigner, kc, cb
+
+    def _csr(self, src):
+        """Source-segment CSR view ``(order, row_ptr)`` of ``src``."""
+        src_order = torch.argsort(src)
+        boundaries = torch.arange(self.N_NODE + 1, device=src.device, dtype=src.dtype)
+        return src_order, torch.searchsorted(src.index_select(0, src_order), boundaries)
+
+    def test_fused_matches_unfused_across_family(self):
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        for lmax, channels, n_focus, rank in self.CASES:
+            with self.subTest(case=(lmax, channels, n_focus, rank)):
+                grad_u, x, src, wigner, kc, cb = self._inputs(
+                    lmax, channels, n_focus, rank
+                )
+                order, row_ptr = self._csr(src)
+
+                gxe, gw_ref, gkc_ref = vp._rotate_mix_bwd_op(
+                    grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank
+                )
+                gx_ref = vp._segment_sum_op(gxe, order, row_ptr)
+
+                # The fused kernel supports rank <= 1 (the dispatch
+                # contract keeps rank >= 2 on the unfused pair), so rank 2
+                # checks the unfused kernels against the eager reference.
+                # The Wigner gradient is compared on the structural block
+                # diagonal: the kernel promises only those entries, while
+                # the dense reference also returns off-block ones.
+                if rank > 1:
+                    gxe_e, gw_e, gkc_e = vp._rotate_mix_backward_reference(
+                        grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank
+                    )
+                    torch.testing.assert_close(gkc_ref, gkc_e, atol=1e-5, rtol=1e-5)
+                    mask = _block_mask(lmax, "cuda")
+                    torch.testing.assert_close(
+                        gw_ref * mask, gw_e * mask, atol=1e-5, rtol=1e-5
+                    )
+                    gx_e = torch.zeros(
+                        self.N_NODE,
+                        (lmax + 1) ** 2,
+                        channels * n_focus,
+                        device="cuda",
+                    ).index_add_(0, src, gxe_e)
+                    torch.testing.assert_close(gx_ref, gx_e, atol=1e-4, rtol=1e-4)
+                    continue
+
+                gx_fused, gw_fused, gkc_fused = vp._rotate_mix_bwd_fused_op(
+                    grad_u,
+                    x,
+                    src,
+                    wigner,
+                    kc,
+                    cb,
+                    order,
+                    row_ptr,
+                    lmax,
+                    n_focus,
+                    rank,
+                )
+
+                gw_scale = gw_ref.abs().max().item()
+                torch.testing.assert_close(
+                    gw_fused, gw_ref, atol=1e-6 * max(gw_scale, 1.0), rtol=1e-5
+                )
+                gkc_scale = gkc_ref.abs().max().item()
+                torch.testing.assert_close(
+                    gkc_fused, gkc_ref, atol=1e-6 * max(gkc_scale, 1.0), rtol=1e-5
+                )
+                scale = gx_ref.abs().max().item()
+                torch.testing.assert_close(
+                    gx_fused, gx_ref, atol=1e-5 * max(scale, 1.0), rtol=1e-5
+                )
+
+    def _record_backward(self, run):
+        """Run ``run()`` while counting the rotate-mix backward launches.
+
+        Returns ``(counts, result)``: launch counts keyed by ``fused`` (the
+        fused backward), ``bwd`` (the per-edge backward) and
+        ``segment_sum``, and the value of ``run()``.  The fused path must
+        launch the fused kernel alone -- the pair it replaces is the HBM
+        round-trip the fusion exists to remove -- so every dispatch check
+        compares whole count dicts, both sides.
+        """
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        counts = {"fused": 0, "bwd": 0, "segment_sum": 0}
+
+        def counting(name, key):
+            original = getattr(vp, name)
+
+            def recorder(*args, **kwargs):
+                counts[key] += 1
+                return original(*args, **kwargs)
+
+            return mock.patch.object(vp, name, side_effect=recorder)
+
+        with contextlib.ExitStack() as stack:
+            for name, key in (
+                ("_rotate_mix_bwd_fused_op", "fused"),
+                ("_rotate_mix_bwd_op", "bwd"),
+                ("_segment_sum_op", "segment_sum"),
+            ):
+                stack.enter_context(counting(name, key))
+            result = run()
+        torch.cuda.synchronize()
+        return counts, result
+
+    def _clear_and_restore_levels(self):
+        """Clear both Triton level variables; restore the prior values on exit.
+
+        The override is registered as a cleanup, so the configured
+        environment survives even when an assertion fails mid-test.
+        """
+        import os
+
+        saved = {
+            name: os.environ.get(name)
+            for name in ("DP_TRITON_INFER", "DP_TRITON_TRAIN")
+        }
+
+        def restore():
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+        for name in saved:
+            os.environ.pop(name, None)
+        self.addCleanup(restore)
+
+    def test_autograd_branch_follows_forward_level(self):
+        """The autograd backward dispatches on the level the forward was given.
+
+        The level argument stands in for the per-block value captured at
+        construction; the ambient environment is cleared to zero throughout
+        so the check proves the argument (not the environment) governs.
+        """
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        # Scope the override: the cleared levels are restored even when an
+        # assertion fails, so later tests keep the configured environment.
+        self._clear_and_restore_levels()
+        lmax, channels, n_focus, rank = 3, 32, 2, 1
+        grad_u, x, src, wigner, kc, cb = self._inputs(lmax, channels, n_focus, rank)
+        src_order, src_rowptr = self._csr(src)
+
+        grads, launches = {}, {}
+        for level in (0, 1):
+            xg = x.clone().requires_grad_(True)
+            wg = wigner.clone().requires_grad_(True)
+            kg = kc.clone().requires_grad_(True)
+            out = vp._rotate_mix_op(
+                xg, src, src_order, src_rowptr, wg, kg, cb, lmax, n_focus, rank, level
+            )
+            launches[level], grads[level] = self._record_backward(
+                lambda: torch.autograd.grad(
+                    out, [xg, wg, kg], grad_u, retain_graph=True
+                )
+            )
+        # The counting stand-ins prove the selection happened: level 1
+        # launches the fused kernel and nothing else, level 0 the unfused
+        # pair.  Gradient equality alone could pass with both levels on one
+        # path, or with the fused path also running the pair it replaces.
+        self.assertEqual(launches[0], self.UNFUSED_PAIR)
+        self.assertEqual(launches[1], self.FUSED_ONLY)
+        # All three agree at fp32 rounding level: grad_x by accumulation
+        # order, gw/gkc by instruction scheduling of the same math.
+        scale = grads[0][0].abs().max().item()
+        torch.testing.assert_close(
+            grads[1][0], grads[0][0], atol=1e-5 * max(scale, 1.0), rtol=1e-5
+        )
+        for i in (1, 2):
+            s_i = grads[0][i].abs().max().item()
+            torch.testing.assert_close(
+                grads[1][i], grads[0][i], atol=1e-6 * max(s_i, 1.0), rtol=1e-5
+            )
+
+    def test_low_precision_operands_keep_the_unfused_pair(self):
+        """Low-precision operands never reach the fused backward.
+
+        The forward registers a CUDA autocast rule to BF16, so an autocast
+        region hands this backward low-precision operands.  The fused kernel
+        types each product at the operand precision, unlike the per-edge
+        kernel it replaces outside the edge-block win list (the production
+        ``C_wide = 128, lmax = 3`` key among them), which upcasts every
+        operand first; under BF16 or FP16 the two no longer agree at
+        fp32-rounding level.  The backward therefore serves fp32 operands
+        only.  Every other precision keeps the unfused pair it selected
+        before the fused kernel existed -- for operands an autocast region
+        cast and for operands that are already low precision alike.
+        """
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        self._clear_and_restore_levels()
+        # (lmax, channels, n_focus, rank): the production shape (C_wide = 128,
+        # served by the per-edge kernel), a C_wide = 64 shape (the edge-block
+        # kernel where the device table lists it) and the rank-0 arm.
+        for case in ((3, 64, 2, 1), (2, 32, 1, 1), (3, 32, 1, 0)):
+            lmax, channels, n_focus, rank = case
+            grad_u, x, src, wigner, kc, cb = self._inputs(*case)
+            src_order, src_rowptr = self._csr(src)
+
+            def forward(xg, wg, kg, basis):
+                return vp._rotate_mix_op(
+                    xg,
+                    src,
+                    src_order,
+                    src_rowptr,
+                    wg,
+                    kg,
+                    basis,
+                    lmax,
+                    n_focus,
+                    rank,
+                    1,
+                )
+
+            def pair(cotangent, xg, wg, kg, basis):
+                """The unfused pair, launched directly."""
+                grad_x_edge, grad_wigner, grad_kc = vp._rotate_mix_bwd_op(
+                    cotangent, xg, src, wg, kg, basis, lmax, n_focus, rank
+                )
+                return (
+                    vp._segment_sum_op(grad_x_edge, src_order, src_rowptr),
+                    grad_wigner,
+                    grad_kc,
+                )
+
+            # Control: fp32 operands at level 1 do take the fused path.
+            leaves = tuple(t.clone().requires_grad_(True) for t in (x, wigner, kc))
+            out = forward(*leaves, cb)
+            counts, _grads = self._record_backward(
+                lambda: torch.autograd.grad(out, list(leaves), grad_u)
+            )
+            self.assertEqual(counts, self.FUSED_ONLY, "precondition: fp32 fuses")
+
+            for dtype in (torch.bfloat16, torch.float16):
+                with self.subTest(case=case, dtype=dtype, entry="operands"):
+                    low = tuple(t.to(dtype) for t in (x, wigner, kc))
+                    basis, cotangent = cb.to(dtype), grad_u.to(dtype)
+
+                    # Why the gate exists: on the same low-precision values the
+                    # fused kernel and the per-edge kernel disagree far beyond
+                    # fp32 rounding (about 4e-3 relative under BF16 and 5e-4
+                    # under FP16, against 1e-7 in fp32).  Should this ever
+                    # fail, the fused kernel has started to upcast and the
+                    # fp32 gate in ``_rotate_mix_backward`` can be lifted.
+                    with mock.patch.object(
+                        vp, "rotate_mix_bwd_block_config", return_value=None
+                    ):
+                        reference = pair(cotangent, *low, basis)
+                    fused = vp._rotate_mix_bwd_fused_op(
+                        cotangent,
+                        low[0],
+                        src,
+                        low[1],
+                        low[2],
+                        basis,
+                        src_order,
+                        src_rowptr,
+                        lmax,
+                        n_focus,
+                        rank,
+                    )
+                    magnitude = max(float(t.float().abs().max()) for t in reference)
+                    discrepancy = max(
+                        float((a.float() - b.float()).abs().max())
+                        for a, b in zip(fused, reference, strict=True)
+                    )
+                    self.assertGreater(discrepancy, 1e-4 * magnitude)
+
+                    low_leaves = tuple(t.requires_grad_(True) for t in low)
+                    out = forward(*low_leaves, basis)
+                    counts, grads = self._record_backward(
+                        lambda: torch.autograd.grad(out, list(low_leaves), cotangent)
+                    )
+                    self.assertEqual(counts, self.UNFUSED_PAIR)
+                    for got, want in zip(
+                        grads, pair(cotangent, *low_leaves, basis), strict=True
+                    ):
+                        self.assertEqual(got.dtype, dtype)
+                        self.assertTrue(bool(torch.isfinite(got).all()))
+                        self.assertTrue(torch.equal(got, want))
+
+            # The real entry: inside a CUDA autocast region the forward's
+            # registered rule hands the backward BF16 operands.
+            with self.subTest(case=case, entry="autocast"):
+                leaves = tuple(t.clone().requires_grad_(True) for t in (x, wigner, kc))
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    out = forward(*leaves, cb)
+                self.assertEqual(
+                    out.dtype, torch.bfloat16, "precondition: autocast did cast"
+                )
+                counts, grads = self._record_backward(
+                    lambda: torch.autograd.grad(out, list(leaves), grad_u.to(out.dtype))
+                )
+                self.assertEqual(counts, self.UNFUSED_PAIR)
+                for got in grads:
+                    self.assertEqual(got.dtype, torch.float32)
+                    self.assertTrue(bool(torch.isfinite(got).all()))
+
+    @_GPU_KERNELS
+    def test_traced_force_loss_keeps_the_unfused_path(self):
+        """Traced force loss: the backward runs as a plain compiled function.
+
+        The tracers compile the backward with grad mode disabled and hand
+        it a cotangent that is still part of the outer graph --
+        ``autograd.grad(create_graph=True)`` cannot emulate this (the
+        engine re-enables grad inside an eager double backward), so the
+        check drives the backward function directly under ``no_grad``
+        with a requiring cotangent, exactly the shape the tracer
+        executes.  The fused operator registers no next-derivative
+        formula, so a requiring cotangent must keep the unfused pair.
+        """
+        from types import (
+            SimpleNamespace,
+        )
+
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        self._clear_and_restore_levels()
+        lmax, channels, n_focus, rank = 3, 32, 2, 1
+        grad_u, x, src, wigner, kc, cb = self._inputs(lmax, channels, n_focus, rank)
+        src_order, src_rowptr = self._csr(src)
+
+        xg = x.clone().requires_grad_(True)
+        wg = wigner.clone().requires_grad_(True)
+        kg = kc.clone().requires_grad_(True)
+        out = vp._rotate_mix_op(
+            xg, src, src_order, src_rowptr, wg, kg, cb, lmax, n_focus, rank, 1
+        )
+
+        holder = []
+        ctx = SimpleNamespace(
+            save_for_backward=lambda *ts: holder.append(ts),
+            # The unfused path reads the tracer's training requirements
+            # from the context (all tensor inputs require grad here).
+            needs_input_grad=(
+                True,
+                True,
+                False,
+                False,
+                True,
+                True,
+                True,
+                False,
+                False,
+                False,
+                False,
+            ),
+        )
+        vp._rotate_mix_setup_context(
+            ctx,
+            (xg, src, src_order, src_rowptr, wg, kg, cb, lmax, n_focus, rank, 1),
+            out,
+        )
+        ctx.saved_tensors = holder[0]
+        cot = grad_u.clone().requires_grad_(True)
+
+        def _backward():
+            with torch.no_grad():
+                return vp._rotate_mix_backward(ctx, cot)
+
+        counts, grads = self._record_backward(_backward)
+        self.assertEqual(
+            counts, self.UNFUSED_PAIR, "a requiring cotangent must keep the pair"
+        )
+        ref = torch.autograd.grad(out, [xg, wg, kg], grad_u, retain_graph=True)
+        # The backward returns one gradient per forward input: x, wigner
+        # and kc live at positions 0, 4 and 5 of the 11-tuple.
+        scale = ref[0].abs().max().item()
+        torch.testing.assert_close(
+            grads[0], ref[0], atol=1e-5 * max(scale, 1.0), rtol=1e-5
+        )
+        for got, want in ((grads[4], ref[1]), (grads[5], ref[2])):
+            s_i = want.abs().max().item()
+            torch.testing.assert_close(got, want, atol=1e-6 * max(s_i, 1.0), rtol=1e-5)
+
+    def test_higher_order_backward_preserved_at_level_one(self):
+        """At level 1, ``create_graph=True`` keeps the supported path.
+
+        The fused operator registers only a fake (meta) implementation and
+        no next-derivative formula; the backward of the backward must
+        therefore route through the unfused backward + segment-sum pair
+        even with the level-1 selection active.  The counting stand-ins
+        assert the fused backward never launches during the first order,
+        and the second-order results agree with a level-0 run.
+        """
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        lmax, channels, n_focus, rank = 3, 32, 2, 1
+        grad_u, x, src, wigner, kc, cb = self._inputs(lmax, channels, n_focus, rank)
+        src_order, src_rowptr = self._csr(src)
+
+        second, launches = {}, {}
+        for level in (0, 1):
+            xg = x.clone().requires_grad_(True)
+            wg = wigner.clone().requires_grad_(True)
+            kg = kc.clone().requires_grad_(True)
+            out = vp._rotate_mix_op(
+                xg, src, src_order, src_rowptr, wg, kg, cb, lmax, n_focus, rank, level
+            )
+            launches[level], (g1,) = self._record_backward(
+                lambda: torch.autograd.grad(
+                    out, xg, grad_u, create_graph=True, retain_graph=True
+                )
+            )
+            second[level] = torch.autograd.grad(g1.sum(), [wg, kg])
+        self.assertEqual(launches[0], self.UNFUSED_PAIR)
+        self.assertEqual(launches[1], self.UNFUSED_PAIR)
+        for i in (0, 1):
+            s_i = second[0][i].abs().max().item()
+            torch.testing.assert_close(
+                second[1][i],
+                second[0][i],
+                atol=1e-6 * max(s_i, 1.0),
+                rtol=1e-5,
+            )
+
+    def test_rank_above_one_falls_back_at_level_one(self):
+        """``rank > 1`` never takes the fused path, level or not.
+
+        The rank guard stands even with the level-1 selection active; the
+        counting stand-ins assert the unfused chain, and the rank>1 chain
+        is not bitwise deterministic across runs, so agreement between the
+        two levels is checked at fp32-rounding tolerance.
+        """
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        lmax, channels, n_focus, rank = 3, 32, 2, 2
+        grad_u, x, src, wigner, kc, cb = self._inputs(lmax, channels, n_focus, rank)
+        src_order, src_rowptr = self._csr(src)
+
+        grads, launches = {}, {}
+        for level in (0, 1):
+            xg = x.clone().requires_grad_(True)
+            out = vp._rotate_mix_op(
+                xg,
+                src,
+                src_order,
+                src_rowptr,
+                wigner,
+                kc,
+                cb,
+                lmax,
+                n_focus,
+                rank,
+                level,
+            )
+            launches[level], (grads[level],) = self._record_backward(
+                lambda: torch.autograd.grad(out, xg, grad_u, retain_graph=True)
+            )
+        self.assertEqual(launches[0], self.UNFUSED_PAIR)
+        self.assertEqual(launches[1], self.UNFUSED_PAIR)
+        s_i = grads[0].abs().max().item()
+        torch.testing.assert_close(
+            grads[1], grads[0], atol=1e-6 * max(s_i, 1.0), rtol=1e-5
+        )
+
+    def test_backward_retains_construction_level_across_env_restore(self):
+        """The wrapper's captured level governs the backward, not ambient env.
+
+        A module constructed with ``DP_TRITON_INFER=1`` keeps its Triton
+        forward after the environment is restored to the default; its
+        backward must retain the same selection instead of rereading the
+        (now zero) ambient level and silently falling back.  The forward
+        hands the backward the training level in training mode and the
+        inference level otherwise, so each mode is checked against both
+        captured levels: the level of the other mode must not leak in.
+        The Wigner cache is one degree wider than the block, so the entry
+        the model calls is checked handing a wider cache to the fused
+        kernel, and the fused and unfused selections of each mode must
+        agree on it.
+        """
+        from types import (
+            SimpleNamespace,
+        )
+
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        # Scope the ambient-env restore once: the cleared levels come back
+        # even when a subTest assertion fails.
+        self._clear_and_restore_levels()
+        lmax, channels, n_focus, rank = 3, 32, 2, 0
+        grad_u, x, src, wigner, kc, cb = self._inputs(
+            lmax, channels, n_focus, rank, wigner_lmax=lmax + 1
+        )
+        src_order, src_rowptr = self._csr(src)
+        edge_cache = SimpleNamespace(
+            src=src,
+            D_full=wigner,
+            csr_cache={"src": (src_order, src_rowptr)},
+        )
+        radial_feat = kc
+        node_grads = {}
+
+        # (mode, captured training level, captured inference level)
+        for training, train_level, infer_level in (
+            (False, 0, 1),
+            (False, 0, 0),
+            (True, 1, 0),
+            (True, 0, 1),
+        ):
+            with self.subTest(
+                training=training,
+                triton_train_level=train_level,
+                triton_infer_level=infer_level,
+            ):
+                conv = SimpleNamespace(
+                    radial_hidden_proj=None,
+                    radial_degree_mixer=None,
+                    lmax=lmax,
+                    n_focus=n_focus,
+                    training=training,
+                    triton_infer_level=infer_level,
+                    triton_train_level=train_level,
+                )
+                wrapper = vp._TritonRotateMix(conv)
+                xg = x.clone().requires_grad_(True)
+                out, _rad = wrapper(xg, edge_cache, radial_feat)
+                counts, grads = self._record_backward(
+                    lambda: torch.autograd.grad(
+                        out, xg, grad_u.reshape(out.shape), retain_graph=True
+                    )
+                )
+                # An ordinary first-order backward runs with grad mode off and
+                # a cotangent outside the graph in both modes, so the mode's
+                # own level selects the fused kernel.
+                selected = train_level if training else infer_level
+                self.assertEqual(
+                    counts, self.FUSED_ONLY if selected >= 1 else self.UNFUSED_PAIR
+                )
+                node_grads[(training, train_level, infer_level)] = grads[0]
+
+        for fused_key, unfused_key in (
+            ((False, 0, 1), (False, 0, 0)),
+            ((True, 1, 0), (True, 0, 1)),
+        ):
+            fused, unfused = node_grads[fused_key], node_grads[unfused_key]
+            scale = unfused.abs().max().item()
+            torch.testing.assert_close(
+                fused, unfused, atol=1e-5 * max(scale, 1.0), rtol=1e-5
+            )
+
+    def test_fused_serves_a_wider_wigner_cache(self):
+        """A Wigner cache built at a higher degree serves the same way.
+
+        A block below the working degree of its descriptor receives Wigner
+        matrices of the working degree and reads their leading
+        ``(lmax + 1) ** 2`` rows and columns.  The fused kernel addresses
+        the cache by its strides like the other rotate-mix kernels, so the
+        higher-degree blocks around the leading one must change nothing:
+        every gradient equals the unfused pair's, and the Wigner gradient
+        stays zero outside the leading block.
+        """
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        for case in self.CASES:
+            lmax, channels, n_focus, rank = case
+            if rank > 1:
+                continue
+            with self.subTest(case=case):
+                grad_u, x, src, wigner, kc, cb = self._inputs(
+                    *case, wigner_lmax=lmax + 1
+                )
+                src_order, src_rowptr = self._csr(src)
+                dim = (lmax + 1) ** 2
+                # Preconditions: the cache is wider, its higher-degree
+                # blocks are populated and the model's structural zeros
+                # separate them from the leading block.
+                self.assertEqual(wigner.shape[1:], ((lmax + 2) ** 2,) * 2)
+                self.assertGreater(float(wigner[:, dim:, dim:].abs().max()), 0.0)
+                self.assertEqual(float(wigner[:, :dim, dim:].abs().max()), 0.0)
+
+                gxe, gw_ref, gkc_ref = vp._rotate_mix_bwd_op(
+                    grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank
+                )
+                gx_ref = vp._segment_sum_op(gxe, src_order, src_rowptr)
+                gx_fused, gw_fused, gkc_fused = vp._rotate_mix_bwd_fused_op(
+                    grad_u,
+                    x,
+                    src,
+                    wigner,
+                    kc,
+                    cb,
+                    src_order,
+                    src_rowptr,
+                    lmax,
+                    n_focus,
+                    rank,
+                )
+
+                self.assertEqual(gw_fused.shape, wigner.shape)
+                self.assertEqual(float(gw_fused[:, dim:, :].abs().max()), 0.0)
+                self.assertEqual(float(gw_fused[:, :, dim:].abs().max()), 0.0)
+                self.assertTrue(bool(torch.isfinite(gw_fused).all()))
+                for got, want, tol in (
+                    (gw_fused, gw_ref, 1e-6),
+                    (gkc_fused, gkc_ref, 1e-6),
+                    (gx_fused, gx_ref, 1e-5),
+                ):
+                    scale = want.abs().max().item()
+                    torch.testing.assert_close(
+                        got, want, atol=tol * max(scale, 1.0), rtol=1e-5
+                    )
+                # An independent anchor: the eager reference slices the
+                # leading block of the cache itself.  Its Wigner gradient is
+                # dense, so the comparison is masked to the structural blocks;
+                # its node gradient is scattered with float atomics.
+                gxe_eager, gw_eager, gkc_eager = vp._rotate_mix_backward_reference(
+                    grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank
+                )
+                mask = torch.zeros_like(wigner, dtype=torch.bool)
+                mask[:, :dim, :dim] = _block_mask(lmax, "cuda")
+                gx_eager = torch.zeros_like(x).index_add_(0, src, gxe_eager)
+                for got, want, tol in (
+                    (gw_fused * mask, gw_eager * mask, 1e-5),
+                    (gkc_fused, gkc_eager, 1e-5),
+                    (gx_fused, gx_eager, 1e-4),
+                ):
+                    scale = want.abs().max().item()
+                    torch.testing.assert_close(
+                        got, want, atol=tol * max(scale, 1.0), rtol=tol
+                    )
+
+    def test_symbolic_make_fx_force_graph_takes_the_fused_path(self):
+        """Symbolic FX captures the forward and the fused backward.
+
+        The tracer traces the backward with grad mode disabled and a
+        cotangent outside the outer graph, so the traced force graph is
+        where the fused operator must appear and the per-edge backward and
+        the segment sum must not.  Tracing and replaying the graph on real
+        tensors checks both operators' fake (shape) implementations -- the
+        forward's eleven-input one and the fused backward's -- against the
+        kernels for all three gradients.
+        """
+        from deepmd.pt_expt.kernels.triton.sezm import so2_value_path as vp
+
+        self._clear_and_restore_levels()
+        for case in ((3, 64, 2, 1), (2, 24, 2, 1), (1, 40, 1, 0)):
+            lmax, channels, n_focus, rank = case
+            with self.subTest(case=case):
+                grad_u, x, src, wigner, kc, cb = self._inputs(*case)
+                src_order, src_rowptr = self._csr(src)
+
+                def forward_and_grad(x_in, wigner_in, kc_in):
+                    x_req = x_in.detach().requires_grad_(True)
+                    w_req = wigner_in.detach().requires_grad_(True)
+                    k_req = kc_in.detach().requires_grad_(True)
+                    out = vp._rotate_mix_op(
+                        x_req,
+                        src,
+                        src_order,
+                        src_rowptr,
+                        w_req,
+                        k_req,
+                        cb,
+                        lmax,
+                        n_focus,
+                        rank,
+                        1,
+                    )
+                    return (
+                        out,
+                        *torch.autograd.grad(out, (x_req, w_req, k_req), grad_u),
+                    )
+
+                eager = forward_and_grad(x, wigner, kc)
+                traced = make_fx(
+                    forward_and_grad,
+                    tracing_mode="symbolic",
+                    _allow_non_fake_inputs=True,
+                )(x, wigner, kc)
+                targets = [
+                    node.target
+                    for node in traced.graph.nodes
+                    if node.op == "call_function"
+                ]
+                ops = torch.ops.sezm_triton
+                self.assertIn(ops.so2_rotate_mix.default, targets)
+                self.assertIn(ops.so2_rotate_mix_bwd_fused.default, targets)
+                self.assertNotIn(ops.so2_rotate_mix_bwd.default, targets)
+                self.assertNotIn(ops.segment_sum.default, targets)
+                # out, grad_x, grad_wigner, grad_kc
+                for got, want, tol in zip(
+                    traced(x, wigner, kc), eager, (1e-5, 1e-5, 1e-6, 1e-6), strict=True
+                ):
+                    scale = want.abs().max().item()
+                    torch.testing.assert_close(
+                        got, want, atol=tol * max(scale, 1.0), rtol=1e-5
+                    )
 
 
 if __name__ == "__main__":
