@@ -68,6 +68,7 @@ PairDeepMDKokkos<DeviceType>::PairDeepMDKokkos(LAMMPS* lmp)
       canonical_halo(false),
       device_path_ok(false),
       reverse_used_host(false) {
+  no_virial_fdotr_compute = 1;
   respa_enable = 0;
   kokkosable = 1;
   atomKK = (AtomKokkos*)atom;
@@ -164,7 +165,7 @@ void PairDeepMDKokkos<DeviceType>::unpack_reverse_comm_kokkos(
 
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::init_style() {
-  // Base setup and the full neighbor-list request.
+  compact_graph.check_newton("deepmd/kk");
   PairDeepMD::init_style();
 
   // The constructor runs before LAMMPS confirms that KOKKOS is enabled, so

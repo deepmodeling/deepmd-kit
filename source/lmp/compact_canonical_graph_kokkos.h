@@ -27,6 +27,7 @@
 #include "atom_masks.h"
 #include "comm_kokkos.h"
 #include "error.h"
+#include "force.h"
 #include "kokkos_type.h"
 #include "neigh_list_kokkos.h"
 #include "neighbor.h"
@@ -1167,6 +1168,13 @@ class CompactCanonicalGraphKokkos : protected Pointers {
         execution_space(ExecutionSpaceFromDevice<DeviceType>::space),
         extended_nodes(false),
         edge_capacity(0) {}
+
+  // Ghost forces are folded locally. Newton communication would add them twice.
+  void check_newton(const char* style) const {
+    if (comm->nprocs > 1 && force->newton) {
+      error->all(FLERR, "Multi-rank {} requires newton off", style);
+    }
+  }
 
   // Cache the LAMMPS type (1-based) -> model type map on the device and select
   // the node-set mode; ``extended`` gives every real ghost a node of its own.
