@@ -37,6 +37,14 @@ if TYPE_CHECKING:
     )
 
 
+def run_pressure(lmp: Any) -> np.ndarray:
+    """Run zero steps and return the six pressure components."""
+    lmp.command("run 0")
+    return np.array(
+        [lmp.get_thermo(key) for key in ("pxx", "pyy", "pzz", "pxy", "pxz", "pyz")]
+    )
+
+
 def require_backend(environment_variable: str, backend_name: str) -> None:
     """Skip the current module when its compiled backend is unavailable."""
     if os.environ.get(environment_variable, "1") != "1":
