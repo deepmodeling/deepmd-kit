@@ -202,6 +202,11 @@ def _compute_stress_error_stat(
     )
 
 
+def real_atom_mask(atype: np.ndarray, nframes: int, natoms: int) -> np.ndarray:
+    """Select non-padding atoms, broadcasting fixed types across frames."""
+    return np.broadcast_to(np.reshape(atype, [-1, natoms]) >= 0, (nframes, natoms))
+
+
 def _per_atom_error(
     prediction: np.ndarray, reference: np.ndarray, counts: int | np.ndarray
 ) -> ErrorStat | None:
@@ -229,6 +234,15 @@ def compute_energy_type_metrics(
     ``symm_virial`` projects both virials before any second-rank metric,
     including stress. The nine-component normalization is retained.
     """
+    if np.ndim(natoms) == 0 and "type" in test_data:
+        types = np.asarray(test_data["type"])
+        if np.any(types < 0):
+            nframes = (
+                len(test_data["coord"])
+                if "coord" in test_data
+                else len(prediction["energy"])
+            )
+            natoms = real_atom_mask(types, nframes, int(natoms)).sum(axis=1)
     energy = None
     energy_per_atom = None
     force = None

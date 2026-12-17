@@ -14,6 +14,9 @@ from deepmd.infer.model_test.base import (
 from deepmd.infer.model_test.ener import (
     EnerTester,
 )
+from deepmd.utils.eval_metrics import (
+    compute_full_validation_energy_metrics,
+)
 from deepmd.utils.weight_avg import (
     merge_weighted_errors,
     weighted_average,
@@ -181,9 +184,20 @@ def test_missing_force_labels_do_not_report_force():
 
 def test_per_atom_metrics_match_details(tmp_path):
     detail = str(tmp_path / "counts")
-    errors, chunks, *_ = _evaluate(
-        [[0, -1], [0, 1], [-1, -1]], 10.0, detail_file=detail, periodic=True
+    types = np.array([[0, -1], [0, 1], [-1, -1]])
+    validation = compute_full_validation_energy_metrics(
+        {"energy": np.full((3, 1), 2.0), "virial": np.ones((3, 9))},
+        {
+            "type": types,
+            "energy": np.full((3, 1), 6.0),
+            "virial": np.full((3, 9), 4.0),
+            "find_energy": 1.0,
+            "find_virial": 1.0,
+        },
+        2,
+        True,
     )
+    errors, chunks, *_ = _evaluate(types, 10.0, detail_file=detail, periodic=True)
     assert np.loadtxt(detail + ".f.out").shape == (6, 6)
     assert np.loadtxt(detail + ".h.out").shape == (108, 2)
     for key, ref, pred, size in [("e", 6, 2, 1), ("v", 4, 1, 9)]:
@@ -193,6 +207,10 @@ def test_per_atom_metrics_match_details(tmp_path):
         )
         np.testing.assert_allclose(rows, expected)
         diff = rows[:2, 0] - rows[:2, size]
+        for metric in ("mae", "rmse"):
+            np.testing.assert_allclose(
+                validation[f"{metric}_{key}_per_atom"], errors[f"{metric}_{key}a"]
+            )
         for result in (errors, merge_weighted_errors(chunks)):
             np.testing.assert_allclose(
                 result[f"mae_{key}a"], (np.mean(abs(diff)), 2 * size)

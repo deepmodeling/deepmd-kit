@@ -32,6 +32,7 @@ from deepmd.utils.eval_metrics import (
     compute_energy_type_metrics,
     compute_error_stat,
     compute_weighted_error_stat,
+    real_atom_mask,
 )
 from deepmd.utils.loss import (
     symmetrize_virial,
@@ -48,11 +49,6 @@ __all__ = ["EnerTester", "SpinEnerTester"]
 def _reshape_force_by_atom(force_array: np.ndarray, natoms: int) -> np.ndarray:
     """Reshape flattened force arrays into `[nframes, natoms, 3]`."""
     return np.reshape(force_array, [-1, natoms, 3])
-
-
-def _real_atom_mask(atype: np.ndarray, nframes: int, natoms: int) -> np.ndarray:
-    """Select non-padding atoms, broadcasting fixed types across frames."""
-    return np.broadcast_to(np.reshape(atype, [-1, natoms]) >= 0, (nframes, natoms))
 
 
 def _concat_force_rows(
@@ -135,7 +131,7 @@ def _align_spin_force_arrays(
     force_real_prediction = prediction_force_by_atom.reshape(-1, 3)
     force_real_reference = reference_force_by_atom.reshape(-1, 3)
     if exclude_padding:
-        real_mask = _real_atom_mask(
+        real_mask = real_atom_mask(
             atype, prediction_force_by_atom.shape[0], natoms
         ).reshape(-1)
         force_real_prediction = force_real_prediction[real_mask]
@@ -518,7 +514,7 @@ class EnerTester(ModelTester):
             find_atom_pref=find_atom_pref,
         )
 
-        real_atoms = _real_atom_mask(atype, nframes, natoms)
+        real_atoms = real_atom_mask(atype, nframes, natoms)
         atom_counts = real_atoms.sum(axis=1)
         has_real_atoms = bool(np.any(atom_counts))
         metric_force = force
@@ -678,7 +674,7 @@ class EnerTester(ModelTester):
             forces the shared detail writer already covers.
         """
         if find_force == 1 and find_atom_pref == 1:
-            real_atoms = _real_atom_mask(atype, prediction_force.shape[0], natoms)
+            real_atoms = real_atom_mask(atype, prediction_force.shape[0], natoms)
             if not np.any(real_atoms):
                 return _ForceDetails()
             weighted_force = compute_weighted_error_stat(
