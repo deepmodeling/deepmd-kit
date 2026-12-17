@@ -473,6 +473,7 @@ def cross_validate(
     # ---- ensure per-system descriptor cache (once, lazy) ----
     # This reuses existing desc_mean.npy when present, extracts only missing
     # systems one-by-one.  Peak memory is one system's descriptors at a time.
+    assemble = None
     if is_cheap:
         from dpa_adapt.finetuner import (
             ensure_per_system_cache,
@@ -493,7 +494,7 @@ def cross_validate(
     test_rmse_list, test_r2_list = [], []
 
     for train_groups, val_groups in fold_assignments:
-        if is_cheap:
+        if assemble is not None:
             Xtr, ytr = assemble(train_groups)
             Xva, yva = assemble(val_groups)
             if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
