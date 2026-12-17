@@ -391,7 +391,7 @@ class DPTabulate(BaseTabulate):
             idt = self._idt_backend[layer_key][idx]
             if layer == 0:
                 xbar = xp.matmul(xx, matrix) + bias
-                act = self._layer_0(xx, matrix, bias)
+                act = self._activation_fn(xbar)
                 dy_act = unaggregated_dy_dx_s(
                     act,
                     matrix,
@@ -430,7 +430,7 @@ class DPTabulate(BaseTabulate):
                     dy2 = dy2_act
             else:
                 ybar = xp.matmul(yy, matrix) + bias
-                act = self._layer_0(yy, matrix, bias)
+                act = self._activation_fn(ybar)
                 scaled_act = act * idt if idt is not None else act
                 if self.neuron[layer] == self.neuron[layer - 1]:
                     zz = scaled_act + yy
@@ -462,15 +462,6 @@ class DPTabulate(BaseTabulate):
         dd = to_numpy_array(dy).astype(self.data_type)
         d2 = to_numpy_array(dy2).astype(self.data_type)
         return vv, dd, d2
-
-    def _layer_0(self, x: Any, w: Any, b: Any) -> Any:
-        xp = array_api_compat.array_namespace(x, w, b)
-        return self._activation_fn(xp.matmul(x, w) + b)
-
-    def _layer_1(self, x: Any, w: Any, b: Any) -> tuple[Any, Any]:
-        xp = array_api_compat.array_namespace(x, w, b)
-        t = xp.concat([x, x], axis=1)
-        return t, self._activation_fn(xp.matmul(x, w) + b) + t
 
     def _get_descrpt_type(self) -> str:
         """Determine descriptor type from serialized data."""
@@ -524,11 +515,11 @@ class DPTabulate(BaseTabulate):
         result = {}
         for layer in range(1, self.layer_size + 1):
             result["layer_" + str(layer)] = []
-            if self.descrpt_type == "Atten":
+            if self.descrpt_type in ("Atten", "T_TEBD"):
                 vars_d = self.embedding_net_nodes[0]["layers"][layer - 1]["@variables"]
                 node = vars_d.get(var_name) if optional else vars_d[var_name]
                 result["layer_" + str(layer)].append(node)
-            elif self.descrpt_type == "A":
+            elif self.descrpt_type in ("A", "R"):
                 if self.type_one_side:
                     for ii in range(self.ntypes):
                         if not self._all_excluded(ii):
@@ -564,38 +555,6 @@ class DPTabulate(BaseTabulate):
                         ][layer - 1]["@variables"]
                         node = vars_d.get(var_name) if optional else vars_d[var_name]
                         result["layer_" + str(layer)].append(node)
-            elif self.descrpt_type == "T_TEBD":
-                vars_d = self.embedding_net_nodes[0]["layers"][layer - 1]["@variables"]
-                node = vars_d.get(var_name) if optional else vars_d[var_name]
-                result["layer_" + str(layer)].append(node)
-            elif self.descrpt_type == "R":
-                if self.type_one_side:
-                    for ii in range(self.ntypes):
-                        if not self._all_excluded(ii):
-                            vars_d = self.embedding_net_nodes[ii]["layers"][layer - 1][
-                                "@variables"
-                            ]
-                            node = (
-                                vars_d.get(var_name) if optional else vars_d[var_name]
-                            )
-                            result["layer_" + str(layer)].append(node)
-                        else:
-                            result["layer_" + str(layer)].append(empty_excluded)
-                else:
-                    for ii in range(self.ntypes * self.ntypes):
-                        if (
-                            ii // self.ntypes,
-                            ii % self.ntypes,
-                        ) not in self.exclude_types:
-                            vars_d = self.embedding_net_nodes[
-                                (ii % self.ntypes) * self.ntypes + ii // self.ntypes
-                            ]["layers"][layer - 1]["@variables"]
-                            node = (
-                                vars_d.get(var_name) if optional else vars_d[var_name]
-                            )
-                            result["layer_" + str(layer)].append(node)
-                        else:
-                            result["layer_" + str(layer)].append(empty_excluded)
             else:
                 raise RuntimeError("Unsupported descriptor")
         return result
