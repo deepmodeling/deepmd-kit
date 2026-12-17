@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+import math
 from typing import (
     Any,
 )
@@ -231,9 +232,7 @@ class PopulationLoss(TaskLoss):
             elif self.loss_func == "mae":
                 return F.l1_loss(pred, tgt, reduction="sum")
             elif self.loss_func == "rmse":
-                return (
-                    torch.sqrt(F.mse_loss(pred, tgt, reduction="mean")) * pred.numel()
-                )
+                return torch.linalg.vector_norm(pred - tgt) * math.sqrt(pred.numel())
             else:
                 raise RuntimeError(f"Unknown loss function: {self.loss_func!r}")
 
@@ -258,19 +257,15 @@ class PopulationLoss(TaskLoss):
         more_loss["pop_alpha_total_loss"] = pop_alpha_total_loss.detach()
         more_loss["pop_beta_total_loss"] = pop_beta_total_loss.detach()
 
+        count = max(pop_pred_flat.numel(), 1)
         if "mae" in self.metric:
-            more_loss["mae"] = F.l1_loss(
-                pop_pred_flat,
-                pop_label_flat,
-                reduction="mean",
+            more_loss["mae"] = (
+                F.l1_loss(pop_pred_flat, pop_label_flat, reduction="sum") / count
             ).detach()
         if "rmse" in self.metric:
-            more_loss["rmse"] = torch.sqrt(
-                F.mse_loss(
-                    pop_pred_flat,
-                    pop_label_flat,
-                    reduction="mean",
-                )
+            more_loss["rmse"] = (
+                torch.linalg.vector_norm(pop_pred_flat - pop_label_flat)
+                / math.sqrt(count)
             ).detach()
 
         return model_pred, loss, more_loss

@@ -95,6 +95,12 @@ def _build_fold_groups(
             folds[i].update(part)
 
     folds = [f for f in folds if f]
+    assigned = test.copy()
+    for fold in folds:
+        overlap = assigned & fold
+        if overlap:
+            raise ValueError(f"Formulas assigned to multiple splits: {sorted(overlap)}")
+        assigned.update(fold)
     return folds, test
 
 
@@ -453,9 +459,6 @@ def cross_validate(
             for fj, other in enumerate(manifest_folds):
                 if fj != fi:
                     train_groups.update(other)
-            # Remove test formulas from both sides
-            val_groups -= test_formulas
-            train_groups -= test_formulas
             if val_groups and train_groups:
                 fold_assignments.append((train_groups, val_groups))
     else:

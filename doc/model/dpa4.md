@@ -198,6 +198,8 @@ You do not need to set `sel`: the neighbor search uses every atom within
 is the exception. There `sel` limits the neighbor list; use `auto` or choose a
 value large enough for your data.
 
+`so3_readout` controls how the final scalar descriptor uses angular information. `none` uses only the degree-zero channels. `glu` and `mlp` combine all degrees on the SO(3) grid before extracting the scalar, using a quadratic grid product or a pointwise polynomial MLP, respectively. Both grid modes use the final block’s degree. Their frame order is `readout_kmax` (default `kmax`, configurable on JAX and PyTorch Exportable only), capped at the readout degree.
+
 ## Training
 
 Use `loss.type: "ener"` for energy, force and virial training. The model accepts
@@ -329,6 +331,38 @@ the published coefficients. They use the
 functional form in [Phys. Rev. A 111, 032818 (2025)](https://doi.org/10.1103/PhysRevA.111.032818).
 Pairs containing elements heavier than uranium use normalized ZBL coefficients.
 
+## Long-range interactions
+
+The [long-range latent-charge module](./long-range.md) adds the electrostatic
+interaction between every pair of atoms of a frame, including the pairs beyond
+the cutoff that the short-range model cannot see. It is available with DPA4 in
+the pt-expt backend. Set `long_range` beside the descriptor and the fitting
+network:
+
+```json
+{
+  "model": {
+    "type": "dpa4",
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "descriptor": {
+      "rcut": 6.0
+    },
+    "fitting_net": {},
+    "long_range": {
+      "type": "latent_charge",
+      "periodic": true
+    }
+  }
+}
+```
+
+The module takes part in training, freezing and inference. See
+[long-range interactions](./long-range.md) for the kernels, the charge
+constraint and the deployment rules.
+
 ## Spin
 
 DPA4 can take the magnetic moment of every atom as an input. Use it for
@@ -338,17 +372,25 @@ the PyTorch Exportable and PyTorch backends and the `ener_spin` loss; see
 `force_mag` data formats and loss weights. Spin training cannot be combined
 with `dens` mode.
 
-Add a `spin` section to the model and select the scheme according to how the
-training data were calculated:
+Choose `model.spin.scheme` based on whether spin–orbit coupling (SOC) was
+enabled in the DFT calculations that generated your training labels:
 
-| `spin.scheme`     | Use                                                                                                          |
-| ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| `native:orbit`    | Data with spin–orbit coupling (SOC). The energy can depend on moment directions relative to the lattice.     |
-| `native:exchange` | Data without SOC. Rotating all moments together while holding the lattice fixed leaves the energy unchanged. |
-| `native`          | Shorthand for `native:orbit`.                                                                                |
+| DFT calculations | Recommended `model.spin.scheme` | Equivalent spellings     |
+| ---------------- | ------------------------------- | ------------------------ |
+| SOC enabled      | `native:soc`                    | `native`, `native:orbit` |
+| SOC not enabled  | `native:nonsoc`                 | `native:exchange`        |
+
+With `native:soc`, the energy can depend on the directions of the magnetic
+moments relative to the lattice. With `native:nonsoc`, rotating all moments
+together while holding the lattice fixed leaves the energy unchanged.
+
+The spellings in each row are interchangeable; none is deprecated. `native`
+remains shorthand for `native:soc`.
 
 Both schemes describe energies without an external magnetic field. Reversing
 all moments leaves the energy unchanged. No virtual atoms are added.
+
+For example, with SOC-enabled training data:
 
 ```json
 {
@@ -359,7 +401,7 @@ all moments leaves the energy unchanged. No virtual atoms are added.
       "O"
     ],
     "spin": {
-      "scheme": "native:orbit",
+      "scheme": "native:soc",
       "use_spin": [
         true,
         false
@@ -407,6 +449,10 @@ the spin-free model, so train and validate the resulting spin model before
 using it.
 
 ## Mixture of experts (MoE)
+
+**Experimental:** MoE may introduce breaking changes in future releases.
+MoE training checkpoints are not guaranteed to load or resume training with
+newer versions of DeePMD-kit.
 
 A mixture of experts (MoE) lets one DPA4.5 model use different weights for
 different tasks, elements, and charge and spin states, where a model without
@@ -583,8 +629,7 @@ uses only physical atoms. It runs on one MPI rank or several, in single or
 double precision, on a GPU or a CPU; see
 [its reference](../third-party/lammps-command.md#pair_style-dpa4spin). The
 `deepspin` pair style runs the same models. Use it for a model frozen with
-`dp --pt freeze`, or for a model with atomic parameters or with frame
-parameters that have no default; see
+`dp --pt freeze`; see
 [its reference](../third-party/lammps-command.md#pair_style-deepspin).
 
 Several models on the `pair_style` line form an ensemble: the first one drives

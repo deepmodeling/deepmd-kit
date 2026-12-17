@@ -39,14 +39,18 @@ def check_long_range_support(descriptor: Any) -> None:
     NotImplementedError
         If the descriptor is not among the validated ones.
     """
-    supports = getattr(descriptor, "supports_long_range", None)
-    if callable(supports) and supports():
-        return
-    raise NotImplementedError(
-        "long-range modules are currently validated with the DPA4C and DPA4 "
-        f"descriptors only, got {type(descriptor).__name__}"
+    from deepmd.dpmodel.descriptor.dpa4 import (
+        DescrptDPA4,
+    )
+    from deepmd.dpmodel.descriptor.dpa4c import (
+        DescrptDPA4C,
     )
 
+    if not isinstance(descriptor, (DescrptDPA4, DescrptDPA4C)):
+        raise NotImplementedError(
+            "long-range modules are currently validated with the DPA4 and "
+            f"DPA4C descriptors only, got {type(descriptor).__name__}"
+        )
 
 def make_base_long_range(t_tensor: Any) -> type:
     """Make the base class of the long-range modules of one backend.

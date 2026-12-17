@@ -81,12 +81,13 @@ See `se_e2_a` examples in `$deepmd_source_dir/examples/spin/se_e2_a/input_torch.
   only used when {ref}`use_spin <model/spin[ener_spin]/use_spin>` is True for each atom type.
 
 The descriptors `se_e2_a`, `dpa1`, `dpa2`, and `dpa3` use the default
-`deepspin` (virtual-atom) scheme. DPA4/SeZM and DPA4C use native spin:
-`native:orbit` and `native:exchange` ({ref}`model.spin.scheme <model/spin>`)
-use time-even spin contractions without virtual atoms. The shorthand `native`
-selects `native:orbit`. See the [DPA4 spin documentation](dpa4.md#spin) and
-[DPA4C native-spin documentation](dpa4c.md#native-spin) for their physical
-symmetries and configuration.
+`deepspin` (virtual-atom) scheme. DPA4/SeZM and DPA4C use native spin.
+Set `model.spin.scheme` to `native:soc` if the DFT training labels were
+computed with spin–orbit coupling (SOC), and to `native:nonsoc` otherwise.
+The setting follows the data; it does not add SOC to labels calculated
+without it. `native` is shorthand for `native:soc`. See
+[DPA4 spin](dpa4.md#spin) and [DPA4C native spin](dpa4c.md#native-spin) for
+examples and equivalent spellings.
 
 > [!NOTE]
 > In the `deepspin` scheme, a virtual atom approaches its real atom as the
@@ -95,6 +96,12 @@ symmetries and configuration.
 > to regularize this short-distance geometry. Native DPA4/SeZM and DPA4C use
 > smooth spin contractions at zero moment and do not use this virtual-atom
 > protection parameter.
+
+## Frame charge and spin multiplicity
+
+Set `model.descriptor.add_chg_spin_ebd` to condition DPA3 and DPA4 on frame charge and spin multiplicity. For NPY, store `[charge, multiplicity]` per frame in each `set.*/charge_spin.npy` array of shape `(nframes, 2)`. For [LMDB training on JAX, PyTorch or PyTorch Exportable](../data/system.md#lmdb-datasets), encode each frame’s `charge_spin` as a NumPy vector of shape `(2,)` with `type` (dtype), `shape`, and `data` (raw bytes). The values `[-1, 3]` represent charge −1 and multiplicity 3.
+
+Per-atom spin vectors are a separate input. Set `model.descriptor.default_chg_spin` for missing values, for example `[0, 1]` for a neutral singlet. LMDB sets `find_charge_spin` to 1 for a default-filled value. An explicit zero flag can mark a stored value unavailable. See the [LAMMPS keyword](../third-party/lammps-command.md).
 
 ## Spin Loss
 

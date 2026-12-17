@@ -110,6 +110,54 @@ class TestPyTorchDeepEvalSerialize(unittest.TestCase):
 
 
 class TestPyTorchExportableDeepEvalSerialize(unittest.TestCase):
+    def test_loaded_checkpoint_serializes_selected_model(self) -> None:
+        backend_type = _load_deep_eval_backend(
+            "deepmd.pt_expt.infer.deep_eval", "PyTorch exportable"
+        )
+        backend = object.__new__(backend_type)
+        backend.model_path = "checkpoint.pt"
+        backend._dpmodel = Mock()
+        backend._dpmodel.serialize.return_value = {"@class": "SelectedBranch"}
+
+        with patch(
+            "deepmd.pt_expt.utils.serialization.serialize_from_file"
+        ) as serialize:
+            self.assertEqual(backend.serialize(), {"@class": "SelectedBranch"})
+
+        backend._dpmodel.serialize.assert_called_once_with()
+        serialize.assert_not_called()
+
+    def test_wrapped_model_payload_fallback_is_preserved(self) -> None:
+        backend_type = _load_deep_eval_backend(
+            "deepmd.pt_expt.infer.deep_eval", "PyTorch exportable"
+        )
+        for suffix in (".pt", ".pte", ".pt2"):
+            with self.subTest(suffix=suffix):
+                backend = object.__new__(backend_type)
+                backend.model_path = "frozen_model" + suffix
+                with patch(
+                    "deepmd.pt_expt.utils.serialization.serialize_from_file"
+                ) as serialize:
+                    serialize.return_value = {"model": {"@class": "RecoveredModel"}}
+                    self.assertEqual(backend.serialize(), {"@class": "RecoveredModel"})
+                serialize.assert_called_once_with(backend.model_path)
+
+    def test_metadata_only_archive_keeps_explicit_error(self) -> None:
+        backend_type = _load_deep_eval_backend(
+            "deepmd.pt_expt.infer.deep_eval", "PyTorch exportable"
+        )
+        for suffix in (".pte", ".pt2"):
+            with self.subTest(suffix=suffix):
+                backend = object.__new__(backend_type)
+                backend.model_path = "metadata_only" + suffix
+                backend._dpmodel = None
+                with patch(
+                    "deepmd.pt_expt.utils.serialization.serialize_from_file"
+                ) as serialize:
+                    with self.assertRaisesRegex(NotImplementedError, "metadata-only"):
+                        backend.serialize()
+                serialize.assert_not_called()
+
     def test_raw_model_payload_fallback_is_preserved(self) -> None:
         PyTorchExportableDeepEvalBackend = _load_deep_eval_backend(
             "deepmd.pt_expt.infer.deep_eval", "PyTorch exportable"

@@ -10,6 +10,9 @@ import copy
 import logging
 
 from deepmd.dpmodel.atomic_model.dp_atomic_model import DPAtomicModel as DPAtomicModelDP
+from deepmd.dpmodel.atomic_model.inner_potential import (
+    InnerPotentialAtomicModel as InnerPotentialAtomicModelDP,
+)
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel as LinearEnergyAtomicModelDP,
 )
@@ -67,6 +70,7 @@ _WARNED_ONCE: set[str] = set()
 
 # wrapped atomic classes: constructed directly so live children keep their
 # runtime state (see the auto_wrapped_class invariant)
+InnerPotentialAtomicModel = auto_wrapped_class(InnerPotentialAtomicModelDP)
 DPAtomicModel = auto_wrapped_class(DPAtomicModelDP)
 PairTabAtomicModel = auto_wrapped_class(PairTabAtomicModelDP)
 LinearEnergyAtomicModel = auto_wrapped_class(LinearEnergyAtomicModelDP)
@@ -79,6 +83,7 @@ _model_factory = BackendModelFactory(
     atomic_model=DPAtomicModel,
     pairtab_model=PairTabAtomicModel,
     zbl_model=DPZBLModel,
+    inner_potential_model=InnerPotentialAtomicModel,
     linear_atomic_model=LinearEnergyAtomicModel,
     long_range_base=BaseLongRange,
 )
@@ -115,7 +120,7 @@ def get_sezm_model(data: dict) -> BaseModel:
         if not is_native_spin_scheme(data["spin"].get("scheme", "deepspin")):
             raise NotImplementedError(
                 "DPA4/SeZM spin models require model.spin.scheme='native' "
-                "('native:orbit' or 'native:exchange' select the mode)."
+                "('native:soc' or 'native:nonsoc' select the mode)."
             )
         return get_native_spin_model(data)
     bridging_method = str(data.get("bridging_method", "none"))
@@ -248,7 +253,7 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
     ----------
     data : dict
         The data to construct the model. Must carry a top-level ``"spin"``
-        key with a native scheme (``native``, ``native:orbit`` or ``native:exchange``).
+        key with a native scheme (``native:soc`` or ``native:nonsoc``).
     """
     data = copy.deepcopy(data)
     spin_cfg = data.pop("spin")

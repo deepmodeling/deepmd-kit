@@ -29,6 +29,9 @@ from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     use_amp_infer,
 )
+from deepmd.pt_expt.utils.aoti import (
+    CUDAFreezeProfile,
+)
 from deepmd.pt_expt.utils.expert_route import (  # noqa: F401
     ConditionRouter,
 )
@@ -168,6 +171,37 @@ def _promote_trainable_tree(module: torch.nn.Module) -> torch.nn.Module:
 @torch_module
 class DescrptDPA4(DescrptDPA4DP):
     _update_sel_cls = UpdateSel
+
+    def prepare_cuda_freeze(self) -> CUDAFreezeProfile:
+        """Prepare the sphere grid and convolution weights and select their CUDA profile."""
+        from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
+            BaseGridNet,
+        )
+        from deepmd.pt_expt.descriptor.dpa4_nn.grid_net import (
+            prepare_sphere_grid,
+        )
+
+        if self.kmax != 0 or self.precision != "float32" or self.use_amp_infer:
+            return CUDAFreezeProfile()
+        if self._cuda_infer_level >= 2:
+            for block in self.blocks:
+                convolution = block.so2_conv._cuda_conv_fn
+                if convolution is not None:
+                    convolution.prepare_inference_weights()
+        for module in self.modules():
+            if isinstance(module, BaseGridNet):
+                prepare_sphere_grid(module)
+
+        # The local m=0,+1,-1 stream contains (3L+1) channels per focus
+        # feature. At 2048 or more floats per edge, early realization reduces
+        # overlapping buffer lifetimes in the coordinate adjoint.
+        focus_width = self.focus_dim or self.channels
+        edge_width = (3 * self.lmax + 1) * self.n_focus * focus_width
+        return CUDAFreezeProfile(
+            sample_atoms=127,
+            realize_opcount_threshold=0 if edge_width >= 2048 else 30,
+            autotune_gemm=True,
+        )
 
     def adam_route_patterns(self) -> list[str]:
         """

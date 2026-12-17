@@ -50,12 +50,8 @@ from deepmd.dpmodel.utils.nlist import (
 from deepmd.dpmodel.utils.region import (
     normalize_coord,
 )
-from deepmd.pt.model.descriptor.sezm_nn.embedding import (
-    GeometricInitialEmbedding,
-)
 from deepmd.pt.model.descriptor.sezm_nn.so2 import (
     SO2Convolution,
-    SO2Linear,
 )
 from deepmd.pt.model.model import (
     get_model,
@@ -65,12 +61,14 @@ from deepmd.pt.train.wrapper import (
 )
 from deepmd.pt.utils.compile_compat import (
     build_inductor_compile_options,
+    patch_aoti_int_array_cache,
     traced_output_keys,
 )
 from deepmd.pt.utils.env import (
     DEVICE,
 )
 from deepmd.pt_expt.kernels.utils import (
+    set_dpa4_export_device,
     triton_infer_level,
 )
 from deepmd.pt_expt.utils.edge_schema import (
@@ -962,16 +960,7 @@ def _freeze_sezm_to_pt2(
     model.fold_vacuum_reference()
     model.to("cpu")
 
-    # Device-dependent Python branches resolve on the CPU tracing inputs, so
-    # pin them to the AOTI target. Non-CPU targets bake the block-diagonal SO(2)
-    # contraction, while CUDA targets also bake the fused GIE scatter.
-    force_block_diag = target_device.type != "cpu"
-    force_fused_scatter = target_device.type == "cuda"
-    for module in model.modules():
-        if isinstance(module, SO2Linear):
-            module._force_block_diag_matmul = force_block_diag
-        if isinstance(module, GeometricInitialEmbedding):
-            module._force_fused_scatter = force_fused_scatter
+    set_dpa4_export_device(model, target_device)
 
     # Sweep any Triton launch-table keys this checkpoint needs that are not
     # covered for the local GPU, so the traced graph bakes tuned launches.
@@ -1029,6 +1018,7 @@ def _freeze_sezm_to_pt2(
         exported = move_to_device_pass(exported, target_device)
 
     out_path_str = str(out_path)
+    patch_aoti_int_array_cache()
     compile_options = build_inductor_compile_options(inference=True)
     # Keep AOTInductor aligned with the eval compile path.  ``triton.max_tiles=1``
     # keeps data-dependent edge axes on Triton's x grid, whose bound is large

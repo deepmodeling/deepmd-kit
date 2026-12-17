@@ -78,6 +78,11 @@ PairDeepMDKokkos<DeviceType>::PairDeepMDKokkos(LAMMPS* lmp)
 }
 
 template <class DeviceType>
+int PairDeepMDKokkos<DeviceType>::model_device() {
+  return kokkos_model_device<DeviceType>(error);
+}
+
+template <class DeviceType>
 int PairDeepMDKokkos<DeviceType>::pack_reverse_comm(int n,
                                                     int first,
                                                     double* buf) {
@@ -162,10 +167,6 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
   // Base setup and the full neighbor-list request.
   PairDeepMD::init_style();
 
-  // The device edge path requires a GPU execution space.
-  if (std::is_same<DeviceType, LMPHostType>::value) {
-    error->all(FLERR, "pair style deepmd/kk runs on the GPU backend only.");
-  }
   // The constructor runs before LAMMPS confirms that KOKKOS is enabled, so
   // the virial of the graph is allocated here, once: its address stays fixed
   // from run to run, as the replay of a graph without halo nodes keys on it.
@@ -481,10 +482,15 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   // The source CSR feeds the source-attributed per-atom virial, and every
   // force assembly of an artifact that groups edges by source.
   const bool source_csr = canonical_source_csr || cvflag_atom;
+  int model_rows = 0;
   if (canonical_graph) {
-    compact_graph.build(list, cutoff, dist_unit_cvt_factor, source_csr);
+    // Keep the exact node extent for source-attributed atomic virials.
+    model_rows =
+        compact_graph.build(list, cutoff, dist_unit_cvt_factor, source_csr,
+                            multi_rank && !canonical_halo && !long_range);
   } else {
     nedge = build_edges_device();
+    model_rows = compact_graph.nnode_model;
   }
   const int nloc_m = compact_graph.nloc_model;    // local nodes (energy)
   const int nnode_m = compact_graph.nnode_model;  // all nodes (force / virial)
@@ -502,17 +508,20 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
     d_atom_energy =
         Kokkos::View<double*, DeviceType>("deepmd/kk:atom_energy", nlocal);
   }
-  if ((int)d_out_force.extent(0) < 3 * nnode_m) {
-    d_out_force =
-        Kokkos::View<double*, DeviceType>("deepmd/kk:out_force", 3 * nnode_m);
-    d_atom_virial =
-        Kokkos::View<double*, DeviceType>("deepmd/kk:atom_virial", 9 * nnode_m);
+  if (d_out_force.extent(0) < 3 * static_cast<std::size_t>(model_rows)) {
+    d_out_force = Kokkos::View<double*, DeviceType>(
+        "deepmd/kk:out_force", 3 * static_cast<std::size_t>(model_rows));
+    d_atom_virial = Kokkos::View<double*, DeviceType>(
+        "deepmd/kk:atom_virial", 9 * static_cast<std::size_t>(model_rows));
   }
 
   // Runtime frame (fparam) and per-atom (aparam) parameters, built per step
   // from the same sources as the standalone pair (compute / fix / ttm or a
   // uniform setting). Empty vectors fall back to the model's stored defaults.
   std::vector<double> aparam_step;
+  if (do_compute_aparam || do_compute_fparam) {
+    prepare_parameter_computes(lmp);
+  }
   if (do_compute_aparam) {
     make_aparam_from_compute(aparam_step);
   } else if (aparam.size() > 0) {
@@ -556,7 +565,7 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   // compact the node set; otherwise the extended edge-input path is rejected.
   deepmd_compat::InputNlist comm_list;
   const deepmd_compat::InputNlist* comm_ptr = nullptr;
-  if (multi_rank && !compact_graph.has_null_types) {
+  if (!canonical_graph && multi_rank && !compact_graph.has_null_types) {
     comm_list = make_comm_nlist();
     comm_ptr = &comm_list;
   }
@@ -641,7 +650,7 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
             compact_graph.d_destination_row_ptr.data(),
             source_csr ? compact_graph.d_source_row_ptr.data() : nullptr,
             source_csr ? compact_graph.d_source_order.data() : nullptr,
-            coord_ptr, world_ptr, model_halo, cell_ptr, nloc_m, nnode_m,
+            coord_ptr, world_ptr, model_halo, cell_ptr, nloc_m, model_rows,
             compact_graph.storage_count, model_stream);
       } else if (edge_vec_fp32) {
         model.compute_edges_gpu(d_atom_energy.data(), d_out_force.data(),
@@ -737,29 +746,9 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   }
 
   if (cvflag_atom) {
-    // Centroid per-atom virial is reported on owned atoms. Contributions
-    // carried by extended ghost nodes are folded to their owners explicitly
-    // because the KOKKOS full-list path runs with newton pair disabled.
-    auto h_av = Kokkos::create_mirror_view(d_atom_virial);
-    Kokkos::deep_copy(h_av, d_atom_virial);
-    auto h_m2l = compact_graph.k_model2loc.view_host();
-    const double vscale = scale[1][1] * ener_unit_cvt_factor;
-    const int map9[9] = {0, 4, 8, 3, 6, 7, 1, 2, 5};
-    std::vector<double> atom_virial(static_cast<std::size_t>(9) * nall, 0.0);
-    for (int m = 0; m < nnode_m; ++m) {
-      const int ii = h_m2l(m);
-      for (int k = 0; k < 9; ++k) {
-        atom_virial[9 * ii + k] = vscale * h_av(9 * m + map9[k]);
-      }
-    }
-    if (multi_rank) {
-      ghost_fold.fold(comm, world, this, atom_virial, 9);
-    }
-    for (int i = 0; i < nlocal; ++i) {
-      for (int k = 0; k < 9; ++k) {
-        cvatom[i][k] += atom_virial[9 * i + k];
-      }
-    }
+    compact_graph.add_atom_virials(d_atom_virial,
+                                   scale[1][1] * ener_unit_cvt_factor, cvatom,
+                                   ghost_fold, this);
   }
 
   // === Evaluate the further models of an ensemble ===

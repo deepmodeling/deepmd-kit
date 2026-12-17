@@ -106,6 +106,7 @@ def _configure_lammps_environment() -> None:
                 *get_library_path("nvidia.cublas.lib", "libcublas.so*"),
                 *get_library_path("nvidia.cufft.lib", "libcufft.so*"),
                 *get_library_path("nvidia.curand.lib", "libcurand.so*"),
+                *get_library_path("nvidia.nvjitlink.lib", "libnvJitLink.so*"),
                 *get_library_path("nvidia.cusolver.lib", "libcusolver.so*"),
                 *get_library_path("nvidia.cusparse.lib", "libcusparse.so*"),
                 *get_library_path("nvidia.cudnn.lib", "libcudnn.so*"),

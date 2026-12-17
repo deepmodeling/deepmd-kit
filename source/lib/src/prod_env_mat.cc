@@ -325,6 +325,10 @@ void deepmd::env_mat_nbor_update(InputNlist& inlist,
   // Keep the decoded mesh storage exception-safe because capacity validation
   // below can reject malformed external neighbor lists.
   std::vector<int> mesh_host(size);
+  // mesh may still be written on the caller's (TensorFlow's non-blocking)
+  // stream; the copy below runs on the legacy default stream.
+  DPErrcheck(gpuGetLastError());
+  DPErrcheck(gpuDeviceSynchronize());
   memcpy_device_to_host(mesh, mesh_host.data(), size);
   memcpy(&inlist.ilist, 4 + mesh_host.data(), sizeof(int*));
   memcpy(&inlist.numneigh, 8 + mesh_host.data(), sizeof(int*));

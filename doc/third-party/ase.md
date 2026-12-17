@@ -144,3 +144,26 @@ dyn = BFGS(water)
 dyn.run(fmax=1e-6)
 print(water.get_positions())
 ```
+
+## Relax magnetic moments
+
+For a spin model, set a three-component initial magnetic moment for each atom.
+Use `SpinFilter` to relax the moments at fixed positions and cell.
+
+```python
+from ase.build import bulk
+from ase.optimize import BFGS
+from deepmd.calculator import DP, SpinFilter
+
+atoms = bulk("Fe", "bcc", a=2.87)
+atoms.calc = DP(model="spin.pt2")
+atoms.set_initial_magnetic_moments(None)
+atoms.set_initial_magnetic_moments([[0.0, 0.0, 2.2]])
+BFGS(SpinFilter(atoms)).run(fmax=0.01)
+print(atoms.get_initial_magnetic_moments())
+```
+
+To relax positions and moments together at fixed cell, use
+`SpinFilter(atoms, relax_positions=True)`. The `fmax` threshold applies to
+the largest magnetic force in eV per model spin unit and, in joint relaxation,
+to the largest atomic force in eV/Å.

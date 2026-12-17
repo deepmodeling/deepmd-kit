@@ -397,6 +397,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                         fitting_routes(fitting),
                         fitting_routes(learned.long_range.charge_net),
                         border,
+                        None if pair_potential is None else pair_potential.pair_table,
                     )
                 )
             else:

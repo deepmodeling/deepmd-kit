@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Device-resident O(N) neighbor-list strategy backed by ``vesin.torch``.
+"""Device-resident O(N) neighbor-list strategy backed by ``vesin_torch``.
 
 This provides a :class:`~deepmd.dpmodel.utils.neighbor_list.NeighborList`
 strategy that replaces the historical all-pairs ghost expansion (~27*N images +
-a dense ``[N, 27N]`` distance matrix) with a cell list.  ``vesin.torch`` returns
+a dense ``[N, 27N]`` distance matrix) with a cell list.  ``vesin_torch`` returns
 an ``(i, j, S)`` edge list (local neighbor index ``j`` plus integer periodic
 image ``S``); we materialize only the *real-neighbor* ghosts ``coord[j] + S@box``
 and hand back the standard extended quartet ``(extended_coord, extended_atype,
@@ -42,16 +42,16 @@ from deepmd.pt_expt.utils.vesin_search import (
 
 
 def is_vesin_torch_available() -> bool:
-    """Whether the device-capable ``vesin.torch`` neighbor list is importable."""
+    """Whether the device-capable ``vesin_torch`` neighbor list is importable."""
     try:
-        import vesin.torch  # noqa: F401
+        from vesin_torch import NeighborList  # noqa: F401
     except ImportError:
         return False
     return True
 
 
 class VesinNeighborList(NeighborList):
-    """O(N) neighbor-list strategy using the ``vesin.torch`` cell list.
+    """O(N) neighbor-list strategy using the ``vesin_torch`` cell list.
 
     Implements the :class:`~deepmd.dpmodel.utils.neighbor_list.NeighborList`
     interface.  Works on torch tensors (on their own device) and on numpy arrays
