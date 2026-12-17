@@ -413,8 +413,8 @@ def get_model(data: dict) -> BaseModel:
         raise ValueError(
             f"the legacy SOG model type {model_type!r} is not part of the "
             "upstream `long_range` schema. Replace `model.type` with `dpa4` "
-            "(for the PyTorch SeZM backend) or `standard` with `dpa4c` on the "
-            "`pt_expt` backend, and move the SOG settings into a "
+            "or `standard` with `dpa4c` on the `pt_expt` backend, and move "
+            "the SOG settings into a "
             "`long_range: {type: latent_charge, kernel: {type: sog, ...}}` "
             "section."
         )
