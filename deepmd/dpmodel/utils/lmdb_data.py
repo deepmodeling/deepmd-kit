@@ -4968,6 +4968,60 @@ def _copy_lmdb_source(
         _close_lmdb(src_path)
 
 
+def _validate_merge_destination(destination: Path) -> None:
+    """Check every record before replacing an existing LMDB."""
+    if not destination.is_dir() or not any(destination.iterdir()):
+        return
+    dst_path = str(destination)
+    if (
+        any(
+            entry.name not in {"data.mdb", "lock.mdb"}
+            or entry.is_symlink()
+            or not entry.is_file()
+            for entry in destination.iterdir()
+        )
+        or not (destination / "data.mdb").is_file()
+    ):
+        raise ValueError(f"Refusing to replace a non-LMDB directory: {dst_path}")
+    if str(destination) in _ENV_CACHE:
+        raise ValueError(f"Cannot replace an open LMDB: {dst_path}")
+    with (
+        lmdb.open(dst_path, readonly=True, lock=False, readahead=True) as env,
+        env.begin() as txn,
+    ):
+        meta = _read_metadata(txn)
+        nframes, fmt, _ = _parse_metadata(meta)
+        if type(nframes) is not int or nframes < 0:
+            raise ValueError(f"Invalid LMDB frame count: {dst_path}")
+        nlocs = meta.get("frame_nlocs")
+        if txn.stat()["entries"] != nframes + 1 or (
+            nlocs is not None and len(nlocs) != nframes
+        ):
+            raise ValueError(f"Unexpected LMDB contents: {dst_path}")
+        for i in range(nframes):
+            key = format(i, fmt)
+            if not key.isdecimal() or int(key) != i:
+                raise ValueError(f"Invalid LMDB frame key: {key}")
+            payload = txn.get(key.encode())
+            if payload is None:
+                raise ValueError(f"Unexpected LMDB contents: {dst_path}")
+            try:
+                frame = msgpack.unpackb(payload, raw=False)
+                coord = _remap_keys(frame)["coord"] if isinstance(frame, dict) else None
+                array = (
+                    _decode_array(coord, copy=False)
+                    if _is_encoded_array(coord)
+                    else np.asarray(coord)
+                )
+                if array.dtype.kind not in "iuf" or not array.size:
+                    raise ValueError("Expected numeric coordinates")
+                if nlocs is not None and array.size != 3 * nlocs[i]:
+                    raise ValueError("Inconsistent atom count")
+                array.reshape(-1, 3)
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Invalid LMDB frame {i}: {dst_path}") from exc
+
+
 def merge_lmdb(
     src_paths: list[str],
     dst_path: str,
@@ -5055,32 +5109,7 @@ def merge_lmdb(
             _close_lmdb(src_path)
     merged_type_map = _validate_merge_type_maps(source_metadata)
 
-    if destination.is_dir() and any(destination.iterdir()):
-        if (
-            any(
-                entry.name not in {"data.mdb", "lock.mdb"}
-                or entry.is_symlink()
-                or not entry.is_file()
-                for entry in destination.iterdir()
-            )
-            or not (destination / "data.mdb").is_file()
-        ):
-            raise ValueError(f"Refusing to replace a non-LMDB directory: {dst_path}")
-        if str(destination) in _ENV_CACHE:
-            raise ValueError(f"Cannot replace an open LMDB: {dst_path}")
-        nframes, fmt, _ = _parse_metadata(_read_metadata_of(dst_path))
-        if type(nframes) is not int or nframes < 0:
-            raise ValueError(f"Invalid LMDB frame count: {dst_path}")
-        with lmdb.open(dst_path, readonly=True, lock=False) as env, env.begin() as txn:
-            if txn.stat()["entries"] != nframes + 1:
-                raise ValueError(f"Unexpected LMDB contents: {dst_path}")
-            for i in range(nframes):
-                payload = txn.get(format(i, fmt).encode())
-                if payload is None:
-                    raise ValueError(f"Unexpected LMDB contents: {dst_path}")
-                frame = msgpack.unpackb(payload, raw=False)
-                if not isinstance(frame, dict) or "coord" not in _remap_keys(frame):
-                    raise ValueError(f"Invalid LMDB frame {i}: {dst_path}")
+    _validate_merge_destination(destination)
     if os.path.exists(dst_path):
         shutil.rmtree(dst_path)
     dst_env = lmdb.open(dst_path, map_size=map_size)
