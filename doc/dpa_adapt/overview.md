@@ -292,17 +292,17 @@ result = pred.predict("/data/test")  # DotDict: .predictions
 metrics = pred.evaluate("/data/test")  # DotDict: .mae, .rmse, .r2
 ```
 
-For `frozen_sklearn` models, fit the committee on the training data using the same target keys as the saved model.
+For `frozen_sklearn` models, pass `return_uncertainty=True` to `predict()`. The `result.uncertainty` array gives the standard deviation of predictions for each target.
 
-- **RF**: standard deviation across tree predictions for a single random forest
-- **MLP**: standard deviation across independently trained committee members
-- **Ridge**: not supported
+- A single random forest (`n_committee=1`, the default) uses the predictions of its trees. No additional fitting is needed.
+- A committee (`n_committee > 1`) uses the predictions of independently fitted forests or MLPs. Call `fit()` with the original training data and target keys.
+- Ridge regression does not support uncertainty estimates.
 
 ```python
 pred = DPAPredictor("model.pth", n_committee=5)
-pred.fit("/data/train", target_key="energy")
-result = pred.predict("/data/test", return_uncertainty=True)
-# Both arrays have shape (n_frames, task_dim).
+pred.fit("data/train", target_key="property")
+result = pred.predict("data/test", return_uncertainty=True)
+# result.predictions and result.uncertainty have shape (n_frames, task_dim).
 ```
 
 Uncertainty estimates can drive active learning (query most uncertain candidates) or feed into Bayesian optimization over composition space.
