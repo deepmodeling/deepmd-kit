@@ -52,6 +52,7 @@ def check_long_range_support(descriptor: Any) -> None:
             f"DPA4C descriptors only, got {type(descriptor).__name__}"
         )
 
+
 def make_base_long_range(t_tensor: Any) -> type:
     """Make the base class of the long-range modules of one backend.
 
