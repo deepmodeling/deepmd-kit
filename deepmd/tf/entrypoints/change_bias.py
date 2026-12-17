@@ -18,6 +18,9 @@ from deepmd.common import (
     expand_sys_str,
     j_loader,
 )
+from deepmd.dpmodel.train.schedule import (
+    resolve_step_schedule,
+)
 from deepmd.dpmodel.utils import (
     compute_total_numb_batch,
 )
@@ -214,11 +217,8 @@ def _change_bias_checkpoint_file(
 
     # Get stop_batch and origin_type_map like in train.py
     training_params = jdata.get("training", {})
-    stop_batch = training_params.get("numb_steps")
-    num_epoch = training_params.get("numb_epoch")
-    if stop_batch is None and num_epoch is not None:
-        if num_epoch <= 0:
-            raise ValueError("training.num_epoch must be positive.")
+
+    def epoch_length(_: str) -> int:
         training_data_config = training_params.get("training_data", {})
         if isinstance(training_data_config, list):
             # Group probabilities and batch sizes define the training schedule;
@@ -232,20 +232,20 @@ def _change_bias_checkpoint_file(
                 auto_prob_style=training_data_config.get("auto_prob", "prob_sys_size"),
             )
             schedule_data = data
-        total_numb_batch = compute_total_numb_batch(
-            schedule_data.nbatches, schedule_data.sys_probs
-        )
-        if total_numb_batch <= 0:
-            raise ValueError("Total number of training batches must be positive.")
-        stop_batch = int(np.ceil(num_epoch * total_numb_batch))
-        log.info(
-            "Computed numb_steps=%d from num_epoch=%s and total_numb_batch=%d.",
-            stop_batch,
-            num_epoch,
-            total_numb_batch,
-        )
-    if stop_batch is None:
-        stop_batch = 0
+        return compute_total_numb_batch(schedule_data.nbatches, schedule_data.sys_probs)
+
+    stop_batch = 0
+    if (
+        training_params.get("numb_steps") is not None
+        or training_params.get("numb_epoch") is not None
+    ):
+        stop_batch = resolve_step_schedule(
+            training_params,
+            multi_task=False,
+            model_keys=["Default"],
+            training_data={},
+            epoch_length=epoch_length,
+        ).num_steps
     origin_type_map = jdata["model"].get("origin_type_map", None)
     if origin_type_map is not None and not origin_type_map:
         # get the type_map from data if not provided

@@ -28,6 +28,9 @@ from paddle.framework import (
 from deepmd.common import (
     symlink_prefix_files,
 )
+from deepmd.dpmodel.train.schedule import (
+    resolve_step_schedule,
+)
 from deepmd.dpmodel.utils import (
     resolve_model_prob,
     resolve_model_prob_from_epochs,
@@ -372,25 +375,13 @@ class Trainer:
 
         per_task_total = []
         if not self.multi_task:
-            if self.num_steps is None:
-                if self.num_epoch is None:
-                    raise ValueError(
-                        "Either training.numb_steps or training.num_epoch must be set."
-                    )
-                if self.num_epoch <= 0:
-                    raise ValueError("training.num_epoch must be positive.")
-                total_numb_batch = self.training_dataloader.epoch_length
-                if total_numb_batch <= 0:
-                    raise ValueError(
-                        "Total number of training batches must be positive."
-                    )
-                self.num_steps = int(np.ceil(self.num_epoch * total_numb_batch))
-                log.info(
-                    "Computed num_steps=%d from num_epoch=%s and total_numb_batch=%d.",
-                    self.num_steps,
-                    self.num_epoch,
-                    total_numb_batch,
-                )
+            self.num_steps = resolve_step_schedule(
+                training_params,
+                multi_task=False,
+                model_keys=["Default"],
+                training_data={},
+                epoch_length=lambda _: self.training_dataloader.epoch_length,
+            ).num_steps
         else:
             if self.num_epoch_dict:
                 if self.num_steps is not None:

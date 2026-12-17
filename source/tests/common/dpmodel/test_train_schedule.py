@@ -75,12 +75,13 @@ def test_single_task_requires_a_run_length() -> None:
         )
 
 
-def test_single_task_rejects_non_positive_epochs() -> None:
+@pytest.mark.parametrize("epochs", [0.0, np.nan, np.inf])
+def test_single_task_rejects_invalid_epochs(epochs: float) -> None:
     with pytest.raises(
         ValueError, match=r"training\.numb_epoch must be finite and positive"
     ):
         resolve_step_schedule(
-            {"numb_epoch": 0.0},
+            {"numb_epoch": epochs},
             multi_task=False,
             model_keys=["Default"],
             training_data={"Default": FakeData(1)},
@@ -252,16 +253,10 @@ def test_epoch_budgets_override_explicit_policy(policy):
     np.testing.assert_allclose(schedule.model_prob, [1 / 3, 2 / 3])
 
 
-@pytest.mark.parametrize("epochs", [np.nan, np.inf, 1e308])
-def test_nonfinite_step_count(epochs):
-    message = (
-        "Training step count must be finite"
-        if np.isfinite(epochs)
-        else r"training\.numb_epoch must be finite and positive"
-    )
-    with pytest.raises(ValueError, match=message):
+def test_step_count_overflow():
+    with pytest.raises(ValueError, match="Training step count must be finite"):
         resolve_step_schedule(
-            {"numb_epoch": epochs},
+            {"numb_epoch": 1e308},
             multi_task=False,
             model_keys=["a"],
             training_data={"a": FakeData(2)},
