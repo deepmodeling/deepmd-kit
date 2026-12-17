@@ -343,3 +343,14 @@ class TestDeterministicCV:
         assert result["n_independent"] == 3
         assert any("Only 3 independent" in warning for warning in result["warnings"])
         np.testing.assert_allclose(result["test_mae"], expected, atol=1e-12)
+
+        for system in systems:
+            system.data["forces"] = np.zeros((3, 10, 3))
+        with pytest.raises(ValueError, match="one scalar per frame"):
+            cross_validate(
+                model,
+                systems,
+                label_key="force",
+                manifest=manifest,
+                granularity=granularity,
+            )

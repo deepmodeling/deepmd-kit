@@ -154,7 +154,12 @@ def _fold_reader(
             pooling=model.pooling,
             type_map=getattr(model, "type_map", None),
         )
-        return desc, _load_system_labels(system, label_key).ravel()
+        labels = _load_system_labels(system, label_key)
+        if labels.shape not in ((len(desc),), (len(desc), 1)):
+            raise ValueError(
+                f"Cross-validation requires one scalar per frame for {label_key!r}, got {labels.shape}."
+            )
+        return desc, labels.ravel()
 
     pooled = {}
     if granularity == "composition":
