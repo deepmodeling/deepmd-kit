@@ -3437,6 +3437,15 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def _link_directory(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or isinstance(exc, PermissionError):
+            pytest.skip(f"Directory symlink permission required: {exc}")
+        raise
+
+
 class TestMergeDestination:
     @pytest.fixture
     def lmdb_dir(self, tmp_path):
@@ -3461,7 +3470,8 @@ class TestMergeDestination:
         src = tmp_path / "input.lmdb"
         _create_lmdb(str(src), nframes=3, natoms=6)
         alias = tmp_path / "alias"
-        alias.symlink_to(src, target_is_directory=True)
+        if relation == "symlink":
+            _link_directory(alias, src)
         dst = {
             "same": src,
             "ancestor": tmp_path,
@@ -3481,11 +3491,11 @@ class TestMergeDestination:
         sentinel = dst / "sentinel"
         sentinel.write_text("original")
         alias = dst / "source-link"
-        alias.symlink_to(src, target_is_directory=True)
+        _link_directory(alias, src)
         source = alias
         if chained:
             source = tmp_path / "outer-link"
-            source.symlink_to(alias.relative_to(tmp_path), target_is_directory=True)
+            _link_directory(source, alias.relative_to(tmp_path))
         with pytest.raises(ValueError, match="overlap"):
             merge_lmdb([str(source)], str(dst))
         assert alias.is_symlink()
@@ -3503,11 +3513,11 @@ class TestMergeDestination:
         source = "/" + str(src)
         if kind != "descendant":
             alias = dst / "link"
-            alias.symlink_to(src)
+            _link_directory(alias, src)
             source = "/" + str(alias)
             if kind == "chain":
                 outer = tmp_path / "outer"
-                outer.symlink_to(source)
+                _link_directory(outer, source)
                 source = str(outer)
         with pytest.raises(ValueError, match="overlap"):
             merge_lmdb([source], str(dst))
