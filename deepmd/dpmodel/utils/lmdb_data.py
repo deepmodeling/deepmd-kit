@@ -4966,7 +4966,7 @@ def _copy_lmdb_source(
     The caller supplies metadata collected during the validation preflight so
     this copy pass does not read and decode it a second time.
     """
-    src_env = _open_lmdb(src_path)
+    src_env = _open_lmdb(src_path, sequential=True)
     try:
         nframes, src_format, natoms_per_type = parsed
         merged_ids = merged.frame_ids if merged is not None else None
@@ -5101,14 +5101,7 @@ def merge_lmdb(
                 pending.extend(
                     reversed(target.parts[1:] if target.is_absolute() else target.parts)
                 )
-    source_metadata: list[tuple[str, dict[str, Any]]] = []
-    for src_path in src_paths:
-        src_env = _open_lmdb(src_path)
-        try:
-            with src_env.begin() as txn:
-                source_metadata.append((src_path, _read_metadata(txn)))
-        finally:
-            _close_lmdb(src_path)
+    source_metadata = [(path, _read_metadata_of(path)) for path in src_paths]
     parsed = [_parse_metadata(meta) for _, meta in source_metadata]
     indexes = [
         _StoredAvailability.from_metadata(meta, info[0])

@@ -1097,33 +1097,45 @@ class TestLmdbDataReader(unittest.TestCase):
             keys.__getitem__.assert_not_called()
             np.testing.assert_array_equal(groups[0], [1, 0])
 
+    def _merge_source(self, name, *, reverse=False, legacy=False, invalid=False):
+        rows = [["energy"], ["force"]]
+        ids = [0, 1]
+        if reverse:
+            rows.reverse()
+            ids = [1, 0, 1]
+        path = _create_lmdb(f"{self._tmpdir.name}/{name}", nframes=len(ids))
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            for j, index in enumerate(ids):
+                key = format(j, "012d").encode()
+                if reverse and j == 0:
+                    txn.delete(key)
+                    continue
+                frame = _make_frame()
+                del frame["forces" if rows[index] == ["energy"] else "energies"]
+                txn.put(key, msgpack.packb(frame, use_bin_type=True))
+            if not legacy:
+                meta = lmdb_data_module._read_metadata(txn)
+                meta["label_availability"] = {
+                    "version": 1,
+                    "signatures": rows,
+                    "frame_ids": b"" if invalid else bytes(ids),
+                }
+                txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+        return path
+
+    def test_bad_label_index_preserves_destination(self):
+        src = self._merge_source("bad", invalid=True)
+        dst = _create_lmdb(f"{self._tmpdir.name}/destination", nframes=3)
+        with self.assertRaisesRegex(ValueError, "frame_ids"):
+            lmdb_data_module.merge_lmdb([src], dst)
+        self.assertEqual(lmdb_data_module._read_metadata_of(dst)["nframes"], 3)
+
     def test_merge_label_availability(self):
         for legacy in (True, False):
-            paths = []
-            for i in (0, 1):
-                path = _create_lmdb(
-                    f"{self._tmpdir.name}/source-{legacy}-{i}", nframes=2
-                )
-                paths.append(path)
-                rows = [["energy"], ["force"]]
-                if i:
-                    rows.reverse()
-                with lmdb.open(path) as env, env.begin(write=True) as txn:
-                    for j, row in enumerate(rows):
-                        frame = _make_frame()
-                        del frame["forces" if row == ["energy"] else "energies"]
-                        txn.put(
-                            format(j, "012d").encode(),
-                            msgpack.packb(frame, use_bin_type=True),
-                        )
-                    if not (legacy and i):
-                        meta = lmdb_data_module._read_metadata(txn)
-                        meta["label_availability"] = {
-                            "version": 1,
-                            "signatures": rows,
-                            "frame_ids": bytes([0, 1]),
-                        }
-                        txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+            paths = [
+                self._merge_source(f"source-{legacy}"),
+                self._merge_source(f"reverse-{legacy}", reverse=True, legacy=legacy),
+            ]
             dst = lmdb_data_module.merge_lmdb(
                 paths, f"{self._tmpdir.name}/merge-{legacy}"
             )

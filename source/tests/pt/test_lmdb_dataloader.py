@@ -1224,25 +1224,6 @@ class TestAutoProbDataset:
 class TestMergeLmdbSystemIds:
     """Test merge_lmdb propagates frame_system_ids."""
 
-    def test_bad_label_index_preserves_destination(self, tmp_path):
-        src = str(tmp_path / "source")
-        _create_test_lmdb(src)
-        env = lmdb.open(src)
-        with env.begin(write=True) as txn:
-            meta = msgpack.unpackb(txn.get(b"__metadata__"), raw=False)
-            meta["label_availability"] = {
-                "version": 1,
-                "signatures": [[], ["energy"]],
-                "frame_ids": b"",
-            }
-            txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
-        env.close()
-        dst = tmp_path / "destination"
-        _create_test_lmdb(str(dst), nframes=3)
-        with pytest.raises(ValueError, match="frame_ids"):
-            merge_lmdb([src], str(dst))
-        assert lmdb_data._read_metadata_of(str(dst))["nframes"] == 3
-
     def test_merge_does_not_close_active_source_reader(self, tmp_path):
         src1, src2 = str(tmp_path / "live1.lmdb"), str(tmp_path / "live2.lmdb")
         _create_test_lmdb(src1, nframes=3, natoms=6)
