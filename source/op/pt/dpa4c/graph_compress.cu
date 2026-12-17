@@ -1640,12 +1640,12 @@ class FittingRuns {
     const bool has_tail = tail > 0;
     const bool full_fused = has_full && full_route_ != kFittingPerLayer;
     const bool tail_fused = has_tail && tail_route_ != kFittingPerLayer;
-    any_fused_ = full_fused || tail_fused;
+    const bool any_fused = full_fused || tail_fused;
     all_fused_ = (!has_full || full_fused) && (!has_tail || tail_fused);
     const long per_layer_nodes =
         std::max(has_full && !full_fused ? run : 0L,
                  has_tail && !tail_fused ? tail : 0L);
-    if (any_fused_) {
+    if (any_fused) {
       transposed_ =
           torch::empty({fitting_fused_transposed_floats(fitting.ws)}, f32);
       fitting_fused_transpose(stream, fitting.plan, fitting.ws,
@@ -1667,7 +1667,6 @@ class FittingRuns {
   }
 
   bool all_fused() const { return all_fused_; }
-  bool any_fused() const { return any_fused_; }
 
   // The outputs ``output`` of the ``count`` nodes of the run from node
   // ``begin``, whose descriptor rows are ``x``, and the cotangent ``d_x`` of
@@ -1758,7 +1757,6 @@ class FittingRuns {
   int64_t full_route_ = 0;
   int64_t tail_route_ = 0;
   bool all_fused_ = false;
-  bool any_fused_ = false;
   bool kept_ = false;
   torch::Tensor transposed_;
   torch::Tensor scratch_;
@@ -3381,25 +3379,15 @@ dpa4c_canonical_compress_long_range_energy_force(
     const long lr_count = narrow_lr ? owned : node_count;
     const bool trust_slab_hint = narrow_lr || has_local_hint;
     const bool charge_all_fused = charge_runs.all_fused();
-    const bool charge_any_fused = charge_runs.any_fused();
-    // On single-rank evaluations where the charge network runs per-layer,
-    // sum_long_range finishes before charge_runs.backward, so we can pass
-    // charge_gradient directly as the backward seed and accumulate into
-    // descriptor without allocating charge_jacobian or launching addcmul_.
-    const bool direct_charge_backward = !across_ranks && !charge_any_fused;
     auto raw_charge = node_buffer(!narrow_lr && block_count > 0, {lr_count}, f64);
-    auto charge_jacobian = direct_charge_backward
-                               ? torch::Tensor()
-                               : torch::empty({owned, width}, f32);
+    auto charge_jacobian = torch::empty({owned, width}, f32);
     for (long begin = 0; begin < owned; begin += run) {
       const long count = std::min(run, owned - begin);
       charge_runs.forward(
           stream, begin, count, descriptor.data_ptr<float>() + begin * width,
-          direct_charge_backward
-              ? nullptr
-              : charge_jacobian.data_ptr<float>() + begin * width,
-          width, node_type.data_ptr<long>() + begin,
-          unit_seed.data_ptr<double>(), raw_charge.data_ptr<double>() + begin);
+          charge_jacobian.data_ptr<float>() + begin * width, width,
+          node_type.data_ptr<long>() + begin, unit_seed.data_ptr<double>(),
+          raw_charge.data_ptr<double>() + begin);
     }
 
     // === Step 3. Long range of the charges ===
@@ -3466,23 +3454,6 @@ dpa4c_canonical_compress_long_range_energy_force(
                             : nullptr,
           fold_into_fitting ? folded_charge_grad.data_ptr<float>() + begin
                             : nullptr);
-    }
-    if (direct_charge_backward) {
-      if (owned > 0) {
-        const auto charge_seed_f64 =
-            std::get<1>(long_range)
-                .narrow(0, 0, owned)
-                .to(torch::kFloat64)
-                .contiguous();
-        for (long begin = 0; begin < owned; begin += run) {
-          const long count = std::min(run, owned - begin);
-          charge_runs.backward(
-              stream, begin, count, charge_seed_f64.data_ptr<double>() + begin,
-              descriptor.data_ptr<float>() + begin * width, nullptr, nullptr,
-              /*accumulate=*/true);
-        }
-      }
-      return;
     }
     if (!charge_all_fused) {
       for (long begin = 0; begin < owned; begin += run) {
