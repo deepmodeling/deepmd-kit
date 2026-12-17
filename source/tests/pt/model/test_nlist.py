@@ -351,6 +351,7 @@ class TestNlistDistinguishTypesPT(unittest.TestCase):
         big_nlist[0, :, 0] = 0
         big_nlist[0, :, 1] = nall - 1
         big_nlist[0, :, 2] = 2
+        base_mem = 0
         if env.DEVICE.type == "cuda":
             torch.cuda.reset_peak_memory_stats(env.DEVICE)
             base_mem = torch.cuda.memory_allocated(env.DEVICE)
