@@ -112,6 +112,8 @@ run_ranks() {
 			fi
 			export DP_VISIBLE_GPUS="${gpu_count}"
 			export DP_REQUIRE_LONG_RANGE_SLAB="${require_slab}"
+			export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-lo}"
+			export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 			exec "$@"
 		' \
 		bash "${GPU_DEVICES_CSV}" "${GPU_COUNT}" "${REQUIRE_SLAB}" "${PYTHON}" -m pytest "${TEST_ARGS[@]}"; then

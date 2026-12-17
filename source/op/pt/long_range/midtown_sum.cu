@@ -41,8 +41,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "charge_sum.h"
@@ -77,7 +79,7 @@ __device__ __forceinline__ void atomic_add_double(double* address, double val) {
 #endif
 }
 
-// One device state per process; the op serializes its calls.
+// One device state per CUDA device; the op serializes its calls.
 struct MidtownState {
   SogGpuState* state = nullptr;
   int nx = 0, ny = 0, nz = 0;
@@ -183,9 +185,16 @@ bool form_a_requested() {
   return e != nullptr && std::atoi(e) != 0;
 }
 
-MidtownState& midtown_state() {
-  static MidtownState state;
-  return state;
+MidtownState& midtown_state(int device) {
+  static std::mutex map_mutex;
+  static auto* by_device =
+      new std::unordered_map<int, std::unique_ptr<MidtownState>>();
+  const std::lock_guard<std::mutex> lock(map_mutex);
+  auto& slot = (*by_device)[device];
+  if (!slot) {
+    slot = std::make_unique<MidtownState>();
+  }
+  return *slot;
 }
 
 std::mutex& midtown_mutex() {
@@ -645,12 +654,12 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
 
   tm.mark("hostparse");
   std::lock_guard<std::mutex> lock(midtown_mutex());
-  MidtownState& local = midtown_state();
+  const int cur_dev = coord.device().index();
+  MidtownState& local = midtown_state(cur_dev);
   if (local.state == nullptr) {
     local.state = sog_gpu_create();
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
   }
-  const int cur_dev = coord.device().index();
   MidtownDoneEventGuard done_guard(local, call_stream, cur_dev, call_capturing);
 
   int64_t begin = 0;
@@ -1065,12 +1074,12 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
   auto count_d = csums.narrow(0, 0, 1).clamp_min(1.0);
 
   std::lock_guard<std::mutex> lock(midtown_mutex());
-  MidtownState& local = midtown_state();
+  const int cur_dev = coord.device().index();
+  MidtownState& local = midtown_state(cur_dev);
   if (local.state == nullptr) {
     local.state = sog_gpu_create();
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
   }
-  const int cur_dev = coord.device().index();
   MidtownDoneEventGuard done_guard(local, local_stream, cur_dev,
                                    /*capturing=*/false);
   const int nx = midtown_axis(lx, spacing);
@@ -1238,15 +1247,6 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   done_me = -1;
   done_dev = -1;
   const bool tr = std::getenv("SOG_SLAB_TRACE") != nullptr;
-  // NCCL boots over the first non-loopback interface by default and segfaults
-  // inside ncclCommInitRank on this machine; the loopback + no-IB settings are
-  // what single-node runs need.  An explicit setting of either wins.
-  if (std::getenv("NCCL_SOCKET_IFNAME") == nullptr) {
-    setenv("NCCL_SOCKET_IFNAME", "lo", 1);
-  }
-  if (std::getenv("NCCL_IB_DISABLE") == nullptr) {
-    setenv("NCCL_IB_DISABLE", "1", 1);
-  }
   if (tr) {
     fprintf(stderr, "[slab] nccl: probing\n");
   }
@@ -1287,8 +1287,10 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   if (mem) {
     cudaMemGetInfo(&free_before, &total_gpu);
   }
-  TORCH_CHECK(sog_gpu_nccl_init(np, me, id) == 0,
-              "midtown slab: ncclCommInitRank failed");
+  const bool init_ok = (sog_gpu_nccl_init(np, me, id) == 0);
+  TORCH_CHECK(
+      deepmd::long_range::domain_allreduce_and(communicator, init_ok),
+      "midtown slab: ncclCommInitRank failed on at least one rank");
   if (mem) {
     size_t free_after = 0, t2 = 0;
     cudaMemGetInfo(&free_after, &t2);
@@ -1439,12 +1441,12 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
   const auto double_options = coord.options().dtype(at::kDouble);
 
   std::lock_guard<std::mutex> lock(midtown_mutex());
-  MidtownState& local = midtown_state();
+  const int cur_dev = coord.device().index();
+  MidtownState& local = midtown_state(cur_dev);
   if (local.state == nullptr) {
     local.state = sog_gpu_create();
     TORCH_CHECK(local.state != nullptr, "midtown: sog_gpu_create failed");
   }
-  const int cur_dev = coord.device().index();
   MidtownDoneEventGuard done_guard(local, slab_stream, cur_dev,
                                    /*capturing=*/false);
 
