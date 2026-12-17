@@ -3438,6 +3438,10 @@ __global__ __launch_bounds__(
   // edge totals are distributed rather than serialized on the leading lane.
   constexpr int ForceSlots = (3 + EdgeWidth - 1) / EdgeWidth;
   constexpr int VirialSlots = (9 + EdgeWidth - 1) / EdgeWidth;
+  // With a two-lane group each lane owns up to five virial products. On
+  // split rows, selecting both operands of each product costs more than
+  // the displacement reload. Keep those products statically indexed.
+  constexpr bool ReuseDisplacement = Split == 1 || EdgeWidth >= 3;
   const bool assemble = args.force != nullptr;
   float destination_force[ForceSlots] = {};
   float node_virial[VirialSlots] = {};
@@ -3479,8 +3483,12 @@ __global__ __launch_bounds__(
         return;
       }
     }
+    // Keep the original displacement for the virial. Reconstructing it from
+    // the normalized direction would change the rounding.
+    float displacement[3];
     const EdgeGeometry geometry =
-        load_geometry<Bridged>(args, edge, source, source_type, center_type);
+        load_geometry<Bridged>(args, edge, source, source_type, center_type,
+                               ReuseDisplacement ? displacement : nullptr);
     const TableLocation location = locate_table<Canonical>(
         geometry.seen, args.table_stride, args.table_max, args.interval_count);
     // The pair term depends on the geometry alone, so it starts here and runs
@@ -4055,7 +4063,6 @@ __global__ __launch_bounds__(
       // Lane c of a group adds component c, so the source atomics of an edge
       // share one instruction and one sector once the group spans the three
       // components.
-      const float* vector = args.edge_vec + edge * 3;
 #pragma unroll
       for (int first = 0; first < 3; first += EdgeWidth) {
         const int component = first + base_channel;
@@ -4068,12 +4075,28 @@ __global__ __launch_bounds__(
           destination_force[first / EdgeWidth] += value;
         }
       }
+      if constexpr (ReuseDisplacement) {
+        // Each lane accumulates its own virial slots. Select the two
+        // Cartesian components in registers, keeping the same edge order.
 #pragma unroll
-      for (int component = 0; component < 9; ++component) {
-        if (component % EdgeWidth == base_channel) {
-          node_virial[component / EdgeWidth] =
-              fmaf(-output[component / 3], vector[component % 3],
-                   node_virial[component / EdgeWidth]);
+        for (int slot = 0; slot < VirialSlots; ++slot) {
+          const int component = slot * EdgeWidth + base_channel;
+          if (component < 9) {
+            node_virial[slot] =
+                fmaf(-vector_component(output, component / 3),
+                     vector_component(displacement, component % 3),
+                     node_virial[slot]);
+          }
+        }
+      } else {
+        const float* vector = args.edge_vec + edge * 3;
+#pragma unroll
+        for (int component = 0; component < 9; ++component) {
+          if (component % EdgeWidth == base_channel) {
+            node_virial[component / EdgeWidth] =
+                fmaf(-output[component / 3], vector[component % 3],
+                     node_virial[component / EdgeWidth]);
+          }
         }
       }
     }
