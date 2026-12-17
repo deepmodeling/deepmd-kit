@@ -1233,17 +1233,28 @@ class TestLmdbDataReader(unittest.TestCase):
             self.assertEqual(opens, [True, True])
 
     def test_mixed_periodicity_is_rejected(self):
-        for missing in (0, 1):
-            path = _create_lmdb(f"{self._tmpdir.name}/mixed{missing}", nframes=2)
+        for missing, zero in ((0, False), (1, False), (0, True), (1, True)):
+            path = _create_lmdb(f"{self._tmpdir.name}/mixed{missing}{zero}", nframes=2)
             env = lmdb.open(path)
             with env.begin(write=True) as txn:
                 frame = _make_frame()
-                del frame["cells"]
+                if zero:
+                    frame["cells"]["data"] = bytes(len(frame["cells"]["data"]))
+                else:
+                    del frame["cells"]
                 txn.put(
                     format(missing, "012d").encode(),
                     msgpack.packb(frame, use_bin_type=True),
                 )
             env.close()
+            groups = make_neighbor_stat_data(path, self._type_map).data_systems
+            self.assertEqual(
+                [group.pbc for group in groups], [missing != 0, missing != 1]
+            )
+            for group in groups:
+                batch = group._load_set(group.dirs[0])
+                self.assertEqual(len(batch["coord"]), 1)
+                self.assertEqual(batch["box"] is not None, group.pbc)
             data = LmdbTestData(path, self._type_map, shuffle_test=False)
             with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
                 data.get_test()

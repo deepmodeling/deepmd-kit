@@ -4241,6 +4241,13 @@ class DistributedLmdbBatchSampler:
         return self._world_size
 
 
+def _is_periodic(box: np.ndarray | None) -> bool:
+    """Missing and zero cells represent open boundaries."""
+    if box is None:
+        return False
+    return not np.allclose(box, 0.0)
+
+
 def make_neighbor_stat_data(
     lmdb_path: str,
     type_map: list[str] | None,
@@ -4264,23 +4271,22 @@ def make_neighbor_stat_data(
     else:
         indices = np.arange(nframes, dtype=np.int64)
 
-    # Read sampled frames, group by nloc
-    nloc_frames: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray | None]]] = {}
+    groups: dict[
+        tuple[int, bool], list[tuple[np.ndarray, np.ndarray, np.ndarray | None]]
+    ] = {}
     for idx in indices:
         frame = reader[int(idx)]
         atype = frame["atype"]
-        nloc = len(atype)
-        nloc_frames.setdefault(nloc, []).append(
-            (frame["coord"], atype, frame.get("box"))
+        box = frame.get("box")
+        groups.setdefault((len(atype), _is_periodic(box)), []).append(
+            (frame["coord"], atype, box)
         )
 
-    # Build per-nloc data_system proxies
     data_systems = []
     system_dirs: list[str] = []
-    for nloc, frames in nloc_frames.items():
+    for (nloc, has_box), frames in groups.items():
         coords = np.stack([c.reshape(nloc * 3) for c, _, _ in frames])
         types = np.stack([a.reshape(nloc) for _, a, _ in frames])
-        has_box = frames[0][2] is not None
         boxes = np.stack([b.reshape(9) for _, _, b in frames]) if has_box else None
         set_data = {"coord": coords, "type": types, "box": boxes}
         label = f"lmdb:{nloc}atoms"
@@ -4375,7 +4381,7 @@ class LmdbTestData:
             if raw is not None:
                 frame = _remap_keys(msgpack.unpackb(raw, raw=False))
                 box = _decode_value(frame.get("box"), copy_arrays=False)
-                self.pbc = isinstance(box, np.ndarray) and not np.allclose(box, 0.0)
+                self.pbc = _is_periodic(box)
 
         self.mixed_type = True
 
@@ -4774,8 +4780,7 @@ class LmdbTestData:
             if boxes
             else np.zeros((0, 9), dtype=self._resolve_dtype("box"))
         )
-        periodic = ~np.all(np.isclose(result["box"], 0.0), axis=1)
-        if np.any(periodic != self.pbc):
+        if any(_is_periodic(box) != self.pbc for box in boxes):
             raise ValueError(
                 "LMDB test frames mix periodic and nonperiodic boundary conditions. "
                 "Test periodic and nonperiodic systems separately."
