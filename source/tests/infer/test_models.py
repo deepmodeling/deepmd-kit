@@ -433,7 +433,14 @@ class TestDeepPotNeighborList(DeepPotTestMixin, unittest.TestCase):
     def test_nopbc_matches_reference(self) -> None:
         """The ASE path must preserve a testcase's open-boundary semantics."""
         result = next(result for result in self.case.results if result.box is None)
-        ee, ff, vv, ae, av = self.dp.eval(
+        neighbors = ase.neighborlist.NewPrimitiveNeighborList(
+            cutoffs=self.case.rcut, bothways=False, self_interaction=False
+        )
+        neighbors.update(
+            np.zeros(3, dtype=bool), np.zeros((3, 3)), result.coord.reshape(-1, 3)
+        )
+        dp = DeepEval(self.model_name, neighbor_list=neighbors)
+        ee, ff, vv, ae, av = dp.eval(
             result.coord,
             None,
             result.atype,

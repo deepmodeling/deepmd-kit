@@ -33,6 +33,7 @@ from deepmd.infer.deep_dos import (
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
     _standardize_fparam_aparam,
+    _update_ase_neighbors,
 )
 from deepmd.infer.deep_polar import (
     DeepGlobalPolar,
@@ -595,17 +596,8 @@ class DeepEval(DeepEvalBackend):
         ghost_map : np.ndarray
             The index map of ghost atoms. Should be of shape [nghost]
         """
-        pbc = np.repeat(cell is not None, 3)
-        # ASE still requires a 3x3 cell for non-periodic systems, but the cell
-        # must not be used to infer periodicity or create ghost atoms.
-        cell = (
-            np.zeros((3, 3), dtype=np.float64) if cell is None else cell.reshape(3, 3)
-        )
         positions = coords.reshape(-1, 3)
-        neighbor_list.bothways = True
-        neighbor_list.self_interaction = False
-        if neighbor_list.update(pbc, cell, positions):
-            neighbor_list.build(pbc, cell, positions)
+        cell = _update_ase_neighbors(neighbor_list, positions, cell)
         first_neigh = neighbor_list.first_neigh.copy()
         pair_second = neighbor_list.pair_second.copy()
         offset_vec = neighbor_list.offset_vec.copy()
@@ -1614,17 +1606,8 @@ class DeepEvalOld:
         ghost_map : np.ndarray
             The index map of ghost atoms. Should be of shape [nghost]
         """
-        pbc = np.repeat(cell is not None, 3)
-        # ASE still requires a 3x3 cell for non-periodic systems, but the cell
-        # must not be used to infer periodicity or create ghost atoms.
-        cell = (
-            np.zeros((3, 3), dtype=np.float64) if cell is None else cell.reshape(3, 3)
-        )
         positions = coords.reshape(-1, 3)
-        neighbor_list.bothways = True
-        neighbor_list.self_interaction = False
-        if neighbor_list.update(pbc, cell, positions):
-            neighbor_list.build(pbc, cell, positions)
+        cell = _update_ase_neighbors(neighbor_list, positions, cell)
         first_neigh = neighbor_list.first_neigh.copy()
         pair_second = neighbor_list.pair_second.copy()
         offset_vec = neighbor_list.offset_vec.copy()

@@ -54,6 +54,7 @@ from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
     _standardize_fparam_aparam,
+    _update_ase_neighbors,
 )
 from deepmd.infer.deep_polar import (
     DeepPolar,
@@ -342,6 +343,13 @@ class DeepEval(DeepEvalBackend):
         )
 
         return resolve_auto_graph_builder(device, nf)
+
+    def set_external_neighbor_list(
+        self, neighbor_list: Any, nlist_backend: str
+    ) -> None:
+        """Use the checkpoint's existing neighbor strategy with an ASE list."""
+        self.neighbor_list = neighbor_list
+        self._setup_neighbor_backend(nlist_backend)
 
     def _setup_neighbor_backend(self, nlist_backend: str) -> None:
         """Resolve the graph or neighbor-list construction strategy.
@@ -1699,19 +1707,8 @@ class DeepEval(DeepEvalBackend):
         nsel = sum(sel)
 
         natoms = positions.shape[0]
-        cell_3x3 = (
-            cell.reshape(3, 3)
-            if cell is not None
-            else np.zeros((3, 3), dtype=np.float64)
-        )
-        pbc = np.repeat(cell is not None, 3)
-
+        cell_3x3 = _update_ase_neighbors(self.neighbor_list, positions, cell)
         nl = self.neighbor_list
-        nl.bothways = True
-        nl.self_interaction = False
-        if nl.update(pbc, cell_3x3, positions):
-            nl.build(pbc, cell_3x3, positions)
-
         first_neigh = nl.first_neigh.copy()
         pair_second = nl.pair_second.copy()
         offset_vec = nl.offset_vec.copy()
@@ -1868,10 +1865,8 @@ class DeepEval(DeepEvalBackend):
         charge_spin: np.ndarray | None = None,
     ) -> tuple[tuple[torch.Tensor | None, ...], torch.Tensor, int, int]:
         """Prepare lower-interface inputs and the output fold-back mapping."""
-        if (
-            self.metadata.get("lower_input_kind") == "edge_vec"
-            and self._nlist_builder is not None
-            and self.neighbor_list is None
+        if self.metadata.get("lower_input_kind") == "edge_vec" and (
+            self._nlist_builder is not None or self.neighbor_list is not None
         ):
             nframes = coords.shape[0]
             if len(atom_types.shape) == 1:
@@ -1890,14 +1885,41 @@ class DeepEval(DeepEvalBackend):
                 if cells is not None
                 else None
             )
-            edge_schema = self._nlist_builder.build(
-                coord_t,
-                atype_t,
-                cells_t,
-                self._rcut,
-                self._sel,
-                return_mode="edges",
-            )
+            if self.neighbor_list is not None:
+                from deepmd.pt_expt.utils.edge_schema import (
+                    edge_schema_from_ij_shifts,
+                    merge_frame_edge_schemas,
+                )
+
+                frames = []
+                nl = self.neighbor_list
+                for i, positions in enumerate(coords.reshape(nframes, natoms, 3)):
+                    _update_ase_neighbors(
+                        self.neighbor_list,
+                        positions,
+                        cells[i] if cells is not None else None,
+                    )
+                    frames.append(
+                        edge_schema_from_ij_shifts(
+                            coord_t[i],
+                            atype_t[i],
+                            cells_t[i].reshape(3, 3) if cells_t is not None else None,
+                            torch.as_tensor(nl.pair_first, device=self._device),
+                            torch.as_tensor(nl.pair_second, device=self._device),
+                            torch.as_tensor(nl.offset_vec, device=self._device),
+                            self._rcut,
+                        )
+                    )
+                edge_schema = merge_frame_edge_schemas(frames)
+            else:
+                edge_schema = self._nlist_builder.build(
+                    coord_t,
+                    atype_t,
+                    cells_t,
+                    self._rcut,
+                    self._sel,
+                    return_mode="edges",
+                )
             fparam_t, aparam_t = self._prepare_optional_lower_inputs(
                 fparam,
                 aparam,
