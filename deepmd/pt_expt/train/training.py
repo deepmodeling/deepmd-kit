@@ -170,6 +170,9 @@ from deepmd.pt_expt.train.gradient import (
     clip_grad_norm_,
     separate_gradient_storage,
 )
+from deepmd.pt_expt.train.profiling import (
+    TraceOutput,
+)
 from deepmd.pt_expt.train.utils import (
     MatmulPrecisionPolicy,
     count_parameters,
@@ -1911,24 +1914,6 @@ class _CompiledModel(torch.nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _trace_is_closed(path: Path) -> bool:
-    """Detect a truncated Chrome trace without deserializing the events."""
-    import re
-
-    strings = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
-    depth = 0
-    last = b""
-    with path.open("rb") as stream:
-        for line in stream:
-            tokens = strings.sub(b"", line).strip()
-            if b'"' in tokens:
-                return False
-            depth += tokens.count(b"{") - tokens.count(b"}")
-            if tokens:
-                last = tokens[-1:]
-    return depth == 0 and last == b"}"
-
-
 class Trainer(AbstractTrainer):
     """Training driver for the pt_expt backend.
 
@@ -1987,17 +1972,6 @@ class Trainer(AbstractTrainer):
         if self.tensorboard_dir is not None and self.tensorboard_freq < 1:
             raise ValueError("tensorboard_freq must be positive")
         self.writer = None
-        self.profile_file = (
-            Path(training_params.get("profiling_file", "timeline.json"))
-            if training_params.get("profiling")
-            else None
-        )
-        self.profile_log_dir = (
-            Path(training_params.get("tensorboard_log_dir", "log"))
-            if training_params.get("enable_profiler")
-            else None
-        )
-        self.profiler = None
         self._configured_data_seed = training_params.get("seed")
         optimizer_params = config.get("optimizer", {})
         validating_params = config.get("validating", {}) or {}
@@ -2035,6 +2009,10 @@ class Trainer(AbstractTrainer):
         self.is_distributed = dist.is_available() and dist.is_initialized()
         self.rank = dist.get_rank() if self.is_distributed else 0
         self.world_size = dist.get_world_size() if self.is_distributed else 1
+        self.trace_output = TraceOutput.from_config(
+            training_params, self.rank, self.world_size
+        )
+        self.profiler = None
         self.task_sampling = task_sampling_mode(training_params, self.num_model)
         # Keep task draws separate from rank-local data-loader draws.
         self._task_rng = make_task_rng(
@@ -3758,85 +3736,31 @@ class Trainer(AbstractTrainer):
                     purge_step=self.start_step + 1,
                 )
 
-        steps = self.num_steps - self.start_step
-        if steps > 0 and (
-            self.profile_file is not None or self.profile_log_dir is not None
-        ):
-            active = min(3, steps)
-            wait = min(1, steps - active)
-            warmup = min(15, steps - active - wait)
-            self.profiler = torch.profiler.profile(
-                record_shapes=True,
-                with_stack=True,
-                schedule=torch.profiler.schedule(
-                    wait=wait, warmup=warmup, active=active, repeat=1
-                ),
-                on_trace_ready=self._write_profile,
-            )
+        self.profiler = self.trace_output.create_profiler(
+            self.num_steps - self.start_step
+        )
+        if self.profiler is not None:
             self.profiler.start()
-
-    def _write_profile(self, profiler: torch.profiler.profile) -> None:
-        import gzip
-        import shutil
-        import tempfile
-
-        path = self.profile_file
-        if path is not None and self.world_size > 1:
-            suffix = ".json.gz" if path.name.endswith(".json.gz") else path.suffix
-            path = path.with_name(
-                f"{path.name.removesuffix(suffix)}.rank{self.rank}{suffix}"
-            )
-        if self.profile_log_dir is not None:
-            self.profile_log_dir.mkdir(parents=True, exist_ok=True)
-            extension = (
-                "json.gz" if path is not None and path.suffix == ".gz" else "json"
-            )
-            event = (
-                self.profile_log_dir
-                / f"rank{self.rank}.{time.time_ns()}.pt.trace.{extension}"
-            )
-        target = path if path is not None else event
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=target.parent) as staging:
-            trace = Path(staging) / "trace.json"
-            profiler.export_chrome_trace(str(trace))
-            if not _trace_is_closed(trace):
-                raise OSError(f"Profiler did not write a complete trace for {target}")
-            if target.suffix == ".gz":
-                compressed = trace.with_suffix(".json.gz")
-                with trace.open("rb") as src, gzip.open(compressed, "wb") as dest:
-                    shutil.copyfileobj(src, dest)
-                trace = compressed
-            if self.profile_log_dir is not None and path is not None:
-                with tempfile.TemporaryDirectory(dir=event.parent) as event_dir:
-                    staged_event = Path(event_dir) / trace.name
-                    shutil.copyfile(trace, staged_event)
-                    staged_event.replace(event)
-            trace.replace(target)
 
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:
         try:
             if self.profiler is not None:
-                self.profiler.stop()
+                self._close_resource(self.profiler.stop, "profiler")
+        finally:
+            self.profiler = None
+            writer, self.writer = self.writer, None
+            if writer is not None:
+                self._close_resource(writer.close, "writer")
+
+    def _close_resource(self, close: Callable[[], None], name: str) -> None:
+        """Keep the first failure while releasing all training resources."""
+        try:
+            close()
         except Exception:
             if not self._training_failed:
                 self._training_failed = True
                 raise
-            log.exception("Could not close the training profiler")
-        finally:
-            self.profiler = None
-            self._close_writer()
-
-    def _close_writer(self) -> None:
-        if self.writer is not None:
-            try:
-                self.writer.close()
-            except Exception:
-                if not self._training_failed:
-                    raise
-                log.exception("Could not close the training writer")
-            finally:
-                self.writer = None
+            log.exception("Could not close the training %s", name)
 
     def _write_train_event(
         self, task_key: str, step: int, metrics: dict[str, Any], lr: float

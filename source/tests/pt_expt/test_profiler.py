@@ -15,8 +15,8 @@ import torch
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
-from deepmd.pt_expt.train.training import (
-    Trainer,
+from deepmd.pt_expt.train.profiling import (
+    TraceOutput,
 )
 
 from .test_data_progress_restart import (
@@ -97,13 +97,10 @@ def test_training_profiler_closes_after_failure(tmp_path, monkeypatch, blocked, 
 
 @pytest.mark.parametrize("suffix", [".json", ".json.gz"])
 def test_profile_outputs_are_rank_specific(tmp_path, suffix):
-    from types import (
-        SimpleNamespace,
-    )
 
     outputs = []
     for rank in range(2):
-        trainer = SimpleNamespace(
+        trainer = TraceOutput(
             rank=rank,
             world_size=2,
             profile_file=tmp_path / f"trace{suffix}",
@@ -115,7 +112,7 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
         ).write_text(
             json.dumps({"rank": rank, "label": '{"'}, indent=2 if rank else None)
         )
-        Trainer._write_profile(trainer, profiler)
+        trainer.write(profiler)
         outputs.append(
             (
                 tmp_path / f"trace.rank{rank}{suffix}",
@@ -161,14 +158,11 @@ def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
 
 @pytest.fixture(params=[".json", ".json.gz"])
 def profile_outputs(tmp_path, request):
-    from types import (
-        SimpleNamespace,
-    )
 
     trace = tmp_path / f"trace{request.param}"
     trace.write_text("previous")
     events = tmp_path / "events"
-    trainer = SimpleNamespace(
+    trainer = TraceOutput(
         profile_file=trace, profile_log_dir=events, world_size=1, rank=0
     )
     return trainer
@@ -181,7 +175,7 @@ def test_incomplete_export_preserves_previous_trace(profile_outputs, partial):
         partial
     )
     with pytest.raises(OSError, match="did not write"):
-        Trainer._write_profile(profile_outputs, profiler)
+        profile_outputs.write(profiler)
     assert Path(profiler.export_chrome_trace.call_args.args[0]).suffix == ".json"
     assert profile_outputs.profile_file.read_text() == "previous"
     assert not list(profile_outputs.profile_log_dir.iterdir())
@@ -198,7 +192,7 @@ def test_failed_event_copy_preserves_outputs(profile_outputs, monkeypatch):
     )
     monkeypatch.setattr("shutil.copyfile", partial_copy)
     with pytest.raises(OSError, match="copy interrupted"):
-        Trainer._write_profile(profile_outputs, profiler)
+        profile_outputs.write(profiler)
     assert profile_outputs.profile_file.read_text() == "previous"
     assert not list(profile_outputs.profile_log_dir.iterdir())
 
@@ -222,14 +216,25 @@ def test_successful_training_reports_profiler_error_inside_except(
 
 
 @pytest.mark.parametrize("training_fails", [False, True])
-def test_profiler_stops_when_learning_curve_close_fails(
+def test_training_resources_close_after_curve_error(
     tmp_path, monkeypatch, training_fails
 ):
     monkeypatch.chdir(tmp_path)
     data = tmp_path / "data"
     _write_directory(data)
     config = _config(data, mode="directory", multitask=False)
-    config["training"].update(numb_steps=2, profiling=True)
+    import sys
+    from types import (
+        SimpleNamespace,
+    )
+
+    writer = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "torch.utils.tensorboard",
+        SimpleNamespace(SummaryWriter=lambda **kwargs: writer),
+    )
+    config["training"].update(numb_steps=2, profiling=True, tensorboard=True)
     trainer = get_trainer(config)
     profiler = Mock()
     monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: profiler)
@@ -254,3 +259,5 @@ def test_profiler_stops_when_learning_curve_close_fails(
         assert real_curve.closed
         profiler.stop.assert_called_once()
         assert trainer.profiler is None
+        writer.close.assert_called_once()
+        assert trainer.writer is None
