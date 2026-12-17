@@ -23,12 +23,14 @@ def dpa4c_model(spin: bool) -> tuple[Path, str]:
 def run_lammps(
     script: Path,
     *,
+    executable: Path | None = None,
     ranks: int = 1,
     kokkos: bool = True,
     package: tuple[str, ...] = (),
     device: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    executable = Path(os.environ["DEEPMD_KOKKOS_LMP"])
+    if executable is None:
+        executable = Path(os.environ["DEEPMD_KOKKOS_LMP"])
     assert executable.is_absolute() and executable.is_file(), executable
     args = []
     if ranks > 1:

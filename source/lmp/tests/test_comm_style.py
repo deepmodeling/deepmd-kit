@@ -115,9 +115,7 @@ thermo_style custom step pe
 thermo_modify format float %.17g
 run 0
 """)
-        result = run_lammps(
-            infile, ranks=2, package=("newton", "off", "neigh", "full", "comm", "host")
-        )
+        result = run_lammps(infile, ranks=2, package=("comm", "host"))
         assert result.returncode == 0, result.stdout + result.stderr
         lines = result.stdout.splitlines()
         line = next(
