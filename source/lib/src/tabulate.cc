@@ -280,7 +280,9 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* DEEPMD_RESTRICT out,
             a4[v] = tp[6 * v + 4];
             a5[v] = tp[6 * v + 5];
           }
+#if defined(_OPENMP) && _OPENMP >= 201307
 #pragma omp simd
+#endif
           for (int v = 0; v < V; ++v) {
             FPTYPE var =
                 a0[v] +
@@ -328,7 +330,9 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* DEEPMD_RESTRICT out,
             a5[v] = tp[6 * v + 5];
           }
           alignas(64) FPTYPE var_v[V];
+#if defined(_OPENMP) && _OPENMP >= 201307
 #pragma omp simd
+#endif
           for (int v = 0; v < V; ++v) {
             FPTYPE var =
                 a0[v] +
@@ -346,7 +350,9 @@ void tabulate_fusion_se_a_cpu_kernel(FPTYPE* DEEPMD_RESTRICT out,
           for (int mm = 0; mm < NDESCRPT; ++mm) {
             FPTYPE* DEEPMD_RESTRICT om = out_i + mm * last_layer_size + kk;
             const FPTYPE lm = ll[mm];
+#if defined(_OPENMP) && _OPENMP >= 201307
 #pragma omp simd
+#endif
             for (int v = 0; v < V; ++v) {
               om[v] += var_v[v] * lm;
             }
@@ -546,7 +552,9 @@ void tabulate_fusion_se_a_grad_cpu_kernel(
             a4[v] = tp[6 * v + 4];
             a5[v] = tp[6 * v + 5];
           }
+#if defined(_OPENMP) && _OPENMP >= 201307
 #pragma omp simd reduction(+ : grad, dm0, dm1, dm2, dm3)
+#endif
           for (int v = 0; v < V; ++v) {
             FPTYPE g =
                 a1[v] + ((FPTYPE)2. * a2[v] +
