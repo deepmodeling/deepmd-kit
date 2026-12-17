@@ -38,6 +38,9 @@ from deepmd.dpmodel.train import (
 from deepmd.dpmodel.train.data import (
     add_training_data_requirements,
 )
+from deepmd.dpmodel.train.trainer import (
+    should_display_step,
+)
 from deepmd.dpmodel.train.validation import (
     resolve_best_checkpoint_dir,
 )
@@ -180,6 +183,19 @@ from deepmd.utils.stat_file import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _optimizer_has_updates(optimizer: dict[str, Any]) -> bool:
+    """Detect Adam and HybridMuon updates without counting preallocated LKF state."""
+    return any(
+        state.get("step", 0) > 0
+        or state.get("beta1_pow", 1.0) < 1.0
+        or state.get("bias_correction1", 0.0) > 0.0
+        for state in optimizer.get("state", {}).values()
+    ) or any(
+        group.get("beta1_pow_device", 1.0) < 1.0
+        for group in optimizer.get("param_groups", ())
+    )
 
 
 class Trainer:
@@ -691,11 +707,17 @@ class Trainer:
                     state_dict.get("optimizer") if finetune_model is None else None
                 )
                 state_dict = state_dict["model"]
-            self.start_step = (
-                state_dict["_extra_state"]["train_infos"]["step"]
-                if self.restart_training
-                else 0
-            )
+            if self.restart_training:
+                info = state_dict["_extra_state"]["train_infos"]
+                if "completed_steps" in info:
+                    self.start_step = info["completed_steps"]
+                else:
+                    initial = (
+                        info["step"] == 0
+                        and info.get("lr") == 0.0
+                        and not _optimizer_has_updates(optimizer_state_dict or {})
+                    )
+                    self.start_step = 0 if initial else info["step"] + 1
             if self.rank == 0:
                 if force_load:
                     input_keys = list(state_dict.keys())
@@ -1533,8 +1555,11 @@ class Trainer:
                 )
 
             # Log and persist
-            if self.display_in_training and (
-                display_step_id % self.disp_freq == 0 or display_step_id == 1
+            if self.display_in_training and should_display_step(
+                display_step_id,
+                self.disp_freq,
+                self.num_steps,
+                average=self.metric_accumulator is not None,
             ):
                 self.wrapper.eval()  # Will set to train mode before fininshing validation
 
@@ -1716,7 +1741,7 @@ class Trainer:
             should_save_checkpoint = display_step_id == self.num_steps or (
                 self.save_freq > 0
                 and display_step_id % self.save_freq == 0
-                and _step_id != self.start_step
+                and _step_id != 0
             )
             if should_save_checkpoint:
                 self._save_training_checkpoint(
@@ -1959,6 +1984,13 @@ class Trainer:
         torch.save(checkpoint_data, save_path)
         store.prune(save_path)
 
+    def _record_training_progress(self, lr: float, step: int) -> Any:
+        module = self._get_inner_module()
+        module.train_infos["lr"] = float(lr)
+        module.train_infos["step"] = step
+        module.train_infos["completed_steps"] = 0 if self.num_steps == 0 else step + 1
+        return module
+
     def save_model(
         self,
         save_path: str | Path,
@@ -1970,9 +2002,7 @@ class Trainer:
         include_ema_state: bool = True,
         include_optimizer: bool = True,
     ) -> None:
-        module = self._get_inner_module()
-        module.train_infos["lr"] = float(lr)
-        module.train_infos["step"] = step
+        module = self._record_training_progress(lr, step)
         model_state, optim_state = self._collect_checkpoint_states(
             use_ema_weights=use_ema_weights,
             include_optimizer=include_optimizer,
@@ -2037,9 +2067,7 @@ class Trainer:
         identical to a regular :meth:`save_model` output minus optimizer
         and EMA state.
         """
-        module = self._get_inner_module()
-        module.train_infos["lr"] = float(lr)
-        module.train_infos["step"] = step
+        module = self._record_training_progress(lr, step)
         model_state, _ = self._collect_checkpoint_states(
             use_ema_weights=use_ema_weights,
             include_optimizer=False,

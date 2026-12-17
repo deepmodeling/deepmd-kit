@@ -30,7 +30,9 @@ from deepmd.utils.compat import (
 torch = pytest.importorskip("torch")
 
 
-def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any]:
+def _config(
+    multi_task: bool, validation: bool, disp_avg: bool, optimizer: str = "Adam"
+) -> dict[str, Any]:
     model = {
         "type_map": ["O", "H"],
         "descriptor": {
@@ -87,6 +89,7 @@ def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any
             del config["training"][key]
         config["training"]["data_dict"] = {"a": deepcopy(data), "b": deepcopy(data)}
         config["training"]["model_prob"] = {"a": 0.5, "b": 0.5}
+    config["optimizer"] = {"type": optimizer}
     return normalize(update_deepmd_input(config, warning=False), multi_task=multi_task)
 
 
@@ -119,7 +122,9 @@ def test_display_matches_optimization_metrics(
         )
 
     monkeypatch.chdir(tmp_path)
-    trainer = get_trainer(_config(multi_task, validation, disp_avg))
+    config = _config(multi_task, validation, disp_avg)
+    config["training"]["numb_steps"] = 5
+    trainer = get_trainer(config)
     forward = trainer.wrapper.forward
     observations: list[tuple[str, dict[str, float]]] = []
 
@@ -140,13 +145,13 @@ def test_display_matches_optimization_metrics(
             )
         return result
 
-    task_order = ["a", "a", "a", "b", "b", "a"]
+    task_order = ["a", "a", "a", "b", "b"]
     sampling = nullcontext()
     if multi_task:
         if backend == "pt":
             sampling = patch(
                 "deepmd.pt.train.training.dp_random.choice",
-                side_effect=[0, 0, 0, 1, 1, 0],
+                side_effect=[0, 0, 0, 1, 1],
             )
         else:
             sampling = patch.object(
@@ -166,13 +171,13 @@ def test_display_matches_optimization_metrics(
         for call in get_data.call_args_list
         if call.kwargs.get("is_train", True)
     ]
-    expected_tasks = task_order if multi_task else ["Default"] * 6
+    expected_tasks = task_order if multi_task else ["Default"] * 5
     assert training_reads == expected_tasks
     assert [key for key, _ in observations] == expected_tasks
     lines = (tmp_path / "lcurve.out").read_text().splitlines()
     columns = lines[0].split()[1:]
     rows = [line.split() for line in lines if not line.startswith("#")]
-    assert [int(row[0]) for row in rows] == [1, 3, 6]
+    assert [int(row[0]) for row in rows] == ([1, 3, 5] if disp_avg else [1, 3])
     assert any("_val" in column for column in columns) is validation
     previous_step = 0
     for row in rows:
@@ -198,11 +203,17 @@ def test_display_matches_optimization_metrics(
         previous_step = step
 
 
+@pytest.mark.parametrize(
+    ("end", "frequency", "steps"), [(3, 3, [1, 2, 3]), (4, 2, [1, 2, 4])]
+)
 @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
 def test_restart_starts_a_fresh_metric_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
+    end: int,
+    frequency: int,
+    steps: list[int],
 ) -> None:
     """An unfinished pre-checkpoint window does not affect resumed averages."""
     if backend == "pt":
@@ -227,9 +238,9 @@ def test_restart_starts_a_fresh_metric_window(
     with sampling:
         initial.run()
 
-    config["training"]["numb_steps"] = 3
+    config["training"].update(numb_steps=end, disp_freq=frequency, save_freq=3)
     resumed = get_trainer(config, restart_model=str(tmp_path / "model.ckpt.pt"))
-    assert resumed.start_step > 0
+    assert resumed.start_step == 2
     forward = resumed.wrapper.forward
     observed: list[dict[str, float]] = []
 
@@ -255,12 +266,14 @@ def test_restart_starts_a_fresh_metric_window(
         )
     with sampling, patch.object(resumed.wrapper, "forward", side_effect=record_forward):
         resumed.run()
-    assert len(observed) == config["training"]["numb_steps"] - resumed.start_step
+    assert len(observed) == end - 2
+    if end == 4:
+        assert (tmp_path / "model.ckpt-3.pt").is_file()
 
     lines = (tmp_path / "lcurve.out").read_text().splitlines()
     columns = lines[0].split()[1:]
     rows = [line.split() for line in lines if not line.startswith("#")]
-    assert [int(row[0]) for row in rows] == [1, 3]
+    assert [int(row[0]) for row in rows] == steps
     assert len(rows[-1]) == len(columns)
     for index, column in enumerate(columns):
         if "_trn" not in column:
@@ -271,3 +284,81 @@ def test_restart_starts_a_fresh_metric_window(
         else:
             expected = sum(metrics[metric] for metrics in observed) / len(observed)
             assert float(rows[-1][index]) == pytest.approx(expected, rel=5e-3)
+
+
+@pytest.mark.parametrize("completed", [0, 1])
+@pytest.mark.parametrize("optimizer", ["Adam", "HybridMuon", "AdaMuon"])
+def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed, optimizer):
+    from deepmd.pt.entrypoints.main import (
+        get_trainer,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    config = _config(
+        multi_task=False, validation=False, disp_avg=True, optimizer=optimizer
+    )
+    config["training"].update(numb_steps=completed, save_freq=1)
+    get_trainer(deepcopy(config)).run()
+    checkpoint = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
+    info = checkpoint["model"]["_extra_state"]["train_infos"]
+    saved_steps = info.pop("completed_steps")
+    assert saved_steps == completed
+    info["lr"] = 0.0
+    torch.save(checkpoint, "legacy.pt")
+    config["training"]["numb_steps"] = 3
+    resumed = get_trainer(config, restart_model=str(tmp_path / "legacy.pt"))
+    assert resumed.start_step == completed
+    resumed.run()
+    if optimizer == "AdaMuon":
+        buffers = {
+            key: value.dtype
+            for state in resumed.optimizer.state.values()
+            for key, value in state.items()
+            if key in ("exp_avg", "exp_avg_sq", "v_buffer")
+        }
+        assert buffers == dict.fromkeys(
+            ["exp_avg", "exp_avg_sq", "v_buffer"], torch.float32
+        )
+        return
+    if optimizer == "HybridMuon":
+        assert any(
+            float(g.get("beta1_pow_device", 1.0)) == pytest.approx(0.9**3)
+            for g in resumed.optimizer.param_groups
+        )
+        return
+    counters = [int(state["step"]) for state in resumed.optimizer.state.values()]
+    assert counters and set(counters) == {3}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"), [("beta1_pow", 0.9), ("bias_correction1", 0.1)]
+)
+def test_legacy_per_parameter_clock(key, value):
+    from deepmd.pt.train.training import (
+        _optimizer_has_updates,
+    )
+
+    assert _optimizer_has_updates({"state": {0: {key: value}}})
+    assert not _optimizer_has_updates({"state": {0: {"P": torch.eye(1)}}})
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+def test_muon_restore_preserves_values(dtype):
+    from deepmd.pt.optimizer.muon import (
+        MuonOptimizer,
+    )
+
+    param = torch.nn.Parameter(torch.zeros(1, dtype=dtype))
+    optimizer = MuonOptimizer([param], {})
+    checkpoint = optimizer.state_dict()
+    values = {
+        "exp_avg": torch.tensor([0.123456791]),
+        "exp_avg_sq": torch.tensor([1e-8]),
+        "v_buffer": torch.tensor([1e-8]),
+    }
+    checkpoint["state"][0] = values
+    optimizer.load_state_dict(checkpoint)
+    for key, expected in values.items():
+        torch.testing.assert_close(
+            optimizer.state[param][key], expected, rtol=0, atol=0
+        )
