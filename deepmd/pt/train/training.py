@@ -1977,6 +1977,13 @@ class Trainer:
         torch.save(checkpoint_data, save_path)
         store.prune(save_path)
 
+    def _record_training_progress(self, lr: float, step: int) -> Any:
+        module = self._get_inner_module()
+        module.train_infos["lr"] = float(lr)
+        module.train_infos["step"] = step
+        module.train_infos["completed_steps"] = 0 if self.num_steps == 0 else step + 1
+        return module
+
     def save_model(
         self,
         save_path: str | Path,
@@ -1988,10 +1995,7 @@ class Trainer:
         include_ema_state: bool = True,
         include_optimizer: bool = True,
     ) -> None:
-        module = self._get_inner_module()
-        module.train_infos["lr"] = float(lr)
-        module.train_infos["step"] = step
-        module.train_infos["completed_steps"] = 0 if self.num_steps == 0 else step + 1
+        module = self._record_training_progress(lr, step)
         model_state, optim_state = self._collect_checkpoint_states(
             use_ema_weights=use_ema_weights,
             include_optimizer=include_optimizer,
@@ -2056,10 +2060,7 @@ class Trainer:
         identical to a regular :meth:`save_model` output minus optimizer
         and EMA state.
         """
-        module = self._get_inner_module()
-        module.train_infos["lr"] = float(lr)
-        module.train_infos["step"] = step
-        module.train_infos["completed_steps"] = 0 if self.num_steps == 0 else step + 1
+        module = self._record_training_progress(lr, step)
         model_state, _ = self._collect_checkpoint_states(
             use_ema_weights=use_ema_weights,
             include_optimizer=False,

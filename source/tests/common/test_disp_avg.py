@@ -122,7 +122,9 @@ def test_display_matches_optimization_metrics(
         )
 
     monkeypatch.chdir(tmp_path)
-    trainer = get_trainer(_config(multi_task, validation, disp_avg))
+    config = _config(multi_task, validation, disp_avg)
+    config["training"]["numb_steps"] = 5
+    trainer = get_trainer(config)
     forward = trainer.wrapper.forward
     observations: list[tuple[str, dict[str, float]]] = []
 
@@ -143,13 +145,13 @@ def test_display_matches_optimization_metrics(
             )
         return result
 
-    task_order = ["a", "a", "a", "b", "b", "a"]
+    task_order = ["a", "a", "a", "b", "b"]
     sampling = nullcontext()
     if multi_task:
         if backend == "pt":
             sampling = patch(
                 "deepmd.pt.train.training.dp_random.choice",
-                side_effect=[0, 0, 0, 1, 1, 0],
+                side_effect=[0, 0, 0, 1, 1],
             )
         else:
             sampling = patch.object(
@@ -169,13 +171,13 @@ def test_display_matches_optimization_metrics(
         for call in get_data.call_args_list
         if call.kwargs.get("is_train", True)
     ]
-    expected_tasks = task_order if multi_task else ["Default"] * 6
+    expected_tasks = task_order if multi_task else ["Default"] * 5
     assert training_reads == expected_tasks
     assert [key for key, _ in observations] == expected_tasks
     lines = (tmp_path / "lcurve.out").read_text().splitlines()
     columns = lines[0].split()[1:]
     rows = [line.split() for line in lines if not line.startswith("#")]
-    assert [int(row[0]) for row in rows] == [1, 3, 6]
+    assert [int(row[0]) for row in rows] == ([1, 3, 5] if disp_avg else [1, 3])
     assert any("_val" in column for column in columns) is validation
     previous_step = 0
     for row in rows:
@@ -284,18 +286,8 @@ def test_restart_starts_a_fresh_metric_window(
             assert float(rows[-1][index]) == pytest.approx(expected, rel=5e-3)
 
 
-def test_instantaneous_display_omits_final_partial_interval():
-    from deepmd.dpmodel.train.trainer import (
-        should_display_step,
-    )
-
-    assert [
-        step for step in range(1, 6) if should_display_step(step, 3, 5, average=False)
-    ] == [1, 3]
-
-
 @pytest.mark.parametrize("completed", [0, 1])
-@pytest.mark.parametrize("optimizer", ["Adam", "HybridMuon"])
+@pytest.mark.parametrize("optimizer", ["Adam", "HybridMuon", "AdaMuon"])
 def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed, optimizer):
     from deepmd.pt.entrypoints.main import (
         get_trainer,
@@ -317,6 +309,17 @@ def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed, optimizer):
     resumed = get_trainer(config, restart_model=str(tmp_path / "legacy.pt"))
     assert resumed.start_step == completed
     resumed.run()
+    if optimizer == "AdaMuon":
+        buffers = {
+            key: value.dtype
+            for state in resumed.optimizer.state.values()
+            for key, value in state.items()
+            if key in ("exp_avg", "exp_avg_sq", "v_buffer")
+        }
+        assert buffers == dict.fromkeys(
+            ["exp_avg", "exp_avg_sq", "v_buffer"], torch.float32
+        )
+        return
     if optimizer == "HybridMuon":
         assert any(
             float(g.get("beta1_pow_device", 1.0)) == pytest.approx(0.9**3)
