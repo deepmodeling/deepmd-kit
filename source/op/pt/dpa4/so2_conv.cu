@@ -63,7 +63,7 @@ ConvConfig resolve_config(const torch::Tensor& x,
   c.c_wide = static_cast<int>(x.size(2));
   c.n_focus = c.c_wide / c.focus_dim;
   c.n_head = static_cast<int>(head_gate.size(2));
-  c.n_layers = static_cast<int>(w0.size(0));
+  c.n_layers = static_cast<int>(w0.size(1));
   c.rank = static_cast<int>(rank);
   c.n_edge = runs.size(0);
   c.kc_len = static_cast<int>(kc.size(1));
@@ -78,6 +78,9 @@ void check_inputs(const torch::Tensor& x,
                   const torch::Tensor& runs,
                   const torch::Tensor& kc,
                   const torch::Tensor& cb,
+                  const torch::Tensor& w0,
+                  const torch::Tensor& w1,
+                  const torch::Tensor& gw,
                   const torch::Tensor& head_gate,
                   const ConvConfig& c) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kFloat,
@@ -96,6 +99,21 @@ void check_inputs(const torch::Tensor& x,
               "dpa4_so2_conv: the fused operator supports one attention head");
   TORCH_CHECK(c.n_layers >= 2,
               "dpa4_so2_conv: the stack needs at least one gated layer");
+  const auto packed = [&](const torch::Tensor& w, int layers,
+                          int64_t elements) {
+    return w.device() == x.device() && w.scalar_type() == torch::kFloat &&
+           w.is_contiguous() &&
+           w.sizes() ==
+               at::IntArrayRef({2, layers, c.n_focus, elements / 4, 4});
+  };
+  const int64_t m0 = (c.lmax + 1) * c.focus_dim;
+  const int64_t m1 = c.lmax * c.focus_dim;
+  TORCH_CHECK(packed(w0, c.n_layers, m0 * m0) &&
+                  (packed(w1, c.n_layers, m1 * m1) ||
+                   packed(w1, c.n_layers, 4 * m1 * m1)) &&
+                  packed(gw, c.n_layers - 1, c.focus_dim * m1),
+              "dpa4_so2_conv: expected contiguous fp32 forward and transpose "
+              "weights (2, layers, focus, matrix elements / 4, 4)");
   TORCH_CHECK(
       runs.dim() == 2 && runs.size(1) == 3L * (c.lmax + 1) * (c.lmax + 1) - 2,
       "dpa4_so2_conv: the packed runs must be (E, NW)");
@@ -178,18 +196,6 @@ torch::Tensor monomial_matrix(const torch::Tensor& quat,
   return mono;
 }
 
-/// Repack a mixing weight for the vectorized reduction of ``row_multiply``.
-///
-/// The kernel walks the reduction four steps at a time and wants those four
-/// steps of one output column contiguous, so an ``(in, out)`` matrix of shape
-/// ``(..., KK, NN)`` is delivered as ``(..., KK / 4, NN, 4)``. The element
-/// count and therefore every per-layer stride is unchanged, and because a
-/// weight panel is always a whole number of step groups the panel staging is
-/// unaffected.
-torch::Tensor pack_reduction(const torch::Tensor& w) {
-  return w.unflatten(-2, {w.size(-2) / 4, 4}).transpose(-2, -1).contiguous();
-}
-
 /// Fill the argument block shared by both directions.
 dpa4::ConvArgs make_args(const ConvConfig& c,
                          const torch::Tensor& x,
@@ -215,7 +221,8 @@ dpa4::ConvArgs make_args(const ConvConfig& c,
   a.cb = cb.data_ptr<float>();
   a.w0 = w0.data_ptr<float>();
   a.w1 = w1.data_ptr<float>();
-  a.parity = w1.size(-2) == c.lmax * c.focus_dim;
+  const int64_t order_width = c.lmax * c.focus_dim;
+  a.parity = w1.size(3) * 4 == order_width * order_width;
   a.gw = gw.data_ptr<float>();
   a.head_gate = head_gate.data_ptr<float>();
   a.rescale = rescale.data_ptr<float>();
@@ -342,7 +349,7 @@ dpa4_so2_conv(torch::Tensor x,
   kc = kc.contiguous().flatten(1);
   const ConvConfig c =
       resolve_config(x, runs, kc, cb, w0, head_gate, lmax, focus_dim, rank);
-  check_inputs(x, runs, kc, cb, head_gate, c);
+  check_inputs(x, runs, kc, cb, w0, w1, gw, head_gate, c);
   TORCH_CHECK(q.numel() == static_cast<long>(c.n_node) * c.c_wide &&
                   k.numel() == q.numel(),
               "dpa4_so2_conv: q and k must be (N, C_wide)");
@@ -363,9 +370,6 @@ dpa4_so2_conv(torch::Tensor x,
   dst = dst.to(torch::kLong).contiguous();
   runs = runs.contiguous();
   cb = cb.contiguous();
-  w0 = pack_reduction(w0);
-  w1 = pack_reduction(w1);
-  gw = pack_reduction(gw);
   q = q.contiguous();
   k = k.contiguous();
   logit_w = logit_w.contiguous();
@@ -438,7 +442,7 @@ dpa4_so2_conv_backward(torch::Tensor grad_out,
   kc = kc.contiguous().flatten(1);
   const ConvConfig c =
       resolve_config(x, runs, kc, cb, w0, head_gate, lmax, focus_dim, rank);
-  check_inputs(x, runs, kc, cb, head_gate, c);
+  check_inputs(x, runs, kc, cb, w0, w1, gw, head_gate, c);
   TORCH_CHECK(alpha.dim() == 3 && alpha.size(0) == c.n_edge &&
                   alpha.size(1) == c.n_focus && alpha.size(2) == c.n_head,
               "dpa4_so2_conv_backward: alpha must be (E, F, H)");
@@ -454,16 +458,6 @@ dpa4_so2_conv_backward(torch::Tensor grad_out,
   alpha = alpha.contiguous();
   head_gate = head_gate.contiguous();
   rescale = rescale.contiguous();
-
-  // The reverse sweep multiplies by the transpose, and replays the gate with
-  // the forward orientation, so both orientations are packed for the
-  // vectorized reduction.
-  auto w0t = pack_reduction(w0.transpose(2, 3));
-  auto w1t = pack_reduction(w1.transpose(2, 3));
-  auto gwt = pack_reduction(gw.transpose(2, 3));
-  w0 = pack_reduction(w0);
-  w1 = pack_reduction(w1);
-  gw = pack_reduction(gw);
 
   // The run and degree-kernel cotangents are accumulated across the focus
   // streams, so they start at zero, as does the node cotangent, which is
@@ -487,8 +481,8 @@ dpa4_so2_conv_backward(torch::Tensor grad_out,
   args.a_sf = static_cast<int>(alpha.stride(1));
   args.a_sh = static_cast<int>(alpha.stride(2));
   const bool launched = dispatch_backward(
-      c, args, grad_out.data_ptr<float>(), w0t.data_ptr<float>(),
-      w1t.data_ptr<float>(), gwt.data_ptr<float>(), g_x.data_ptr<float>(),
+      c, args, grad_out.data_ptr<float>(), args.w0 + w0.stride(0),
+      args.w1 + w1.stride(0), args.gw + gw.stride(0), g_x.data_ptr<float>(),
       g_runs.data_ptr<float>(), g_kc.data_ptr<float>(),
       g_alpha.data_ptr<float>(), stream);
   TORCH_CHECK(

@@ -3070,6 +3070,81 @@ class TestSeZMModelModes(unittest.TestCase):
         self.assertNotIn("virial", out)
         self.assertEqual(out["force"].shape, force.shape)
 
+    def test_dens_force_reduction_pools_real_atoms(self) -> None:
+        for counts in ((1, 2), (2, 2)):
+            types = torch.tensor(
+                [[0, -1 if counts[0] == 1 else 0], [0, 0]], device="cpu"
+            )
+            coord = torch.zeros((2, 2, 3), dtype=torch.float64, device="cpu")
+            for kind in ("mae", "mse"):
+                for ratio in (0.0, 0.5, None):
+                    objective = DeNSLoss(
+                        loss_func=kind,
+                        dens_prob=float(ratio != 0.0),
+                        dens_corrupt_ratio=ratio,
+                        start_pref_e=0,
+                        limit_pref_e=0,
+                        start_pref_f=2,
+                        limit_pref_f=2,
+                        dens_denoising_pos_coefficient=5,
+                    )
+                    pred = (
+                        torch.arange(1, 13, dtype=coord.dtype, device="cpu")
+                        .reshape_as(coord)
+                        .requires_grad_()
+                    )
+                    model = mock.Mock(
+                        training=True, return_value={"force": pred, "force_norm": pred}
+                    )
+                    model.atomic_model.norm_dens_force.side_effect = lambda x: x
+                    # Partial corruption selects the first atom of the second frame.
+                    draws = [
+                        coord.new_tensor(0.0),
+                        coord.new_tensor([[1.0, 1.0], [0.0, 1.0]]),
+                    ]
+                    with (
+                        mock.patch.object(torch, "rand", side_effect=draws),
+                        mock.patch.object(
+                            torch, "randn_like", side_effect=torch.ones_like
+                        ),
+                    ):
+                        _, actual, metrics = objective(
+                            {"coord": coord, "atype": types},
+                            model,
+                            {"force": torch.zeros_like(coord), "find_force": 1.0},
+                            natoms=2,
+                            learning_rate=1.0,
+                        )
+                    terms = []
+                    errors = []
+                    for i, count in enumerate(counts):
+                        for j in range(count):
+                            noisy = ratio is None or (ratio == 0.5 and (i, j) == (1, 0))
+                            residual = pred[i, j] - int(noisy)
+                            error = (
+                                residual.square().mean()
+                                if kind == "mse"
+                                else residual.norm()
+                            )
+                            errors.append(error)
+                            terms.append((5 if noisy else 2) * error)
+                    if kind == "mse":
+                        torch.testing.assert_close(
+                            metrics["l2_force_loss"],
+                            torch.stack(errors).mean().to(metrics["l2_force_loss"]),
+                        )
+                    expected = torch.stack(terms).mean()
+                    torch.testing.assert_close(
+                        actual,
+                        expected.to(actual),
+                        rtol=1e-12 if actual.dtype == torch.float64 else 1e-5,
+                        atol=1e-12,
+                    )
+                    torch.testing.assert_close(
+                        torch.autograd.grad(actual, pred)[0],
+                        torch.autograd.grad(expected, pred)[0],
+                    )
+
     def test_dens_loss_forward_smoke(self) -> None:
         """`DeNSLoss` should build noisy inputs and return a finite training loss."""
         model = get_sezm_model(self._build_model_params(use_compile=False))

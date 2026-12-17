@@ -372,17 +372,25 @@ the PyTorch Exportable and PyTorch backends and the `ener_spin` loss; see
 `force_mag` data formats and loss weights. Spin training cannot be combined
 with `dens` mode.
 
-Add a `spin` section to the model and select the scheme according to how the
-training data were calculated:
+Choose `model.spin.scheme` based on whether spin–orbit coupling (SOC) was
+enabled in the DFT calculations that generated your training labels:
 
-| `spin.scheme`     | Use                                                                                                          |
-| ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| `native:orbit`    | Data with spin–orbit coupling (SOC). The energy can depend on moment directions relative to the lattice.     |
-| `native:exchange` | Data without SOC. Rotating all moments together while holding the lattice fixed leaves the energy unchanged. |
-| `native`          | Shorthand for `native:orbit`.                                                                                |
+| DFT calculations | Recommended `model.spin.scheme` | Equivalent spellings     |
+| ---------------- | ------------------------------- | ------------------------ |
+| SOC enabled      | `native:soc`                    | `native`, `native:orbit` |
+| SOC not enabled  | `native:nonsoc`                 | `native:exchange`        |
+
+With `native:soc`, the energy can depend on the directions of the magnetic
+moments relative to the lattice. With `native:nonsoc`, rotating all moments
+together while holding the lattice fixed leaves the energy unchanged.
+
+The spellings in each row are interchangeable; none is deprecated. `native`
+remains shorthand for `native:soc`.
 
 Both schemes describe energies without an external magnetic field. Reversing
 all moments leaves the energy unchanged. No virtual atoms are added.
+
+For example, with SOC-enabled training data:
 
 ```json
 {
@@ -393,7 +401,7 @@ all moments leaves the energy unchanged. No virtual atoms are added.
       "O"
     ],
     "spin": {
-      "scheme": "native:orbit",
+      "scheme": "native:soc",
       "use_spin": [
         true,
         false
@@ -621,8 +629,7 @@ uses only physical atoms. It runs on one MPI rank or several, in single or
 double precision, on a GPU or a CPU; see
 [its reference](../third-party/lammps-command.md#pair_style-dpa4spin). The
 `deepspin` pair style runs the same models. Use it for a model frozen with
-`dp --pt freeze`, or for a model with atomic parameters or with frame
-parameters that have no default; see
+`dp --pt freeze`; see
 [its reference](../third-party/lammps-command.md#pair_style-deepspin).
 
 Several models on the `pair_style` line form an ensemble: the first one drives

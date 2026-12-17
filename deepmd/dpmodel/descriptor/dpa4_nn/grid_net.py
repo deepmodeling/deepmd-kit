@@ -995,11 +995,11 @@ class BaseGridNet(ExpertContainer, NativeOP):
         # projector fixes, so the choice is made once here rather than per call.
         # The array-API reference leaves the backend hooks unbound; ``pt_expt``
         # binds them at construction when an operator serves the slot count.
-        # The inference hook serves the compact ``(N, P, C)`` layout; the
-        # training hook differentiates the same expression inside the force
-        # graph on the frame-packed operands, with analytic first and second
-        # order.
+        # The inference hook packs coefficient operands for the CUDA product.
+        # The training hook differentiates the same expression inside the
+        # force graph with analytic first and second order.
         self._grid_pair_fn = None
+        self._full_grid_scalar = False
         self._grid_pair_train_fn = None
 
         self.scalar_act = SwiGLU()
@@ -1049,7 +1049,9 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 (self.n_focus, self.output_channels), dtype=prec
             ) * float(residual_scale_init)
 
-    def _set_grid_projection(self) -> None:
+    def _set_grid_projection(
+        self, matrices: tuple[np.ndarray, np.ndarray] | None = None
+    ) -> None:
         """Build the quadratic projection plan from the projector buffers."""
         projector = self.projector
         # Closed grids intertwine inversion by a point permutation. Other
@@ -1071,8 +1073,12 @@ class BaseGridNet(ExpertContainer, NativeOP):
             mmax=projector.mmax,
             coefficient_layout=projector.coefficient_layout,
         )
-        to_grid = to_numpy_array(projector.to_grid_mat)
-        from_grid = to_numpy_array(projector.from_grid_mat)
+        if matrices is None:
+            matrices = (
+                to_numpy_array(projector.to_grid_mat),
+                to_numpy_array(projector.from_grid_mat),
+            )
+        to_grid, from_grid = matrices
         self._project_inversion = project_inversion
         slot_parity = np.repeat(degree_index % 2, projector.n_frames)
         even = np.flatnonzero(slot_parity == 0)
@@ -1135,11 +1141,11 @@ class BaseGridNet(ExpertContainer, NativeOP):
         The final SeZM readout consumes only ``l=0``. SO(3) Haar orthogonality
         reduces its quadratic grid projection to a weighted coefficient inner
         product. Other projectors restrict the inverse grid projection to the
-        scalar row. Accelerated inference keeps the full fused pair projection
-        because materializing a scalar-only fallback grid would be slower than
-        that fused operator.
+        scalar row. When the CUDA grid-pair operator is enabled, some SO(3)
+        layouts use the scalar row of the full grid projection instead. On
+        an underintegrated grid it need not equal the analytic inner product.
         """
-        if self._grid_pair_fn is not None and not getattr(self, "training", False):
+        if self._full_grid_scalar and not getattr(self, "training", False):
             return self._slice_scalar_layout(self.call(query, context, route))
         return self._forward(query, context, route, scalar_only=True)
 
@@ -1414,15 +1420,16 @@ class BaseGridNet(ExpertContainer, NativeOP):
         """
         if self._project_inversion:
             return self._parity_pair_grid(left, right)
-        c_wide = left.shape[3] // self.n_frames
-        if c_wide % 32 != 0 or left.shape != right.shape:
-            return None
         if getattr(self, "training", False):
             # Training form: frame-packed operands ride through unreshaped,
             # with analytic first and second order behind the call; under
             # autocast it runs the same reduced-precision regime as the dense
             # einsum composition it replaces.
-            if self._grid_pair_train_fn is None:
+            if (
+                self._grid_pair_train_fn is None
+                or left.shape != right.shape
+                or (left.shape[3] // self.n_frames) % 32 != 0
+            ):
                 return None
             return self._grid_pair_train_fn(
                 left,
@@ -1431,20 +1438,11 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 self._from_grid_t,
                 self.n_frames,
             )
-        if self._grid_pair_fn is None or left.shape[2] != 1:
+        if self._grid_pair_fn is None:
             return None
-        xp = array_api_compat.array_namespace(left, right)
-        if left.dtype != xp.float32 or right.dtype != xp.float32:
-            return None
-        n_batch, coeff_dim = left.shape[0], left.shape[1]
-        flat_p = coeff_dim * self.n_frames
-        out = self._grid_pair_fn(
-            xp.reshape(left, (n_batch, flat_p, c_wide)),
-            xp.reshape(right, (n_batch, flat_p, c_wide)),
-            self._to_grid_mat,
-            self._from_grid_t,
+        return self._grid_pair_fn(
+            left, right, self._to_grid_mat, self._from_grid_t, self.n_frames
         )
-        return xp.reshape(out, (n_batch, coeff_dim, 1, self.n_frames * c_wide))
 
     def _parity_pair_grid(self, left: Any, right: Any) -> Any:
         """Project even and odd quadratic fields with one quadrature.
@@ -1455,10 +1453,11 @@ class BaseGridNet(ExpertContainer, NativeOP):
         xp = array_api_compat.array_namespace(left, right)
         device = array_api_compat.device(left)
         channels = left.shape[-1] // self.n_frames
-        if channels % 32 == 0 and left.shape == right.shape:
+        if getattr(self, "training", False):
             if (
-                getattr(self, "training", False)
-                and self._grid_pair_train_fn is not None
+                self._grid_pair_train_fn is not None
+                and left.shape == right.shape
+                and channels % 32 == 0
             ):
                 return self._grid_pair_train_fn(
                     left,
@@ -1469,26 +1468,18 @@ class BaseGridNet(ExpertContainer, NativeOP):
                     self._grid_order,
                     self._grid_even_count,
                 )
-            if (
-                not getattr(self, "training", False)
-                and self._grid_pair_fn is not None
-                and left.shape[2] == 1
-                and left.dtype == xp.float32
-                and right.dtype == xp.float32
-            ):
-                n_batch, coeff_dim = left.shape[:2]
-                slots = coeff_dim * self.n_frames
-                out = self._grid_pair_fn(
-                    xp.reshape(left, (n_batch, slots, channels)),
-                    xp.reshape(right, (n_batch, slots, channels)),
-                    self._to_grid_mat,
-                    self._from_grid_t,
-                    self._grid_order,
-                    self._grid_even_count,
-                )
-                return xp.reshape(
-                    out, (n_batch, coeff_dim, 1, self.n_frames * channels)
-                )
+        elif self._grid_pair_fn is not None:
+            out = self._grid_pair_fn(
+                left,
+                right,
+                self._to_grid_mat,
+                self._from_grid_t,
+                self.n_frames,
+                self._grid_order,
+                self._grid_even_count,
+            )
+            if out is not None:
+                return out
 
         n_batch, coeff_dim, n_focus, wide = left.shape
         slots = coeff_dim * self.n_frames

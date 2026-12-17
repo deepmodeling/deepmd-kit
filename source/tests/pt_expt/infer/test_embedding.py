@@ -659,9 +659,9 @@ def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
     monkeypatch.setattr(canonical, "op_available", lambda: False)
     monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
     monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
-    exported, metadata, _, _ = _trace_and_export(data, lower_kind="graph")
-    descriptor = _charge_state_descriptor(data, metadata)
-    names = _match_charge_state_constants(descriptor, exported)
+    lower = _trace_and_export(data, lower_kind="graph")
+    descriptor = _charge_state_descriptor(data, lower.metadata)
+    names = _match_charge_state_constants(descriptor, lower.program)
     assert any(names)
 
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Per-atom energy tallies across LAMMPS atom-capacity growth."""
+"""Per-atom energy and virial tallies across changes in atom count and capacity."""
 
 import os
 import subprocess
@@ -48,9 +48,12 @@ def _check_growth(style: str, model: Path) -> None:
                 "atom_modify map yes",
                 "region box block 0 20 0 20 0 20 units box",
                 "create_box 2 box",
+                # An off-axis pair exercises all nine centroid components.
+                # Keep one neighbor per interacting atom so that changing
+                # capacity cannot change the order of a force reduction.
                 "create_atoms 1 single 4 4 4 units box",
-                "create_atoms 2 single 5 4 4 units box",
-                "create_atoms 1 single 4 5 4 units box",
+                "create_atoms 2 single 12 12 12 units box",
+                "create_atoms 1 single 4.8 4.6 4.7 units box",
                 "mass * 1",
                 "run_style verlet/kk",
                 f"pair_style {style} {model}",
@@ -59,28 +62,42 @@ def _check_growth(style: str, model: Path) -> None:
                 "compute esum all reduce sum c_eat",
                 "compute centroid all centroid/stress/atom NULL pair",
                 "compute vsum all reduce sum c_centroid[1]",
-                "thermo_style custom step pe c_esum c_vsum",
-                "thermo_modify norm no",
+                "compute pvir all pressure NULL pair",
+                "thermo_style custom step pe c_esum c_vsum pxx pyy pzz pxy pxz pyz",
+                "thermo_modify norm no press pvir",
             ]
         )
 
         def tallies() -> np.ndarray:
             lmp.command("run 0")
+            count = lmp.extract_setting("nlocal")
             energy = lmp.numpy.extract_compute("eat", LMP_STYLE_ATOM, LMP_TYPE_VECTOR)
             virial = lmp.numpy.extract_compute(
                 "centroid", LMP_STYLE_ATOM, LMP_TYPE_ARRAY
             )
-            ids = lmp.numpy.extract_atom("id")[:3]
-            rows = np.column_stack((energy[:3], virial[:3]))[np.argsort(ids)]
+            ids = lmp.numpy.extract_atom("id")[:count]
+            rows = np.column_stack((energy[:count], virial[:count]))[np.argsort(ids)]
             assert np.max(np.abs(rows[:, 0])) > 1e-8
             np.testing.assert_allclose(
                 rows[:, 0].sum(), lmp.get_thermo("pe"), rtol=1e-5
+            )
+            # The first six centroid columns sum to the negative of the global
+            # pressure tensor times the volume, without a kinetic term.
+            pressure = np.array(
+                [lmp.get_thermo("p" + k) for k in ("xx", "yy", "zz", "xy", "xz", "yz")]
+            )
+            assert np.all(np.max(np.abs(rows[:, 1:]), axis=0) > 1e-8)
+            np.testing.assert_allclose(
+                rows[:, 1:7].sum(axis=0) / lmp.get_thermo("vol"),
+                -pressure,
+                rtol=5e-4,
+                atol=1e-5,
             )
             if spin:
                 np.testing.assert_array_equal(rows[1], 0.0)
             return rows
 
-        before = tallies()
+        original = tallies()
         capacity = lmp.extract_setting("nmax")
         # Grow the backing arrays while keeping the evaluated system unchanged.
         lmp.command("group transient empty")
@@ -90,7 +107,20 @@ def _check_growth(style: str, model: Path) -> None:
         assert lmp.extract_setting("nmax") > capacity
         lmp.command("delete_atoms group transient compress no")
         assert lmp.get_natoms() == 3
-        np.testing.assert_allclose(tallies(), before, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(tallies(), original, rtol=1e-5, atol=1e-7)
+
+        # Adding a second, independent pair grows the active model rows
+        # without changing the interactions of the first pair.
+        lmp.command("create_atoms 1 single 11 5 5 units box group transient")
+        lmp.command("create_atoms 1 single 11.6 5.7 5.9 units box group transient")
+        grown = tallies()
+        assert len(grown) == len(original) + 2
+        np.testing.assert_allclose(grown[:-2], original, rtol=1e-5, atol=1e-7)
+        assert np.all(np.abs(grown[-2:, 0]) > 1e-8)
+        assert np.all(np.max(np.abs(grown[-2:, 1:]), axis=1) > 1e-8)
+        np.testing.assert_allclose(tallies(), grown, rtol=1e-5, atol=1e-7)
+        lmp.command("delete_atoms group transient compress no")
+        np.testing.assert_allclose(tallies(), original, rtol=1e-5, atol=1e-7)
     finally:
         lmp.finalize()
 
