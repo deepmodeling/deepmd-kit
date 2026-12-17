@@ -163,6 +163,15 @@ struct SogGpuState {
   // Per-atom fractional coordinates of the replicated solve (k_midtown_frac).
   void* d_frac = nullptr;
   int cap_frac = 0;
+  // Cached metadata for the last FracNode array computed by
+  // sog_gpu_spread_brick_dev_ptr, allowing the paired gather call in the same
+  // step to reuse d_frac without recomputing fractional coordinates.
+  const double* frac_x = nullptr;
+  int frac_nlocal = -1;
+  double frac_boxlo[3] = {0.0, 0.0, 0.0};
+  double frac_l[3] = {0.0, 0.0, 0.0};
+  int frac_n[3] = {0, 0, 0};
+  bool frac_valid = false;
 };
 
 // ── helpers ──
@@ -1059,6 +1068,36 @@ __global__ void k_midtown_frac(int nlocal,
   const double fx = periodic_frac_i(x[3 * i + 0], boxlo[0], ilx) * nx;
   const double fy = periodic_frac_i(x[3 * i + 1], boxlo[1], ily) * ny;
   const double fz = periodic_frac_i(x[3 * i + 2], boxlo[2], ilz) * nz;
+  FracNode& o = out[i];
+  o.i[0] = (int)floor(fx);
+  o.i[1] = (int)floor(fy);
+  o.i[2] = (int)floor(fz);
+  o.t[0] = (float)(fx - o.i[0]);
+  o.t[1] = (float)(fy - o.i[1]);
+  o.t[2] = (float)(fz - o.i[2]);
+}
+
+// Variant taking boxlo by value in kernel arguments, avoiding a per-step H2D
+// cudaMemcpyAsync from a pageable host stack array.
+__global__ void k_midtown_frac_v(int nlocal,
+                                 const double* x,
+                                 double bx,
+                                 double by,
+                                 double bz,
+                                 double ilx,
+                                 double ily,
+                                 double ilz,
+                                 int nx,
+                                 int ny,
+                                 int nz,
+                                 FracNode* out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= nlocal) {
+    return;
+  }
+  const double fx = periodic_frac_i(x[3 * i + 0], bx, ilx) * nx;
+  const double fy = periodic_frac_i(x[3 * i + 1], by, ily) * ny;
+  const double fz = periodic_frac_i(x[3 * i + 2], bz, ilz) * nz;
   FracNode& o = out[i];
   o.i[0] = (int)floor(fx);
   o.i[1] = (int)floor(fy);
@@ -6665,18 +6704,26 @@ extern "C" void sog_gpu_spread_brick_dev_ptr(SogGpuState* s,
   ensure_local_brick(s, nb);
   CK(cudaMemsetAsync(s->s_brick_fx, 0, nb * sizeof(unsigned long long),
                      g_sog_stream));
+  s->frac_valid = false;
   if (nlocal > 0) {
     int tb = 256, gw = (nlocal + (tb / 32) - 1) / (tb / 32),
         ga = (nlocal + tb - 1) / tb;
-    ga = (nlocal + tb - 1) / tb;
-    if (s->d_boxlo == nullptr) {
-      CK(cudaMalloc(&s->d_boxlo, 3 * sizeof(double)));
-    }
-    CK(cudaMemcpyAsync(s->d_boxlo, boxlo, 3 * sizeof(double),
-                       cudaMemcpyHostToDevice, g_sog_stream));
     FracNode* frac = ensure_frac(s, nlocal);
-    k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(
-        nlocal, x, s->d_boxlo, 1.0 / lx, 1.0 / ly, 1.0 / lz, nx, ny, nz, frac);
+    k_midtown_frac_v<<<ga, tb, 0, g_sog_stream>>>(
+        nlocal, x, boxlo[0], boxlo[1], boxlo[2], 1.0 / lx, 1.0 / ly, 1.0 / lz,
+        nx, ny, nz, frac);
+    s->frac_x = x;
+    s->frac_nlocal = nlocal;
+    s->frac_boxlo[0] = boxlo[0];
+    s->frac_boxlo[1] = boxlo[1];
+    s->frac_boxlo[2] = boxlo[2];
+    s->frac_l[0] = lx;
+    s->frac_l[1] = ly;
+    s->frac_l[2] = lz;
+    s->frac_n[0] = nx;
+    s->frac_n[1] = ny;
+    s->frac_n[2] = nz;
+    s->frac_valid = true;
     bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);
     bool bspline = (spline >= 200);
     int nord = (spline == SOG_CUBES2_6 || spline == SOG_QUADS_6 ||
@@ -6836,18 +6883,23 @@ extern "C" void sog_gpu_gather_brick_dev_ptr(SogGpuState* s,
   }
   size_t nb = (size_t)(nxhi - nxlo + 1) * (nyhi - nylo + 1) * (nzhi - nzlo + 1);
   ensure_local_brick(s, nb);
-  ensure_local_atoms(s, nlocal);
   int tb = 256, gw = (nlocal + (tb / 32) - 1) / (tb / 32),
       ga = (nlocal + tb - 1) / tb;
-  ga = (nlocal + tb - 1) / tb;
-  if (s->d_boxlo == nullptr) {
-    CK(cudaMalloc(&s->d_boxlo, 3 * sizeof(double)));
-  }
-  CK(cudaMemcpyAsync(s->d_boxlo, boxlo, 3 * sizeof(double),
-                     cudaMemcpyHostToDevice, g_sog_stream));
   FracNode* frac = ensure_frac(s, nlocal);
-  k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(
-      nlocal, x, s->d_boxlo, 1.0 / lx, 1.0 / ly, 1.0 / lz, nx, ny, nz, frac);
+  const bool frac_hit = s->frac_valid && s->frac_x == x &&
+                        s->frac_nlocal == nlocal &&
+                        s->frac_boxlo[0] == boxlo[0] &&
+                        s->frac_boxlo[1] == boxlo[1] &&
+                        s->frac_boxlo[2] == boxlo[2] && s->frac_l[0] == lx &&
+                        s->frac_l[1] == ly && s->frac_l[2] == lz &&
+                        s->frac_n[0] == nx && s->frac_n[1] == ny &&
+                        s->frac_n[2] == nz;
+  s->frac_valid = false;
+  if (!frac_hit) {
+    k_midtown_frac_v<<<ga, tb, 0, g_sog_stream>>>(
+        nlocal, x, boxlo[0], boxlo[1], boxlo[2], 1.0 / lx, 1.0 / ly, 1.0 / lz,
+        nx, ny, nz, frac);
+  }
   bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);
   bool bspline = (spline >= 200);
   int nord = (spline == SOG_CUBES2_6 || spline == SOG_QUADS_6 ||
@@ -7098,14 +7150,10 @@ extern "C" void sog_gpu_gather_brick_dev_ik_ptr(SogGpuState* s,
       ga = (nlocal + tb - 1) / tb;
   FracNode* frac = ensure_frac(s, nlocal);
   if (upload) {
-    if (s->d_boxlo == nullptr) {
-      CK(cudaMalloc(&s->d_boxlo, 3 * sizeof(double)));
-    }
-    CK(cudaMemcpyAsync(s->d_boxlo, boxlo, 3 * sizeof(double),
-                       cudaMemcpyHostToDevice, g_sog_stream));
-    k_midtown_frac<<<ga, tb, 0, g_sog_stream>>>(nlocal, d_x, s->d_boxlo,
-                                                1.0 / lx, 1.0 / ly, 1.0 / lz,
-                                                nx, ny, nz, frac);
+    s->frac_valid = false;
+    k_midtown_frac_v<<<ga, tb, 0, g_sog_stream>>>(
+        nlocal, d_x, boxlo[0], boxlo[1], boxlo[2], 1.0 / lx, 1.0 / ly,
+        1.0 / lz, nx, ny, nz, frac);
   }
   const float* ub = (u != nullptr) ? u : s->d_brick;
   const bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);

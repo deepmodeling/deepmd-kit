@@ -31,6 +31,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/intrusive_ptr.h>
 #include <torch/library.h>
 #include <torch/types.h>
 
@@ -43,6 +44,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -102,6 +104,18 @@ struct MidtownState {
   // Only the replicated path converts, so this must be part of every
   // cache key or a rebuild in another path silently changes the physics.
   int form = 0;
+  // Cached decoded SOG kernel coefficients keyed by weak TensorImpl identity,
+  // data pointer, element count and mutation version, avoiding a per-step D2H
+  // readback when ``coefficient`` is a static CUDA buffer.
+  std::optional<
+      c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>>
+      coef_impl;
+  const void* coef_ptr = nullptr;
+  int64_t coef_numel = 0;
+  uint64_t coef_version = 0;
+  std::vector<double> coef_amp;
+  std::vector<double> coef_bw;
+  double coef_kernel_zero = 0.0;
   // Per-device cross-stream completion events guarding shared `d_red` and
   // scratch buffers so concurrent eager and CUDA-graph-replayed solves on
   // different CUDA streams never overlap resets and reads.  Events stay alive
@@ -1308,7 +1322,18 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
   return true;
 }
 
+thread_local int64_t g_slab_node_count_hint = -1;
+
 }  // namespace
+
+ScopedSlabNodeCountHint::ScopedSlabNodeCountHint(int64_t count)
+    : prev_(g_slab_node_count_hint) {
+  g_slab_node_count_hint = count;
+}
+
+ScopedSlabNodeCountHint::~ScopedSlabNodeCountHint() {
+  g_slab_node_count_hint = prev_;
+}
 
 ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
                                   const torch::Tensor& charge,
@@ -1335,31 +1360,22 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
   TORCH_CHECK(n_node_per_frame.size(0) == 1,
               "the slab midtown backend takes one frame");
   const int64_t total_rows = coord.size(0);
-  const int64_t count = n_node_per_frame.to(at::kCPU).item<int64_t>();
-  const bool local_count_ok = (count >= 0 && count <= total_rows);
-  const bool all_counts_ok =
-      deepmd::long_range::domain_allreduce_and(*communicator, local_count_ok);
-  TORCH_CHECK(all_counts_ok,
-              "midtown slab: invalid n_node_per_frame on at least one rank "
-              "(this rank has count=",
-              count, ", coord rows=", total_rows, ")");
-
-  torch::Tensor coef_h =
-      coefficient.device().is_cpu()
-          ? coefficient.detach().flatten().contiguous()
-          : coefficient.detach().flatten().to(at::kCPU).contiguous();
-  const double* pk = coef_h.data_ptr<double>();
-  const int64_t bands = coefficient.size(0) / 2;
-  std::vector<double> amp(bands), bw(bands);
-  double kernel_zero = 0.0;
-  for (int64_t m = 0; m < bands; ++m) {
-    const double rate = pk[bands + m];
-    TORCH_CHECK(rate > 0.0, "the midtown mesh backend needs positive rates");
-    const double sigma_sq = 1.0 / (2.0 * rate * kLn2);
-    bw[m] = sigma_sq;
-    amp[m] = pk[m] * std::pow(kTwoPi * sigma_sq, 1.5);
-    kernel_zero += pk[m];
+  int64_t count = 0;
+  if (g_slab_node_count_hint >= 0 && g_slab_node_count_hint == total_rows) {
+    count = g_slab_node_count_hint;
+  } else {
+    count = n_node_per_frame.device().is_cpu()
+                ? n_node_per_frame.item<int64_t>()
+                : n_node_per_frame.to(at::kCPU).item<int64_t>();
+    const bool local_count_ok = (count >= 0 && count <= total_rows);
+    const bool all_counts_ok =
+        deepmd::long_range::domain_allreduce_and(*communicator, local_count_ok);
+    TORCH_CHECK(all_counts_ok,
+                "midtown slab: invalid n_node_per_frame on at least one rank "
+                "(this rank has count=",
+                count, ", coord rows=", total_rows, ")");
   }
+
   torch::Tensor cells = box.detach().to(at::kCPU).to(at::kDouble).contiguous();
   const double* c = cells.data_ptr<double>();
   const bool tilted = std::fabs(c[1]) >= 1e-12 || std::fabs(c[2]) >= 1e-12 ||
@@ -1449,6 +1465,50 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
   }
   MidtownDoneEventGuard done_guard(local, slab_stream, cur_dev,
                                    /*capturing=*/false);
+
+  // Decode SOG kernel coefficients on the host, reusing the cached host vector
+  // when ``coefficient`` points to the same unmodified TensorImpl.
+  {
+    auto locked = local.coef_impl.has_value()
+                      ? local.coef_impl->lock()
+                      : c10::intrusive_ptr<c10::TensorImpl,
+                                           c10::UndefinedTensorImpl>();
+    const bool coef_hit =
+        locked && locked.get() == coefficient.unsafeGetTensorImpl() &&
+        local.coef_ptr == coefficient.data_ptr() &&
+        local.coef_numel == coefficient.numel() &&
+        local.coef_version == coefficient._version() &&
+        !local.coef_amp.empty();
+    if (!coef_hit) {
+      torch::Tensor coef_h =
+          coefficient.device().is_cpu()
+              ? coefficient.detach().flatten().contiguous()
+              : coefficient.detach().flatten().to(at::kCPU).contiguous();
+      const double* pk = coef_h.data_ptr<double>();
+      const int64_t bands = coefficient.size(0) / 2;
+      std::vector<double> amp_new(bands), bw_new(bands);
+      double kz = 0.0;
+      for (int64_t m = 0; m < bands; ++m) {
+        const double rate = pk[bands + m];
+        TORCH_CHECK(rate > 0.0,
+                    "the midtown mesh backend needs positive rates");
+        const double sigma_sq = 1.0 / (2.0 * rate * kLn2);
+        bw_new[m] = sigma_sq;
+        amp_new[m] = pk[m] * std::pow(kTwoPi * sigma_sq, 1.5);
+        kz += pk[m];
+      }
+      local.coef_impl.emplace(coefficient.getIntrusivePtr());
+      local.coef_ptr = coefficient.data_ptr();
+      local.coef_numel = coefficient.numel();
+      local.coef_version = coefficient._version();
+      local.coef_amp = std::move(amp_new);
+      local.coef_bw = std::move(bw_new);
+      local.coef_kernel_zero = kz;
+    }
+  }
+  const std::vector<double>& amp = local.coef_amp;
+  const std::vector<double>& bw = local.coef_bw;
+  const double kernel_zero = local.coef_kernel_zero;
 
   // Green tables: rebuilt whenever the cell changes, as in the replicated
   // path, and sliced to this rank's y-pencils.
@@ -1540,7 +1600,12 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
         static_cast<int>(count), raw.data_ptr<float>(), mask_f.data_ptr<bool>(),
         q.data_ptr<double>(), csums.data_ptr<double>());
   }
-  csums.copy_(sum_over_domains(*communicator, csums));
+  if (use_nccl) {
+    TORCH_CHECK(sog_gpu_nccl_allreduce_dev(csums.data_ptr<double>(), 2) == 0,
+                "midtown slab: NCCL charge-sum all-reduce failed");
+  } else {
+    csums.copy_(sum_over_domains(*communicator, csums));
+  }
   const double* qtot = total_charge.data_ptr<double>();
   if (count > 0) {
     k_midtown_charges2<<<qblocks, 256, 0, slab_stream>>>(
@@ -1810,7 +1875,7 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
         local.state, static_cast<int>(count), c_f.data_ptr<double>(), boxlo, lx,
         ly, lz, q.data_ptr<double>(), prefactor, spline, nx, ny, nz, 0, nx - 1,
         0, ny - 1, zb_lo, zb_hi, nullptr, gbrick, /*comp=*/2, /*want_pot=*/0,
-        /*upload=*/1, d_force.data_ptr<double>(), d_vpot.data_ptr<double>());
+        /*upload=*/0, d_force.data_ptr<double>(), d_vpot.data_ptr<double>());
     for (int axis = 0; axis < 2; ++axis) {
       TORCH_CHECK(sog_gpu_slab_grad_izpack_dev(local.state, nx, ny, nz, ylo, YL,
                                                lx, ly, lz, np, axis) == 0,
@@ -1853,16 +1918,23 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
     fprintf(stderr, "\n");
     fflush(stderr);
   }
-  double acc[20] = {0};
-  sog_gpu_red_download(local.state, acc);
+  // Keep the 7-double k-space energy/virial reduction on device rather than
+  // synchronizing the stream to download and re-upload it.
+  const double* red_ptr = sog_gpu_red_device_ptr(local.state);
+  TORCH_CHECK(red_ptr != nullptr,
+              "midtown slab: device reduction buffer missing");
 
-  auto red = at::from_blob(acc, {7}, at::kDouble).to(coord.device()).clone();
-
-  auto atom_energy = torch::zeros({total_rows, 1}, double_options);
-  auto charge_gradient = torch::zeros({total_rows, 1}, float_options);
+  const bool full_rows = (count == total_rows);
+  auto atom_energy = full_rows ? torch::empty({total_rows, 1}, double_options)
+                               : torch::zeros({total_rows, 1}, double_options);
+  auto charge_gradient = full_rows
+                             ? torch::empty({total_rows, 1}, float_options)
+                             : torch::zeros({total_rows, 1}, float_options);
   auto fp = charge.options().dtype(at::kFloat);
-  auto force_out = torch::zeros({total_rows, 3}, fp);
-  auto atom_virial = torch::zeros({total_rows, 9}, fp);
+  auto force_out = full_rows ? torch::empty({total_rows, 3}, fp)
+                             : torch::zeros({total_rows, 3}, fp);
+  auto atom_virial = full_rows ? torch::empty({total_rows, 9}, fp)
+                               : torch::zeros({total_rows, 9}, fp);
   auto virial = torch::zeros({1, 9}, fp);
   if (count > 0) {
     force_out.narrow(0, 0, count).copy_(d_force.reshape({count, 3}));
@@ -1879,7 +1951,12 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
         atom_energy.narrow(0, 0, count).data_ptr<double>(),
         sums.data_ptr<double>());
   }
-  sums.copy_(sum_over_domains(*communicator, sums));
+  if (use_nccl) {
+    TORCH_CHECK(sog_gpu_nccl_allreduce_dev(sums.data_ptr<double>(), 10) == 0,
+                "midtown slab: NCCL finish-sums all-reduce failed");
+  } else {
+    sums.copy_(sum_over_domains(*communicator, sums));
+  }
   auto count_d = csums.narrow(0, 0, 1).clamp_min(1.0);
   if (count > 0) {
     k_midtown_finish2<<<fblocks, 256, 0, slab_stream>>>(
@@ -1887,18 +1964,14 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
         q.data_ptr<double>(), mask_f.data_ptr<bool>(), prefactor, kernel_zero,
         static_cast<int>(channel), sums.data_ptr<double>(),
         count_d.data_ptr<double>(), d_force.data_ptr<double>(),
-        c_f.data_ptr<double>(), red.data_ptr<double>(),
-        0.5 * volume * prefactor,
+        c_f.data_ptr<double>(), red_ptr, 0.5 * volume * prefactor,
         charge_gradient.narrow(0, 0, count).data_ptr<float>(),
         atom_virial.narrow(0, 0, count).data_ptr<float>());
     // The frame virial is the sum of the per-node shares of this rank; the
-    // ranks add up to W (ops.cc).
-    // The frame virial sums one share per node. At 1.1M atoms a float32
-    // reduction loses a few atm of pressure, so reduce in fp64 and cast back.
-    virial.copy_(atom_virial.narrow(0, 0, count)
-                     .to(torch::kFloat64)
-                     .sum(0)
-                     .reshape({1, 9}));
+    // ranks add up to W (ops.cc). Accumulate directly in fp64 without
+    // allocating an (N, 9) float64 intermediate.
+    virial.copy_(torch::sum(atom_virial.narrow(0, 0, count), 0,
+                            /*keepdim=*/true, torch::kFloat64));
   }
   return {atom_energy, charge_gradient, force_out, atom_virial, virial};
 }

@@ -99,6 +99,22 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
 // The distributed midtown solve: every rank spreads its own atoms into the
 // full mesh, the meshes are summed over the ranks, and each rank gathers its
 // own atoms.  Takes one frame and an orthogonal cell.
+// Scope guard that informs midtown_sum_slab of the exact single-frame row count
+// when invoked from a fused caller that has already validated
+// ``0 <= count == coord.size(0)`` on every rank. This avoids a per-step D2H
+// readback of ``n_node_per_frame`` and a host MPI validation barrier before
+// spreading.
+class ScopedSlabNodeCountHint {
+ public:
+  explicit ScopedSlabNodeCountHint(int64_t count);
+  ~ScopedSlabNodeCountHint();
+  ScopedSlabNodeCountHint(const ScopedSlabNodeCountHint&) = delete;
+  ScopedSlabNodeCountHint& operator=(const ScopedSlabNodeCountHint&) = delete;
+
+ private:
+  int64_t prev_;
+};
+
 // The z-slab distributed solve (NCCL between the transform stages).  `quads`
 // selects the QuadS separable spline, `bspline` the cardinal B-spline of order
 // 4/5/6; both false is CubeS2.
