@@ -11,10 +11,17 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <utility>
 #include <vector>
+#if defined(KOKKOS_ENABLE_CUDA) && !defined(_WIN32)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 #ifdef LMPPLUGIN
 #include "canonical_graph.h"
@@ -891,6 +898,226 @@ struct CompactCanonicalSwapPlan : public CommKokkos {
 // fills on the host: the centroid per-atom virial, or the outputs of the
 // models of an ensemble. While it folds them the pair packs and unpacks the
 // rows through ``pack_rows`` and ``unpack_rows``.
+#if defined(KOKKOS_ENABLE_CUDA) && !defined(_WIN32)
+// Dynamically loaded NCCL P2P helper for device-direct reverse communication in
+// CompactCanonicalGhostFold. Keeps zero link-time dependency on libnccl, checks
+// that all ranks hold distinct physical GPUs, and falls back cleanly to
+// host-staged MPI when unavailable or disabled via DP_NCCL_REVERSE_COMM=0.
+class CompactCanonicalNcclP2P {
+ public:
+  struct UniqueId {
+    char internal[128];
+  };
+  struct Api {
+    bool loaded = false;
+    bool ok = false;
+    int (*get_id)(UniqueId*) = nullptr;
+    int (*init_rank)(void**, int, UniqueId, int) = nullptr;
+    int (*destroy)(void*) = nullptr;
+    int (*group_start)() = nullptr;
+    int (*group_end)() = nullptr;
+    int (*send)(const void*, std::size_t, int, int, void*, cudaStream_t) =
+        nullptr;
+    int (*recv)(void*, std::size_t, int, int, void*, cudaStream_t) = nullptr;
+  };
+
+  static Api& api() {
+    static Api a;
+    if (a.loaded) {
+      return a;
+    }
+    a.loaded = true;
+    auto bind_from = [&](void* handle) {
+      a.get_id = reinterpret_cast<int (*)(UniqueId*)>(
+          dlsym(handle, "ncclGetUniqueId"));
+      a.init_rank = reinterpret_cast<int (*)(void**, int, UniqueId, int)>(
+          dlsym(handle, "ncclCommInitRank"));
+      a.destroy =
+          reinterpret_cast<int (*)(void*)>(dlsym(handle, "ncclCommDestroy"));
+      a.group_start =
+          reinterpret_cast<int (*)()>(dlsym(handle, "ncclGroupStart"));
+      a.group_end = reinterpret_cast<int (*)()>(dlsym(handle, "ncclGroupEnd"));
+      a.send = reinterpret_cast<int (*)(const void*, std::size_t, int, int,
+                                        void*, cudaStream_t)>(
+          dlsym(handle, "ncclSend"));
+      a.recv = reinterpret_cast<int (*)(void*, std::size_t, int, int, void*,
+                                        cudaStream_t)>(
+          dlsym(handle, "ncclRecv"));
+      a.ok = a.get_id && a.init_rank && a.destroy && a.group_start &&
+             a.group_end && a.send && a.recv;
+    };
+    const char* cands[5];
+    int nc = 0;
+    if (const char* e = std::getenv("DP_NCCL_LIB")) {
+      cands[nc++] = e;
+    }
+    if (const char* e = std::getenv("SOG_NCCL_LIB")) {
+      cands[nc++] = e;
+    }
+    // Check symbols already resident in the process (e.g. from PyTorch or
+    // libdeepmd_op_pt) before probing standard sonames.
+    bind_from(RTLD_DEFAULT);
+    if (a.ok) {
+      return a;
+    }
+    cands[nc++] = "libnccl.so.2";
+    cands[nc++] = "libnccl.so";
+    for (int i = 0; i < nc && !a.ok; ++i) {
+      void* lib = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
+      if (lib != nullptr) {
+        bind_from(lib);
+      }
+    }
+    return a;
+  }
+
+  ~CompactCanonicalNcclP2P() { reset(); }
+
+  bool ensure(MPI_Comm world) {
+    int np = 1;
+    int me = 0;
+    MPI_Comm_size(world, &np);
+    MPI_Comm_rank(world, &me);
+    if (np <= 1) {
+      return false;
+    }
+    int cur_dev = -1;
+    const bool dev_ok = (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0);
+    if (dev_ok && state_ == 1 && world_ == world && device_ == cur_dev &&
+        np_ == np) {
+      return true;
+    }
+    if (dev_ok && state_ == -1 && world_ == world && device_ == cur_dev &&
+        np_ == np) {
+      return false;
+    }
+    reset();
+    world_ = world;
+    device_ = dev_ok ? cur_dev : -1;
+    np_ = np;
+
+    const char* env = std::getenv("DP_NCCL_REVERSE_COMM");
+    int local_ok = (dev_ok && (env == nullptr || std::atoi(env) != 0)) ? 1 : 0;
+    Api& a = api();
+    if (!a.ok) {
+      local_ok = 0;
+    }
+    // Verify that all ranks have NCCL enabled and hold distinct physical GPUs.
+    struct DevIdentity {
+      std::uint64_t host_hash;
+      char pci_bus_id[24];
+    };
+    DevIdentity my_id{};
+    char hostname[256] = {};
+    if (gethostname(hostname, sizeof(hostname) - 1) == 0) {
+      std::uint64_t h = 14695981039346656037ull;
+      for (const char* p = hostname; *p != '\0'; ++p) {
+        h ^= static_cast<unsigned char>(*p);
+        h *= 1099511628211ull;
+      }
+      my_id.host_hash = h;
+    }
+    if (!dev_ok || cudaDeviceGetPCIBusId(my_id.pci_bus_id,
+                                         sizeof(my_id.pci_bus_id),
+                                         cur_dev) != cudaSuccess) {
+      local_ok = 0;
+    }
+    int all_ok = 0;
+    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, world);
+    if (!all_ok) {
+      state_ = -1;
+      return false;
+    }
+    std::vector<DevIdentity> all_ids(static_cast<std::size_t>(np));
+    MPI_Allgather(&my_id, static_cast<int>(sizeof(DevIdentity)), MPI_BYTE,
+                  all_ids.data(), static_cast<int>(sizeof(DevIdentity)),
+                  MPI_BYTE, world);
+    for (int i = 0; i < np; ++i) {
+      for (int j = i + 1; j < np; ++j) {
+        if (all_ids[i].host_hash == all_ids[j].host_hash &&
+            std::strncmp(all_ids[i].pci_bus_id, all_ids[j].pci_bus_id,
+                         sizeof(my_id.pci_bus_id)) == 0) {
+          state_ = -1;
+          return false;
+        }
+      }
+    }
+
+    UniqueId uid{};
+    int id_ok = 1;
+    if (me == 0) {
+      id_ok = (a.get_id(&uid) == 0) ? 1 : 0;
+    }
+    MPI_Bcast(&id_ok, 1, MPI_INT, 0, world);
+    if (!id_ok) {
+      state_ = -1;
+      return false;
+    }
+    MPI_Bcast(&uid, static_cast<int>(sizeof(UniqueId)), MPI_BYTE, 0, world);
+    void* new_comm = nullptr;
+    int init_ok = (a.init_rank(&new_comm, np, uid, me) == 0) ? 1 : 0;
+    int all_init_ok = 0;
+    MPI_Allreduce(&init_ok, &all_init_ok, 1, MPI_INT, MPI_MIN, world);
+    if (!all_init_ok) {
+      if (new_comm != nullptr) {
+        a.destroy(new_comm);
+      }
+      state_ = -1;
+      return false;
+    }
+    comm_ = new_comm;
+    state_ = 1;
+    return true;
+  }
+
+  int p2p_exchange(const void* send_ptr,
+                   const int nsend,
+                   const int dst_rank,
+                   void* recv_ptr,
+                   const int nrecv,
+                   const int src_rank,
+                   const int nccl_dtype,
+                   cudaStream_t stream) const {
+    Api& a = api();
+    if (a.group_start() != 0) {
+      return -1;
+    }
+    int rc = 0;
+    if (nrecv > 0) {
+      rc |= a.recv(recv_ptr, static_cast<std::size_t>(nrecv), nccl_dtype,
+                   src_rank, comm_, stream);
+    }
+    if (nsend > 0) {
+      rc |= a.send(send_ptr, static_cast<std::size_t>(nsend), nccl_dtype,
+                   dst_rank, comm_, stream);
+    }
+    rc |= a.group_end();
+    return rc;
+  }
+
+  void reset() {
+    if (comm_ != nullptr) {
+      Api& a = api();
+      if (a.destroy != nullptr) {
+        a.destroy(comm_);
+      }
+      comm_ = nullptr;
+    }
+    state_ = 0;
+    world_ = MPI_COMM_NULL;
+    device_ = -1;
+    np_ = 0;
+  }
+
+ private:
+  void* comm_ = nullptr;
+  int state_ = 0;  // 0 = uninitialized, 1 = active, -1 = unavailable/disabled
+  MPI_Comm world_ = MPI_COMM_NULL;
+  int device_ = -1;
+  int np_ = 0;
+};
+#endif
+
 template <class DeviceType, class Buffer>
 class CompactCanonicalGhostFold {
   using Value = std::remove_const_t<typename Buffer::t_dev::value_type>;
@@ -1004,6 +1231,42 @@ class CompactCanonicalGhostFold {
         std::is_same<Value, float>::value ? MPI_FLOAT : MPI_DOUBLE;
     auto d_send = send.template view<DeviceType>();
     auto d_recv = recv.template view<DeviceType>();
+#if defined(KOKKOS_ENABLE_CUDA) && !defined(_WIN32)
+    if constexpr (std::is_same_v<typename DeviceType::execution_space,
+                                 Kokkos::Cuda>) {
+      if (nccl_p2p_.ensure(world)) {
+        cudaStream_t stream =
+            typename DeviceType::execution_space().cuda_stream();
+        // ncclDataType_t ABI: ncclFloat32 = 7, ncclFloat64 = 8.
+        const int nccl_dtype = std::is_same<Value, float>::value ? 7 : 8;
+        for (int iswap = nswap - 1; iswap >= 0; --iswap) {
+          const int nsend = pair->pack_reverse_comm_kokkos(
+              recvnum[iswap], firstrecv[iswap], send);
+          auto sendlist = Kokkos::subview(sendlists, iswap, Kokkos::ALL);
+          if (sendproc[iswap] == comm->me) {
+            pair->unpack_reverse_comm_kokkos(sendnum[iswap], sendlist, send);
+            continue;
+          }
+          const int nrecv = size * sendnum[iswap];
+          if (nsend > 0 || nrecv > 0) {
+            const int rc = nccl_p2p_.p2p_exchange(
+                d_send.data(), nsend, recvproc[iswap], d_recv.data(), nrecv,
+                sendproc[iswap], nccl_dtype, stream);
+            if (rc != 0) {
+              std::fprintf(stderr,
+                           "CompactCanonicalGhostFold: NCCL P2P exchange "
+                           "failed (rc=%d)\n",
+                           rc);
+              MPI_Abort(world, 1);
+            }
+          }
+          pair->unpack_reverse_comm_kokkos(sendnum[iswap], sendlist, recv);
+        }
+        return;
+      }
+    }
+#endif
+    const typename DeviceType::execution_space exec;
     for (int iswap = nswap - 1; iswap >= 0; --iswap) {
       const int nsend = pair->pack_reverse_comm_kokkos(recvnum[iswap],
                                                        firstrecv[iswap], send);
@@ -1013,11 +1276,16 @@ class CompactCanonicalGhostFold {
         continue;
       }
       const int nrecv = size * sendnum[iswap];
-      // A copy between views without an execution space waits for the device
-      // before and after it, so the packed values are complete when sent and
-      // the received ones are on the device before they are added.
-      Kokkos::deep_copy(Kokkos::subview(h_send, std::make_pair(0, nsend)),
-                        Kokkos::subview(d_send, std::make_pair(0, nsend)));
+      // Copy packed values into pinned host memory on the execution space and
+      // wait on that stream alone before MPI sends them.
+      if (nsend > 0) {
+        Kokkos::deep_copy(exec,
+                          Kokkos::subview(h_send, std::make_pair(0, nsend)),
+                          Kokkos::subview(d_send, std::make_pair(0, nsend)));
+      }
+      // Always fence the stream before MPI touches h_send or h_recv (including
+      // when nsend == 0, so any prior async H2D copy from h_recv has finished).
+      exec.fence("compact_canonical:fold_send");
       MPI_Request request;
       if (sendnum[iswap] > 0) {
         MPI_Irecv(h_recv.data(), nrecv, type, sendproc[iswap], 0, world,
@@ -1029,8 +1297,11 @@ class CompactCanonicalGhostFold {
       if (sendnum[iswap] > 0) {
         MPI_Wait(&request, MPI_STATUS_IGNORE);
       }
-      Kokkos::deep_copy(Kokkos::subview(d_recv, std::make_pair(0, nrecv)),
-                        Kokkos::subview(h_recv, std::make_pair(0, nrecv)));
+      if (nrecv > 0) {
+        Kokkos::deep_copy(exec,
+                          Kokkos::subview(d_recv, std::make_pair(0, nrecv)),
+                          Kokkos::subview(h_recv, std::make_pair(0, nrecv)));
+      }
       pair->unpack_reverse_comm_kokkos(sendnum[iswap], sendlist, recv);
     }
   }
@@ -1055,6 +1326,9 @@ class CompactCanonicalGhostFold {
   // The rows of a fold of rows, and their width, zero outside such a fold.
   DAT::tdual_double_1d k_rows;
   int row_width = 0;
+#if defined(KOKKOS_ENABLE_CUDA) && !defined(_WIN32)
+  CompactCanonicalNcclP2P nccl_p2p_;
+#endif
 };
 
 // Halo exchange of the extended node set of a decomposed system, the forward
