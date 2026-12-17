@@ -3451,6 +3451,31 @@ class TestMergeDestination:
     def lmdb_dir(self, tmp_path):
         return _create_lmdb(str(tmp_path / "source"))
 
+    def test_merge_preserves_linked_destination(self, tmp_path, lmdb_dir):
+        target = tmp_path / "other"
+        _create_lmdb(str(target), nframes=2)
+        link = tmp_path / "linked"
+        _link_directory(link, target)
+        with pytest.raises(ValueError, match="link"):
+            merge_lmdb([lmdb_dir], str(link))
+        assert link.is_symlink()
+        assert LmdbDataReader(str(target), ["O", "H"]).nframes == 2
+
+    def test_merge_retry_after_map_full(self, tmp_path):
+        src = _create_lmdb(str(tmp_path / "source"), nframes=1, natoms=30000)
+        dst = _create_lmdb(str(tmp_path / "destination"), nframes=2)
+
+        def records():
+            with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+                return dict(txn.cursor())
+
+        original = records()
+        with pytest.raises(lmdb.MapFullError):
+            merge_lmdb([src], dst, map_size=32768)
+        assert records() == original
+        merge_lmdb([src], dst, map_size=8 << 20)
+        assert LmdbDataReader(dst, ["O", "H"]).nframes == 1
+
     def test_lossy_frame_keys(self, tmp_path, lmdb_dir):
         dst = str(tmp_path / "output")
         with lmdb.open(dst) as env, env.begin(write=True) as txn:
