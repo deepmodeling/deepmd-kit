@@ -219,3 +219,56 @@ def test_per_atom_metrics_match_details(tmp_path):
                 result[f"rmse_{key}a"], (np.sqrt(np.mean(diff**2)), 2 * size)
             )
             np.testing.assert_allclose(result[f"rmse_{key}"], (ref - pred, 3 * size))
+
+
+@pytest.mark.parametrize("metric", ["e", "v"])
+def test_resume_per_atom_ranking(tmp_path, metric):
+    from deepmd.dpmodel.train.validation import (
+        FullValidatorBase,
+    )
+
+    class Validator(FullValidatorBase):
+        def evaluate_all_systems(self):
+            raise NotImplementedError
+
+    state = {
+        "full_validation_metric": f"{metric}:mae",
+        "full_validation_topk_records": [{"step": 1, "metric": 0.5}],
+    }
+    old = tmp_path / "best.ckpt-1.t-1.pt"
+    old.write_bytes(b"original")
+
+    def resume():
+        return Validator(
+            validating_params={
+                "validation_metric": f"{metric}:mae",
+                "full_validation": True,
+            },
+            state_store=state,
+            num_steps=10,
+            rank=0,
+            restart_training=True,
+            checkpoint_dir=tmp_path,
+            best_checkpoint_suffix=".pt",
+        )
+
+    validator = resume()
+    scores = compute_full_validation_energy_metrics(
+        {"energy": np.ones((2, 1)), "virial": np.ones((2, 9))},
+        {
+            "type": np.array([[0, -1], [0, 1]]),
+            "energy": np.zeros((2, 1)),
+            "virial": np.zeros((2, 9)),
+            "find_energy": 1.0,
+            "find_virial": 1.0,
+        },
+        2,
+        True,
+    )
+    score = scores[f"mae_{metric}_per_atom"][0]
+    assert score == pytest.approx(0.75)
+    path = validator._update_best_state(display_step=2, selected_metric_value=score)
+    assert path is not None
+    validator._best_checkpoint_path(2, 1).touch()
+    assert resume().topk_records[0].step == 2
+    assert old.read_bytes() == b"original"

@@ -34,6 +34,7 @@ from deepmd.dpmodel.train import (
 )
 from deepmd.dpmodel.train.validation import (
     record_virial_convention,
+    validation_checkpoint_prefix,
 )
 from deepmd.dpmodel.utils.lmdb_data import (
     LmdbTestData,
@@ -260,6 +261,12 @@ class FullValidator:
         self.metric_name_info_key = metric_name_info_key
         self.topk_records_info_key = topk_records_info_key
         self.stale_state_keys = stale_state_keys
+        best_checkpoint_prefix = validation_checkpoint_prefix(
+            state_store,
+            metric_name_info_key,
+            topk_records_info_key,
+            best_checkpoint_prefix,
+        )
         self.best_checkpoint_prefix = best_checkpoint_prefix
         self.best_checkpoint_suffix = best_checkpoint_suffix
         self.best_checkpoint_glob = build_best_checkpoint_glob(
