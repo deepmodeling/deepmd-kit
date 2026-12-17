@@ -1049,7 +1049,7 @@ def _resolve_derived_requirement(
         return
 
     box = frame.get("box")
-    if box is not None and np.allclose(box, 0.0):
+    if not _is_periodic(box):
         box = None
     frame[key] = np.array(
         [
@@ -4241,11 +4241,13 @@ class DistributedLmdbBatchSampler:
         return self._world_size
 
 
+def _periodic_cells(boxes: np.ndarray) -> np.ndarray:
+    """Return one periodicity flag per flattened cell."""
+    return ~np.isclose(boxes.reshape(-1, 9), 0.0).all(axis=1)
+
+
 def _is_periodic(box: np.ndarray | None) -> bool:
-    """Missing and zero cells represent open boundaries."""
-    if box is None:
-        return False
-    return not np.allclose(box, 0.0)
+    return box is not None and bool(_periodic_cells(box)[0])
 
 
 def make_neighbor_stat_data(
@@ -4780,7 +4782,7 @@ class LmdbTestData:
             if boxes
             else np.zeros((0, 9), dtype=self._resolve_dtype("box"))
         )
-        if any(_is_periodic(box) != self.pbc for box in boxes):
+        if np.any(_periodic_cells(result["box"]) != self.pbc):
             raise ValueError(
                 "LMDB test frames mix periodic and nonperiodic boundary conditions. "
                 "Test periodic and nonperiodic systems separately."
