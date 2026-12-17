@@ -1293,6 +1293,7 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
         const double* __restrict__ raw_energy,
         const double* __restrict__ seed,
         const float* __restrict__ node_virial,
+        long extra_count,
         const double* __restrict__ extra_energy,
         const float* __restrict__ extra_force,
         const float* __restrict__ extra_virial,
@@ -1324,7 +1325,7 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
       double value = force_fixed[node * kForceWords + kForceRangeWord] != 0
                          ? CUDART_NAN
                          : raw_energy[node] * seed[node];
-      if (extra_energy != nullptr) {
+      if (extra_energy != nullptr && node < extra_count) {
         value += extra_energy[node];
       }
       atom_energy[node] = value;
@@ -1336,7 +1337,7 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
     if (component < 3) {
       double value =
           fixed_point_value(force_fixed[node * kForceWords + component]);
-      if (extra_force != nullptr) {
+      if (extra_force != nullptr && node < extra_count) {
         value += static_cast<double>(extra_force[node * 3 + component]);
       }
       force[node * 3 + component] = value;
@@ -1353,7 +1354,7 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
     }
     if (node < frame_end) {
       sum += static_cast<double>(node_virial[node * 9 + component]);
-      if (extra_virial != nullptr) {
+      if (extra_virial != nullptr && node < extra_count) {
         sum += static_cast<double>(extra_virial[node * 9 + component]);
       }
     }
@@ -1444,6 +1445,7 @@ __global__ void energy_force_nodes_kernel(
     const float* __restrict__ spin_gradient,
     const double* __restrict__ raw_energy,
     const double* __restrict__ seed,
+    long extra_count,
     const double* __restrict__ extra_energy,
     const float* __restrict__ extra_force,
     double* __restrict__ force,
@@ -1456,7 +1458,7 @@ __global__ void energy_force_nodes_kernel(
     for (int component = 0; component < 3; ++component) {
       double value =
           fixed_point_value(force_fixed[node * kForceWords + component]);
-      if (extra_force != nullptr) {
+      if (extra_force != nullptr && node < extra_count) {
         value += static_cast<double>(extra_force[node * 3 + component]);
       }
       force[node * 3 + component] = value;
@@ -1469,7 +1471,7 @@ __global__ void energy_force_nodes_kernel(
     double value = force_fixed[node * kForceWords + kForceRangeWord] != 0
                        ? CUDART_NAN
                        : raw_energy[node] * seed[node];
-    if (extra_energy != nullptr) {
+    if (extra_energy != nullptr && node < extra_count) {
       value += extra_energy[node];
     }
     atom_energy[node] = value;
@@ -1828,10 +1830,20 @@ void finish_energy_force(cudaStream_t stream,
       spin != nullptr ? spin->gradient.data_ptr<float>() : nullptr;
   double* force_mag =
       spin != nullptr ? spin->force_mag.data_ptr<double>() : nullptr;
+  const long extra_count =
+      long_range != nullptr ? long_range->energy.size(0) : 0;
   const double* extra_energy =
-      long_range != nullptr ? long_range->energy.data_ptr<double>() : nullptr;
+      long_range != nullptr && extra_count > 0
+          ? long_range->energy.data_ptr<double>()
+          : nullptr;
   const float* extra_force =
-      long_range != nullptr ? long_range->force.data_ptr<float>() : nullptr;
+      long_range != nullptr && extra_count > 0
+          ? long_range->force.data_ptr<float>()
+          : nullptr;
+  const float* extra_virial =
+      long_range != nullptr && extra_count > 0
+          ? long_range->atom_virial.data_ptr<float>()
+          : nullptr;
   float* atom_virial_zero =
       source_virial != nullptr ? nullptr : atom_virial_output.data_ptr<float>();
   if (step.n_node.size(0) == 1) {
@@ -1842,9 +1854,7 @@ void finish_energy_force(cudaStream_t stream,
         node_count, step.n_node.data_ptr<long>(), force_words, spin_words,
         spin_gradient, step.raw_energy.data_ptr<double>(),
         step.seed.data_ptr<double>(), step.node_virial.data_ptr<float>(),
-        extra_energy, extra_force,
-        long_range != nullptr ? long_range->atom_virial.data_ptr<float>()
-                              : nullptr,
+        extra_count, extra_energy, extra_force, extra_virial,
         force.data_ptr<double>(), force_mag, atom_energy.data_ptr<double>(),
         atom_virial_zero, partial.data_ptr<double>(), step.evaluation_words,
         energy.data_ptr<double>(), virial.data_ptr<double>());
@@ -1853,12 +1863,12 @@ void finish_energy_force(cudaStream_t stream,
     energy_force_nodes_kernel<<<blocks, kEpilogueThreads, 0, stream>>>(
         node_count, force_words, spin_words, spin_gradient,
         step.raw_energy.data_ptr<double>(), step.seed.data_ptr<double>(),
-        extra_energy, extra_force, force.data_ptr<double>(), force_mag,
-        atom_energy.data_ptr<double>(), atom_virial_zero);
+        extra_count, extra_energy, extra_force, force.data_ptr<double>(),
+        force_mag, atom_energy.data_ptr<double>(), atom_virial_zero);
     DPA4C_CHECK_LAUNCH("dpa4c energy-force nodes");
     energy.copy_(frame_scalar_sum(atom_energy, step.n_node));
-    if (long_range != nullptr) {
-      step.node_virial.add_(long_range->atom_virial);
+    if (long_range != nullptr && extra_count > 0) {
+      step.node_virial.narrow(0, 0, extra_count).add_(long_range->atom_virial);
     }
     virial.copy_(frame_virial_sum(step.node_virial, step.n_node));
     mark_broken_frames(energy, virial, step.frame_row_ptr, node_count, force,
@@ -1868,9 +1878,9 @@ void finish_energy_force(cudaStream_t stream,
     atom_virial_output.copy_(canonical_source_virial(
         source_virial->edge_gradient, source_virial->edge_vec,
         source_virial->row_ptr, source_virial->order, node_count));
-    if (long_range != nullptr) {
-      atom_virial_output.add_(
-          long_range->atom_virial.reshape({node_count, 3, 3}));
+    if (long_range != nullptr && extra_count > 0) {
+      atom_virial_output.narrow(0, 0, extra_count)
+          .add_(long_range->atom_virial.reshape({extra_count, 3, 3}));
     }
   }
 }
@@ -3203,7 +3213,13 @@ dpa4c_canonical_compress_long_range_energy_force(
       halo_send.has_value() ? std::optional<torch::Tensor>(communicator)
                             : std::nullopt,
       node_count, frame_count, block_count, n_local);
-  const long owned = halo.owned;
+  const long local_hint =
+      block_count == 0 && frame_count == 1
+          ? deepmd::LocalNodeExtent::lookup(n_local.data_ptr(), node_count + 1)
+          : node_count + 1;
+  const bool has_local_hint = local_hint <= node_count;
+  const long owned =
+      has_local_hint ? std::min(halo.owned, local_hint) : halo.owned;
   const auto f32 = edge_vec.options().dtype(torch::kFloat32);
   const auto f64 = edge_vec.options().dtype(torch::kFloat64);
   const auto i64 = edge_vec.options().dtype(torch::kInt64);
@@ -3222,16 +3238,30 @@ dpa4c_canonical_compress_long_range_energy_force(
   if (node_count == 0) {
     energy.zero_();
     virial.zero_();
+    // On a multi-rank evaluation an empty subdomain rank must still join the
+    // distributed long-range collectives so partner ranks never deadlock.
+    if (deepmd::long_range::domain_count(communicator) > 1) {
+      auto empty_charge = torch::empty({0, 1}, f32);
+      auto empty_charged =
+          torch::empty({0}, edge_vec.options().dtype(torch::kBool));
+      auto zero_n_node = torch::zeros({1}, i64);
+      deepmd::long_range::ScopedSlabNodeCountHint count_hint(0);
+      deepmd::long_range::latent_charge_sum(
+          coord, empty_charge, empty_charged, zero_n_node, total_charge, box,
+          coefficient, communicator, kernel, channel, prefactor, order, spacing,
+          mesh_backend, force_mode);
+    }
     return {energy, atom_energy, force, virial, atom_virial_output, mask};
   }
 
-  auto raw_energy = node_buffer(block_count, {node_count}, f64);
+  const bool clear_rows = block_count > 0 || owned < node_count;
+  auto raw_energy = node_buffer(clear_rows, {node_count}, f64);
   auto seed = torch::empty({node_count}, f64);
   auto charged =
       torch::empty({node_count}, edge_vec.options().dtype(torch::kBool));
   auto node_type = torch::empty({node_count}, i64);
   auto force_fixed = torch::empty({node_count, kForceWords}, i64);
-  auto node_virial = node_buffer(block_count, {node_count, 9}, f32);
+  auto node_virial = node_buffer(clear_rows, {node_count, 9}, f32);
   auto edge_gradient =
       atom_virial ? torch::empty_like(edge_vec_float) : torch::Tensor();
   const int epilogue = epilogue_blocks(node_count);
@@ -3266,15 +3296,18 @@ dpa4c_canonical_compress_long_range_energy_force(
               ": the charge network must have a scalar head and one bias per "
               "type, as the energy fitting has");
 
-  // The descriptor of every node, and the moment state of every node or, with
-  // further blocks, which keep their moments themselves, the moment gradient
-  // of a run.
+  // The descriptor of every evaluated node, and the moment state of every
+  // evaluated node or, with further blocks, which keep their moments
+  // themselves, the moment gradient of a run.
   const long run = tile > 0 ? std::max<long>(1, std::min<long>(tile, owned))
                             : std::max<long>(1, owned);
   const long width = widths.output_width;
-  auto descriptor = torch::empty({node_count, width}, f32);
+  const long desc_rows = block_count > 0 ? node_count : std::max<long>(1, owned);
+  auto descriptor = torch::empty({desc_rows, width}, f32);
   auto state = torch::empty(
-      {block_count > 0 ? run : node_count, widths.moment_width + 2}, f32);
+      {block_count > 0 ? run : std::max<long>(1, owned),
+       widths.moment_width + 2},
+      f32);
   auto empty_index = torch::empty({0}, source.options());
   auto empty_mask = torch::empty({0}, edge_vec.options().dtype(torch::kBool));
   const Payload payload{source,
@@ -3340,6 +3373,13 @@ dpa4c_canonical_compress_long_range_energy_force(
                                   std::move(charge_fitting_routes), f32, true,
                                   /*force_per_layer=*/across_ranks);
     const auto unit_seed = torch::ones({run}, f64);
+    // Ghost nodes carry charged == false and never contribute to the long-range
+    // sum. On a single frame with owned < node_count we pass only the owned
+    // prefix [0, owned) to latent_charge_sum, avoiding ghost charge-net work,
+    // ghost spread/gather work, and unnecessary memory allocation.
+    const bool narrow_lr = (frame_count == 1 && owned < node_count);
+    const long lr_count = narrow_lr ? owned : node_count;
+    const bool trust_slab_hint = narrow_lr || has_local_hint;
     const bool charge_all_fused = charge_runs.all_fused();
     const bool charge_any_fused = charge_runs.any_fused();
     // On single-rank evaluations where the charge network runs per-layer,
@@ -3347,8 +3387,7 @@ dpa4c_canonical_compress_long_range_energy_force(
     // charge_gradient directly as the backward seed and accumulate into
     // descriptor without allocating charge_jacobian or launching addcmul_.
     const bool direct_charge_backward = !across_ranks && !charge_any_fused;
-    // The long range reads the charge of every node, a halo row included.
-    auto raw_charge = node_buffer(block_count, {node_count}, f64);
+    auto raw_charge = node_buffer(!narrow_lr && block_count > 0, {lr_count}, f64);
     auto charge_jacobian = direct_charge_backward
                                ? torch::Tensor()
                                : torch::empty({owned, width}, f32);
@@ -3367,10 +3406,21 @@ dpa4c_canonical_compress_long_range_energy_force(
     // The per-node virials of the charged nodes sum to the virial of each
     // frame, which the frame totals form with those of the descriptor.
     const auto sum_long_range = [&] {
-      long_range = deepmd::long_range::latent_charge_sum(
-          coord, raw_charge.to(torch::kFloat32).unsqueeze(1), charged, n_node,
-          total_charge, box, coefficient, communicator, kernel, channel,
-          prefactor, order, spacing, mesh_backend, force_mode);
+      deepmd::long_range::ScopedSlabNodeCountHint count_hint(
+          trust_slab_hint ? lr_count : -1);
+      if (narrow_lr) {
+        long_range = deepmd::long_range::latent_charge_sum(
+            coord.narrow(0, 0, lr_count),
+            raw_charge.to(torch::kFloat32).unsqueeze(1),
+            charged.narrow(0, 0, lr_count), n_local, total_charge, box,
+            coefficient, communicator, kernel, channel, prefactor, order,
+            spacing, mesh_backend, force_mode);
+      } else {
+        long_range = deepmd::long_range::latent_charge_sum(
+            coord, raw_charge.to(torch::kFloat32).unsqueeze(1), charged, n_node,
+            total_charge, box, coefficient, communicator, kernel, channel,
+            prefactor, order, spacing, mesh_backend, force_mode);
+      }
     };
     // Across ranks the sum waits on the host for the device before each of
     // its exchanges, and the device idles while the host exchanges and
@@ -3519,30 +3569,37 @@ dpa4c_canonical_compress_long_range_energy_force(
         stream};
     block_virial = evaluate_further_blocks(pass, first_arguments, attach_force);
   } else {
-    // === Step 1. Descriptor and moment state of every node ===
-    Arguments arguments =
-        first_block_run(payload, edge_vec_float, channels, widths, node_count,
-                        0, node_count, descriptor.data_ptr<float>(),
-                        state.data_ptr<float>(), evaluation_words);
-    dispatch(channels, false, arguments, stream);
+    // === Step 1. Descriptor and moment state of every owned node ===
+    if (owned > 0) {
+      Arguments arguments =
+          first_block_run(payload, edge_vec_float, channels, widths, owned, 0,
+                          owned, descriptor.data_ptr<float>(),
+                          state.data_ptr<float>(), evaluation_words);
+      dispatch(channels, false, arguments, stream);
 
-    form_cotangent();
+      form_cotangent();
 
-    // === Step 5. Descriptor backward and force assembly ===
-    arguments.descriptor_gradient = descriptor.data_ptr<float>();
-    arguments.state = state.data_ptr<float>();
-    arguments.moment_gradient = state.data_ptr<float>();
-    arguments.force =
-        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>());
-    arguments.node_virial = node_virial.data_ptr<float>();
-    arguments.edge_gradient =
-        atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
-    arguments.clear_padding = true;
-    if (pair_table.has_value() && pair_table->numel() != 0) {
-      attach_pair_term(arguments, *pair_table, edge_vec.device(),
-                       seed.data_ptr<double>(), raw_energy.data_ptr<double>());
+      // === Step 5. Descriptor backward and force assembly ===
+      arguments.descriptor_gradient = descriptor.data_ptr<float>();
+      arguments.state = state.data_ptr<float>();
+      arguments.moment_gradient = state.data_ptr<float>();
+      arguments.force = reinterpret_cast<unsigned long long*>(
+          force_fixed.data_ptr<int64_t>());
+      arguments.node_virial = node_virial.data_ptr<float>();
+      arguments.edge_gradient =
+          atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
+      arguments.clear_padding = true;
+      if (pair_table.has_value() && pair_table->numel() != 0) {
+        attach_pair_term(arguments, *pair_table, edge_vec.device(),
+                         seed.data_ptr<double>(), raw_energy.data_ptr<double>());
+      }
+      dispatch(channels, true, arguments, stream);
+    } else {
+      form_cotangent();
+      if (atom_virial) {
+        edge_gradient.zero_();
+      }
     }
-    dispatch(channels, true, arguments, stream);
   }
   // === Step 6. Node results and frame totals ===
   // The further blocks attribute the virial of every edge to the node that
