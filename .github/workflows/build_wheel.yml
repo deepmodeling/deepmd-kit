@@ -68,7 +68,7 @@ jobs:
           version: "0.12.0"
         if: runner.os != 'Linux'
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.3
+        uses: pypa/cibuildwheel@v4.4
         env:
           CIBW_BUILD_VERBOSITY: 1
           CIBW_ARCHS: all
