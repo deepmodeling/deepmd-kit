@@ -30,6 +30,9 @@ from pathlib import (
 
 import numpy as np
 import pytest
+from lammps_test_utils import (
+    run_pressure,
+)
 from write_lmp_data import (
     write_lmp_data_spin,
 )
@@ -488,15 +491,6 @@ def test_host_spin_overlay_pressure(adapter, style):
         if not lmp.has_style("pair", style):
             _unavailable(f"LAMMPS plugin did not register pair style {style}")
 
-        def pressure():
-            lmp.command("run 0")
-            return np.array(
-                [
-                    lmp.get_thermo(key)
-                    for key in ("pxx", "pyy", "pzz", "pxy", "pxz", "pyz")
-                ]
-            )
-
         for command in (
             "units metal",
             "atom_style spin",
@@ -511,11 +505,11 @@ def test_host_spin_overlay_pressure(adapter, style):
             "pair_coeff * * Ni O",
         ):
             lmp.command(command)
-        reference = pressure()
+        reference = run_pressure(lmp)
         lmp.command(f'pair_style hybrid/overlay {style} "{model}" zero 4.0')
         lmp.command(f"pair_coeff * * {style} Ni O")
         lmp.command("pair_coeff * * zero")
-        overlay = pressure()
+        overlay = run_pressure(lmp)
 
     assert np.linalg.norm(reference) > 0
     np.testing.assert_allclose(overlay, reference, rtol=1e-5, atol=1e-5)
