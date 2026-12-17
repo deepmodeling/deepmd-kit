@@ -85,6 +85,7 @@ class TraceOutput:
             path = path.with_name(
                 f"{path.name.removesuffix(suffix)}.rank{self.rank}{suffix}"
             )
+        event = None
         if self.profile_log_dir is not None:
             self.profile_log_dir.mkdir(parents=True, exist_ok=True)
             extension = (
@@ -95,6 +96,8 @@ class TraceOutput:
                 / f"rank{self.rank}.{time.time_ns()}.pt.trace.{extension}"
             )
         target = path if path is not None else event
+        if target is None:
+            return
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=target.parent) as staging:
             trace = Path(staging) / "trace.json"
@@ -106,7 +109,7 @@ class TraceOutput:
                 with trace.open("rb") as src, gzip.open(compressed, "wb") as dest:
                     shutil.copyfileobj(src, dest)
                 trace = compressed
-            if self.profile_log_dir is not None and path is not None:
+            if event is not None and path is not None:
                 with tempfile.TemporaryDirectory(dir=event.parent) as event_dir:
                     staged_event = Path(event_dir) / trace.name
                     shutil.copyfile(trace, staged_event)
