@@ -117,6 +117,26 @@ def _standardize_fparam_aparam(
     return fparam, aparam
 
 
+def _update_ase_neighbors(
+    nl: "ase.neighborlist.NewPrimitiveNeighborList",
+    positions: np.ndarray,
+    cell: np.ndarray | None,
+) -> np.ndarray:
+    """Refresh the supplied list and return the cell for image shifts."""
+    cell_3x3 = (
+        cell.reshape(3, 3) if cell is not None else np.zeros((3, 3), dtype=np.float64)
+    )
+    pbc = np.repeat(cell is not None, 3)
+
+    rebuild = not nl.bothways or nl.self_interaction
+    nl.bothways = True
+    nl.self_interaction = False
+    if not nl.update(pbc, cell_3x3, positions) and rebuild:
+        nl.build(pbc, cell_3x3, positions)
+
+    return cell_3x3
+
+
 class DeepEvalBackend(ABC):
     """Low-level Deep Evaluator interface.
 

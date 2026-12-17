@@ -117,9 +117,7 @@ class DeepEval(DeepEvalBackend):
         **kwargs: Any,
     ) -> None:
         if neighbor_list is not None:
-            raise NotImplementedError(
-                "This backend does not support an external ASE neighbor_list."
-            )
+            self.set_external_neighbor_list(neighbor_list, "auto")
         enable_prim(True)
         self.output_def = output_def
         self.model_path = model_file

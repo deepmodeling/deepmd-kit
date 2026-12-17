@@ -120,9 +120,7 @@ def _checkpoint_freezer(
         and evaluator.metadata["lower_input_kind"] == "graph"
     ):
         if neighbor_list is not None:
-            raise ValueError(
-                "neighbor_list cannot be used with this graph-routed model; use neighbor_graph_method='ase' instead."
-            )
+            evaluator.set_external_neighbor_list(neighbor_list, "auto")
         from deepmd.pt_expt.entrypoints.main import (
             freeze,
         )

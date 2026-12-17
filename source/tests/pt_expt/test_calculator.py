@@ -229,53 +229,6 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     return freezer
 
 
-@pytest.mark.parametrize("exportable", [True, False])
-def test_external_list_reaches_only_the_final_evaluator(
-    tmp_path, file_freezer, monkeypatch, exportable
-):
-    if not exportable:
-        monkeypatch.setattr(
-            calculator_module, "_checkpoint_freezer", lambda *a, **kw: None
-        )
-    loader = mock.Mock(wraps=calculator_module.DeepPot)
-    monkeypatch.setattr(calculator_module, "DeepPot", loader)
-    neighbors = mock.sentinel.neighbors
-    calculator = DP(tmp_path / "model.pt", freeze=True, neighbor_list=neighbors)
-    if exportable:
-        assert [call.kwargs["neighbor_list"] for call in loader.call_args_list] == [
-            None,
-            neighbors,
-        ]
-    else:
-        assert loader.call_count == 1
-        calculator.dp.deep_eval.set_external_neighbor_list.assert_called_once_with(
-            neighbors, "auto"
-        )
-
-
-@REQUIRES_SUPPORTED_COMPILE
-def test_periodic_checkpoint_freeze_with_primitive_neighbors(tmp_path):
-    from ase.neighborlist import (
-        NewPrimitiveNeighborList,
-    )
-
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", "pt")
-    atoms = Atoms(
-        "OH2", positions=[[0, 0, 0], [1.1, 0, 0], [0, 0.8, 0]], cell=[2, 2, 2], pbc=True
-    )
-    neighbors = NewPrimitiveNeighborList(cutoffs=5.0, bothways=True)
-    atoms.calc = DP(checkpoint, freeze=True, neighbor_list=neighbors)
-    actual = (atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress())
-    assert neighbors.nupdates > 0
-    atoms.calc = DP(tmp_path / "model-ase_single.pt2", nlist_backend="native")
-    for a, b in zip(
-        actual,
-        (atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress()),
-        strict=True,
-    ):
-        np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-8)
-
-
 def test_graph_checkpoint_rejects_external_list_before_export(tmp_path, monkeypatch):
     checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4c")
     exporter = mock.Mock(side_effect=AssertionError("unexpected export"))
@@ -688,7 +641,11 @@ def test_ineligible_checkpoint_keeps_eager_inference(
             cell=[10, 10, 10],
             pbc=True,
         )
-        atoms.calc = DP(checkpoint, freeze=True, neighbor_list=neighbors)
+        with mock.patch.object(
+            calculator_module, "DeepPot", wraps=calculator_module.DeepPot
+        ) as loader:
+            atoms.calc = DP(checkpoint, freeze=True, neighbor_list=neighbors)
+        assert loader.call_count == 1
         assert np.isfinite(atoms.get_potential_energy())
         assert neighbors.nupdates > 0
     assert not any(record.name == "deepmd.calculator" for record in caplog.records)
@@ -766,6 +723,13 @@ def test_automatic_freeze_single_artifact_matches_eager(
         monkeypatch.setattr(
             auto_neighbor_list, "is_vesin_torch_available", lambda: False
         )
+    use_ase = kind == "pt" and inference_device == "cpu"
+    if use_ase:
+        from ase.neighborlist import (
+            NewPrimitiveNeighborList,
+        )
+
+        options["neighbor_list"] = NewPrimitiveNeighborList(cutoffs=5.0)
     caplog.clear()
     with mock.patch(
         "torch._inductor.aoti_compile_and_package",
@@ -796,6 +760,20 @@ def test_automatic_freeze_single_artifact_matches_eager(
         record.name == "deepmd.calculator" and record.levelno >= logging.WARNING
         for record in caplog.records
     )
+    if use_ase:
+        small = atoms.copy()
+        small.set_cell([2, 2, 2])
+        small.calc = atoms.calc
+        external = (
+            small.get_potential_energy(),
+            small.get_forces(),
+            small.get_stress(),
+        )
+        assert options["neighbor_list"].nupdates > 0
+        small.calc = DP(frozen, nlist_backend="native")
+        native = (small.get_potential_energy(), small.get_forces(), small.get_stress())
+        for a, b in zip(external, native, strict=True):
+            np.testing.assert_allclose(a, b, rtol=rtol, atol=atol)
     atoms.calc = DP(frozen, freeze=True)
     reload_tol = 1e-6 if fp32 else 1e-12
     np.testing.assert_allclose(

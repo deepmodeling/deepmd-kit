@@ -54,6 +54,7 @@ from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
     _standardize_fparam_aparam,
+    _update_ase_neighbors,
 )
 from deepmd.infer.deep_polar import (
     DeepPolar,
@@ -1677,26 +1678,6 @@ class DeepEval(DeepEvalBackend):
             np.stack(mappings, axis=0),
         )
 
-    def _update_ase_neighbors(
-        self, positions: np.ndarray, cell: np.ndarray | None
-    ) -> np.ndarray:
-        """Refresh the supplied list and return the cell for image shifts."""
-        cell_3x3 = (
-            cell.reshape(3, 3)
-            if cell is not None
-            else np.zeros((3, 3), dtype=np.float64)
-        )
-        pbc = np.repeat(cell is not None, 3)
-
-        nl = self.neighbor_list
-        rebuild = not nl.bothways or nl.self_interaction
-        nl.bothways = True
-        nl.self_interaction = False
-        if not nl.update(pbc, cell_3x3, positions) and rebuild:
-            nl.build(pbc, cell_3x3, positions)
-
-        return cell_3x3
-
     def _build_nlist_ase_single(
         self,
         positions: np.ndarray,
@@ -1726,7 +1707,7 @@ class DeepEval(DeepEvalBackend):
         nsel = sum(sel)
 
         natoms = positions.shape[0]
-        cell_3x3 = self._update_ase_neighbors(positions, cell)
+        cell_3x3 = _update_ase_neighbors(self.neighbor_list, positions, cell)
         nl = self.neighbor_list
         first_neigh = nl.first_neigh.copy()
         pair_second = nl.pair_second.copy()
@@ -1913,8 +1894,10 @@ class DeepEval(DeepEvalBackend):
                 frames = []
                 nl = self.neighbor_list
                 for i, positions in enumerate(coords.reshape(nframes, natoms, 3)):
-                    self._update_ase_neighbors(
-                        positions, cells[i] if cells is not None else None
+                    _update_ase_neighbors(
+                        self.neighbor_list,
+                        positions,
+                        cells[i] if cells is not None else None,
                     )
                     frames.append(
                         edge_schema_from_ij_shifts(
