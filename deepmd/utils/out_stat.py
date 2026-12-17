@@ -29,6 +29,35 @@ def retained_stat_frames(
     return counts[keep], keep
 
 
+def sampled_redu_stats(
+    sampled: list[dict],
+    keys: Sequence[str],
+    indices: dict,
+    to_numpy: Callable,
+    intensive: bool,
+    type_mask: np.ndarray | None,
+    predictions: dict[str, np.ndarray] | None,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Align sampled counts and residual labels after atom exclusions."""
+    counts, labels = {}, {}
+    field = "real_natoms_vec" if "real_natoms_vec" in sampled[0] else "natoms"
+    for key in keys:
+        systems = indices.get(key, [])
+        if not systems:
+            continue
+        atoms = np.concatenate([to_numpy(sampled[i][field])[:, 2:] for i in systems])
+        values = np.concatenate([to_numpy(sampled[i][key]) for i in systems])
+        if predictions is not None:
+            values = values - predictions[key].reshape(values.shape)
+        if intensive:
+            atoms, rows = retained_stat_frames(atoms, type_mask)
+            values = values[rows]
+        elif type_mask is not None:
+            atoms *= type_mask
+        counts[key], labels[key] = atoms, values
+    return counts, labels
+
+
 def compute_stats_from_redu(
     output_redu: np.ndarray,
     natoms: np.ndarray,

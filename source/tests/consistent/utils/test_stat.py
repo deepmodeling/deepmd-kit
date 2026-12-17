@@ -91,11 +91,18 @@ def test_output_stats_cache_depends_on_model_predictions(
         sampled, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset_bias
     )
 
+    exclusions = {} if backend == "dp" else {"atom_exclude_types": []}
+
     def no_sampling() -> list[dict]:
         pytest.fail("Absolute output statistics must remain reusable")
 
     restored, _ = compute(
-        no_sampling, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset_bias
+        no_sampling,
+        NTYPES,
+        ["energy"],
+        stat_file_path=path,
+        preset_bias=preset_bias,
+        **exclusions,
     )
     np.testing.assert_array_equal(
         as_numpy(restored["energy"]), as_numpy(original["energy"])
@@ -119,7 +126,12 @@ def test_output_stats_cache_depends_on_model_predictions(
         assert not list(fresh_dir.iterdir())
 
     restored, _ = compute(
-        no_sampling, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset_bias
+        no_sampling,
+        NTYPES,
+        ["energy"],
+        stat_file_path=path,
+        preset_bias=preset_bias,
+        **exclusions,
     )
     np.testing.assert_array_equal(
         as_numpy(restored["energy"]), as_numpy(original["energy"])
@@ -140,7 +152,12 @@ def test_output_stats_cache_depends_on_model_predictions(
             sampled, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset
         )
         restored = compute(
-            no_sampling, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset
+            no_sampling,
+            NTYPES,
+            ["energy"],
+            stat_file_path=path,
+            preset_bias=preset,
+            **exclusions,
         )
         for reference, computed, cached in zip(expected, actual, restored, strict=True):
             np.testing.assert_allclose(

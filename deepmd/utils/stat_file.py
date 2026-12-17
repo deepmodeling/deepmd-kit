@@ -393,7 +393,7 @@ def load_output_stats(
     full_scan
         Whether to replace sampled estimates with a full scan when writable.
     type_mask
-        Retained atom types for intensive outputs, including all types when unmasked.
+        Retained atom types for fitted outputs, including all types when unmasked.
 
     Returns
     -------
@@ -483,7 +483,7 @@ def save_output_stats(
     full_scan
         Whether the output fits used all frames.
     type_mask
-        Retained atom types for intensive outputs.
+        Retained atom types for fitted outputs.
 
     Raises
     ------

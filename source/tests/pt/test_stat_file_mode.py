@@ -157,6 +157,7 @@ def test_full_scan_replaces_a_sampled_cache(tmp_path: Path) -> None:
             "bias_atom_energy",
             "std_atom_energy",
             "preset_bias_energy",
+            "output_type_mask_energy",
         }
 
     # those values were estimated from batches, which is what the flag exists
@@ -185,6 +186,7 @@ def _compute_energy_stats(stat_file: Path, sampler: Mock) -> np.ndarray:
             ntypes=2,
             keys=["energy"],
             stat_file_path=stat_path,
+            atom_exclude_types=[],
         )
     return bias["energy"].cpu().numpy()
 
@@ -290,6 +292,7 @@ def test_read_stat_file_mode_rejects_incomplete_statistics_cache(
                 ntypes=1,
                 keys=["energy"],
                 stat_file_path=stat_path,
+                atom_exclude_types=[],
             )
 
 
@@ -301,6 +304,7 @@ def test_read_stat_file_mode_loads_complete_cache_from_two_readers(
         file.create_dataset("bias_atom_energy", data=np.zeros((1, 1)))
         file.create_dataset("std_atom_energy", data=np.ones((1, 1)))
         file.create_dataset("preset_bias_energy", data=np.empty(0))
+        file.create_dataset("output_type_mask_energy", data=np.ones(1, dtype=bool))
 
     spec = StatFileSpec(str(stat_file), "read")
     with open_stat_file(spec) as reader_one, open_stat_file(spec) as reader_two:
@@ -312,6 +316,7 @@ def test_read_stat_file_mode_loads_complete_cache_from_two_readers(
                 ntypes=1,
                 keys=["energy"],
                 stat_file_path=reader,
+                atom_exclude_types=[],
             )
             assert bias["energy"].shape == (1, 1)
             assert std["energy"].shape == (1, 1)
@@ -364,6 +369,7 @@ def test_update_mode_recomputes_partial_multi_output_cache(tmp_path: Path) -> No
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=stat_path,
+            atom_exclude_types=[],
         )
 
         assert sample_count == 1
@@ -377,7 +383,9 @@ def test_update_mode_recomputes_partial_multi_output_cache(tmp_path: Path) -> No
             "std_atom_energy",
             "std_atom_property",
             "preset_bias_energy",
+            "output_type_mask_energy",
             "preset_bias_property",
+            "output_type_mask_property",
         }
         assert not np.all(file["bias_atom_energy"][:] == 100.0)
 
@@ -395,6 +403,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=stat_path,
+            atom_exclude_types=[],
         )
 
     sampler.assert_called_once_with()
@@ -405,6 +414,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             "bias_atom_energy",
             "std_atom_energy",
             "preset_bias_energy",
+            "output_type_mask_energy",
         }
     original = stat_file.read_bytes()
 
@@ -419,6 +429,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=stat_path,
+            atom_exclude_types=[],
         )
 
     sampler.assert_not_called()
@@ -587,7 +598,8 @@ def test_full_delta_bias_includes_late_type_and_preserves_absolute_cache(
     )
 
 
-def test_intensive_delta_bias_excludes_masked_atoms() -> None:
+@pytest.mark.parametrize("full_scan", [False, True])
+def test_intensive_delta_bias_excludes_masked_atoms(full_scan) -> None:
     sample = _energy_stat_sample()[0]
     frame = {
         key: value[:1] if isinstance(value, torch.Tensor) else value
@@ -618,7 +630,7 @@ def test_intensive_delta_bias_excludes_masked_atoms() -> None:
     )
 
     old_bias = model.get_out_bias().detach().clone()
-    model.change_out_bias(sampled)
+    model.change_out_bias(sampled if full_scan else [frame, excluded])
     delta = (model.get_out_bias() - old_bias).detach().cpu().numpy().ravel()
     np.testing.assert_allclose(delta, [2.0, 0.0])
 
@@ -628,7 +640,7 @@ def test_intensive_delta_bias_excludes_masked_atoms() -> None:
     sampled.return_value = [excluded]
     before = model.get_out_bias().detach().clone()
     with pytest.raises(RuntimeError, match="Fail to compute stat"):
-        model.change_out_bias(sampled)
+        model.change_out_bias(sampled if full_scan else [excluded])
     torch.testing.assert_close(model.get_out_bias(), before)
 
 
@@ -651,6 +663,20 @@ def test_full_intensive_scan_masks_before_normalization(monkeypatch):
             [[batch]], n, keys, intensive, **kwargs
         )
     )
+    for distinguish in (True, False):
+        fitted, _ = compute_output_stats(
+            [batch],
+            2,
+            ["energy"],
+            intensive=True,
+            atom_exclude_types=[1],
+            stats_distinguish_types=distinguish,
+        )
+        assert fitted["energy"].flatten()[0].item() == pytest.approx(2)
+    with pytest.raises(RuntimeError, match="no retained frames"):
+        compute_output_stats(
+            [batch], 2, ["energy"], intensive=True, atom_exclude_types=[0, 1]
+        )
     result = scanner.scan(2, ["energy"], True, type_mask=np.array([1, 0]))
     bias, _ = result.stats["energy"].solve()
     np.testing.assert_allclose(bias.ravel(), [2, 0])
@@ -744,7 +770,8 @@ def test_partial_intensive_refit_preserves_legacy_outputs(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("name", ["legacy", "legacy.h5"])
-def test_legacy_sampled_intensive_mask(tmp_path, name):
+@pytest.mark.parametrize("intensive", [False, True])
+def test_legacy_sampled_mask(tmp_path, name, intensive):
     from deepmd.pt.utils.stat import (
         compute_output_stats,
     )
@@ -757,14 +784,14 @@ def test_legacy_sampled_intensive_mask(tmp_path, name):
     }
     cache = str(tmp_path / name)
 
-    def fit(path):
+    def fit(path, excluded=()):
         bias, _ = compute_output_stats(
             [batch],
             2,
             ["p"],
             stat_file_path=path,
-            intensive=True,
-            atom_exclude_types=[],
+            intensive=intensive,
+            atom_exclude_types=list(excluded),
         )
         return bias["p"].flatten().cpu().numpy()
 
@@ -777,6 +804,14 @@ def test_legacy_sampled_intensive_mask(tmp_path, name):
         with pytest.raises(ValueError, match="recompute statistics for 'p'"):
             fit(path)
     with open_stat_file(StatFileSpec(cache)) as path:
-        np.testing.assert_allclose(fit(path), [4, 2])
+        np.testing.assert_allclose(fit(path), [4, 2] if intensive else [2, 1])
     with open_stat_file(StatFileSpec(cache, "read")) as path:
+        np.testing.assert_allclose(fit(path), fit(None))
+
+    with open_stat_file(StatFileSpec(cache)) as path:
+        fit(path, [1])
+    with open_stat_file(StatFileSpec(cache, "read")) as path:
+        with pytest.raises(ValueError, match="recompute statistics"):
+            fit(path)
+    with open_stat_file(StatFileSpec(cache)) as path:
         np.testing.assert_allclose(fit(path), fit(None))

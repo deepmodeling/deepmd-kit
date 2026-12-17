@@ -35,6 +35,7 @@ from deepmd.utils.out_stat import (
     compute_stats_from_redu,
     get_redu_stat_scanner,
     retained_stat_frames,
+    sampled_redu_stats,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -369,9 +370,8 @@ def compute_output_stats(
     if model_forward is not None:
         stat_file_path = None
 
-    if intensive:
-        merged, atom_exclude_types = resolve_stat_exclusions(merged, atom_exclude_types)
-    retained = retained_type_mask(ntypes, atom_exclude_types) if intensive else None
+    merged, atom_exclude_types = resolve_stat_exclusions(merged, atom_exclude_types)
+    retained = retained_type_mask(ntypes, atom_exclude_types)
     bias_atom_e, std_atom_e = load_output_stats(
         stat_file_path,
         keys,
@@ -383,9 +383,6 @@ def compute_output_stats(
     if bias_atom_e is None:
         # only get data once, sampled is a list of dict[str, paddle.Tensor]
         sampled = merged() if callable(merged) else merged
-        type_mask = retained
-        if type_mask is None and atom_exclude_types is not None:
-            type_mask = retained_type_mask(ntypes, atom_exclude_types)
         if model_forward is not None:
             model_pred = _compute_model_predict(sampled, keys, model_forward)
         else:
@@ -467,7 +464,7 @@ def compute_output_stats(
             intensive,
             model_pred_g,
             redu_scanner,
-            type_mask=type_mask,
+            type_mask=retained,
         )
         bias_atom_a, std_atom_a = _compute_output_stats_atomic(
             sampled,
@@ -540,48 +537,18 @@ def _compute_output_stats_global(
         return {}, {}
 
     type_mask = output_stat_mask(type_mask, sampled, ntypes)
-    # get label dict from sample; for each key, only picking the system with global labels.
-    outputs = {
-        kk: [to_numpy_array(sampled[idx][kk]) for idx in global_sampled_idx.get(kk, [])]
-        for kk in keys
-    }
-
-    data_mixed_type = "real_natoms_vec" in sampled[0]
-    natoms_key = "natoms" if not data_mixed_type else "real_natoms_vec"
-    input_natoms = {}
-    for kk in keys:
-        kk_natoms = []
-        for idx in global_sampled_idx.get(kk, []):
-            nn = to_numpy_array(sampled[idx][natoms_key])
-            if type_mask is not None:
-                nn = nn.copy()
-                nn[:, 2:] *= type_mask
-            kk_natoms.append(nn)
-        input_natoms[kk] = kk_natoms
-    # shape: (nframes, ndim)
-    merged_output = {
-        kk: np.concatenate(outputs[kk]) for kk in keys if len(outputs[kk]) > 0
-    }
-    # shape: (nframes, ntypes)
-    merged_natoms = {
-        kk: np.concatenate(input_natoms[kk])[:, 2:]
-        for kk in keys
-        if len(input_natoms[kk]) > 0
-    }
-    nf = {kk: merged_natoms[kk].shape[0] for kk in keys if kk in merged_natoms}
+    merged_natoms, stats_input = sampled_redu_stats(
+        sampled,
+        keys,
+        global_sampled_idx,
+        to_numpy_array,
+        intensive,
+        type_mask,
+        model_pred,
+    )
+    nf = {key: len(values) for key, values in stats_input.items()}
     if assigned_bias is None:
         assigned_bias = dict.fromkeys(keys)
-
-    if model_pred is None:
-        stats_input = merged_output
-    else:
-        # subtract the model bias and output the delta bias
-
-        stats_input = {
-            kk: merged_output[kk] - model_pred[kk].reshape(merged_output[kk].shape)
-            for kk in keys
-            if kk in merged_output
-        }
 
     scan = (
         redu_scanner.scan(ntypes, keys, intensive, type_mask=type_mask)
@@ -603,6 +570,8 @@ def _compute_output_stats_global(
         elif kk in stats_input and not (
             scan is not None and intensive and type_mask is not None
         ):
+            if not nf[kk]:
+                raise RuntimeError(f"Fail to compute stat for {kk}: no retained frames")
             if not stats_distinguish_types:
                 bias_atom_e[kk], std_atom_e[kk] = (
                     compute_stats_do_not_distinguish_types(
@@ -629,17 +598,10 @@ def _compute_output_stats_global(
     sampled_keys = [
         kk for kk in bias_atom_e if kk not in scanned_keys and kk in merged_natoms
     ]
-    if model_pred is None:
-        unbias_e = {
-            kk: merged_natoms[kk] @ bias_atom_e[kk].reshape([ntypes, -1])
-            for kk in sampled_keys
-        }
-    else:
-        unbias_e = {
-            kk: model_pred[kk].reshape([nf[kk], -1])
-            + merged_natoms[kk] @ bias_atom_e[kk].reshape([ntypes, -1])
-            for kk in sampled_keys
-        }
+    unbias_e = {
+        kk: merged_natoms[kk] @ bias_atom_e[kk].reshape([ntypes, -1])
+        for kk in sampled_keys
+    }
     atom_numbs = {kk: merged_natoms[kk].sum(-1) for kk in sampled_keys}
 
     def rmse(x: np.ndarray) -> float:
@@ -653,10 +615,7 @@ def _compute_output_stats_global(
         )
     for kk in sampled_keys:
         rmse_ae = rmse(
-            (
-                unbias_e[kk].reshape([nf[kk], -1])
-                - merged_output[kk].reshape([nf[kk], -1])
-            )
+            (unbias_e[kk].reshape([nf[kk], -1]) - stats_input[kk].reshape([nf[kk], -1]))
             / atom_numbs[kk][:, None]
         )
         log.info(
