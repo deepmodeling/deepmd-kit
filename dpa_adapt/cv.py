@@ -210,6 +210,17 @@ def _assemble_from_per_system_cache(
 # ---------------------------------------------------------------------------
 
 
+def _match_manifest(
+    manifest: str, groups: list[str]
+) -> tuple[list[set[str]], set[str]]:
+    """Validate the manifest before restricting it to available systems."""
+    folds, test = _build_fold_groups(manifest)
+    if not folds:
+        raise ValueError("Manifest contains no non-empty folds.")
+    available = set(groups)
+    return [fold & available for fold in folds], test & available
+
+
 def _require_split(train: list | set, valid: list | set) -> None:
     if not train or not valid:
         raise ValueError(
@@ -254,20 +265,16 @@ def train_test_split(
     """
     n = len(systems)
     if n == 0:
-        return [], [], []
+        raise ValueError("At least one system is required.")
 
-    # --- manifest path ---
     if manifest is not None:
-        folds, test_formulas = _build_fold_groups(manifest)
-        if not folds:
-            raise ValueError("Manifest contains no non-empty folds.")
-
+        grp = _formula_to_group(systems)
+        folds, test_formulas = _match_manifest(manifest, grp)
         valid_formulas = folds[-1]
         train_formulas: set[str] = set()
         for f in folds[:-1]:
             train_formulas.update(f)
 
-        grp = _formula_to_group(systems)
         train = [s for s, g in zip(systems, grp, strict=True) if g in train_formulas]
         valid = [s for s, g in zip(systems, grp, strict=True) if g in valid_formulas]
         test = [s for s, g in zip(systems, grp, strict=True) if g in test_formulas]
@@ -417,8 +424,16 @@ def cross_validate(
     else:
         raise ValueError(f"Invalid group_by: {group_by!r}")
 
-    gmap = _group_indices(groups)
-    unique_groups = sorted(gmap.keys())
+    if manifest is not None:
+        manifest_folds, _ = _match_manifest(manifest, groups)
+        participating = set().union(*manifest_folds)
+        systems = [
+            system
+            for system, group in zip(systems, groups, strict=True)
+            if group in participating
+        ]
+        groups = [group for group in groups if group in participating]
+    unique_groups = sorted(set(groups))
     n_groups = len(unique_groups)
 
     # ---- resolve cv ----
@@ -451,29 +466,9 @@ def cross_validate(
     fold_assignments: list[tuple[set[str], set[str]]] = []
 
     if manifest is not None:
-        # Deterministic folds from split_manifest.json.
-        # Each part is a validation fold; test formulas are excluded.
-        manifest_folds, test_formulas = _build_fold_groups(manifest)
-        if not manifest_folds:
-            raise ValueError("Manifest contains no non-empty folds.")
-
-        # Exclude test formulas from CV
-        if test_formulas:
-            _LOG.info(
-                "Excluding %d test formula(s) from cross_validate: %s",
-                len(test_formulas),
-                sorted(test_formulas)[:10],
-            )
-
-        for fi, fold_formulas in enumerate(manifest_folds):
-            val_groups = set(fold_formulas)
-            train_groups: set[str] = set()
-            for fj, other in enumerate(manifest_folds):
-                if fj != fi:
-                    train_groups.update(other)
-            _require_split(
-                train_groups.intersection(gmap), val_groups.intersection(gmap)
-            )
+        for val_groups in manifest_folds:
+            train_groups = participating - val_groups
+            _require_split(train_groups, val_groups)
             fold_assignments.append((train_groups, val_groups))
     else:
         # Deterministic GroupKFold: sort groups, split by index (no shuffle).

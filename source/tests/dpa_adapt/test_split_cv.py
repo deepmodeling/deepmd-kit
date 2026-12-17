@@ -309,4 +309,26 @@ class TestDeterministicCV:
         raise pytest.skip("needs real DPA checkpoint to extract descriptors")
 
     def test_manifest_folds(self, tmp_path, monkeypatch):
-        raise pytest.skip("needs real DPA checkpoint to extract descriptors")
+        from types import (
+            SimpleNamespace,
+        )
+
+        with pytest.raises(ValueError, match="one system"):
+            train_test_split([], group_by="formula")
+        systems = _write_oer_tree(str(tmp_path), ["A", "B", "C", "D"], nsets=2)
+        manifest = _make_manifest([["A"], ["B"], ["C"]], test=["D"])
+        cached = []
+        monkeypatch.setattr(
+            "dpa_adapt.finetuner.ensure_per_system_cache",
+            lambda selected, **kwargs: cached.extend(selected),
+        )
+        monkeypatch.setattr(
+            "dpa_adapt.data.desc_cache.get_per_system_descriptor",
+            lambda system, **kwargs: np.arange(6).reshape(3, 2),
+        )
+        model = SimpleNamespace(pretrained="model", model_branch=None, pooling="mean")
+        result = cross_validate(model, systems, manifest=manifest, min_groups_warn=4)
+        assert sorted(_formula_to_group(cached)) == ["A", "A", "B", "B", "C", "C"]
+        assert result["n_independent"] == 3
+        assert any("Only 3 independent" in warning for warning in result["warnings"])
+        assert len(result["test_mae"]) == 3
