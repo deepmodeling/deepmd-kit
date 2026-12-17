@@ -197,6 +197,13 @@ class VesinNeighborList(NeighborList):
         return extended_coord, extended_atype, nlist, mapping
 
 
+# Minimum number of periodic ghost edges required before paying the fixed
+# overhead of deduplication (bit-packing + torch.unique + index remap).
+# Sparse / low-reuse systems below this threshold (e.g. a few dozen ghosts)
+# see negligible downstream savings on CPU and keep the direct per-edge path.
+_MIN_GHOSTS_FOR_DEDUP = 256
+
+
 def _deduplicate_ghosts(
     ghost_j: torch.Tensor,
     ghost_s: torch.Tensor,
@@ -305,12 +312,19 @@ def _build_single(
     out_mask = torch.any(ss != 0, dim=1)
     ghost_j = jj[out_mask]
     ghost_s = ss[out_mask]
+    nghost = int(ghost_j.shape[0])
 
-    if ghost_j.numel() == 0:
+    if nghost < _MIN_GHOSTS_FOR_DEDUP:
         max_nn = int(counts.max()) if counts.numel() > 0 else 0
         out_idx = ghost_j
         out_shifts = ghost_s.to(positions.dtype)
-        neigh_idx = jj
+        if nghost == 0:
+            neigh_idx = jj
+        else:
+            neigh_idx = jj.clone()
+            neigh_idx[out_mask] = torch.arange(
+                nloc, nloc + nghost, dtype=torch.int64, device=device
+            )
     else:
         max_nn, max_shift = torch.stack(
             [counts.max().to(torch.int64), ghost_s.abs().max().to(torch.int64)]

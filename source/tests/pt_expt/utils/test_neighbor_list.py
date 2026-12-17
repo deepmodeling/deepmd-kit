@@ -741,3 +741,48 @@ def test_vesin_builder_dedup_preserves_gradients_and_box_virial() -> None:
     np.testing.assert_allclose(
         gb_v.detach().cpu().numpy(), gb_d.detach().cpu().numpy(), rtol=1e-11, atol=1e-11
     )
+
+
+def test_vesin_builder_skips_dedup_below_threshold() -> None:
+    """Small periodic systems below _MIN_GHOSTS_FOR_DEDUP keep the direct path."""
+    from unittest.mock import (
+        patch,
+    )
+
+    from deepmd.pt_expt.utils.vesin_neighbor_list import (
+        _MIN_GHOSTS_FOR_DEDUP,
+    )
+
+    rng = np.random.default_rng(42)
+    nloc = 48
+    box_len = 24.0
+    coord_np = rng.uniform(0.0, box_len, size=(1, nloc, 3)).astype(np.float64)
+    atype_np = (np.arange(nloc, dtype=np.int64) % 2)[None, :]
+    box_np = (np.eye(3) * box_len).reshape(1, 9).astype(np.float64)
+    rcut, sel = 6.0, [46, 92]
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    coord_t = torch.tensor(coord_np, dtype=torch.float64, device=device)
+    atype_t = torch.tensor(atype_np, dtype=torch.int64, device=device)
+    box_t = torch.tensor(box_np, dtype=torch.float64, device=device)
+
+    builder = VesinNeighborList()
+    _, _, ss = builder._search.compute(
+        coord_t[0], box_t[0].reshape(3, 3), rcut, frame=0
+    )
+    ghost_edges = int(torch.any(ss != 0, dim=1).sum())
+    assert 0 < ghost_edges < _MIN_GHOSTS_FOR_DEDUP
+
+    with patch(
+        "deepmd.pt_expt.utils.vesin_neighbor_list._deduplicate_ghosts",
+        side_effect=AssertionError("dedup should be skipped below threshold"),
+    ):
+        ec_v, _, nl_v, _ = builder.build(coord_t, atype_t, box_t, rcut, sel)
+
+    assert ec_v.shape[1] == nloc + ghost_edges
+    ec_d, _, nl_d, _ = DefaultNeighborList().build(
+        coord_np, atype_np, box_np, rcut, sel
+    )
+    assert _per_atom_neighbor_dists(
+        ec_v[0].cpu().numpy(), nl_v[0].cpu().numpy(), coord_np[0]
+    ) == _per_atom_neighbor_dists(ec_d, nl_d[0], coord_np[0])
