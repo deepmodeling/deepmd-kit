@@ -46,15 +46,6 @@ class TestChangeBias(unittest.TestCase):
         self.temp_dir = tempfile.mkdtemp()
         self.temp_path = Path(self.temp_dir)
 
-    def test_training_systems_in_hdf5(self) -> None:
-        import h5py
-
-        path = self.temp_path / "systems.h5"
-        with h5py.File(path, "w") as stream:
-            stream.create_group("nested")
-        config = {"training_data": {"systems": [f"{path}#/nested"]}}
-        self.assertTrue(change_bias_module._training_systems_available(config))
-
     def tearDown(self):
         """Clean up test fixtures."""
         shutil.rmtree(self.temp_dir, ignore_errors=True)
@@ -261,6 +252,16 @@ class TestChangeBias(unittest.TestCase):
         # Verify that output model file was created
         self.assertTrue(output_file.exists())
         self.assertTrue(output_file.stat().st_size > 0, "Output model file is empty")
+
+        shutil.rmtree(second / "set.000")
+        relocated = self.temp_path / "relocated.pb"
+        change_bias(
+            INPUT=str(checkpoint_file),
+            mode="change",
+            system=str(data_dir),
+            output=str(relocated),
+        )
+        self.assertGreater(relocated.stat().st_size, 0)
 
         # Load original model to verify structure
         original_run_opt = RunOptions(init_model=str(checkpoint_dir), log_level=20)
