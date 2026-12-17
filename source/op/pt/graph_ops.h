@@ -149,6 +149,9 @@ void fitting_forward_range(cudaStream_t stream,
                            double* e);
 
 // Propagate the head cotangent of one run of nodes back to the input.
+// When ``add_jacobian`` and ``add_v`` are set, folds ``add_jacobian * add_v``
+// into the layer-0 output ``d_x``; when ``accumulate`` is true, adds the
+// layer-0 output onto ``d_x`` in place.
 void fitting_backward_range(cudaStream_t stream,
                             const FittingLayerPlan& plan,
                             const double* d_e,
@@ -161,7 +164,10 @@ void fitting_backward_range(cudaStream_t stream,
                             long run_nodes,
                             float* dh,
                             float* dh_next,
-                            float* d_x);
+                            float* d_x,
+                            const float* add_jacobian = nullptr,
+                            const float* add_v = nullptr,
+                            bool accumulate = false);
 
 // Whether the fused fitting kernel serves a run of ``run_nodes`` nodes: an
 // input of at least one feature, one to eight hidden layers of one width it is
