@@ -116,6 +116,7 @@ class FixCBOAMD : public Fix {
   double* omega_photon;
   double* lambda_photon;
   double** lambda_vector;
+  double initial_qa, initial_pa;
 
   // Photon coordinates and momenta
   double *qa, *pa, *fa, *ea, *energy_photon;

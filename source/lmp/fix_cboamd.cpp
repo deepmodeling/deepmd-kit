@@ -58,6 +58,8 @@ FixCBOAMD::FixCBOAMD(LAMMPS* lmp, int narg, char** arg)
       omega_photon(nullptr),
       lambda_photon(nullptr),
       lambda_vector(nullptr),
+      initial_qa(0.0),
+      initial_pa(0.0),
       qa(nullptr),
       pa(nullptr),
       fa(nullptr),
@@ -142,6 +144,18 @@ FixCBOAMD::FixCBOAMD(LAMMPS* lmp, int narg, char** arg)
         }
       }
       iarg += 1 + 3 * nphoton;
+    } else if (strcmp(arg[iarg], "q_init") == 0) {
+      if (iarg + 1 >= narg) {
+        error->all(FLERR, "Illegal fix cboamd command");
+      }
+      initial_qa = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+      iarg += 2;
+    } else if (strcmp(arg[iarg], "p_init") == 0) {
+      if (iarg + 1 >= narg) {
+        error->all(FLERR, "Illegal fix cboamd command");
+      }
+      initial_pa = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
+      iarg += 2;
     } else {
       error->all(FLERR, "Unknown fix cboamd keyword: {}", arg[iarg]);
     }
@@ -155,8 +169,10 @@ FixCBOAMD::FixCBOAMD(LAMMPS* lmp, int narg, char** arg)
   }
   // if (!model_polar) error->all(FLERR,"fix cboamd requires polarizability
   // model");
-  if (photons_enabled && nphoton <= 0) {
-    error->all(FLERR, "fix cboamd: nphoton must be > 0 when photons enabled");
+  if (photons_enabled && nphoton != 1) {
+    error->all(FLERR,
+               "fix cboamd currently requires nphoton = 1 when photons are "
+               "enabled");
   }
   if (photons_enabled && !omega_photon) {
     error->all(FLERR,
@@ -198,10 +214,10 @@ FixCBOAMD::FixCBOAMD(LAMMPS* lmp, int narg, char** arg)
     memory->create(ea, nphoton, "fix_cboamd:ea");
     memory->create(energy_photon, nphoton, "fix_cboamd:energy_photon");
 
-    // Initialize photon coordinates and momenta
+    // Initialize the photon coordinate and momentum
     for (int i = 0; i < nphoton; i++) {
-      qa[i] = 0.0;
-      pa[i] = 0.0;
+      qa[i] = initial_qa;
+      pa[i] = initial_pa;
       fa[i] = 0.0;
       ea[i] = 0.0;
       energy_photon[i] = 0.0;
