@@ -3451,6 +3451,13 @@ class TestMergeDestination:
     def lmdb_dir(self, tmp_path):
         return _create_lmdb(str(tmp_path / "source"))
 
+    def test_merge_preserves_regular_file(self, tmp_path, lmdb_dir):
+        target = tmp_path / "output"
+        target.write_bytes(b"original")
+        with pytest.raises(ValueError, match="non-directory"):
+            merge_lmdb([lmdb_dir], str(target))
+        assert target.read_bytes() == b"original"
+
     def test_merge_preserves_linked_destination(self, tmp_path, lmdb_dir):
         target = tmp_path / "other"
         _create_lmdb(str(target), nframes=2)

@@ -4970,7 +4970,9 @@ def _copy_lmdb_source(
 
 def _validate_merge_destination(destination: Path) -> None:
     """Check every record before replacing an existing LMDB."""
-    if not destination.is_dir() or not any(destination.iterdir()):
+    if not destination.is_dir():
+        raise ValueError(f"Refusing to replace a non-directory: {destination}")
+    if not any(destination.iterdir()):
         return
     dst_path = str(destination)
     if (
