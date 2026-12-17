@@ -435,16 +435,17 @@ struct LayerBackward {
   const float* w;          //!< (din, dout) weight.
   float* out;              //!< (nodes, din) cotangent of the layer input, or
                            //!< the dpre of the layer below if below_pre is set.
-  const float* below_pre;     //!< (nodes, din) pre-activation of the layer below
-                              //!< to emit dpre for, or nullptr.
-  const float* below_b;       //!< (din,) bias of the layer below or nullptr.
-  const float* add_jacobian;  //!< optional (nodes, din) J to fold into layer-0 output.
-  const float* add_v;         //!< optional (nodes,) v for J * v.
+  const float* below_pre;  //!< (nodes, din) pre-activation of the layer below
+                           //!< to emit dpre for, or nullptr.
+  const float* below_b;    //!< (din,) bias of the layer below or nullptr.
+  const float*
+      add_jacobian;    //!< optional (nodes, din) J to fold into layer-0 output.
+  const float* add_v;  //!< optional (nodes,) v for J * v.
   long nodes;
   int din;
   int dout;
   int residual;
-  int accumulate;             //!< when non-zero, add onto p.out instead of overwriting.
+  int accumulate;  //!< when non-zero, add onto p.out instead of overwriting.
 };
 
 template <class Tile, int ACT, Cotangent kSource>

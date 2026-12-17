@@ -1302,9 +1302,8 @@ bool ensure_nccl(const torch::Tensor& communicator, int np, int me) {
     cudaMemGetInfo(&free_before, &total_gpu);
   }
   const bool init_ok = (sog_gpu_nccl_init(np, me, id) == 0);
-  TORCH_CHECK(
-      deepmd::long_range::domain_allreduce_and(communicator, init_ok),
-      "midtown slab: ncclCommInitRank failed on at least one rank");
+  TORCH_CHECK(deepmd::long_range::domain_allreduce_and(communicator, init_ok),
+              "midtown slab: ncclCommInitRank failed on at least one rank");
   if (mem) {
     size_t free_after = 0, t2 = 0;
     cudaMemGetInfo(&free_after, &t2);
@@ -1469,16 +1468,15 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
   // Decode SOG kernel coefficients on the host, reusing the cached host vector
   // when ``coefficient`` points to the same unmodified TensorImpl.
   {
-    auto locked = local.coef_impl.has_value()
-                      ? local.coef_impl->lock()
-                      : c10::intrusive_ptr<c10::TensorImpl,
-                                           c10::UndefinedTensorImpl>();
+    auto locked =
+        local.coef_impl.has_value()
+            ? local.coef_impl->lock()
+            : c10::intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>();
     const bool coef_hit =
         locked && locked.get() == coefficient.unsafeGetTensorImpl() &&
         local.coef_ptr == coefficient.data_ptr() &&
         local.coef_numel == coefficient.numel() &&
-        local.coef_version == coefficient._version() &&
-        !local.coef_amp.empty();
+        local.coef_version == coefficient._version() && !local.coef_amp.empty();
     if (!coef_hit) {
       torch::Tensor coef_h =
           coefficient.device().is_cpu()

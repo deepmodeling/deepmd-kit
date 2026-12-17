@@ -1642,9 +1642,8 @@ class FittingRuns {
     const bool tail_fused = has_tail && tail_route_ != kFittingPerLayer;
     const bool any_fused = full_fused || tail_fused;
     all_fused_ = (!has_full || full_fused) && (!has_tail || tail_fused);
-    const long per_layer_nodes =
-        std::max(has_full && !full_fused ? run : 0L,
-                 has_tail && !tail_fused ? tail : 0L);
+    const long per_layer_nodes = std::max(has_full && !full_fused ? run : 0L,
+                                          has_tail && !tail_fused ? tail : 0L);
     if (any_fused) {
       transposed_ =
           torch::empty({fitting_fused_transposed_floats(fitting.ws)}, f32);
@@ -1830,18 +1829,15 @@ void finish_energy_force(cudaStream_t stream,
       spin != nullptr ? spin->force_mag.data_ptr<double>() : nullptr;
   const long extra_count =
       long_range != nullptr ? long_range->energy.size(0) : 0;
-  const double* extra_energy =
-      long_range != nullptr && extra_count > 0
-          ? long_range->energy.data_ptr<double>()
-          : nullptr;
-  const float* extra_force =
-      long_range != nullptr && extra_count > 0
-          ? long_range->force.data_ptr<float>()
-          : nullptr;
-  const float* extra_virial =
-      long_range != nullptr && extra_count > 0
-          ? long_range->atom_virial.data_ptr<float>()
-          : nullptr;
+  const double* extra_energy = long_range != nullptr && extra_count > 0
+                                   ? long_range->energy.data_ptr<double>()
+                                   : nullptr;
+  const float* extra_force = long_range != nullptr && extra_count > 0
+                                 ? long_range->force.data_ptr<float>()
+                                 : nullptr;
+  const float* extra_virial = long_range != nullptr && extra_count > 0
+                                  ? long_range->atom_virial.data_ptr<float>()
+                                  : nullptr;
   float* atom_virial_zero =
       source_virial != nullptr ? nullptr : atom_virial_output.data_ptr<float>();
   if (step.n_node.size(0) == 1) {
@@ -3060,8 +3056,9 @@ dpa4c_canonical_compress_energy_force(
 // energy joins the node energy and whose slope joins the edge gradient
 // exactly as in dpa4c_canonical_compress_energy_force.
 
-// Vectorized in-place row-scaled accumulation: dst[r, c] += src[r, c] * scale[r].
-// Avoids PyTorch's non-vectorized broadcast elementwise kernel on (owned, width)
+// Vectorized in-place row-scaled accumulation: dst[r, c] += src[r, c] *
+// scale[r]. Avoids PyTorch's non-vectorized broadcast elementwise kernel on
+// (owned, width)
 // + (owned, 1) tensors.
 __global__ void addcmul_rows_f4_kernel(float4* __restrict__ dst,
                                        const float4* __restrict__ src,
@@ -3300,12 +3297,12 @@ dpa4c_canonical_compress_long_range_energy_force(
   const long run = tile > 0 ? std::max<long>(1, std::min<long>(tile, owned))
                             : std::max<long>(1, owned);
   const long width = widths.output_width;
-  const long desc_rows = block_count > 0 ? node_count : std::max<long>(1, owned);
+  const long desc_rows =
+      block_count > 0 ? node_count : std::max<long>(1, owned);
   auto descriptor = torch::empty({desc_rows, width}, f32);
-  auto state = torch::empty(
-      {block_count > 0 ? run : std::max<long>(1, owned),
-       widths.moment_width + 2},
-      f32);
+  auto state = torch::empty({block_count > 0 ? run : std::max<long>(1, owned),
+                             widths.moment_width + 2},
+                            f32);
   auto empty_index = torch::empty({0}, source.options());
   auto empty_mask = torch::empty({0}, edge_vec.options().dtype(torch::kBool));
   const Payload payload{source,
@@ -3379,7 +3376,8 @@ dpa4c_canonical_compress_long_range_energy_force(
     const long lr_count = narrow_lr ? owned : node_count;
     const bool trust_slab_hint = narrow_lr || has_local_hint;
     const bool charge_all_fused = charge_runs.all_fused();
-    auto raw_charge = node_buffer(!narrow_lr && block_count > 0, {lr_count}, f64);
+    auto raw_charge =
+        node_buffer(!narrow_lr && block_count > 0, {lr_count}, f64);
     auto charge_jacobian = torch::empty({owned, width}, f32);
     for (long begin = 0; begin < owned; begin += run) {
       const long count = std::min(run, owned - begin);
@@ -3562,7 +3560,8 @@ dpa4c_canonical_compress_long_range_energy_force(
       arguments.clear_padding = true;
       if (pair_table.has_value() && pair_table->numel() != 0) {
         attach_pair_term(arguments, *pair_table, edge_vec.device(),
-                         seed.data_ptr<double>(), raw_energy.data_ptr<double>());
+                         seed.data_ptr<double>(),
+                         raw_energy.data_ptr<double>());
       }
       dispatch(channels, true, arguments, stream);
     } else {

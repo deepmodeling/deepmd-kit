@@ -6709,9 +6709,9 @@ extern "C" void sog_gpu_spread_brick_dev_ptr(SogGpuState* s,
     int tb = 256, gw = (nlocal + (tb / 32) - 1) / (tb / 32),
         ga = (nlocal + tb - 1) / tb;
     FracNode* frac = ensure_frac(s, nlocal);
-    k_midtown_frac_v<<<ga, tb, 0, g_sog_stream>>>(
-        nlocal, x, boxlo[0], boxlo[1], boxlo[2], 1.0 / lx, 1.0 / ly, 1.0 / lz,
-        nx, ny, nz, frac);
+    k_midtown_frac_v<<<ga, tb, 0, g_sog_stream>>>(nlocal, x, boxlo[0], boxlo[1],
+                                                  boxlo[2], 1.0 / lx, 1.0 / ly,
+                                                  1.0 / lz, nx, ny, nz, frac);
     s->frac_x = x;
     s->frac_nlocal = nlocal;
     s->frac_boxlo[0] = boxlo[0];
@@ -6886,19 +6886,17 @@ extern "C" void sog_gpu_gather_brick_dev_ptr(SogGpuState* s,
   int tb = 256, gw = (nlocal + (tb / 32) - 1) / (tb / 32),
       ga = (nlocal + tb - 1) / tb;
   FracNode* frac = ensure_frac(s, nlocal);
-  const bool frac_hit = s->frac_valid && s->frac_x == x &&
-                        s->frac_nlocal == nlocal &&
-                        s->frac_boxlo[0] == boxlo[0] &&
-                        s->frac_boxlo[1] == boxlo[1] &&
-                        s->frac_boxlo[2] == boxlo[2] && s->frac_l[0] == lx &&
-                        s->frac_l[1] == ly && s->frac_l[2] == lz &&
-                        s->frac_n[0] == nx && s->frac_n[1] == ny &&
-                        s->frac_n[2] == nz;
+  const bool frac_hit =
+      s->frac_valid && s->frac_x == x && s->frac_nlocal == nlocal &&
+      s->frac_boxlo[0] == boxlo[0] && s->frac_boxlo[1] == boxlo[1] &&
+      s->frac_boxlo[2] == boxlo[2] && s->frac_l[0] == lx &&
+      s->frac_l[1] == ly && s->frac_l[2] == lz && s->frac_n[0] == nx &&
+      s->frac_n[1] == ny && s->frac_n[2] == nz;
   s->frac_valid = false;
   if (!frac_hit) {
-    k_midtown_frac_v<<<ga, tb, 0, g_sog_stream>>>(
-        nlocal, x, boxlo[0], boxlo[1], boxlo[2], 1.0 / lx, 1.0 / ly, 1.0 / lz,
-        nx, ny, nz, frac);
+    k_midtown_frac_v<<<ga, tb, 0, g_sog_stream>>>(nlocal, x, boxlo[0], boxlo[1],
+                                                  boxlo[2], 1.0 / lx, 1.0 / ly,
+                                                  1.0 / lz, nx, ny, nz, frac);
   }
   bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);
   bool bspline = (spline >= 200);
@@ -7152,8 +7150,8 @@ extern "C" void sog_gpu_gather_brick_dev_ik_ptr(SogGpuState* s,
   if (upload) {
     s->frac_valid = false;
     k_midtown_frac_v<<<ga, tb, 0, g_sog_stream>>>(
-        nlocal, d_x, boxlo[0], boxlo[1], boxlo[2], 1.0 / lx, 1.0 / ly,
-        1.0 / lz, nx, ny, nz, frac);
+        nlocal, d_x, boxlo[0], boxlo[1], boxlo[2], 1.0 / lx, 1.0 / ly, 1.0 / lz,
+        nx, ny, nz, frac);
   }
   const float* ub = (u != nullptr) ? u : s->d_brick;
   const bool quads = (spline == SOG_QUADS_4 || spline == SOG_QUADS_6);

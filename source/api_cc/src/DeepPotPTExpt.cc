@@ -3036,9 +3036,9 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       auto n_local = execution.count(nloc, opt_i64);
       const deepmd::LocalNodeExtent local_extent(
           n_local.data_ptr(),
-          execution.domain() ? rows
-                             : ((!reads_halo && long_range) ? nloc
-                                                            : nall_nodes));
+          execution.domain()
+              ? rows
+              : ((!reads_halo && long_range) ? nloc : nall_nodes));
       const auto coord = d_coord != nullptr
                              ? torch::from_blob(const_cast<double*>(d_coord),
                                                 {nall_nodes, 3}, opt_f64)

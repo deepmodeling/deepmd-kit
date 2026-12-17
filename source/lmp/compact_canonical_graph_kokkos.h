@@ -937,12 +937,12 @@ class CompactCanonicalNcclP2P {
       a.group_start =
           reinterpret_cast<int (*)()>(dlsym(handle, "ncclGroupStart"));
       a.group_end = reinterpret_cast<int (*)()>(dlsym(handle, "ncclGroupEnd"));
-      a.send = reinterpret_cast<int (*)(const void*, std::size_t, int, int,
-                                        void*, cudaStream_t)>(
-          dlsym(handle, "ncclSend"));
-      a.recv = reinterpret_cast<int (*)(void*, std::size_t, int, int, void*,
-                                        cudaStream_t)>(
-          dlsym(handle, "ncclRecv"));
+      a.send =
+          reinterpret_cast<int (*)(const void*, std::size_t, int, int, void*,
+                                   cudaStream_t)>(dlsym(handle, "ncclSend"));
+      a.recv =
+          reinterpret_cast<int (*)(void*, std::size_t, int, int, void*,
+                                   cudaStream_t)>(dlsym(handle, "ncclRecv"));
       a.ok = a.get_id && a.init_rank && a.destroy && a.group_start &&
              a.group_end && a.send && a.recv;
     };
@@ -982,7 +982,8 @@ class CompactCanonicalNcclP2P {
       return false;
     }
     int cur_dev = -1;
-    const bool dev_ok = (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0);
+    const bool dev_ok =
+        (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0);
     if (dev_ok && state_ == 1 && world_ == world && device_ == cur_dev &&
         np_ == np) {
       return true;
@@ -1017,9 +1018,9 @@ class CompactCanonicalNcclP2P {
       }
       my_id.host_hash = h;
     }
-    if (!dev_ok || cudaDeviceGetPCIBusId(my_id.pci_bus_id,
-                                         sizeof(my_id.pci_bus_id),
-                                         cur_dev) != cudaSuccess) {
+    if (!dev_ok ||
+        cudaDeviceGetPCIBusId(my_id.pci_bus_id, sizeof(my_id.pci_bus_id),
+                              cur_dev) != cudaSuccess) {
       local_ok = 0;
     }
     int all_ok = 0;
