@@ -91,8 +91,6 @@ def test_output_stats_cache_depends_on_model_predictions(
         sampled, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset_bias
     )
 
-    exclusions = {} if backend == "dp" else {"atom_exclude_types": []}
-
     def no_sampling() -> list[dict]:
         pytest.fail("Absolute output statistics must remain reusable")
 
@@ -102,7 +100,7 @@ def test_output_stats_cache_depends_on_model_predictions(
         ["energy"],
         stat_file_path=path,
         preset_bias=preset_bias,
-        **exclusions,
+        atom_exclude_types=[],
     )
     np.testing.assert_array_equal(
         as_numpy(restored["energy"]), as_numpy(original["energy"])
@@ -131,7 +129,7 @@ def test_output_stats_cache_depends_on_model_predictions(
         ["energy"],
         stat_file_path=path,
         preset_bias=preset_bias,
-        **exclusions,
+        atom_exclude_types=[],
     )
     np.testing.assert_array_equal(
         as_numpy(restored["energy"]), as_numpy(original["energy"])
@@ -157,7 +155,7 @@ def test_output_stats_cache_depends_on_model_predictions(
             ["energy"],
             stat_file_path=path,
             preset_bias=preset,
-            **exclusions,
+            atom_exclude_types=[],
         )
         for reference, computed, cached in zip(expected, actual, restored, strict=True):
             np.testing.assert_allclose(
@@ -639,4 +637,16 @@ class TestComputeOutputStatNoMutationPD:
         np.testing.assert_array_equal(sampled[0][natoms_key], dp_natoms_before)
         np.testing.assert_array_equal(
             sampled_pd[0][natoms_key].numpy(), pd_natoms_before
+        )
+
+
+def test_no_retained_intensive_frames() -> None:
+    sampled, _, _ = _make_data(True, False, True, [])
+    with pytest.raises(RuntimeError, match="no retained frames"):
+        compute_output_stats_dp(
+            sampled,
+            NTYPES,
+            ["energy"],
+            intensive=True,
+            atom_exclude_types=list(range(NTYPES)),
         )
