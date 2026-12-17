@@ -31,6 +31,7 @@ from unittest import (
 import lmdb
 import msgpack
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.utils import lmdb_data as lmdb_data_module
 from deepmd.dpmodel.utils.dist_check import (
@@ -55,6 +56,7 @@ from deepmd.dpmodel.utils.lmdb_data import (
     decode_lmdb_frame,
     is_lmdb,
     make_neighbor_stat_data,
+    merge_lmdb,
     system_block_lookup,
 )
 from deepmd.utils import random as dp_random
@@ -3433,3 +3435,227 @@ class TestDerivedMinPairDist(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _link_directory(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or isinstance(exc, PermissionError):
+            pytest.skip(f"Directory symlink permission required: {exc}")
+        raise
+
+
+class TestMergeDestination:
+    @pytest.fixture
+    def lmdb_dir(self, tmp_path):
+        return _create_lmdb(str(tmp_path / "source"))
+
+    def test_merge_preserves_regular_file(self, tmp_path, lmdb_dir):
+        target = tmp_path / "output"
+        target.write_bytes(b"original")
+        with pytest.raises(ValueError, match="non-directory"):
+            merge_lmdb([lmdb_dir], str(target))
+        assert target.read_bytes() == b"original"
+
+    def test_merge_preserves_linked_destination(self, tmp_path, lmdb_dir):
+        target = tmp_path / "other"
+        _create_lmdb(str(target), nframes=2)
+        link = tmp_path / "linked"
+        _link_directory(link, target)
+        with pytest.raises(ValueError, match="link"):
+            merge_lmdb([lmdb_dir], str(link))
+        assert link.is_symlink()
+        assert LmdbDataReader(str(target), ["O", "H"]).nframes == 2
+
+    def test_merge_retry_after_map_full(self, tmp_path):
+        src = _create_lmdb(str(tmp_path / "source"), nframes=1, natoms=30000)
+        dst = _create_lmdb(str(tmp_path / "destination"), nframes=2)
+
+        def records():
+            with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+                return dict(txn.cursor())
+
+        original = records()
+        with pytest.raises(lmdb.MapFullError):
+            merge_lmdb([src], dst, map_size=32768)
+        assert records() == original
+        merge_lmdb([src], dst, map_size=8 << 20)
+        assert LmdbDataReader(dst, ["O", "H"]).nframes == 1
+
+    def test_lossy_frame_keys(self, tmp_path, lmdb_dir):
+        dst = str(tmp_path / "output")
+        with lmdb.open(dst) as env, env.begin(write=True) as txn:
+            txn.put(
+                b"__metadata__", msgpack.packb({"nframes": 12, "frame_idx_fmt": ".0e"})
+            )
+            for i in range(12):
+                txn.put(format(i, ".0e").encode(), msgpack.packb(_make_frame()))
+            txn.put(b"notes", b"keep")
+        with pytest.raises(ValueError, match="LMDB frame key"):
+            merge_lmdb([lmdb_dir], dst)
+        with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+            assert txn.get(b"notes") == b"keep"
+
+    @pytest.mark.parametrize("relation", ["same", "ancestor", "descendant", "symlink"])
+    def test_merge_rejects_overlapping_paths(self, tmp_path, relation):
+        src = tmp_path / "input.lmdb"
+        _create_lmdb(str(src), nframes=3, natoms=6)
+        alias = tmp_path / "alias"
+        if relation == "symlink":
+            _link_directory(alias, src)
+        dst = {
+            "same": src,
+            "ancestor": tmp_path,
+            "descendant": src / "out",
+            "symlink": alias,
+        }[relation]
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([str(src)], str(dst))
+        assert LmdbDataReader(str(src), ["O", "H"]).nframes == 3
+
+    @pytest.mark.parametrize("chained", [False, True])
+    def test_merge_preserves_source_alias_inside_destination(self, tmp_path, chained):
+        src = tmp_path / "input.lmdb"
+        _create_lmdb(str(src), nframes=3, natoms=6)
+        dst = tmp_path / "output.lmdb"
+        dst.mkdir()
+        sentinel = dst / "sentinel"
+        sentinel.write_text("original")
+        alias = dst / "source-link"
+        _link_directory(alias, src)
+        source = alias
+        if chained:
+            source = tmp_path / "outer-link"
+            _link_directory(source, alias.relative_to(tmp_path))
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([str(source)], str(dst))
+        assert alias.is_symlink()
+        assert sentinel.read_text() == "original"
+        assert LmdbDataReader(str(source), ["O", "H"]).nframes == 3
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX double-slash paths")
+    @pytest.mark.parametrize("kind", ["descendant", "link", "chain"])
+    def test_merge_preserves_double_slash_source(self, tmp_path, kind):
+        dst = tmp_path / "output"
+        dst.mkdir()
+        (dst / "sentinel").touch()
+        src = (dst if kind == "descendant" else tmp_path) / "input"
+        _create_lmdb(str(src), nframes=3, natoms=6)
+        source = "/" + str(src)
+        if kind != "descendant":
+            alias = dst / "link"
+            _link_directory(alias, src)
+            source = "/" + str(alias)
+            if kind == "chain":
+                outer = tmp_path / "outer"
+                _link_directory(outer, source)
+                source = str(outer)
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([source], str(dst))
+        assert (dst / "sentinel").is_file()
+        assert LmdbDataReader(source, ["O", "H"]).nframes == 3
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
+    def test_merge_preserves_junction_chain(self, tmp_path):
+        import subprocess
+
+        dst = tmp_path / "output"
+        dst.mkdir()
+        sentinel = dst / "sentinel"
+        sentinel.touch()
+        src = tmp_path / "input"
+        _create_lmdb(str(src), nframes=3, natoms=6)
+        outer = tmp_path / "outer"
+        for link, target in [(dst / "inner", src), (outer, dst / "inner")]:
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True
+            )
+        with pytest.raises(ValueError, match="overlap"):
+            merge_lmdb([str(outer)], str(dst))
+        assert sentinel.is_file()
+        assert LmdbDataReader(str(outer), ["O", "H"]).nframes == 3
+
+    def test_empty_sources_preserve_destination(self, tmp_path):
+        dst = tmp_path / "output"
+        _create_lmdb(str(dst))
+        with pytest.raises(ValueError, match="source LMDB"):
+            merge_lmdb([], str(dst))
+        assert (dst / "data.mdb").is_file()
+
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_unrelated_directory_is_preserved(self, tmp_path, lmdb_dir, existing):
+        dst = tmp_path / "output"
+        if existing:
+            _create_lmdb(str(dst))
+        else:
+            dst.mkdir()
+        marker = dst / "notes"
+        marker.write_text("keep")
+        with pytest.raises(ValueError, match="non-LMDB"):
+            merge_lmdb([str(lmdb_dir)], str(dst))
+        assert marker.read_text() == "keep"
+
+    @pytest.mark.parametrize("count", ["not-a-count", -1, True, 0, 1])
+    def test_malformed_destination_is_preserved(self, tmp_path, lmdb_dir, count):
+        dst = str(tmp_path / "output")
+        with lmdb.open(dst) as env, env.begin(write=True) as txn:
+            txn.put(b"__metadata__", msgpack.packb({"nframes": count}))
+            txn.put(b"notes", b"keep")
+        with pytest.raises(ValueError, match="LMDB"):
+            merge_lmdb([str(lmdb_dir)], dst)
+        with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+            assert txn.get(b"notes") == b"keep"
+
+    def test_unrelated_key_cannot_replace_a_frame(self, tmp_path, lmdb_dir):
+        dst = str(tmp_path / "output")
+        _create_lmdb(dst, nframes=2)
+        with lmdb.open(dst) as env, env.begin(write=True) as txn:
+            txn.delete(b"000000000001")
+            txn.put(b"notes", b"keep")
+        with pytest.raises(ValueError, match="LMDB contents"):
+            merge_lmdb([str(lmdb_dir)], dst)
+        with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+            assert txn.get(b"notes") == b"keep"
+
+    @pytest.mark.parametrize(
+        "record",
+        [
+            {"notes": "keep"},
+            {"coord": None},
+            {"coords": "keep"},
+            {"coord": [1, 2]},
+            {"coords": {"type": "<f8", "shape": [1, 3], "data": bytes(16)}},
+        ],
+    )
+    def test_non_frame_before_valid_frame_is_preserved(
+        self, tmp_path, lmdb_dir, record
+    ):
+        dst = str(tmp_path / "output")
+        _create_lmdb(dst, nframes=2)
+        payload = msgpack.packb(record)
+        with lmdb.open(dst) as env, env.begin(write=True) as txn:
+            txn.put(b"000000000000", payload)
+        with pytest.raises(ValueError, match="Invalid LMDB frame"):
+            merge_lmdb([str(lmdb_dir)], dst)
+        with lmdb.open(dst, readonly=True) as env, env.begin() as txn:
+            assert txn.get(b"000000000000") == payload
+
+    def test_active_destination_is_preserved(self, tmp_path, lmdb_dir):
+        dst = str(tmp_path / "output")
+        _create_lmdb(dst, nframes=2)
+        reader = LmdbDataReader(dst, ["O", "H"])
+        try:
+            with pytest.raises(ValueError, match="open LMDB"):
+                merge_lmdb([str(lmdb_dir)], dst)
+        finally:
+            reader.close()
+        assert lmdb_data_module._read_metadata_of(dst)["nframes"] == 2
+
+    def test_replace_existing_dataset(self, tmp_path):
+        dst = str(tmp_path / "output")
+        src = str(tmp_path / "input")
+        _create_lmdb(dst, nframes=1)
+        _create_lmdb(src, nframes=2)
+        merge_lmdb([src], dst)
+        assert lmdb_data_module._read_metadata_of(dst)["nframes"] == 2
