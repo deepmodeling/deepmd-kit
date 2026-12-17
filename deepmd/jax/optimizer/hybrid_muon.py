@@ -3,6 +3,7 @@
 
 import math
 from collections.abc import (
+    Callable,
     Mapping,
     Sequence,
 )
@@ -469,6 +470,96 @@ def _orthogonalize_bucket(
     return result
 
 
+def _adam_step(
+    value: jax.Array,
+    grad: jax.Array,
+    previous: AdamState,
+    *,
+    route_kind: str,
+    adam_betas: tuple[float, float],
+    lr: jax.Array,
+    lr_adjust: float,
+    weight_decay: float,
+) -> tuple[jax.Array, AdamState]:
+    """Compute one Adam/AdamW parameter delta and updated state."""
+    beta1, beta2 = adam_betas
+    g32 = grad.astype(jnp.float32)
+    first = previous.exp_avg + (1.0 - beta1) * (g32 - previous.exp_avg)
+    second = previous.exp_avg_sq + (1.0 - beta2) * (g32 * g32 - previous.exp_avg_sq)
+    power1 = previous.beta1_power * beta1
+    power2 = previous.beta2_power * beta2
+    rate = lr if lr_adjust <= 0 else lr / lr_adjust
+    denominator = jnp.sqrt(second / (1.0 - power2)) + ADAM_EPS
+    delta = (first / denominator) * (rate / (1.0 - power1))
+    decayed = (
+        _scale(value, 1.0 - rate * weight_decay)
+        if route_kind == "adamw" and weight_decay > 0
+        else value
+    )
+    return decayed - delta.astype(value.dtype) - value, AdamState(
+        first, second, power1, power2
+    )
+
+
+def _finish_muon_buckets(
+    buckets: Mapping[tuple[tuple[int, ...], Any, bool], list[tuple[int, jax.Array]]],
+    values: Sequence[jax.Array],
+    routes: Sequence[_Route],
+    next_states: Sequence[Any],
+    deltas: list[jax.Array | None],
+    *,
+    lr: jax.Array,
+    lr_adjust: float,
+    lr_adjust_coeff: float,
+    weight_decay: float,
+    magma_muon: bool,
+    matrix_sharding: NamedSharding | None,
+    postprocess: Callable[[int, jax.Array], jax.Array] | None = None,
+) -> None:
+    """Orthogonalize Muon buckets and write scaled/damped parameter deltas."""
+    for (_, _, use_gram), entries in buckets.items():
+        for index, delta in _orthogonalize_bucket(entries, use_gram, matrix_sharding):
+            if postprocess is not None:
+                delta = postprocess(index, delta)
+            _, rows, cols = routes[index].matrix_shape
+            scale = (
+                lr_adjust_coeff * math.sqrt(max(rows, cols))
+                if lr_adjust <= 0
+                else math.sqrt(max(1.0, rows / cols))
+            )
+            delta = _scale(delta, scale)
+            if magma_muon:
+                # Damping is cast and multiplied in the orthogonalized
+                # matrix dtype before the learning-rate multiplication.
+                damping = jax.lax.optimization_barrier(
+                    (0.1 + 0.9 * next_states[index].magma_score).astype(delta.dtype)
+                )
+                delta = jax.lax.optimization_barrier(delta * damping[:, None, None])
+            value = values[index]
+            delta = _scale(delta, lr).reshape(value.shape).astype(value.dtype)
+            decayed = (
+                _scale(value, 1.0 - lr * weight_decay) if weight_decay > 0 else value
+            )
+            deltas[index] = decayed - delta - value
+
+
+def _apply_active_mask(
+    deltas: list[jax.Array | None],
+    next_states: list[Any],
+    previous_states: Sequence[Any],
+    values: Sequence[jax.Array],
+    active_leaves: Sequence[Any],
+) -> None:
+    """Zero deltas and preserve prior optimizer state for inactive parameters."""
+    for index, enabled in enumerate(active_leaves):
+        deltas[index] = jnp.where(enabled, deltas[index], jnp.zeros_like(values[index]))
+        next_states[index] = jax.tree_util.tree_map(
+            lambda new, old, mask=enabled: jnp.where(mask, new, old),
+            next_states[index],
+            previous_states[index],
+        )
+
+
 def build_hybrid_muon(
     *,
     momentum: float = 0.95,
@@ -598,24 +689,16 @@ def build_hybrid_muon(
             zip(values, gradients, state.parameters, routes, strict=True)
         ):
             if route.kind != "muon":
-                beta1, beta2 = adam_betas
-                grad = grad.astype(jnp.float32)
-                first = previous.exp_avg + (1.0 - beta1) * (grad - previous.exp_avg)
-                second = previous.exp_avg_sq + (1.0 - beta2) * (
-                    grad * grad - previous.exp_avg_sq
+                deltas[index], next_states[index] = _adam_step(
+                    value,
+                    grad,
+                    previous,
+                    route_kind=route.kind,
+                    adam_betas=adam_betas,
+                    lr=lr,
+                    lr_adjust=lr_adjust,
+                    weight_decay=weight_decay,
                 )
-                power1 = previous.beta1_power * beta1
-                power2 = previous.beta2_power * beta2
-                rate = lr if lr_adjust <= 0 else lr / lr_adjust
-                denominator = jnp.sqrt(second / (1.0 - power2)) + ADAM_EPS
-                delta = (first / denominator) * (rate / (1.0 - power1))
-                decayed = (
-                    _scale(value, 1.0 - rate * weight_decay)
-                    if route.kind == "adamw" and weight_decay > 0
-                    else value
-                )
-                deltas[index] = decayed - delta.astype(value.dtype) - value
-                next_states[index] = AdamState(first, second, power1, power2)
                 continue
             grad = grad.astype(previous.momentum.dtype)
             buffer = _lerp(previous.momentum, grad, 1.0 - momentum)
@@ -631,42 +714,20 @@ def build_hybrid_muon(
                 (index, nesterov.reshape(batch, rows, cols))
             )
 
-        for (_, _, use_gram), entries in buckets.items():
-            for index, delta in _orthogonalize_bucket(
-                entries, use_gram, matrix_sharding
-            ):
-                _, rows, cols = routes[index].matrix_shape
-                scale = (
-                    lr_adjust_coeff * math.sqrt(max(rows, cols))
-                    if lr_adjust <= 0
-                    else math.sqrt(max(1.0, rows / cols))
-                )
-                delta = _scale(delta, scale)
-                if magma_muon:
-                    # Damping is cast and multiplied in the orthogonalized
-                    # matrix dtype before the learning-rate multiplication.
-                    damping = jax.lax.optimization_barrier(
-                        (0.1 + 0.9 * next_states[index].magma_score).astype(delta.dtype)
-                    )
-                    delta = jax.lax.optimization_barrier(delta * damping[:, None, None])
-                value = values[index]
-                delta = _scale(delta, lr).reshape(value.shape).astype(value.dtype)
-                decayed = (
-                    _scale(value, 1.0 - lr * weight_decay)
-                    if weight_decay > 0
-                    else value
-                )
-                deltas[index] = decayed - delta - value
-
-        for index, enabled in enumerate(active_leaves):
-            deltas[index] = jnp.where(
-                enabled, deltas[index], jnp.zeros_like(values[index])
-            )
-            next_states[index] = jax.tree_util.tree_map(
-                lambda new, old, mask=enabled: jnp.where(mask, new, old),
-                next_states[index],
-                state.parameters[index],
-            )
+        _finish_muon_buckets(
+            buckets,
+            values,
+            routes,
+            next_states,
+            deltas,
+            lr=lr,
+            lr_adjust=lr_adjust,
+            lr_adjust_coeff=lr_adjust_coeff,
+            weight_decay=weight_decay,
+            magma_muon=magma_muon,
+            matrix_sharding=matrix_sharding,
+        )
+        _apply_active_mask(deltas, next_states, state.parameters, values, active_leaves)
         return tree.unflatten(deltas), HybridMuonState(tuple(next_states))
 
     return optax.GradientTransformationExtraArgs(init_fn, update_fn)

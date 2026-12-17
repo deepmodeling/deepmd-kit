@@ -11,6 +11,10 @@ Input files:
 - `input_dpa45.json`: the `dpa4.5-nano-v20261111` preset with ZBL zone bridging
   and the recommended optimizer setting; train it with
   `dp --pt-expt train input_dpa45.json`.
+- `input_dpa45_physmuon.json`: the `dpa4.5-mini-v20261111` preset with ZBL zone
+  bridging and the `PhysMuon` optimizer (`weight_decay: 0.03`, remaining
+  PhysMuon hyperparameters at their defaults); train it with
+  `dp --pt-expt train input_dpa45_physmuon.json`.
 - `input_dpa45_moe_multitask.json`: the `dpa4.5-nano-v20261111` preset with a
   mixture of experts (`moe`) in the descriptor and in the fitting network,
   trained on two tasks that share both; every branch is a task. Train it with

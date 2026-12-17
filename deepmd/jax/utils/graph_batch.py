@@ -204,6 +204,99 @@ def prepare_graph_batches(
     )
 
 
+def prepare_per_device_graph_batches(
+    batches: Sequence[dict[str, Any]],
+    *,
+    rcut: float,
+    ntypes: int,
+    data_requirements: Sequence[DataRequirementItem] = (),
+    pair_exclude_types: Sequence[tuple[int, int]] = (),
+    bucket_subdivisions: int = 8,
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Build one uniformly padded sparse graph per device stacked along axis 0.
+
+    Each device retains its own compact neighbor graph and label-availability
+    flags, padded to the shared per-device bucket capacities across ``batches``
+    so :func:`jax.shard_map` can evaluate forward and backward locally on each
+    device without cross-device graph gathers.
+    """
+    if not batches:
+        raise ValueError("Graph preparation requires at least one input batch.")
+    atomic_keys = atomic_batch_keys(data_requirements)
+    frame_keys = {item.key for item in data_requirements if not item.atomic}
+    frame_keys.update({"energy", "virial", "fparam", "charge_spin"})
+    defaults = {item.key: item.default for item in data_requirements}
+    pair_excl = (
+        PairExcludeMask(ntypes, list(pair_exclude_types))
+        if pair_exclude_types
+        else None
+    )
+    compact = [
+        _compact_graph_batch(batch, rcut, pair_excl, atomic_keys, frame_keys)
+        for batch in batches
+    ]
+
+    ncapacity = bucket_capacity(
+        max(inp["atype"].size for _, inp in compact),
+        subdivisions=bucket_subdivisions,
+    )
+    frame_size = max(ncapacity, max(inp["n_node"].size for _, inp in compact))
+    fcapacity = 1 << (frame_size - 1).bit_length()
+    ecapacity = bucket_capacity(
+        max(inp["edge_vec"].shape[0] for _, inp in compact),
+        minimum=2,
+        subdivisions=bucket_subdivisions,
+    )
+
+    all_label_keys = sorted({key for lbl, _ in compact for key in lbl})
+    padded_labels_list: list[dict[str, Any]] = []
+    padded_inputs_list: list[dict[str, np.ndarray]] = []
+    for lbl, inp in compact:
+        aligned = dict(lbl)
+        node_count = inp["atype"].size
+        frame_count = inp["n_node"].size
+        for key in all_label_keys:
+            if key in aligned:
+                continue
+            if key.startswith("find_"):
+                aligned[key] = False
+            else:
+                template = next(cur[key] for cur, _ in compact if key in cur)
+                count = node_count if key in atomic_keys else frame_count
+                aligned[key] = np.full(
+                    (count, *template.shape[1:]),
+                    defaults.get(key, 0.0),
+                    dtype=template.dtype,
+                )
+        p_lbl, p_inp = _pad_graph(
+            aligned,
+            dict(inp),
+            atomic_keys,
+            bucket_subdivisions=bucket_subdivisions,
+            ncapacity=ncapacity,
+            fcapacity=fcapacity,
+            ecapacity=ecapacity,
+        )
+        padded_labels_list.append(p_lbl)
+        padded_inputs_list.append(p_inp)
+
+    stacked_labels: dict[str, Any] = {}
+    for key in all_label_keys:
+        if key.startswith("find_"):
+            stacked_labels[key] = np.asarray(
+                [lbl[key] for lbl in padded_labels_list], dtype=np.bool_
+            )
+        else:
+            stacked_labels[key] = np.stack(
+                [lbl[key] for lbl in padded_labels_list], axis=0
+            )
+    stacked_inputs = {
+        key: np.stack([inp[key] for inp in padded_inputs_list], axis=0)
+        for key in padded_inputs_list[0]
+    }
+    return stacked_labels, stacked_inputs
+
+
 def _compact_graph_batch(
     batch: dict[str, Any],
     rcut: float,
@@ -314,19 +407,27 @@ def _pad_graph(
     atomic_keys: set[str],
     *,
     bucket_subdivisions: int = 8,
+    ncapacity: int | None = None,
+    fcapacity: int | None = None,
+    ecapacity: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-    ncapacity = bucket_capacity(inputs["atype"].size, subdivisions=bucket_subdivisions)
-    # Each physical frame contains at least one node. Deriving frame capacity
-    # from node capacity removes an independent compilation dimension while
-    # padding only the small count, label and conditioning arrays. The explicit
-    # frame count also admits input frames made entirely of phantom atoms.
-    frame_size = max(ncapacity, inputs["n_node"].size)
-    fcapacity = 1 << (frame_size - 1).bit_length()
-    ecapacity = bucket_capacity(
-        inputs["edge_vec"].shape[0],
-        minimum=2,
-        subdivisions=bucket_subdivisions,
-    )
+    if ncapacity is None:
+        ncapacity = bucket_capacity(
+            inputs["atype"].size, subdivisions=bucket_subdivisions
+        )
+    if fcapacity is None:
+        # Each physical frame contains at least one node. Deriving frame capacity
+        # from node capacity removes an independent compilation dimension while
+        # padding only the small count, label and conditioning arrays. The explicit
+        # frame count also admits input frames made entirely of phantom atoms.
+        frame_size = max(ncapacity, inputs["n_node"].size)
+        fcapacity = 1 << (frame_size - 1).bit_length()
+    if ecapacity is None:
+        ecapacity = bucket_capacity(
+            inputs["edge_vec"].shape[0],
+            minimum=2,
+            subdivisions=bucket_subdivisions,
+        )
     inputs["edge_index"], inputs["edge_vec"], inputs["edge_mask"] = pad_and_guard_edges(
         inputs["edge_index"],
         inputs["edge_vec"],
