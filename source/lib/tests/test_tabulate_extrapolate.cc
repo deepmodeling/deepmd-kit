@@ -932,6 +932,25 @@ TEST(TabulateExtrapolate, Float32CoarseLookupRoundsFirstStride) {
   EXPECT_NEAR(out[0], 99.0f, 1e-5f);
 }
 
+TEST(TabulateExtrapolate, ZeroCoarseRowsHighTailUsesFineRowOrigin) {
+  // When table_max == upper (extrapolate == 1.0, zero coarse rows), lookup at
+  // xx >= upper must stay in bounds (last fine row index 1, not 2) and compute
+  // dx from the fine-row origin lower + last_idx * stride0.
+  const std::vector<double> info_zero_extrap = {0.0, 1.0, 1.0, 0.5, 1.0, -1.0};
+  const std::vector<double> id_table = {
+      0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+      0.5, 1.0, 0.0, 0.0, 0.0, 0.0,
+  };
+  for (const double probe : {0.75, 1.0, 1.25}) {
+    std::vector<double> out(1, 0.0);
+    const std::vector<double> em = {probe};
+    deepmd::tabulate_fusion_se_r_cpu<double>(out.data(), id_table.data(),
+                                             info_zero_extrap.data(), em.data(),
+                                             1, 1, 1);
+    EXPECT_NEAR(out[0], probe, 1e-12);
+  }
+}
+
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 TEST(TabulateExtrapolate, SeAGpuUsesC1LinearTails) {
   expect_linear_tail(se_a_value_gpu, se_a_grad_gpu, kLower - 0.25,

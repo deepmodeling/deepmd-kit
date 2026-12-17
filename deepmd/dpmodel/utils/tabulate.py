@@ -52,10 +52,13 @@ def tabulate_fusion(
     table_idx = xp.minimum(xp.maximum(table_idx, zeros), last_idx)
 
     table_idx_value = xp.astype(table_idx, reference.dtype)
+    last_idx_value = xp.astype(last_idx, reference.dtype)
     dx_first = xx - (table_idx_value * stride0 + lower)
     dx_second = xx - ((table_idx_value - first_stride_value) * stride1 + upper)
-    dx_high = table_max - (
-        (xp.astype(last_idx, reference.dtype) - first_stride_value) * stride1 + upper
+    dx_high = xp.where(
+        last_idx < first_stride,
+        table_max - (last_idx_value * stride0 + lower),
+        table_max - ((last_idx_value - first_stride_value) * stride1 + upper),
     )
     dx = xp.where(
         xx < lower,

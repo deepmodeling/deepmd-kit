@@ -36,6 +36,9 @@ from deepmd.dpmodel.utils.serialization import (
     load_dp_model,
     save_dp_model,
 )
+from deepmd.dpmodel.utils.tabulate import (
+    tabulate_fusion,
+)
 from deepmd.utils.tabulate_math import (
     DPTabulate,
 )
@@ -564,9 +567,36 @@ class TestDPModelCompression(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compressed.enable_compression(1.0, bad_extrapolate, 0.01, 0.1, -1)
 
-        zero_extrap = DescrptSeA.deserialize(self._make_descriptor().serialize())
+        raw_descrpt = self._make_descriptor()
+        zero_extrap = DescrptSeA.deserialize(raw_descrpt.serialize())
         zero_extrap.enable_compression(1.0, 1.0, 0.01, 0.1, -1)
         self.assertTrue(zero_extrap.compress)
+
+        # Identity spline with zero coarse rows (table_max == upper == 1.0):
+        # high-tail lookup at xx == upper and xx > upper must use fine-row origin.
+        id_table = np.array(
+            [[0.0, 1.0, 0.0, 0.0, 0.0, 0.0], [0.5, 1.0, 0.0, 0.0, 0.0, 0.0]],
+            dtype=np.float64,
+        )
+        id_info = np.array([0.0, 1.0, 1.0, 0.5, 1.0, -1.0], dtype=np.float64)
+        id_em_x = np.array([[0.75, 1.0, 1.25]], dtype=np.float64)
+        id_out = tabulate_fusion(id_table, id_info, id_em_x, 1)
+        np.testing.assert_allclose(
+            id_out[:, :, 0],
+            id_em_x,
+            rtol=0.0,
+            atol=1e-12,
+        )
+
+        # Also evaluate zero_extrap DescrptSeA at s < upper, s == upper (r == 1.0), and s > upper
+        for r_dist in (1.2, 1.0, 0.8):
+            coord = np.array([[[0.0, 0.0, 0.0], [r_dist, 0.0, 0.0]]], dtype=np.float64)
+            atype = np.array([[0, 0]], dtype=np.int64)
+            nlist = np.array([[[1, -1], [0, -1]]], dtype=np.int64)
+            expected = raw_descrpt.call(coord, atype, nlist)[0]
+            actual = zero_extrap.call(coord, atype, nlist)[0]
+            atol = 1e-8 if r_dist >= 1.0 else 5e-2
+            np.testing.assert_allclose(actual, expected, rtol=0.0, atol=atol)
 
     def test_float32_fine_stride_grid_and_coarse_lookup_alignment(self) -> None:
         descriptor = DescrptSeA(
@@ -580,7 +610,7 @@ class TestDPModelCompression(unittest.TestCase):
             seed=1234,
         )
         descriptor["davg"] = np.tile(
-            np.array([[[10.0, 0.0, 0.0, 0.0]]], dtype=np.float32),
+            np.array([[[1.0, 0.0, 0.0, 0.0]]], dtype=np.float32),
             (1, 4, 1),
         )
         descriptor["dstd"] = np.ones((1, 4, 4), dtype=np.float32)
@@ -595,7 +625,7 @@ class TestDPModelCompression(unittest.TestCase):
         self.assertTrue(compressed_frac_ext.compress)
 
         # Probe both fine region and coarse extrapolation region (s > upper)
-        for r_dist in (1.0, 1.0 / ((upper + 0.05) + 10.0)):
+        for r_dist in (1.0, 1.0 / ((upper + 0.05) + 1.0)):
             coord_f32 = np.array(
                 [[[0.0, 0.0, 0.0], [r_dist, 0.0, 0.0]]],
                 dtype=np.float32,
