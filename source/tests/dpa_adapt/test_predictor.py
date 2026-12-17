@@ -474,6 +474,10 @@ class TestRfUncertainty:
         )
 
     def test_multioutput_committee(self, tmp_path):
+        from dpa_adapt.predictor import (
+            load_data,
+        )
+
         system = tmp_path / "sys"
         system.mkdir()
         _make_multi_npy_system(system, n_frames=20)
@@ -487,6 +491,18 @@ class TestRfUncertainty:
         ):
             pred.fit(str(system), labels=labels)
             result = pred.predict(str(system), return_uncertainty=True)
+            features = pred._extract_and_condition(load_data(str(system)))
+            members = np.stack([m.predict(features) for m in pred.estimators_])
+            np.testing.assert_allclose(result.predictions, members.mean(axis=0))
+            np.testing.assert_allclose(result.uncertainty, members.std(axis=0))
+            assert pred.uncertainty_threshold_ == pytest.approx(
+                np.percentile(members.std(axis=0), 95)
+            )
+            for shape in [(20, 3), (19, 2)]:
+                with pytest.raises(ValueError, match="labels"):
+                    pred.fit(str(system), labels=np.zeros(shape))
+            pred.fit(str(system), target_key=["lumo", "homo"])
+            assert pred._target_key == ["lumo", "homo"]
         assert np.all(np.any(result.uncertainty > 0, axis=0))
         assert [member[-1].estimator.random_state for member in pred.estimators_] == [
             0,

@@ -292,17 +292,17 @@ result = pred.predict("/data/test")  # DotDict: .predictions
 metrics = pred.evaluate("/data/test")  # DotDict: .mae, .rmse, .r2
 ```
 
-Uncertainty estimation is available for `frozen_sklearn` models:
+For `frozen_sklearn` models, fit the committee on the training data using the same target keys as the saved model.
 
-- **RF**: native out-of-bag variance, always available
-- **MLP**: committee of N independently-seeded clones; set `n_committee` at load time
+- **RF**: standard deviation across tree predictions for a single random forest
+- **MLP**: standard deviation across independently trained committee members
 - **Ridge**: not supported
 
 ```python
 pred = DPAPredictor("model.pth", n_committee=5)
+pred.fit("/data/train", target_key="energy")
 result = pred.predict("/data/test", return_uncertainty=True)
-# result.predictions  — shape (n,)
-# result.uncertainty  — shape (n,), std across committee members
+# Both arrays have shape (n_frames, task_dim).
 ```
 
 Uncertainty estimates can drive active learning (query most uncertain candidates) or feed into Bayesian optimization over composition space.

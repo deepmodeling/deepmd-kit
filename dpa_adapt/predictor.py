@@ -185,7 +185,6 @@ class DPAPredictor:
 
         from dpa_adapt.finetuner import (
             _load_labels,
-            _read_fparam_from_systems,
         )
 
         if target_key is not None and labels is not None:
@@ -194,6 +193,57 @@ class DPAPredictor:
             raise ValueError("Either target_key or labels must be provided")
 
         systems = load_data(data, fmt=fmt)
+        features = self._extract_and_condition(systems)
+        if labels is not None:
+            y = np.asarray(labels)
+        else:
+            y = _load_labels(systems, target_key)
+
+        expected = (len(features), self._task_dim)
+        if y.ndim == 1:
+            y = y[:, None]
+        if y.shape != expected:
+            raise ValueError(f"Expected labels with shape {expected}, got {y.shape}")
+        y_flat = y.ravel() if self._task_dim == 1 else y
+
+        members = []
+        for seed in range(self.n_committee):
+            est = clone(self._predictor)
+            head = est[-1]
+            params = {
+                k: seed
+                for k in head.get_params()
+                if k.split("__")[-1] == "random_state"
+            }
+            head.set_params(**params)
+            est.fit(features, y_flat)
+            members.append(est)
+
+        preds = self._member_predictions(members, features)
+        threshold = float(np.percentile(preds.std(axis=0), 95))
+        self.estimators_ = members
+        self.uncertainty_threshold_ = threshold
+        if target_key is not None:
+            self._target_key = (
+                target_key.copy() if isinstance(target_key, list) else target_key
+            )
+
+    def _member_predictions(self, members: list, features: np.ndarray) -> np.ndarray:
+        """Return one prediction per member, input frame and target."""
+        predictions = np.stack([member.predict(features) for member in members])
+        if predictions.ndim == 2:
+            predictions = predictions[..., None]
+        if predictions.shape != (len(members), len(features), self._task_dim):
+            raise ValueError(
+                f"Unexpected committee prediction shape {predictions.shape}"
+            )
+        return predictions
+
+    def _extract_and_condition(self, systems: list) -> np.ndarray:
+        from dpa_adapt.finetuner import (
+            _read_fparam_from_systems,
+        )
+
         if self._extractor._model is None:
             self._extractor._model = self._extractor._load_descriptor_model()
         self._extractor._validate_type_map(self._type_map, systems)
@@ -210,54 +260,6 @@ class DPAPredictor:
                     "This model was fit with fparam but set.*/fparam.npy "
                     f"could not be read from the prediction data: {e}"
                 ) from e
-            X_cond = self._condition_manager.transform(conditions)
-            features = np.concatenate([features, X_cond], axis=1)
-
-        if labels is not None:
-            y = np.asarray(labels)
-        else:
-            y = _load_labels(systems, target_key)
-
-        y_flat = y.ravel() if y.ndim == 1 or y.shape[-1] == 1 else y
-
-        members = []
-        for seed in range(self.n_committee):
-            est = clone(self._predictor)
-            head = est[-1]
-            params = {
-                k: seed
-                for k in head.get_params()
-                if k.split("__")[-1] == "random_state"
-            }
-            head.set_params(**params)
-            est.fit(features, y_flat)
-            members.append(est)
-
-        preds = np.stack([member.predict(features) for member in members])
-        preds = preds.reshape(self.n_committee, -1, self._task_dim)
-        self.uncertainty_threshold_ = float(np.percentile(np.std(preds, axis=0), 95))
-
-        self.estimators_ = members
-
-    def _extract_and_condition(
-        self, data: str | list[str], fmt: str | None
-    ) -> np.ndarray:
-        """Shared feature extraction + fparam auto-read."""
-        from dpa_adapt.finetuner import (
-            _read_fparam_from_systems,
-        )
-
-        systems = load_data(data, fmt=fmt)
-        if self._extractor._model is None:
-            self._extractor._model = self._extractor._load_descriptor_model()
-        self._extractor._validate_type_map(self._type_map, systems)
-        features = self._extractor._extract_features(systems)
-
-        if self._condition_manager is not None:
-            conditions = _read_fparam_from_systems(
-                systems,
-                expected_dim=self._fparam_dim if self._fparam_dim else None,
-            )
             X_cond = self._condition_manager.transform(conditions)
             features = np.concatenate([features, X_cond], axis=1)
 
@@ -301,10 +303,9 @@ class DPAPredictor:
 
         if self.n_committee > 1 and not hasattr(self, "estimators_"):
             raise RuntimeError("Call fit() before predicting with a committee.")
-        features = self._extract_and_condition(data, fmt)
+        features = self._extract_and_condition(load_data(data, fmt=fmt))
         if self.n_committee > 1:
-            preds = np.stack([e.predict(features) for e in self.estimators_])
-            preds = preds.reshape(self.n_committee, -1, self._task_dim)
+            preds = self._member_predictions(self.estimators_, features)
             result = DotDict({"predictions": preds.mean(axis=0)})
             if return_uncertainty:
                 result["uncertainty"] = preds.std(axis=0)
