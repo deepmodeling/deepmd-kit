@@ -340,3 +340,25 @@ def test_legacy_per_parameter_clock(key, value):
 
     assert _optimizer_has_updates({"state": {0: {key: value}}})
     assert not _optimizer_has_updates({"state": {0: {"P": torch.eye(1)}}})
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+def test_muon_restore_preserves_values(dtype):
+    from deepmd.pt.optimizer.muon import (
+        MuonOptimizer,
+    )
+
+    param = torch.nn.Parameter(torch.zeros(1, dtype=dtype))
+    optimizer = MuonOptimizer([param], {})
+    checkpoint = optimizer.state_dict()
+    values = {
+        "exp_avg": torch.tensor([0.123456791]),
+        "exp_avg_sq": torch.tensor([1e-8]),
+        "v_buffer": torch.tensor([1e-8]),
+    }
+    checkpoint["state"][0] = values
+    optimizer.load_state_dict(checkpoint)
+    for key, expected in values.items():
+        torch.testing.assert_close(
+            optimizer.state[param][key], expected, rtol=0, atol=0
+        )
