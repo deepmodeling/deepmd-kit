@@ -1232,6 +1232,21 @@ class TestLmdbDataReader(unittest.TestCase):
             LmdbTestData(self._lmdb_path, type_map=self._type_map)
             self.assertEqual(opens, [True, True])
 
+    def test_probe_uses_batch_precision(self):
+        from unittest.mock import (
+            patch,
+        )
+
+        path = _create_lmdb(f"{self._tmpdir.name}/precision", nframes=1)
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            frame = _make_frame()
+            frame["cells"]["data"] = (np.eye(3) * 1.00000001e-8).tobytes()
+            txn.put(b"000000000000", msgpack.packb(frame, use_bin_type=True))
+        with patch.object(lmdb_data_module, "GLOBAL_NP_FLOAT_PRECISION", np.float32):
+            data = LmdbTestData(path, self._type_map, shuffle_test=False)
+            data.get_test()
+            self.assertFalse(data.pbc)
+
     def test_mixed_periodicity_is_rejected(self):
         for missing, zero in ((0, False), (1, False), (0, True), (1, True)):
             path = _create_lmdb(f"{self._tmpdir.name}/mixed{missing}{zero}", nframes=2)

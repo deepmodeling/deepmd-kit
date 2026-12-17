@@ -4383,9 +4383,16 @@ class LmdbTestData:
             if raw is not None:
                 frame = _remap_keys(msgpack.unpackb(raw, raw=False))
                 box = _decode_value(frame.get("box"), copy_arrays=False)
-                self.pbc = _is_periodic(box)
+                self.pbc = _is_periodic(self._test_box(box))
 
         self.mixed_type = True
+
+    def _test_box(self, box: np.ndarray | None) -> np.ndarray:
+        """Decode a cell at the precision used for test batches."""
+        dtype = self._resolve_dtype("box")
+        if isinstance(box, np.ndarray):
+            return box.reshape(9).astype(dtype, copy=False)
+        return np.zeros(9, dtype=dtype)
 
     def _select_frames(
         self,
@@ -4765,10 +4772,7 @@ class LmdbTestData:
                     .reshape(natoms * 3)
                     .astype(self._resolve_dtype("coord"))
                 )
-            if "box" in frame and isinstance(frame["box"], np.ndarray):
-                boxes.append(frame["box"].reshape(9).astype(self._resolve_dtype("box")))
-            else:
-                boxes.append(np.zeros(9, dtype=self._resolve_dtype("box")))
+            boxes.append(self._test_box(frame.get("box")))
             if "atype" in frame and isinstance(frame["atype"], np.ndarray):
                 atypes.append(frame["atype"].reshape(natoms).astype(np.int64))
 
