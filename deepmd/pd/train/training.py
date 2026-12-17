@@ -31,10 +31,6 @@ from deepmd.common import (
 from deepmd.dpmodel.train.schedule import (
     resolve_step_schedule,
 )
-from deepmd.dpmodel.utils import (
-    resolve_model_prob,
-    resolve_model_prob_from_epochs,
-)
 from deepmd.dpmodel.utils.learning_rate import (
     BaseLR,
 )
@@ -373,55 +369,22 @@ class Trainer:
                         f"validation in {model_key}"
                     )
 
-        per_task_total = []
-        if not self.multi_task:
-            self.num_steps = resolve_step_schedule(
-                training_params,
-                multi_task=False,
-                model_keys=["Default"],
-                training_data={},
-                epoch_length=lambda _: self.training_dataloader.epoch_length,
-            ).num_steps
-        else:
-            if self.num_epoch_dict:
-                if self.num_steps is not None:
-                    raise ValueError(
-                        "training.numb_steps and training.num_epoch_dict "
-                        "are mutually exclusive."
-                    )
-                for model_key in self.model_keys:
-                    per_task_total.append(
-                        self.training_dataloader[model_key].epoch_length
-                    )
-                (
-                    self.model_prob,
-                    self.num_steps,
-                    per_task_steps,
-                ) = resolve_model_prob_from_epochs(
-                    self.model_keys,
-                    self.num_epoch_dict,
-                    np.asarray(per_task_total, dtype=np.float64),
-                )
-                log.info(
-                    "Computed model_prob=%s and num_steps=%d from num_epoch_dict=%s "
-                    "with per-task target steps: %s.",
-                    self.model_prob,
-                    self.num_steps,
-                    self.num_epoch_dict,
-                    {k: int(np.ceil(v)) for k, v in per_task_steps.items()},
-                )
-            else:
-                if self.num_steps is None:
-                    raise ValueError(
-                        "Either training.numb_steps (multi-task only) or "
-                        "training.num_epoch_dict must be set."
-                    )
-                self.model_prob = resolve_model_prob(
-                    self.model_keys,
-                    training_params.get("model_prob"),
-                    training_data,
-                    rank=self.rank,
-                )
+        def epoch_length(key: str) -> int:
+            loader = self.training_dataloader
+            return (loader[key] if self.multi_task else loader).epoch_length
+
+        schedule = resolve_step_schedule(
+            training_params,
+            multi_task=self.multi_task,
+            model_keys=self.model_keys,
+            training_data=training_data
+            if self.multi_task
+            else {"Default": training_data},
+            epoch_length=epoch_length,
+            rank=self.rank,
+        )
+        self.num_steps = schedule.num_steps
+        self.model_prob = schedule.model_prob
 
         # Learning rate
         self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)

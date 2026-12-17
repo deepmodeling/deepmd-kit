@@ -46,6 +46,15 @@ class TestChangeBias(unittest.TestCase):
         self.temp_dir = tempfile.mkdtemp()
         self.temp_path = Path(self.temp_dir)
 
+    def test_training_systems_in_hdf5(self) -> None:
+        import h5py
+
+        path = self.temp_path / "systems.h5"
+        with h5py.File(path, "w") as stream:
+            stream.create_group("nested")
+        config = {"training_data": {"systems": [f"{path}#/nested"]}}
+        self.assertTrue(change_bias_module._training_systems_available(config))
+
     def tearDown(self):
         """Clean up test fixtures."""
         shutil.rmtree(self.temp_dir, ignore_errors=True)
@@ -194,9 +203,14 @@ class TestChangeBias(unittest.TestCase):
 
         # Load and modify configuration for quick training
         jdata = j_loader(str(config_file))
-        jdata["training"]["training_data"]["systems"] = [str(data_dir)]
+        second = self.temp_path / "second"
+        shutil.copytree(data_dir, second)
+        jdata["training"]["training_data"].update(
+            systems=[str(data_dir), str(second)], sys_probs=[0.5, 0.5], batch_size=1
+        )
         jdata["training"]["validation_data"]["systems"] = [str(data_dir)]
-        jdata["training"]["numb_steps"] = 2  # Minimal training for testing
+        del jdata["training"]["numb_steps"]
+        jdata["training"]["numb_epoch"] = 1
         jdata["training"]["save_freq"] = 1
         jdata["training"]["save_ckpt"] = str(checkpoint_dir / "model.ckpt")
 

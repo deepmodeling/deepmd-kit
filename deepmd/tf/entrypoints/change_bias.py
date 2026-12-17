@@ -48,9 +48,15 @@ from deepmd.tf.utils.compat import (
 from deepmd.tf.utils.sess import (
     run_sess,
 )
+from deepmd.utils.data_config import (
+    data_group_configs,
+)
 from deepmd.utils.data_system import (
     DeepmdDataSystem,
     get_data,
+)
+from deepmd.utils.path import (
+    DPPath,
 )
 
 __all__ = ["change_bias"]
@@ -219,26 +225,17 @@ def _change_bias_checkpoint_file(
     training_params = jdata.get("training", {})
 
     def epoch_length(_: str) -> int:
-        training_data_config = training_params.get("training_data", {})
-        if isinstance(training_data_config, list):
-            # Group probabilities and batch sizes define the training schedule;
-            # the independent bias dataset has no corresponding group indices.
-            schedule_data = get_data(
-                training_data_config, 0, jdata["model"].get("type_map"), None
-            )
-        else:
-            data.set_sys_probs(
-                sys_probs=training_data_config.get("sys_probs"),
-                auto_prob_style=training_data_config.get("auto_prob", "prob_sys_size"),
-            )
-            schedule_data = data
+        schedule_data = get_data(
+            training_params["training_data"], 0, jdata["model"].get("type_map"), None
+        )
         return compute_total_numb_batch(schedule_data.nbatches, schedule_data.sys_probs)
 
     stop_batch = 0
-    if (
-        training_params.get("numb_steps") is not None
-        or training_params.get("numb_epoch") is not None
-    ):
+    epochs = training_params.get("numb_epoch")
+    if epochs is not None and not _training_systems_available(training_params):
+        # A relocated checkpoint can use its completed step for bias adjustment.
+        stop_batch = int(tf.train.load_variable(actual_checkpoint_path, "global_step"))
+    elif epochs is not None or training_params.get("numb_steps") is not None:
         stop_batch = resolve_step_schedule(
             training_params,
             multi_task=False,
@@ -362,6 +359,18 @@ def _load_data_systems(
     # Use the data requirements from the trainer model instead of hardcoding them
     data.add_data_requirements(trainer.data_requirements)
     return data
+
+
+def _training_systems_available(training: dict[str, Any]) -> bool:
+    for group in data_group_configs(training["training_data"]):
+        systems = group["systems"]
+        for system in [systems] if isinstance(systems, str) else systems:
+            try:
+                if not DPPath(system).is_dir():
+                    return False
+            except FileNotFoundError:
+                return False
+    return True
 
 
 def _find_input_json(checkpoint_dir: Path) -> Path:
