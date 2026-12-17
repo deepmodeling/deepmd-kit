@@ -438,10 +438,14 @@ struct LayerBackward {
   const float* below_pre;  //!< (nodes, din) pre-activation of the layer below
                            //!< to emit dpre for, or nullptr.
   const float* below_b;    //!< (din,) bias of the layer below or nullptr.
+  const float*
+      add_jacobian;    //!< optional (nodes, din) J to fold into layer-0 output.
+  const float* add_v;  //!< optional (nodes,) v for J * v.
   long nodes;
   int din;
   int dout;
   int residual;
+  int accumulate;  //!< when non-zero, add onto p.out instead of overwriting.
 };
 
 template <class Tile, int ACT, Cotangent kSource>
@@ -506,13 +510,32 @@ __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
                         v.w * slope.w);
       }
       if (vector) {
+        if (p.add_jacobian != nullptr) {
+          const float vv = p.add_v[m];
+          const float4 jv =
+              reinterpret_cast<std::uintptr_t>(p.add_jacobian) % 16 == 0
+                  ? load4(p.add_jacobian + t)
+                  : make_float4(p.add_jacobian[t], p.add_jacobian[t + 1],
+                                p.add_jacobian[t + 2], p.add_jacobian[t + 3]);
+          v = fma4(vv, jv, v);
+        }
+        if (p.accumulate) {
+          v = add4(load4(p.out + t), v);
+        }
         store4(p.out + t, v);
       } else {
         const float c[4] = {v.x, v.y, v.z, v.w};
+        const float vv = p.add_jacobian != nullptr ? p.add_v[m] : 0.f;
+        const float* jrow =
+            p.add_jacobian != nullptr ? (p.add_jacobian + t) : nullptr;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           if (n + j < p.din) {
-            p.out[t + j] = c[j];
+            float val = jrow != nullptr ? fmaf(vv, jrow[j], c[j]) : c[j];
+            if (p.accumulate) {
+              val += p.out[t + j];
+            }
+            p.out[t + j] = val;
           }
         }
       }
@@ -668,6 +691,8 @@ struct FusedNetwork {
   double* e;                      //!< (nodes,) atomic energy.
   float* d_x;                     //!< (nodes, din) input cotangent, which
                                   //!< may take the place of ``x``.
+  const float* add_jacobian;      //!< optional (nodes, din) J to fold in.
+  const float* add_v;             //!< optional (nodes,) v for J * v.
   long nodes;
   int din;
   int n_layer;
@@ -1335,7 +1360,8 @@ __global__ void __launch_bounds__(S::threads, S::min_blocks)
         exchange.acquire();
       }
       const bool vector_output =
-          p.din % 4 == 0 && reinterpret_cast<std::uintptr_t>(p.d_x) % 16 == 0;
+          p.d_x != nullptr && p.din % 4 == 0 &&
+          reinterpret_cast<std::uintptr_t>(p.d_x) % 16 == 0;
 #pragma unroll
       for (int i = 0; i < S::tm; ++i) {
         const int r = accumulator_row<S>(o, i);
@@ -1363,16 +1389,29 @@ __global__ void __launch_bounds__(S::threads, S::min_blocks)
             if (r < rows) {
               store4(p.saved + (l - 1) * sheet + mc * S::width + n, v);
             }
-          } else if (r < rows && n < p.din) {
+          } else if (p.d_x != nullptr && r < rows && n < p.din) {
             float* out = p.d_x + mc * p.din + n;
             if (vector_output) {
+              if (p.add_jacobian != nullptr) {
+                const float vv = p.add_v[mc];
+                const float* jrow = p.add_jacobian + mc * p.din + n;
+                const float4 jv =
+                    reinterpret_cast<std::uintptr_t>(p.add_jacobian) % 16 == 0
+                        ? load4(jrow)
+                        : make_float4(jrow[0], jrow[1], jrow[2], jrow[3]);
+                v = fma4(vv, jv, v);
+              }
               store4(out, v);
             } else {
               const float c[4] = {v.x, v.y, v.z, v.w};
+              const float vv = p.add_jacobian != nullptr ? p.add_v[mc] : 0.f;
+              const float* jrow = p.add_jacobian != nullptr
+                                      ? (p.add_jacobian + mc * p.din + n)
+                                      : nullptr;
 #pragma unroll
               for (int q = 0; q < 4; ++q) {
                 if (n + q < p.din) {
-                  out[q] = c[q];
+                  out[q] = jrow != nullptr ? (c[q] + jrow[q] * vv) : c[q];
                 }
               }
             }
@@ -1724,8 +1763,14 @@ void fitting_backward_range(cudaStream_t stream,
                             long run_nodes,
                             float* dh,
                             float* dh_next,
-                            float* d_x) {
+                            float* d_x,
+                            const float* add_jacobian,
+                            const float* add_v,
+                            bool accumulate) {
   check_parameters(ws, bs, resnets, w_head);
+  TORCH_CHECK((add_jacobian == nullptr) == (add_v == nullptr),
+              "fitting_backward_range: add_jacobian and add_v must "
+              "either both be set or both be null");
   // Layer l writes its input cotangent to the slot its successor did not
   // write, or to d_x for the first layer. Above a layer without identity
   // residual whose GEMM spans several column tiles it writes that layer's dpre
@@ -1751,9 +1796,12 @@ void fitting_backward_range(cudaStream_t stream,
     p.below_pre = emit ? saved + plan.offset[l - 1] * run_nodes : nullptr;
     p.below_b =
         emit && bs[l - 1].numel() ? bs[l - 1].data_ptr<float>() : nullptr;
+    p.add_jacobian = l == 0 ? add_jacobian : nullptr;
+    p.add_v = l == 0 ? add_v : nullptr;
     p.din = (int)ws[l].size(0);
     p.dout = (int)ws[l].size(1);
     p.residual = residual(l) ? 1 : 0;
+    p.accumulate = (l == 0 && accumulate) ? 1 : 0;
     launch_layer_backward(stream, p, source, act);
     FITTING_CHECK_LAUNCH("graph_fitting backward layer");
     p.dh = p.out;
@@ -1970,6 +2018,14 @@ struct FusedShapes<96> {
   using Throughput = ShapeList<WidePanels, NarrowPanels>;
 };
 template <>
+struct FusedShapes<128> {
+  using Latency = ShapeList<FusedShape<128, 4, 2, 4, 4, 1, 1, 4, 32>,
+                            FusedShape<128, 2, 4, 4, 2, 2, 1, 4, 32>,
+                            FusedShape<128, 1, 4, 4, 2, 4, 1, 8>>;
+  using Throughput = ShapeList<FusedShape<128, 1, 4, 8, 4, 2, 2, 2>,
+                               FusedShape<128, 1, 4, 4, 2, 4, 3, 3>>;
+};
+template <>
 struct FusedShapes<192> {
   using Latency = ShapeList<FusedShape<192, 6, 2, 4, 4, 1, 1, 4, 32>,
                             FusedShape<192, 3, 4, 4, 2, 2, 1, 4, 32>,
@@ -2005,6 +2061,8 @@ bool with_fused_shapes(long width, Fn&& fn) {
       return fn(FusedShapes<64>{});
     case 96:
       return fn(FusedShapes<96>{});
+    case 128:
+      return fn(FusedShapes<128>{});
     case 192:
       return fn(FusedShapes<192>{});
     case 256:
@@ -2461,9 +2519,14 @@ void fitting_energy_gradient_range(cudaStream_t stream,
                                    float* saved,
                                    double* e,
                                    float* d_x,
-                                   int64_t route) {
+                                   int64_t route,
+                                   const float* add_jacobian,
+                                   const float* add_v) {
   check_energy_parameters(ws, bs, resnets, w_head, b_head, bias_atom_e);
   check_fused_plan(plan, ws);
+  TORCH_CHECK((add_jacobian == nullptr) == (add_v == nullptr),
+              "fitting_energy_gradient_range: add_jacobian and add_v must "
+              "either both be set or both be null");
   FusedNetwork p{};
   p.x = x;
   p.atype = atype;
@@ -2479,6 +2542,8 @@ void fitting_energy_gradient_range(cudaStream_t stream,
   p.saved = saved;
   p.e = e;
   p.d_x = d_x;
+  p.add_jacobian = add_jacobian;
+  p.add_v = add_v;
   p.nodes = run_nodes;
   p.din = (int)input_width;
   p.n_layer = plan.n_layer;

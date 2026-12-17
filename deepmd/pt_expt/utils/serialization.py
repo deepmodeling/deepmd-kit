@@ -316,7 +316,11 @@ def _needs_with_comm_artifact(
     ):
         return False
     if lower_kind == "graph":
-        return True
+        # Non-canonical graph lowers evaluate long-range modules via whole-frame
+        # topologies (``all_pairs`` / ``pme_mesh``) rather than the multi-rank
+        # CUDA operator, and ``forward_lower_graph_exportable_with_comm`` carries
+        # no topology inputs; multi-rank long-range models use ``dpa_canonical``.
+        return not bool(atomic_model.required_topologies())
     # The dense wrapper requires its own cross-rank communication contract.
     return bool(atomic_model.dense_lower_supports_comm())
 
