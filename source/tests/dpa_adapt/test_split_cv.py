@@ -123,6 +123,17 @@ class TestTrainTestSplit:
             str(tmp_path), formulas, nsets=2, label_key="energy"
         )
 
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_manifest_requires_present_groups(self, tmp_path, missing):
+        formulas = _formula_to_group(self.systems)
+        parts = [["absent"], formulas] if missing else [formulas]
+        path = tmp_path / "manifest.json"
+        path.write_text(json.dumps({"ni": {"parts": parts}}))
+        with pytest.raises(ValueError, match="training and validation"):
+            train_test_split(self.systems, manifest=str(path))
+        with pytest.raises(ValueError, match="training and validation"):
+            cross_validate(object(), self.systems, manifest=str(path))
+
     def test_manifest_split(self):
         parts = [
             ["Comp0", "Comp1"],
@@ -172,6 +183,16 @@ class TestTrainTestSplit:
         v = set(_formula_to_group(valid))
         assert len(t & v) == 0
 
+    def test_no_training_groups(self):
+        with pytest.raises(ValueError, match="no training groups"):
+            train_test_split(self.systems[:2], group_by=["a", "b"])
+
+    @pytest.mark.parametrize("size", [-0.1, 1, float("nan")])
+    @pytest.mark.parametrize("key", ["test_size", "valid_size"])
+    def test_invalid_size(self, size, key):
+        with pytest.raises(ValueError, match="test_size"):
+            train_test_split(self.systems, group_by="formula", **{key: size})
+
     def test_no_group_by_raises(self):
         with pytest.raises(ValueError, match="Either manifest"):
             train_test_split(self.systems)
@@ -200,6 +221,20 @@ class TestCrossValidate:
                 label_key="energy",
                 cv=3,
                 group_by="formula",
+            )
+
+    @pytest.mark.parametrize("cv", [3, "holdout"])
+    def test_too_few_groups(self, cv):
+        with pytest.raises(ValueError, match="at least"):
+            cross_validate(
+                object(),
+                self.systems,
+                label_key="energy",
+                cv=cv,
+                group_by=[
+                    "same" if cv == "holdout" else str(i % 2)
+                    for i in range(len(self.systems))
+                ],
             )
 
     def test_invalid_granularity(self):
@@ -273,5 +308,80 @@ class TestDeterministicCV:
     def test_deterministic_folds_same_result_twice(self, tmp_path, monkeypatch):
         raise pytest.skip("needs real DPA checkpoint to extract descriptors")
 
-    def test_manifest_folds(self, tmp_path, monkeypatch):
-        raise pytest.skip("needs real DPA checkpoint to extract descriptors")
+    @pytest.mark.parametrize(
+        ("granularity", "expected"), [("frame", [6, 3, 0]), ("composition", [3, 3, 0])]
+    )
+    def test_manifest_folds(self, tmp_path, monkeypatch, granularity, expected):
+        from types import (
+            SimpleNamespace,
+        )
+
+        with pytest.raises(ValueError, match="one system"):
+            train_test_split([], group_by="formula")
+        systems = _write_oer_tree(str(tmp_path), ["A", "B", "C", "D"], nsets=2)
+        manifest = _make_manifest([["A"], ["B"], ["C"]], test=["D"])
+        for system, value in zip(systems, [0, 2, 4, 0, 12, 2, 4, 0], strict=True):
+            system.data["energies"] = np.full(3, value)
+        cached = []
+        monkeypatch.setattr(
+            "dpa_adapt.finetuner.ensure_per_system_cache",
+            lambda selected, **kwargs: cached.extend(selected),
+        )
+        monkeypatch.setattr(
+            "dpa_adapt.data.desc_cache.get_per_system_descriptor",
+            lambda system, **kwargs: np.arange(6).reshape(3, 2),
+        )
+        model = SimpleNamespace(pretrained="model", model_branch=None, pooling="mean")
+        result = cross_validate(
+            model,
+            systems,
+            manifest=manifest,
+            min_groups_warn=4,
+            granularity=granularity,
+        )
+        assert sorted(_formula_to_group(cached)) == ["A", "A", "B", "B", "C", "C"]
+        assert result["n_independent"] == 3
+        assert any("Only 3 independent" in warning for warning in result["warnings"])
+        np.testing.assert_allclose(result["test_mae"], expected, atol=1e-12)
+
+        for system in systems:
+            system.data["forces"] = np.zeros((3, 10, 3))
+        with pytest.raises(ValueError, match="one scalar per frame"):
+            cross_validate(
+                model,
+                systems,
+                label_key="force",
+                manifest=manifest,
+                granularity=granularity,
+            )
+
+
+@pytest.mark.parametrize("sizes", [(4,), (3, 1)])
+def test_composition_pooling_weights_frames(monkeypatch, sizes):
+    from types import (
+        SimpleNamespace,
+    )
+
+    from dpa_adapt.cv import (
+        _fold_reader,
+    )
+
+    labels = np.array([0, 0, 0, 12])
+    descriptors = np.array([[1, 2], [2, 3], [3, 4], [10, 15]])
+    systems = []
+    start = 0
+    for size in sizes:
+        rows = slice(start, start + size)
+        systems.append(
+            SimpleNamespace(data={"energies": labels[rows]}, features=descriptors[rows])
+        )
+        start += size
+    monkeypatch.setattr(
+        "dpa_adapt.data.desc_cache.get_per_system_descriptor",
+        lambda system, **kwargs: system.features,
+    )
+    model = SimpleNamespace(pretrained="model", model_branch=None, pooling="mean")
+    read = _fold_reader(systems, ["A"] * len(systems), "energy", "composition", model)
+    features, targets = read({"A"})
+    np.testing.assert_allclose(features, [[4, 6]])
+    np.testing.assert_allclose(targets, [3])
