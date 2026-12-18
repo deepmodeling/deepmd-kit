@@ -169,10 +169,6 @@ class DescrptDPA2(DescrptDPA2DP):
 
         if self.compress:
             raise ValueError("Compression is already enabled.")
-        if self.repinit.resnet_dt:
-            raise RuntimeError(
-                "Model compression error: repinit resnet_dt must be false!"
-            )
         for tt in self.repinit.exclude_types:
             if (tt[0] not in range(self.repinit.ntypes)) or (
                 tt[1] not in range(self.repinit.ntypes)
