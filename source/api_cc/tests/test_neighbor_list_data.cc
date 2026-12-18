@@ -148,10 +148,9 @@ TEST(TestNeighborListData, CompactCanonicalGraphDropsMaskedGuards) {
   graph.edge_vec = torch::tensor(
       {{1.5, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}}, torch::kFloat64);
   graph.edge_mask = torch::tensor({true, false, false}, torch::kBool);
-  graph.destination_order = torch::tensor({0, 1, 2}, torch::kInt64);
-  graph.destination_row_ptr = torch::tensor({0, 1}, torch::kInt64);
-  graph.source_order = torch::tensor({0, 1, 2}, torch::kInt64);
-  graph.source_row_ptr = torch::tensor({0, 1}, torch::kInt64);
+  buildGraphCSR(graph);
+  EXPECT_THROW(compactCanonicalGraph(graph), deepmd_exception);
+  canonicalizeGraphPayload(graph, 1);
 
   const auto compact = compactCanonicalGraph(graph);
   EXPECT_EQ(compact.source.scalar_type(), torch::kInt32);

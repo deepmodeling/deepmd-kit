@@ -341,6 +341,7 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
   // 125,000-atom system -- of pure redundancy, allocated and filled every step.
   pack.destination_order = torch::empty({0}, index_options.device(device));
   pack.destination_row_ptr = offsets.to(device);
+  pack.destination_sorted = true;
   if (with_source_csr) {
     // The operator library owns the source view: its grouping is the same
     // threaded counting sort the Python graph builders use, and the payload
