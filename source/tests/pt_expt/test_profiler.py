@@ -41,6 +41,14 @@ def test_training_trace(tmp_path, monkeypatch, chrome, tensorboard):
         tensorboard_log_dir="events",
     )
     trainer = get_trainer(config)
+    trainer.tensorboard_dir = "events"
+    trainer.tensorboard_freq = 1
+
+    def mark_tail(task_key, step, more_loss, lr):
+        with torch.profiler.record_function(f"train_tail_{step}"):
+            pass
+
+    monkeypatch.setattr(trainer, "_write_train_event", mark_tail)
     trainer.run()
     assert trainer.profiler is None
     trace = Path("trace.json")
@@ -57,6 +65,13 @@ def test_training_trace(tmp_path, monkeypatch, chrome, tensorboard):
         and e.get("name", "").startswith("ProfilerStep#")
     ]
     assert steps == [f"ProfilerStep#{i}" for i in range(16, 19)]
+    tails = [
+        event["name"]
+        for event in data
+        if event.get("cat") == "user_annotation"
+        and event.get("name", "").startswith("train_tail_")
+    ]
+    assert tails == ["train_tail_17", "train_tail_18", "train_tail_19"]
     assert (
         sum(
             e.get("cat") == "user_annotation"

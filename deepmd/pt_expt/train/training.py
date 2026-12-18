@@ -3847,8 +3847,6 @@ class Trainer(AbstractTrainer):
             )
 
         self._optimizer_step()
-        if self.profiler is not None:
-            self.profiler.step()
         synchronize_contact_edges(self.wrapper)
         if self.model_ema is not None:
             self.model_ema.update()
@@ -3856,7 +3854,7 @@ class Trainer(AbstractTrainer):
             step == 0 or (step + 1) % self.tensorboard_freq == 0
         ):
             self._write_train_event(task_key, step + 1, more_loss, cur_lr_sched)
-        return TrainStepResult(
+        result = TrainStepResult(
             task_key=task_key,
             step=step,
             train_results=(
@@ -3874,6 +3872,10 @@ class Trainer(AbstractTrainer):
                 "cur_lr_sched": cur_lr_sched,
             },
         )
+
+        if self.profiler is not None:
+            self.profiler.step()
+        return result
 
     def evaluate_training(
         self,
