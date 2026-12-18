@@ -279,7 +279,11 @@ def compute_output_stats(
     merged, excluded = resolve_stat_exclusions(merged, atom_exclude_types)
     retained = retained_type_mask(ntypes, excluded)
     bias_atom_e, std_atom_e = load_output_stats(
-        stat_file_path, keys, assigned_bias, type_mask=retained
+        stat_file_path,
+        keys,
+        assigned_bias,
+        type_mask=retained,
+        stats_distinguish_types=stats_distinguish_types,
     )
 
     # failed to restore the bias from stat file. compute
@@ -401,6 +405,7 @@ def compute_output_stats(
                 std_atom_e,
                 assigned_bias,
                 type_mask=retained,
+                stats_distinguish_types=stats_distinguish_types,
             )
 
     return bias_atom_e, std_atom_e

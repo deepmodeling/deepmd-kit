@@ -654,6 +654,7 @@ def compute_output_stats(
         assigned_bias,
         full_scan=redu_scanner is not None,
         type_mask=retained,
+        stats_distinguish_types=stats_distinguish_types,
     )
 
     if bias_atom_e is None:
@@ -815,6 +816,7 @@ def compute_output_stats(
                 assigned_bias,
                 full_scan=redu_scanner is not None,
                 type_mask=retained,
+                stats_distinguish_types=stats_distinguish_types,
             )
 
     bias_atom_e = {kk: to_torch_tensor(vv) for kk, vv in bias_atom_e.items()}
