@@ -909,6 +909,47 @@ TEST(TabulateExtrapolate, SeTTebdUsesC1LinearTails) {
                      locate_se_t(kMax + 0.25));
 }
 
+TEST(TabulateExtrapolate, Float32CoarseLookupRoundsFirstStride) {
+  // In float32, (2.0f - 0.0f) / 0.001f == 1999.99988f; rounding prevents
+  // first_stride from truncating to 1999 and shifting all coarse rows by -1.
+  const std::vector<float> info_f32 = {0.0f, 2.0f, 2.02f, 0.001f, 0.01f, -1.0f};
+  std::vector<float> table_f32((2000 + 2) * 6, 0.0f);
+  for (int i = 0; i < 2000; ++i) {
+    table_f32[i * 6] = 10.0f;
+  }
+  table_f32[2000 * 6] = 42.0f;
+  table_f32[2001 * 6] = 99.0f;
+
+  std::vector<float> out(1, 0.0f);
+  const std::vector<float> em_coarse = {2.005f};
+  deepmd::tabulate_fusion_se_r_cpu<float>(
+      out.data(), table_f32.data(), info_f32.data(), em_coarse.data(), 1, 1, 1);
+  EXPECT_NEAR(out[0], 42.0f, 1e-5f);
+
+  const std::vector<float> em_tail = {2.025f};
+  deepmd::tabulate_fusion_se_r_cpu<float>(
+      out.data(), table_f32.data(), info_f32.data(), em_tail.data(), 1, 1, 1);
+  EXPECT_NEAR(out[0], 99.0f, 1e-5f);
+}
+
+TEST(TabulateExtrapolate, ZeroCoarseRowsHighTailUsesFineRowOrigin) {
+  // When table_max == upper (extrapolate == 1.0, zero coarse rows), lookup at
+  // xx >= upper must stay in bounds (last fine row index 1, not 2) and compute
+  // dx from the fine-row origin lower + last_idx * stride0.
+  const std::vector<double> info_zero_extrap = {0.0, 1.0, 1.0, 0.5, 1.0, -1.0};
+  const std::vector<double> id_table = {
+      0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0,
+  };
+  for (const double probe : {0.75, 1.0, 1.25}) {
+    std::vector<double> out(1, 0.0);
+    const std::vector<double> em = {probe};
+    deepmd::tabulate_fusion_se_r_cpu<double>(out.data(), id_table.data(),
+                                             info_zero_extrap.data(), em.data(),
+                                             1, 1, 1);
+    EXPECT_NEAR(out[0], probe, 1e-12);
+  }
+}
+
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 TEST(TabulateExtrapolate, SeAGpuUsesC1LinearTails) {
   expect_linear_tail(se_a_value_gpu, se_a_grad_gpu, kLower - 0.25,

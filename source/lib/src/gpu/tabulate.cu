@@ -76,8 +76,11 @@ __forceinline__ __device__ int locate_high_tail_xx(const FPTYPE& lower,
                                                    const FPTYPE& max,
                                                    const FPTYPE& stride0,
                                                    const FPTYPE& stride1) {
+  const int first_stride = int((upper - lower) / stride0 + (FPTYPE)0.5);
+  if (max <= upper) {
+    return first_stride > 0 ? first_stride - 1 : 0;
+  }
   const FPTYPE boundary_xx = nextafter_device(max, lower);
-  const int first_stride = int((upper - lower) / stride0);
   return first_stride + int((boundary_xx - upper) / stride1);
 }
 
@@ -88,9 +91,12 @@ __forceinline__ __device__ int locate_high_tail_xx_se_t(const FPTYPE& lower,
                                                         const FPTYPE& max,
                                                         const FPTYPE& stride0,
                                                         const FPTYPE& stride1) {
+  const int first_stride = int((lower - min) / stride1 + (FPTYPE)0.5) +
+                           int((upper - lower) / stride0 + (FPTYPE)0.5);
+  if (max <= upper) {
+    return first_stride > 0 ? first_stride - 1 : 0;
+  }
   const FPTYPE boundary_xx = nextafter_device(max, min);
-  const int first_stride =
-      int((lower - min) / stride1) + int((upper - lower) / stride0);
   return first_stride + int((boundary_xx - upper) / stride1);
 }
 
@@ -113,13 +119,15 @@ __forceinline__ __device__ void locate_xx_se_a(FPTYPE& xx,
     table_idx = (int)((xx - lower) / stride0);
     xx -= (table_idx * stride0 + lower);
   } else if (xx < max) {
-    int first_stride = int((upper - lower) / stride0);
+    int first_stride = int((upper - lower) / stride0 + (FPTYPE)0.5);
     table_idx = first_stride + (int)((xx - upper) / stride1);
     xx -= ((table_idx - first_stride) * stride1 + upper);
   } else {
-    int first_stride = int((upper - lower) / stride0);
+    int first_stride = int((upper - lower) / stride0 + (FPTYPE)0.5);
     table_idx = locate_high_tail_xx(lower, upper, max, stride0, stride1);
-    xx = max - ((table_idx - first_stride) * stride1 + upper);
+    xx = (table_idx < first_stride)
+             ? (max - (table_idx * stride0 + lower))
+             : (max - ((table_idx - first_stride) * stride1 + upper));
     extrapolate_delta = orig_xx - max;
   }
 }
@@ -144,20 +152,22 @@ __forceinline__ __device__ void locate_xx_se_t(FPTYPE& xx,
     table_idx = (int)((xx - min) / stride1);
     xx -= (table_idx * stride1 + min);
   } else if (xx < upper) {
-    int first_stride = int((lower - min) / stride1);
+    int first_stride = int((lower - min) / stride1 + (FPTYPE)0.5);
     table_idx = first_stride + (int)((xx - lower) / stride0);
     xx -= ((table_idx - first_stride) * stride0 + lower);
   } else if (xx < max) {
-    int first_stride =
-        int((lower - min) / stride1) + int((upper - lower) / stride0);
+    int first_stride = int((lower - min) / stride1 + (FPTYPE)0.5) +
+                       int((upper - lower) / stride0 + (FPTYPE)0.5);
     table_idx = first_stride + (int)((xx - upper) / stride1);
     xx -= ((table_idx - first_stride) * stride1 + upper);
   } else {
-    int first_stride =
-        int((lower - min) / stride1) + int((upper - lower) / stride0);
+    int n_low = int((lower - min) / stride1 + (FPTYPE)0.5);
+    int first_stride = n_low + int((upper - lower) / stride0 + (FPTYPE)0.5);
     table_idx =
         locate_high_tail_xx_se_t(lower, upper, min, max, stride0, stride1);
-    xx = max - ((table_idx - first_stride) * stride1 + upper);
+    xx = (table_idx < first_stride)
+             ? (max - ((table_idx - n_low) * stride0 + lower))
+             : (max - ((table_idx - first_stride) * stride1 + upper));
     extrapolate_delta = orig_xx - max;
   }
 }
@@ -183,20 +193,22 @@ __forceinline__ __device__ void locate_xx_se_t_tebd(FPTYPE& xx,
     table_idx = (int)((xx - min) / stride1);
     xx -= (table_idx * stride1 + min);
   } else if (xx < upper) {
-    int first_stride = int((lower - min) / stride1);
+    int first_stride = int((lower - min) / stride1 + (FPTYPE)0.5);
     table_idx = first_stride + (int)((xx - lower) / stride0);
     xx -= ((table_idx - first_stride) * stride0 + lower);
   } else if (xx < max) {
-    int first_stride =
-        int((lower - min) / stride1) + int((upper - lower) / stride0);
+    int first_stride = int((lower - min) / stride1 + (FPTYPE)0.5) +
+                       int((upper - lower) / stride0 + (FPTYPE)0.5);
     table_idx = first_stride + (int)((xx - upper) / stride1);
     xx -= ((table_idx - first_stride) * stride1 + upper);
   } else {
-    int first_stride =
-        int((lower - min) / stride1) + int((upper - lower) / stride0);
+    int n_low = int((lower - min) / stride1 + (FPTYPE)0.5);
+    int first_stride = n_low + int((upper - lower) / stride0 + (FPTYPE)0.5);
     table_idx =
         locate_high_tail_xx_se_t(lower, upper, min, max, stride0, stride1);
-    xx = max - ((table_idx - first_stride) * stride1 + upper);
+    xx = (table_idx < first_stride)
+             ? (max - ((table_idx - n_low) * stride0 + lower))
+             : (max - ((table_idx - first_stride) * stride1 + upper));
     extrapolate_delta = orig_xx - max;
   }
 }
@@ -220,13 +232,15 @@ __forceinline__ __device__ void locate_xx_se_r(FPTYPE& xx,
     table_idx = (int)((xx - lower) / stride0);
     xx -= (table_idx * stride0 + lower);
   } else if (xx < max) {
-    int first_stride = int((upper - lower) / stride0);
+    int first_stride = int((upper - lower) / stride0 + (FPTYPE)0.5);
     table_idx = first_stride + (int)((xx - upper) / stride1);
     xx -= ((table_idx - first_stride) * stride1 + upper);
   } else {
-    int first_stride = int((upper - lower) / stride0);
+    int first_stride = int((upper - lower) / stride0 + (FPTYPE)0.5);
     table_idx = locate_high_tail_xx(lower, upper, max, stride0, stride1);
-    xx = max - ((table_idx - first_stride) * stride1 + upper);
+    xx = (table_idx < first_stride)
+             ? (max - (table_idx * stride0 + lower))
+             : (max - ((table_idx - first_stride) * stride1 + upper));
     extrapolate_delta = orig_xx - max;
   }
 }

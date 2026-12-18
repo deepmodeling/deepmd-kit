@@ -34,7 +34,8 @@ def tabulate_fusion(
     zeros = xp.zeros(xx.shape, dtype=xp.int64, device=device)
     nspline = table.shape[0]
     last_idx = xp.full(xx.shape, nspline - 1, dtype=xp.int64, device=device)
-    first_stride = xp.astype(xp.floor((upper - lower) / stride0), xp.int64)
+    half = xp.asarray(0.5, dtype=reference.dtype, device=device)
+    first_stride = xp.astype(xp.floor((upper - lower) / stride0 + half), xp.int64)
     first_stride_value = xp.astype(first_stride, reference.dtype)
 
     first_idx = xp.astype(xp.floor((xx - lower) / stride0), xp.int64)
@@ -51,10 +52,13 @@ def tabulate_fusion(
     table_idx = xp.minimum(xp.maximum(table_idx, zeros), last_idx)
 
     table_idx_value = xp.astype(table_idx, reference.dtype)
+    last_idx_value = xp.astype(last_idx, reference.dtype)
     dx_first = xx - (table_idx_value * stride0 + lower)
     dx_second = xx - ((table_idx_value - first_stride_value) * stride1 + upper)
-    dx_high = table_max - (
-        (xp.astype(last_idx, reference.dtype) - first_stride_value) * stride1 + upper
+    dx_high = xp.where(
+        last_idx < first_stride,
+        table_max - (last_idx_value * stride0 + lower),
+        table_max - ((last_idx_value - first_stride_value) * stride1 + upper),
     )
     dx = xp.where(
         xx < lower,
