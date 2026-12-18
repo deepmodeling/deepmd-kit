@@ -1157,3 +1157,95 @@ def test_unfolded_mode_counts_keep_the_direct_table() -> None:
     basis_table, basis_matrix = build_low_rank_table(descriptor)
     assert basis_table.numel() == 0
     assert basis_matrix.numel() == 0
+
+
+def test_envelope_weighted_low_rank_table_adopts_physical_subspace() -> None:
+    """Envelope-weighted low-rank tabulation ignores unphysical core/cutoff noise.
+
+    Scalar-only channels that are rank-8 on [min_nbor_dist, rcut] up to full-rank
+    variation confined to the short-range core (r < min_nbor_dist) or damped by
+    the C³ cutoff envelope near rcut fail the unweighted [0, rcut] check at
+    1e-8, whereas physical envelope-weighted tabulation adopts a 32-basis table
+    that accurately reconstructs the enveloped values and radial slopes on
+    [min_nbor_dist, rcut].
+    """
+    descriptor = _build_descriptor(64)
+    _restrict_scalar_rank(descriptor, rank=8)
+    stride = 0.01
+    min_nbor = 0.75
+    first = descriptor_profile(64, descriptor.lmax).degree_channels[1]
+    values, deriv1, deriv2 = (t.clone() for t in _radial_knots(descriptor, stride))
+
+    r_knots = torch.arange(values.shape[0], dtype=torch.float64)[:, None] * stride
+    core_window = torch.exp(-((r_knots / 0.25) ** 4))
+    generator = torch.Generator().manual_seed(19)
+    noise_dirs = torch.randn(
+        values.shape[0], 64 - first, dtype=torch.float64, generator=generator
+    )
+    values[:, first:64] = values[:, first:64] + 0.25 * core_window * noise_dirs
+    deriv1[:, first:64] = (
+        deriv1[:, first:64]
+        + 0.25 * (-4.0 * (r_knots**3) / (0.25**4)) * core_window * noise_dirs
+    )
+    knots = (values, deriv1, deriv2)
+
+    # Default unweighted [0, rcut] algebraic check rejects due to r < 0.75 core rank
+    unweighted_tbl, unweighted_mat = build_low_rank_table(
+        descriptor, stride=stride, knots=knots
+    )
+    assert unweighted_tbl.numel() == 0
+    assert unweighted_mat.numel() == 0
+
+    # Physical envelope-weighted check on r >= min_nbor adopts the low-rank table
+    tol = 2.0e-3
+    basis_table, basis_matrix = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=knots,
+        min_nbor_dist=min_nbor,
+        tolerance=tol,
+        envelope_weighted=True,
+    )
+    assert basis_matrix.shape == (32, 64 - first)
+    assert basis_table.shape[0] == values.shape[0] - 1
+
+    direct, _info = build_radial_table(descriptor, stride=stride, knots=knots)
+    direct_coeff = _channel_coefficients(direct.double(), 64)
+    basis_coeff = _channel_coefficients(basis_table.double(), first + 32)
+    expanded = torch.einsum(
+        "skj,kc->scj",
+        basis_coeff[:, first : first + 32],
+        basis_matrix.double(),
+    )
+    rcut_f = float(descriptor.rcut)
+    r_left = r_knots[:-1]
+    x = (r_left / rcut_f).clamp(0.0, 1.0)
+    u = 1.0 - x
+    env = (u**4) * (1.0 + x * (4.0 + x * (10.0 + x * (20.0 + x * 35.0))))
+    env_p = (-280.0 / rcut_f) * (x**4) * (u**3)
+    phys = r_left[:, 0] >= min_nbor
+
+    val_true = direct_coeff[phys, first:64, 0] * env[phys]
+    der_true = (
+        direct_coeff[phys, first:64, 1] * env[phys]
+        + direct_coeff[phys, first:64, 0] * env_p[phys]
+    )
+    val_rec = expanded[phys, :, 0] * env[phys]
+    der_rec = expanded[phys, :, 1] * env[phys] + expanded[phys, :, 0] * env_p[phys]
+    assert float((val_rec - val_true).abs().amax() / val_true.abs().amax()) <= tol
+    assert float((der_rec - der_true).abs().amax() / der_true.abs().amax()) <= tol
+
+
+def test_low_rank_table_validates_domain_and_tolerance_arguments() -> None:
+    """Invalid min_nbor_dist or tolerance arguments raise ValueError."""
+    descriptor = _build_descriptor(64)
+    with pytest.raises(ValueError, match="min_nbor_dist"):
+        build_low_rank_table(descriptor, min_nbor_dist=-0.1)
+    with pytest.raises(ValueError, match="tolerance"):
+        build_low_rank_table(descriptor, tolerance=0.0)
+    # min_nbor_dist beyond rcut leaves no physical knots and returns empty tensors
+    tbl, mat = build_low_rank_table(
+        descriptor, min_nbor_dist=float(descriptor.rcut) + 1.0, envelope_weighted=True
+    )
+    assert tbl.numel() == 0
+    assert mat.numel() == 0
