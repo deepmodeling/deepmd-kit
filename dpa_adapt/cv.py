@@ -355,11 +355,11 @@ def cross_validate(
     group_by : str or list[str] or None
         ``"formula"`` (default) — extract formula from system path.
         ``list[str]`` — explicit groups.
-        ``None`` — no grouping (random split; not recommended for small data).
+        ``None`` — treat each system as a separate group.
     granularity : str
         ``"frame"`` (default) — one prediction per frame.
-        ``"composition"`` — mean-pool descriptors and labels per formula,
-        yielding one prediction per independent sample.
+        ``"composition"`` — average descriptors and labels over all frames in
+        each group selected by ``group_by``, yielding one prediction per group.
     allow_expensive_cv : bool
         Must be ``True`` to run k-fold CV on a training paradigm.  Ignored
         for ``frozen_sklearn``.

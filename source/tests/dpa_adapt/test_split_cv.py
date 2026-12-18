@@ -354,3 +354,34 @@ class TestDeterministicCV:
                 manifest=manifest,
                 granularity=granularity,
             )
+
+
+@pytest.mark.parametrize("sizes", [(4,), (3, 1)])
+def test_composition_pooling_weights_frames(monkeypatch, sizes):
+    from types import (
+        SimpleNamespace,
+    )
+
+    from dpa_adapt.cv import (
+        _fold_reader,
+    )
+
+    labels = np.array([0, 0, 0, 12])
+    descriptors = np.array([[1, 2], [2, 3], [3, 4], [10, 15]])
+    systems = []
+    start = 0
+    for size in sizes:
+        rows = slice(start, start + size)
+        systems.append(
+            SimpleNamespace(data={"energies": labels[rows]}, features=descriptors[rows])
+        )
+        start += size
+    monkeypatch.setattr(
+        "dpa_adapt.data.desc_cache.get_per_system_descriptor",
+        lambda system, **kwargs: system.features,
+    )
+    model = SimpleNamespace(pretrained="model", model_branch=None, pooling="mean")
+    read = _fold_reader(systems, ["A"] * len(systems), "energy", "composition", model)
+    features, targets = read({"A"})
+    np.testing.assert_allclose(features, [[4, 6]])
+    np.testing.assert_allclose(targets, [3])
