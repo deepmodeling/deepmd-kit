@@ -44,6 +44,7 @@ from typing import (
     overload,
 )
 
+import array_api_compat
 import lmdb
 import msgpack
 import numpy as np
@@ -3250,8 +3251,6 @@ def collate_lmdb_frames(
     dict[str, Any]
         One collated batch.
     """
-    import array_api_compat
-
     if not frames:
         raise ValueError("collate_lmdb_frames requires at least one frame")
 
@@ -4243,7 +4242,8 @@ class DistributedLmdbBatchSampler:
 
 def _periodic_cells(boxes: np.ndarray) -> np.ndarray:
     """Return one periodicity flag per flattened cell."""
-    return ~np.isclose(boxes.reshape(-1, 9), 0.0).all(axis=1)
+    xp = array_api_compat.array_namespace(boxes)
+    return ~xp.all(xp.abs(xp.reshape(boxes, (-1, 9))) <= 1e-8, axis=1)
 
 
 def _is_periodic(box: np.ndarray | None) -> bool:
@@ -4392,7 +4392,8 @@ class LmdbTestData:
         """Decode a cell at the precision used for test batches."""
         dtype = self._resolve_dtype("box")
         if isinstance(box, np.ndarray):
-            return box.reshape(9).astype(dtype, copy=False)
+            xp = array_api_compat.array_namespace(box)
+            return xp.astype(xp.reshape(box, (9,)), dtype, copy=False)
         return np.zeros(9, dtype=dtype)
 
     def _select_frames(
@@ -4789,7 +4790,8 @@ class LmdbTestData:
             if boxes
             else np.zeros((0, 9), dtype=self._resolve_dtype("box"))
         )
-        if np.any(_periodic_cells(result["box"]) != self.pbc):
+        xp = array_api_compat.array_namespace(result["box"])
+        if xp.any(_periodic_cells(result["box"]) != self.pbc):
             raise ValueError(
                 "LMDB test frames mix periodic and nonperiodic boundary conditions. "
                 "Test periodic and nonperiodic systems separately."
