@@ -128,7 +128,7 @@ def get_sezm_model(
                 "DPA4/SeZM spin models require model.spin.scheme='native' "
                 "('native:soc' or 'native:nonsoc' select the mode)."
             )
-        return get_native_spin_model(data)
+        return get_native_spin_model(data, composition_pairs=composition_pairs)
     bridging_method = str(data.get("bridging_method", "none"))
     if bridging_method.lower() not in ("none", ""):
         raise ValueError(
@@ -230,7 +230,9 @@ def get_standard_model(data: dict) -> BaseModel:
     return _model_factory.get_standard_model(data)
 
 
-def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
+def get_native_spin_model(
+    data: dict, *, composition_pairs: list[list[int]] | None = None
+) -> NativeSpinEnergyModel:
     """Build a pt_expt native (virtual-atom-free) spin model.
 
     Mirrors :func:`deepmd.dpmodel.model.model.get_native_spin_model`: no
@@ -250,6 +252,8 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
     data : dict
         The data to construct the model. Must carry a top-level ``"spin"``
         key with a native scheme (``native:soc`` or ``native:nonsoc``).
+    composition_pairs : list of pairs or None
+        Pair exclusions specified by the parent composition.
     """
     data = copy.deepcopy(data)
     spin_cfg = data.pop("spin")
@@ -266,11 +270,11 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
         spin_cfg.get("scheme", "deepspin")
     )
     model_type = str(data.get("type", "standard")).lower()
-    backbone_builder = (
-        get_sezm_model if model_type in ("dpa4", "sezm") else get_standard_model
-    )
     try:
-        backbone_model = backbone_builder(data)
+        if model_type in ("dpa4", "sezm"):
+            backbone_model = get_sezm_model(data, composition_pairs=composition_pairs)
+        else:
+            backbone_model = get_standard_model(data)
     except TypeError as err:
         if "use_spin" not in str(err):
             # Unrelated construction error (e.g. a bogus fitting kwarg):

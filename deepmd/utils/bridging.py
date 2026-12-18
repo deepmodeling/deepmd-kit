@@ -326,9 +326,9 @@ def resolve_sezm_pair_exclude_types(
     else:
         pair_exclude_types = descriptor_exclude_types
         # A matching parent composition has already resolved these exclusions.
-        if descriptor_exclude_types and descriptor_exclude_types != [
-            list(pair) for pair in composition_pairs or []
-        ]:
+        if descriptor_exclude_types and {
+            frozenset(pair) for pair in descriptor_exclude_types
+        } != {frozenset(pair) for pair in composition_pairs or []}:
             warnings.warn(
                 "Using descriptor.exclude_types to exclude pairs from the entire "
                 "model is deprecated. Set pair_exclude_types on the model instead.",
