@@ -4372,7 +4372,8 @@ class LmdbTestData:
             lmdb_type_map=self._lmdb_type_map,
         )
 
-        # Detect PBC from the first retained frame.
+        # Keep the original precision for box requirements registered after construction.
+        self._probe_box = None
         self.pbc = True
         first = next(
             (indices[0] for indices in self._nloc_groups.values() if len(indices)), None
@@ -4382,8 +4383,8 @@ class LmdbTestData:
                 raw = transaction.get(format(first, self._frame_fmt).encode())
             if raw is not None:
                 frame = _remap_keys(msgpack.unpackb(raw, raw=False))
-                box = _decode_value(frame.get("box"), copy_arrays=False)
-                self.pbc = _is_periodic(self._test_box(box))
+                self._probe_box = _decode_value(frame.get("box"), copy_arrays=True)
+                self.pbc = _is_periodic(self._test_box(self._probe_box))
 
         self.mixed_type = True
 
@@ -4617,6 +4618,8 @@ class LmdbTestData:
             source_policy=source_policy,
         )
         self._requirements[key] = requirement.dict
+        if key == "box" and self._probe_box is not None:
+            self.pbc = _is_periodic(self._test_box(self._probe_box))
         self._uniform_availability = None
         self._availability_indices.clear()
         self._full_availability_index = None

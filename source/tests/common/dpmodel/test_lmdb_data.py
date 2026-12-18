@@ -1246,6 +1246,14 @@ class TestLmdbDataReader(unittest.TestCase):
             data = LmdbTestData(path, self._type_map, shuffle_test=False)
             data.get_test()
             self.assertFalse(data.pbc)
+        for dtype, periodic in [
+            (np.float64, True),
+            (np.float32, False),
+            (np.float64, True),
+        ]:
+            data.add("box", 9, dtype=dtype)
+            self.assertEqual(data.pbc, periodic)
+            self.assertEqual(data.get_test()["box"].dtype, dtype)
 
     def test_mixed_periodicity_is_rejected(self):
         for missing, zero in ((0, False), (1, False), (0, True), (1, True)):
