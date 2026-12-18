@@ -415,6 +415,7 @@ class TestValidationHelpers(unittest.TestCase):
     def test_full_validator_restores_top_k_checkpoints(self) -> None:
         train_infos = {
             BEST_METRIC_NAME_INFO_KEY: "e:mae",
+            f"{TOPK_RECORDS_INFO_KEY}_normalization": "current",
             TOPK_RECORDS_INFO_KEY: [
                 {"metric": 1.0, "step": 20},
                 {"metric": 2.0, "step": 10},
