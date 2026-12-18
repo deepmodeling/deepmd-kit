@@ -1232,6 +1232,61 @@ class TestLmdbDataReader(unittest.TestCase):
             LmdbTestData(self._lmdb_path, type_map=self._type_map)
             self.assertEqual(opens, [True, True])
 
+    def test_probe_uses_batch_precision(self):
+        from unittest.mock import (
+            patch,
+        )
+
+        path = _create_lmdb(f"{self._tmpdir.name}/precision", nframes=1)
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            frame = _make_frame()
+            frame["cells"]["data"] = (np.eye(3) * 1.00000001e-8).tobytes()
+            txn.put(b"000000000000", msgpack.packb(frame, use_bin_type=True))
+        with patch.object(lmdb_data_module, "GLOBAL_NP_FLOAT_PRECISION", np.float32):
+            data = LmdbTestData(path, self._type_map, shuffle_test=False)
+            data.get_test()
+            self.assertFalse(data.pbc)
+        for dtype, periodic in [
+            (np.float64, True),
+            (np.float32, False),
+            (np.float64, True),
+        ]:
+            data.add("box", 9, dtype=dtype)
+            self.assertEqual(data.pbc, periodic)
+            self.assertEqual(data.get_test()["box"].dtype, dtype)
+
+    def test_mixed_periodicity_is_rejected(self):
+        for missing, zero in ((0, False), (1, False), (0, True), (1, True)):
+            path = _create_lmdb(f"{self._tmpdir.name}/mixed{missing}{zero}", nframes=2)
+            env = lmdb.open(path)
+            with env.begin(write=True) as txn:
+                frame = _make_frame()
+                if zero:
+                    frame["cells"]["data"] = bytes(len(frame["cells"]["data"]))
+                else:
+                    del frame["cells"]
+                txn.put(
+                    format(missing, "012d").encode(),
+                    msgpack.packb(frame, use_bin_type=True),
+                )
+            env.close()
+            groups = make_neighbor_stat_data(path, self._type_map).data_systems
+            self.assertEqual(
+                [group.pbc for group in groups], [missing != 0, missing != 1]
+            )
+            for group in groups:
+                batch = group._load_set(group.dirs[0])
+                self.assertEqual(len(batch["coord"]), 1)
+                self.assertEqual(batch["box"] is not None, group.pbc)
+            data = LmdbTestData(path, self._type_map, shuffle_test=False)
+            with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
+                data.get_test()
+            with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
+                list(data.iter_test(chunk_atoms=6))
+            for indices in ([1], [0, 1]):
+                with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
+                    data.get_test_by_indices(indices)
+
     def test_frame_tables_are_arrays_not_python_lists(self):
         """The per-frame tables must not be Python lists.
 
@@ -2177,9 +2232,13 @@ class TestTypeMapRemapping(unittest.TestCase):
                     txn.put(b"000000000000", msgpack.packb(frame, use_bin_type=True))
                 test_data = LmdbTestData(path, type_map=["H", "O"], shuffle_test=False)
                 self.assertEqual(test_data.pbc, box_kind in ("cells", "box"))
-                np.testing.assert_array_equal(
-                    test_data.get_test_by_indices([1])["type"], [[1, -1, 0]]
-                )
+                if test_data.pbc:
+                    np.testing.assert_array_equal(
+                        test_data.get_test_by_indices([1])["type"], [[1, -1, 0]]
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, "periodic and nonperiodic"):
+                        test_data.get_test_by_indices([1])
                 with self.assertRaisesRegex(ValueError, "frame 0.*He.*model type_map"):
                     test_data.get_test_by_indices([0])
 
