@@ -3,6 +3,7 @@
 
 import copy
 import unittest
+import warnings
 
 import torch
 
@@ -209,7 +210,8 @@ class TestGetModelDPA4(unittest.TestCase):
         """descriptor.exclude_types propagates when pair_exclude_types absent."""
         raw = _make_raw_model_config()
         raw["descriptor"]["exclude_types"] = [[0, 1]]
-        model = get_model(raw)
+        with self.assertWarnsRegex(DeprecationWarning, "pair_exclude_types"):
+            model = get_model(raw)
         self.assertEqual(model.atomic_model.pair_exclude_types, [[0, 1]])
 
     def test_normalized_long_range_pair_exclusions(self) -> None:
@@ -220,18 +222,58 @@ class TestGetModelDPA4(unittest.TestCase):
                     bridging_method=method, long_range={"type": "latent_charge"}
                 )
                 raw["descriptor"]["exclude_types"] = [[0, 1]]
-                model = get_model(_normalize_model(copy.deepcopy(raw)))
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", DeprecationWarning)
+                    model = get_model(_normalize_model(copy.deepcopy(raw)))
+                self.assertEqual(
+                    sum(
+                        "Using descriptor.exclude_types" in str(w.message)
+                        for w in caught
+                    ),
+                    1,
+                )
                 self.assertEqual(model.atomic_model.get_pair_exclude_types(), [[0, 1]])
                 raw["pair_exclude_types"] = []
                 with self.assertRaisesRegex(ValueError, "must match"):
                     get_model(_normalize_model(raw))
+
+    def test_linear_child_pair_exclusion_warning(self) -> None:
+        for native_spin in (False, True):
+            with self.subTest(native_spin=native_spin):
+                child = _make_raw_model_config()
+                if native_spin:
+                    child["spin"] = {"use_spin": [True, False], "scheme": "native"}
+                child["descriptor"]["exclude_types"] = [(0, 1), (1, 1)]
+                model = {
+                    "type": "linear_ener",
+                    "type_map": child["type_map"],
+                    "weights": "sum",
+                    "models": [child],
+                }
+                with self.assertWarnsRegex(DeprecationWarning, "pair_exclude_types"):
+                    get_model(copy.deepcopy(model))
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "error", "Using descriptor.exclude_types", DeprecationWarning
+                    )
+                    model["pair_exclude_types"] = [[0, 1], [1, 1]]
+                    get_model(copy.deepcopy(model))
+                    model["pair_exclude_types"] = [(1, 1), (1, 0)]
+                    get_model(copy.deepcopy(model))
+                child["pair_exclude_types"] = []
+                with self.assertRaisesRegex(ValueError, "must match"):
+                    get_model(model)
 
     def test_pair_exclude_types_consistent(self) -> None:
         """Matching pair_exclude_types and descriptor.exclude_types are accepted."""
         raw = _make_raw_model_config()
         raw["descriptor"]["exclude_types"] = [[0, 1]]
         raw["pair_exclude_types"] = [[0, 1]]
-        model = get_model(raw)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error", "Using descriptor.exclude_types", DeprecationWarning
+            )
+            model = get_model(raw)
         self.assertEqual(model.atomic_model.pair_exclude_types, [[0, 1]])
 
     def test_pair_exclude_types_mismatch_raises(self) -> None:

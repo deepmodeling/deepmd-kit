@@ -32,6 +32,7 @@ handling can drift.
 """
 
 import copy
+import warnings
 from typing import (
     Any,
 )
@@ -46,6 +47,7 @@ __all__ = [
     "expand_bridging_method",
     "is_bridged_sezm_config",
     "resolve_bridging_options",
+    "resolve_sezm_pair_exclude_types",
     "route_canonical_learned_options",
 ]
 
@@ -307,6 +309,35 @@ def concise_bridging_options(data: dict) -> dict:
     )
 
 
+def resolve_sezm_pair_exclude_types(
+    data: dict, *, composition_pairs: list[list[int]] | None = None
+) -> list[list[int]]:
+    """Resolve the pair exclusions shared by a DPA4 model and its descriptor."""
+    descriptor_exclude_types = [
+        list(pair) for pair in (data.get("descriptor", {}).get("exclude_types") or [])
+    ]
+    if "pair_exclude_types" in data:
+        pair_exclude_types = [list(pair) for pair in (data["pair_exclude_types"] or [])]
+        if descriptor_exclude_types and descriptor_exclude_types != pair_exclude_types:
+            raise ValueError(
+                "SeZM `pair_exclude_types` and `descriptor.exclude_types` must match "
+                "when both are provided."
+            )
+    else:
+        pair_exclude_types = descriptor_exclude_types
+        # A matching parent composition has already resolved these exclusions.
+        if descriptor_exclude_types and {
+            frozenset(pair) for pair in descriptor_exclude_types
+        } != {frozenset(pair) for pair in composition_pairs or []}:
+            warnings.warn(
+                "Using descriptor.exclude_types to exclude pairs from the entire "
+                "model is deprecated. Set pair_exclude_types on the model instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+    return pair_exclude_types
+
+
 def expand_bridging_method(data: dict) -> dict:
     """Expand the ``bridging_method`` sugar into a ``linear_ener`` config.
 
@@ -355,20 +386,7 @@ def expand_bridging_method(data: dict) -> dict:
     data = copy.deepcopy(data)
     options = concise_bridging_options(data)
 
-    # Legacy promotion (pt `type: "dpa4"` semantics): a descriptor-scoped
-    # exclusion also governs the analytical term of a bridged model.
-    descriptor_exclude_types = [
-        list(pair) for pair in (data.get("descriptor", {}).get("exclude_types") or [])
-    ]
-    if "pair_exclude_types" in data:
-        pair_exclude_types = [list(pair) for pair in (data["pair_exclude_types"] or [])]
-        if descriptor_exclude_types and descriptor_exclude_types != pair_exclude_types:
-            raise ValueError(
-                "SeZM `pair_exclude_types` and `descriptor.exclude_types` must match "
-                "when both are provided."
-            )
-    else:
-        pair_exclude_types = descriptor_exclude_types
+    pair_exclude_types = resolve_sezm_pair_exclude_types(data)
 
     learned = {key: value for key, value in data.items() if key not in _NON_CHILD_KEYS}
     learned["type"] = model_type

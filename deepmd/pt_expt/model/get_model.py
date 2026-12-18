@@ -8,6 +8,9 @@ constructed objects are ``torch.nn.Module`` subclasses.
 
 import copy
 import logging
+from functools import (
+    partial,
+)
 
 from deepmd.dpmodel.atomic_model.dp_atomic_model import DPAtomicModel as DPAtomicModelDP
 from deepmd.dpmodel.atomic_model.inner_potential import (
@@ -54,6 +57,7 @@ from deepmd.pt_expt.model.spin_ener_model import (
 )
 from deepmd.utils.bridging import (
     expand_bridging_method,
+    resolve_sezm_pair_exclude_types,
 )
 from deepmd.utils.spin import (
     Spin,
@@ -90,7 +94,9 @@ _model_factory = BackendModelFactory(
 get_zbl_model = _model_factory.get_zbl_model
 
 
-def get_sezm_model(data: dict) -> BaseModel:
+def get_sezm_model(
+    data: dict, *, composition_pairs: list[list[int]] | None = None
+) -> BaseModel:
     """Build a pt_expt energy model from a DPA4/SeZM model config.
 
     Mirrors :func:`deepmd.pt.model.model.get_sezm_model` so that dpa4/sezm
@@ -122,7 +128,7 @@ def get_sezm_model(data: dict) -> BaseModel:
                 "DPA4/SeZM spin models require model.spin.scheme='native' "
                 "('native:soc' or 'native:nonsoc' select the mode)."
             )
-        return get_native_spin_model(data)
+        return get_native_spin_model(data, composition_pairs=composition_pairs)
     bridging_method = str(data.get("bridging_method", "none"))
     if bridging_method.lower() not in ("none", ""):
         raise ValueError(
@@ -160,19 +166,9 @@ def get_sezm_model(data: dict) -> BaseModel:
             f"fitting_net type '{data['fitting_net']['type']}'."
         )
 
-    # keep descriptor.exclude_types and model pair_exclude_types consistent
-    descriptor_exclude_types = [
-        list(pair) for pair in (data["descriptor"].get("exclude_types") or [])
-    ]
-    if "pair_exclude_types" in data:
-        pair_exclude_types = [list(pair) for pair in (data["pair_exclude_types"] or [])]
-        if descriptor_exclude_types and descriptor_exclude_types != pair_exclude_types:
-            raise ValueError(
-                "SeZM `pair_exclude_types` and `descriptor.exclude_types` must match "
-                "when both are provided."
-            )
-    else:
-        pair_exclude_types = descriptor_exclude_types
+    pair_exclude_types = resolve_sezm_pair_exclude_types(
+        data, composition_pairs=composition_pairs
+    )
     data["pair_exclude_types"] = pair_exclude_types
     data["descriptor"]["exclude_types"] = copy.deepcopy(pair_exclude_types)
 
@@ -234,7 +230,9 @@ def get_standard_model(data: dict) -> BaseModel:
     return _model_factory.get_standard_model(data)
 
 
-def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
+def get_native_spin_model(
+    data: dict, *, composition_pairs: list[list[int]] | None = None
+) -> NativeSpinEnergyModel:
     """Build a pt_expt native (virtual-atom-free) spin model.
 
     Mirrors :func:`deepmd.dpmodel.model.model.get_native_spin_model`: no
@@ -254,6 +252,8 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
     data : dict
         The data to construct the model. Must carry a top-level ``"spin"``
         key with a native scheme (``native:soc`` or ``native:nonsoc``).
+    composition_pairs : list of pairs or None
+        Pair exclusions specified by the parent composition.
     """
     data = copy.deepcopy(data)
     spin_cfg = data.pop("spin")
@@ -270,11 +270,11 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
         spin_cfg.get("scheme", "deepspin")
     )
     model_type = str(data.get("type", "standard")).lower()
-    backbone_builder = (
-        get_sezm_model if model_type in ("dpa4", "sezm") else get_standard_model
-    )
     try:
-        backbone_model = backbone_builder(data)
+        if model_type in ("dpa4", "sezm"):
+            backbone_model = get_sezm_model(data, composition_pairs=composition_pairs)
+        else:
+            backbone_model = get_standard_model(data)
     except TypeError as err:
         if "use_spin" not in str(err):
             # Unrelated construction error (e.g. a bogus fitting kwarg):
@@ -300,7 +300,9 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
     return NativeSpinEnergyModel(atomic_model_=backbone_model.atomic_model, spin=spin)
 
 
-def _dpa4_family_child_builder(sub: dict) -> "BaseModel | None":
+def _dpa4_family_child_builder(
+    sub: dict, *, composition_pairs: list[list[int]] | None = None
+) -> "BaseModel | None":
     """Route DPA4/SeZM linear children through the family builder.
 
     A ``linear_ener`` child of the DPA4/SeZM model type must get exactly
@@ -316,6 +318,8 @@ def _dpa4_family_child_builder(sub: dict) -> "BaseModel | None":
     sub : dict
         The sub-model config (``type_map`` and any derived clamp radii
         already injected by the shared linear builder).
+    composition_pairs : list of pairs or None
+        Exclusions already resolved on the parent composition.
     """
     family_types = ("dpa4", "sezm")
     model_type = str(sub.get("type", "standard")).lower()
@@ -325,7 +329,7 @@ def _dpa4_family_child_builder(sub: dict) -> "BaseModel | None":
     )
     if model_type not in family_types and descriptor_type not in family_types:
         return None
-    return get_sezm_model(sub).atomic_model
+    return get_sezm_model(sub, composition_pairs=composition_pairs).atomic_model
 
 
 def get_linear_model(model_params: dict) -> BaseModel:
@@ -371,7 +375,10 @@ def get_linear_model(model_params: dict) -> BaseModel:
                 sub["descriptor"]["spin_mode"] = spin_mode
     composed = _model_factory.get_linear_atomic_model(
         model_params,
-        descriptor_child_builder=_dpa4_family_child_builder,
+        descriptor_child_builder=partial(
+            _dpa4_family_child_builder,
+            composition_pairs=model_params.get("pair_exclude_types"),
+        ),
     )
     if spin is not None:
         if not composed.supports_native_spin():

@@ -2604,6 +2604,13 @@ class TestSeZMModelBridging(unittest.TestCase):
         model_zbl.load_state_dict(model_plain.state_dict(), strict=False)
         return model_plain, model_zbl
 
+    def test_descriptor_pair_exclusion_warning(self) -> None:
+        for method in ("none", "ZBL"):
+            params = self._build_model_params(bridging_method=method)
+            params["descriptor"]["exclude_types"] = [[0, 1]]
+            with self.assertWarnsRegex(DeprecationWarning, "pair_exclude_types"):
+                get_sezm_model(params)
+
     def test_zbl_respects_exclusions(self) -> None:
         """Excluded pairs and atoms leave the analytical term as they leave the learned one.
 
