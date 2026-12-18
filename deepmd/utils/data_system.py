@@ -636,12 +636,29 @@ class DeepmdDataSystem:
         """
         b_data = {}
         max_natoms = max(bb["natoms_vec"][0] for bb in batch_data)
+        ntypes = self.get_ntypes()
         # natoms_vec
-        natoms_vec = np.zeros(2 + self.get_ntypes(), dtype=int)
+        natoms_vec = np.zeros(2 + ntypes, dtype=int)
         natoms_vec[0:3] = max_natoms
         b_data["natoms_vec"] = natoms_vec
-        # real_natoms_vec
-        real_natoms_vec = np.vstack([bb["natoms_vec"] for bb in batch_data])
+        # real_natoms_vec: use each source frame's actual composition when
+        # present (mixed-type children whose type.raw is a placeholder), and
+        # fall back to the fixed system natoms_vec for fixed-composition data.
+        real_natoms_rows = []
+        for bb in batch_data:
+            if "real_natoms_vec" in bb:
+                row = np.asarray(bb["real_natoms_vec"], dtype=int)
+                row = row.reshape(-1, row.shape[-1])
+                if row.shape[1] < 2 + ntypes:
+                    padded = np.zeros((row.shape[0], 2 + ntypes), dtype=int)
+                    padded[:, : row.shape[1]] = row
+                    row = padded
+                real_natoms_rows.append(row)
+            else:
+                real_natoms_rows.append(
+                    np.asarray(bb["natoms_vec"], dtype=int).reshape(1, -1)
+                )
+        real_natoms_vec = np.vstack(real_natoms_rows)
         b_data["real_natoms_vec"] = real_natoms_vec
         # type
         type_vec = np.full((len(batch_data), max_natoms), -1, dtype=int)
@@ -771,6 +788,78 @@ class DeepmdDataSystem:
     def get_epoch_batch_counts(self, world_size: int) -> np.ndarray:
         """Return optimizer workloads for the replicated NumPy data reader."""
         return np.asarray(self.nbatches, dtype=np.float64) / world_size
+
+    def get_stat_coverage_pool(self, sys_idx: int) -> int:
+        """Return the coverage pool identifier for statistical system ``sys_idx``.
+
+        Under ``batch_size="mixed:N"``, every statistical system draws from the
+        same shared pool, so coverage is checked once across all of them.
+        """
+        if self.mixed_systems:
+            return 0
+        return sys_idx
+
+    def has_stat_label(self, sys_idx: int, key: str) -> bool:
+        """Return whether statistical system ``sys_idx`` (or mixed pool) can provide ``key``."""
+        if self.mixed_systems:
+            return any(ds.has_stat_label(key) for ds in self.data_systems)
+        return self.data_systems[sys_idx].has_stat_label(key)
+
+    def get_stat_possible_types(self, sys_idx: int) -> np.ndarray | None:
+        """Return model type indices that can appear in statistical system ``sys_idx``."""
+        if self.mixed_systems:
+            return np.arange(self.get_ntypes(), dtype=np.int64)
+        return self.data_systems[sys_idx].get_mixed_type_possible_types()
+
+    def get_stat_type_coverage(
+        self, sys_idx: int
+    ) -> tuple[np.ndarray | None, list[list[tuple[int, int]]] | None]:
+        """Return type counts and candidate ``(system_idx, frame_idx)`` tokens."""
+        if self.mixed_systems:
+            ntypes = int(self.get_ntypes())
+            counts = np.zeros(ntypes, dtype=np.int64)
+            candidate_frames: list[list[tuple[int, int]]] = [[] for _ in range(ntypes)]
+            for system_idx, data_system in enumerate(self.data_systems):
+                system_counts, frames_for_type = data_system.get_mixed_type_coverage()
+                if system_counts is None or frames_for_type is None:
+                    system_counts = np.asarray(
+                        self.natoms_vec[system_idx][2:], dtype=np.int64
+                    )
+                    # Fixed composition does not imply identical geometry: a later
+                    # frame may pass the pair-margin filter when the first one fails.
+                    nframes = int(data_system.nframes)
+                    frames_for_type = [
+                        list(range(nframes)) if count > 0 else []
+                        for count in system_counts
+                    ]
+                counts[: len(system_counts)] += system_counts
+                for type_i, frames in enumerate(frames_for_type):
+                    candidate_frames[type_i].extend(
+                        (system_idx, frame_idx) for frame_idx in frames
+                    )
+            return counts, candidate_frames
+
+        counts, frames_for_type = self.data_systems[sys_idx].get_mixed_type_coverage()
+        if counts is None or frames_for_type is None:
+            return None, None
+        return counts, [
+            [(sys_idx, frame_idx) for frame_idx in frames] for frames in frames_for_type
+        ]
+
+    def get_stat_frame_batch(
+        self, sys_idx: int, token: tuple[int, int]
+    ) -> dict[str, Any]:
+        """Load one candidate frame in the batch layout of statistical system ``sys_idx``."""
+        del sys_idx
+        system_idx, frame_idx = token
+        frame_batch = self.data_systems[system_idx].get_single_batch(frame_idx)
+        frame_batch["natoms_vec"] = self.natoms_vec[system_idx].astype(np.int32)
+        frame_batch["default_mesh"] = self.default_mesh[system_idx]
+        if not self.mixed_systems:
+            return frame_batch
+        # Reuse the production mixed-batch merger so atomic arrays, labels, and
+        # real_natoms_vec follow the exact same rules as randomly sampled batches.
+        return self._merge_batch_data([frame_batch])
 
     def print_summary(self, name: str) -> None:
         print_summary(
