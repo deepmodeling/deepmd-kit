@@ -94,7 +94,9 @@ _model_factory = BackendModelFactory(
 get_zbl_model = _model_factory.get_zbl_model
 
 
-def get_sezm_model(data: dict) -> BaseModel:
+def get_sezm_model(
+    data: dict, *, composition_pairs: list[list[int]] | None = None
+) -> BaseModel:
     """Build a pt_expt energy model from a DPA4/SeZM model config.
 
     Mirrors :func:`deepmd.pt.model.model.get_sezm_model` so that dpa4/sezm
@@ -164,7 +166,9 @@ def get_sezm_model(data: dict) -> BaseModel:
             f"fitting_net type '{data['fitting_net']['type']}'."
         )
 
-    pair_exclude_types = resolve_sezm_pair_exclude_types(data)
+    pair_exclude_types = resolve_sezm_pair_exclude_types(
+        data, composition_pairs=composition_pairs
+    )
     data["pair_exclude_types"] = pair_exclude_types
     data["descriptor"]["exclude_types"] = copy.deepcopy(pair_exclude_types)
 
@@ -321,14 +325,7 @@ def _dpa4_family_child_builder(
     )
     if model_type not in family_types and descriptor_type not in family_types:
         return None
-    if (
-        composition_pairs
-        and "pair_exclude_types" not in sub
-        and isinstance(descriptor, dict)
-        and descriptor.get("exclude_types") == composition_pairs
-    ):
-        sub = {**sub, "pair_exclude_types": composition_pairs}
-    return get_sezm_model(sub).atomic_model
+    return get_sezm_model(sub, composition_pairs=composition_pairs).atomic_model
 
 
 def get_linear_model(model_params: dict) -> BaseModel:

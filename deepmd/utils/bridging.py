@@ -309,7 +309,9 @@ def concise_bridging_options(data: dict) -> dict:
     )
 
 
-def resolve_sezm_pair_exclude_types(data: dict) -> list[list[int]]:
+def resolve_sezm_pair_exclude_types(
+    data: dict, *, composition_pairs: list[list[int]] | None = None
+) -> list[list[int]]:
     """Resolve the pair exclusions shared by a DPA4 model and its descriptor."""
     descriptor_exclude_types = [
         list(pair) for pair in (data.get("descriptor", {}).get("exclude_types") or [])
@@ -323,7 +325,10 @@ def resolve_sezm_pair_exclude_types(data: dict) -> list[list[int]]:
             )
     else:
         pair_exclude_types = descriptor_exclude_types
-        if descriptor_exclude_types:
+        # A matching parent composition has already resolved these exclusions.
+        if descriptor_exclude_types and descriptor_exclude_types != [
+            list(pair) for pair in composition_pairs or []
+        ]:
             warnings.warn(
                 "Using descriptor.exclude_types to exclude pairs from the entire "
                 "model is deprecated. Set pair_exclude_types on the model instead.",
