@@ -938,8 +938,7 @@ TEST(TabulateExtrapolate, ZeroCoarseRowsHighTailUsesFineRowOrigin) {
   // dx from the fine-row origin lower + last_idx * stride0.
   const std::vector<double> info_zero_extrap = {0.0, 1.0, 1.0, 0.5, 1.0, -1.0};
   const std::vector<double> id_table = {
-      0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
-      0.5, 1.0, 0.0, 0.0, 0.0, 0.0,
+      0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0,
   };
   for (const double probe : {0.75, 1.0, 1.25}) {
     std::vector<double> out(1, 0.0);
