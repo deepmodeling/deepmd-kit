@@ -170,6 +170,9 @@ from deepmd.pt_expt.train.gradient import (
     clip_grad_norm_,
     separate_gradient_storage,
 )
+from deepmd.pt_expt.train.profiling import (
+    TraceOutput,
+)
 from deepmd.pt_expt.train.utils import (
     MatmulPrecisionPolicy,
     count_parameters,
@@ -2006,6 +2009,10 @@ class Trainer(AbstractTrainer):
         self.is_distributed = dist.is_available() and dist.is_initialized()
         self.rank = dist.get_rank() if self.is_distributed else 0
         self.world_size = dist.get_world_size() if self.is_distributed else 1
+        self.trace_output = TraceOutput.from_config(
+            training_params, self.rank, self.world_size
+        )
+        self.profiler = None
         self.task_sampling = task_sampling_mode(training_params, self.num_model)
         # Keep task draws separate from rank-local data-loader draws.
         self._task_rng = make_task_rng(
@@ -3729,16 +3736,31 @@ class Trainer(AbstractTrainer):
                     purge_step=self.start_step + 1,
                 )
 
+        self.profiler = self.trace_output.create_profiler(
+            self.num_steps - self.start_step
+        )
+        if self.profiler is not None:
+            self.profiler.start()
+
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:
-        if self.writer is not None:
-            try:
-                self.writer.close()
-            except Exception:
-                if not self._training_failed:
-                    raise
-                log.exception("Could not close the training writer")
-            finally:
-                self.writer = None
+        try:
+            if self.profiler is not None:
+                self._close_resource(self.profiler.stop, "profiler")
+        finally:
+            self.profiler = None
+            writer, self.writer = self.writer, None
+            if writer is not None:
+                self._close_resource(writer.close, "writer")
+
+    def _close_resource(self, close: Callable[[], None], name: str) -> None:
+        """Keep the first failure while releasing all training resources."""
+        try:
+            close()
+        except Exception:
+            if not self._training_failed:
+                self._training_failed = True
+                raise
+            log.exception("Could not close the training %s", name)
 
     def _write_train_event(
         self, task_key: str, step: int, metrics: dict[str, Any], lr: float
@@ -3832,7 +3854,7 @@ class Trainer(AbstractTrainer):
             step == 0 or (step + 1) % self.tensorboard_freq == 0
         ):
             self._write_train_event(task_key, step + 1, more_loss, cur_lr_sched)
-        return TrainStepResult(
+        result = TrainStepResult(
             task_key=task_key,
             step=step,
             train_results=(
@@ -3850,6 +3872,10 @@ class Trainer(AbstractTrainer):
                 "cur_lr_sched": cur_lr_sched,
             },
         )
+
+        if self.profiler is not None:
+            self.profiler.step()
+        return result
 
     def evaluate_training(
         self,
