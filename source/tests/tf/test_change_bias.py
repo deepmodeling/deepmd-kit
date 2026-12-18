@@ -201,8 +201,9 @@ class TestChangeBias(unittest.TestCase):
         )
         jdata["training"]["validation_data"]["systems"] = [str(data_dir)]
         del jdata["training"]["numb_steps"]
-        jdata["training"]["numb_epoch"] = 1
-        jdata["training"]["save_freq"] = 1
+        jdata["training"]["numb_epoch"] = 6
+        jdata["learning_rate"]["warmup_steps"] = 10
+        jdata["training"]["save_freq"] = 5
         jdata["training"]["save_ckpt"] = str(checkpoint_dir / "model.ckpt")
 
         # Write modified config
@@ -253,15 +254,32 @@ class TestChangeBias(unittest.TestCase):
         self.assertTrue(output_file.exists())
         self.assertTrue(output_file.stat().st_size > 0, "Output model file is empty")
 
-        shutil.rmtree(second / "set.000")
-        relocated = self.temp_path / "relocated.pb"
-        change_bias(
-            INPUT=str(checkpoint_file),
-            mode="change",
-            system=str(data_dir),
-            output=str(relocated),
-        )
-        self.assertGreater(relocated.stat().st_size, 0)
+        tf = change_bias_module.tf
+        warmup_checkpoint = str(checkpoint_file) + "-5"
+        self.assertEqual(tf.train.load_variable(warmup_checkpoint, "global_step"), 5)
+        tf.train.update_checkpoint_state(str(checkpoint_dir), warmup_checkpoint)
+        for removed in (second / "set.000", second):
+            shutil.rmtree(removed)
+            relocated = self.temp_path / f"relocated-{removed.name}.pb"
+            change_bias(
+                INPUT=str(checkpoint_file),
+                mode="change",
+                system=str(data_dir),
+                output=str(relocated),
+            )
+            self.assertGreater(relocated.stat().st_size, 0)
+
+        shutil.copytree(data_dir, second)
+        jdata["training"]["training_data"]["batch_size"] = [1]
+        input_json_path.write_text(json.dumps(jdata))
+        with self.assertRaisesRegex(ValueError, "batch_size"):
+            change_bias(
+                INPUT=str(checkpoint_file),
+                mode="change",
+                system=str(data_dir),
+                output=str(output_file),
+            )
+        jdata["training"]["training_data"]["batch_size"] = 1
 
         # Load original model to verify structure
         original_run_opt = RunOptions(init_model=str(checkpoint_dir), log_level=20)

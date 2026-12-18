@@ -48,6 +48,9 @@ from deepmd.tf.utils.compat import (
 from deepmd.tf.utils.sess import (
     run_sess,
 )
+from deepmd.utils.data_config import (
+    data_group_configs,
+)
 from deepmd.utils.data_system import (
     DeepmdDataSystem,
     get_data,
@@ -219,6 +222,12 @@ def _change_bias_checkpoint_file(
     training_params = jdata.get("training", {})
 
     def epoch_length(_: str) -> int:
+        # Discovery can silently omit a missing root from a list of systems.
+        for group in data_group_configs(training_params["training_data"]):
+            roots = group["systems"]
+            for root in [roots] if isinstance(roots, str) else roots:
+                if not Path(root.partition("#")[0]).exists():
+                    raise FileNotFoundError(root)
         schedule_data = get_data(
             training_params["training_data"], 0, jdata["model"].get("type_map"), None
         )
@@ -238,10 +247,10 @@ def _change_bias_checkpoint_file(
                 epoch_length=epoch_length,
             ).num_steps
         except FileNotFoundError:
-            # Bias adjustment can use the completed step without the original training data.
-            stop_batch = int(
-                tf.train.load_variable(actual_checkpoint_path, "global_step")
-            )
+            # The restored learning-rate graph needs a step after warmup.
+            step = int(tf.train.load_variable(actual_checkpoint_path, "global_step"))
+            warmup = jdata.get("learning_rate", {}).get("warmup_steps", 0)
+            stop_batch = max(step, warmup + 1)
     origin_type_map = jdata["model"].get("origin_type_map", None)
     if origin_type_map is not None and not origin_type_map:
         # get the type_map from data if not provided
