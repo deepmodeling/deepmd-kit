@@ -25,10 +25,26 @@ from .test_data_progress_restart import (
 )
 
 
+@pytest.fixture
+def tensorboard_writer(monkeypatch):
+    import sys
+    from types import (
+        SimpleNamespace,
+    )
+
+    writer = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "torch.utils.tensorboard",
+        SimpleNamespace(SummaryWriter=lambda **kwargs: writer),
+    )
+    return writer
+
+
 @pytest.mark.parametrize(
     ("chrome", "tensorboard"), [(True, False), (False, True), (True, True)]
 )
-def test_training_trace(tmp_path, monkeypatch, chrome, tensorboard):
+def test_training_trace(tmp_path, monkeypatch, tensorboard_writer, chrome, tensorboard):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
@@ -39,10 +55,10 @@ def test_training_trace(tmp_path, monkeypatch, chrome, tensorboard):
         profiling_file="trace.json",
         enable_profiler=tensorboard,
         tensorboard_log_dir="events",
+        tensorboard=True,
+        tensorboard_freq=1,
     )
     trainer = get_trainer(config)
-    trainer.tensorboard_dir = "events"
-    trainer.tensorboard_freq = 1
 
     def mark_tail(task_key, step, more_loss, lr):
         with torch.profiler.record_function(f"train_tail_{step}"):
@@ -232,23 +248,12 @@ def test_successful_training_reports_profiler_error_inside_except(
 
 @pytest.mark.parametrize("training_fails", [False, True])
 def test_training_resources_close_after_curve_error(
-    tmp_path, monkeypatch, training_fails
+    tmp_path, monkeypatch, tensorboard_writer, training_fails
 ):
     monkeypatch.chdir(tmp_path)
     data = tmp_path / "data"
     _write_directory(data)
     config = _config(data, mode="directory", multitask=False)
-    import sys
-    from types import (
-        SimpleNamespace,
-    )
-
-    writer = Mock()
-    monkeypatch.setitem(
-        sys.modules,
-        "torch.utils.tensorboard",
-        SimpleNamespace(SummaryWriter=lambda **kwargs: writer),
-    )
     config["training"].update(numb_steps=2, profiling=True, tensorboard=True)
     trainer = get_trainer(config)
     profiler = Mock()
@@ -274,5 +279,5 @@ def test_training_resources_close_after_curve_error(
         assert real_curve.closed
         profiler.stop.assert_called_once()
         assert trainer.profiler is None
-        writer.close.assert_called_once()
+        tensorboard_writer.close.assert_called_once()
         assert trainer.writer is None
