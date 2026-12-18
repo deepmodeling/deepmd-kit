@@ -54,6 +54,7 @@ from deepmd.pt_expt.model.spin_ener_model import (
 )
 from deepmd.utils.bridging import (
     expand_bridging_method,
+    resolve_sezm_pair_exclude_types,
 )
 from deepmd.utils.spin import (
     Spin,
@@ -160,19 +161,7 @@ def get_sezm_model(data: dict) -> BaseModel:
             f"fitting_net type '{data['fitting_net']['type']}'."
         )
 
-    # keep descriptor.exclude_types and model pair_exclude_types consistent
-    descriptor_exclude_types = [
-        list(pair) for pair in (data["descriptor"].get("exclude_types") or [])
-    ]
-    if "pair_exclude_types" in data:
-        pair_exclude_types = [list(pair) for pair in (data["pair_exclude_types"] or [])]
-        if descriptor_exclude_types and descriptor_exclude_types != pair_exclude_types:
-            raise ValueError(
-                "SeZM `pair_exclude_types` and `descriptor.exclude_types` must match "
-                "when both are provided."
-            )
-    else:
-        pair_exclude_types = descriptor_exclude_types
+    pair_exclude_types = resolve_sezm_pair_exclude_types(data)
     data["pair_exclude_types"] = pair_exclude_types
     data["descriptor"]["exclude_types"] = copy.deepcopy(pair_exclude_types)
 
@@ -325,6 +314,8 @@ def _dpa4_family_child_builder(sub: dict) -> "BaseModel | None":
     )
     if model_type not in family_types and descriptor_type not in family_types:
         return None
+    if isinstance(descriptor, dict) and descriptor.get("exclude_types"):
+        sub = {"pair_exclude_types": descriptor["exclude_types"], **sub}
     return get_sezm_model(sub).atomic_model
 
 

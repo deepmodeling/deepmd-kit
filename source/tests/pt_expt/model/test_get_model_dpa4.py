@@ -3,6 +3,7 @@
 
 import copy
 import unittest
+import warnings
 
 import torch
 
@@ -209,7 +210,8 @@ class TestGetModelDPA4(unittest.TestCase):
         """descriptor.exclude_types propagates when pair_exclude_types absent."""
         raw = _make_raw_model_config()
         raw["descriptor"]["exclude_types"] = [[0, 1]]
-        model = get_model(raw)
+        with self.assertWarnsRegex(DeprecationWarning, "pair_exclude_types"):
+            model = get_model(raw)
         self.assertEqual(model.atomic_model.pair_exclude_types, [[0, 1]])
 
     def test_normalized_long_range_pair_exclusions(self) -> None:
@@ -220,7 +222,16 @@ class TestGetModelDPA4(unittest.TestCase):
                     bridging_method=method, long_range={"type": "latent_charge"}
                 )
                 raw["descriptor"]["exclude_types"] = [[0, 1]]
-                model = get_model(_normalize_model(copy.deepcopy(raw)))
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", DeprecationWarning)
+                    model = get_model(_normalize_model(copy.deepcopy(raw)))
+                self.assertEqual(
+                    sum(
+                        "Using descriptor.exclude_types" in str(w.message)
+                        for w in caught
+                    ),
+                    1,
+                )
                 self.assertEqual(model.atomic_model.get_pair_exclude_types(), [[0, 1]])
                 raw["pair_exclude_types"] = []
                 with self.assertRaisesRegex(ValueError, "must match"):
@@ -231,7 +242,11 @@ class TestGetModelDPA4(unittest.TestCase):
         raw = _make_raw_model_config()
         raw["descriptor"]["exclude_types"] = [[0, 1]]
         raw["pair_exclude_types"] = [[0, 1]]
-        model = get_model(raw)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error", "Using descriptor.exclude_types", DeprecationWarning
+            )
+            model = get_model(raw)
         self.assertEqual(model.atomic_model.pair_exclude_types, [[0, 1]])
 
     def test_pair_exclude_types_mismatch_raises(self) -> None:
