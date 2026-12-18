@@ -572,14 +572,13 @@ class DescrptSeA(NativeOP, BaseDescriptor):
         else:
             # Gather the atoms of each center type so cal_g only runs on them.
             # nonzero keeps the block sizes traceable, unlike int() on a sum.
-            # Its indices are ascending, so the concatenated blocks are in
-            # (stable) sorted order.
             atype_loc = xp.reshape(atype_ext[:, :nloc], (nf * nloc,))
-            unsort_idx = xp.argsort(xp.argsort(atype_loc))
             dev = array_api_compat.device(coord_ext)
+            idx_blocks = []
             gr_blocks = []
             for ti in range(self.ntypes):
                 idx = xp.nonzero(atype_loc == ti)[0]
+                idx_blocks.append(idx)
                 rr_t = xp.take(rr, idx, axis=0)
                 mask_t = xp.take(exclude_mask, idx, axis=0)
                 gr_t = xp.zeros([idx.shape[0], ng, 4], dtype=input_dtype, device=dev)
@@ -591,6 +590,7 @@ class DescrptSeA(NativeOP, BaseDescriptor):
                     gg = self.cal_g(ss, (ti, tt))
                     gr_t += xp.sum(gg[:, :, :, None] * tr[:, :, None, :], axis=1)
                 gr_blocks.append(gr_t)
+            unsort_idx = xp.argsort(xp.concat(idx_blocks, axis=0))
             gr = xp.take(xp.concat(gr_blocks, axis=0), unsort_idx, axis=0)
         gr = xp.reshape(gr, (nf, nloc, ng, 4))
         # nf x nloc x ng x 4
@@ -643,11 +643,12 @@ class DescrptSeA(NativeOP, BaseDescriptor):
                 )
         else:
             atype_loc = xp.reshape(atype_ext[:, :nloc], (nfnl,))
-            unsort_idx = xp.argsort(xp.argsort(atype_loc))
             dev = array_api_compat.device(rr)
+            idx_blocks = []
             gr_blocks = []
             for ti in range(self.ntypes):
                 idx = xp.nonzero(atype_loc == ti)[0]
+                idx_blocks.append(idx)
                 rr_t = xp.take(rr, idx, axis=0)
                 mask_t = xp.take(exclude_mask, idx, axis=0)
                 gr_t = xp.zeros([idx.shape[0], 4, ng], dtype=rr.dtype, device=dev)
@@ -669,6 +670,7 @@ class DescrptSeA(NativeOP, BaseDescriptor):
                         ng,
                     )
                 gr_blocks.append(gr_t)
+            unsort_idx = xp.argsort(xp.concat(idx_blocks, axis=0))
             gr = xp.take(xp.concat(gr_blocks, axis=0), unsort_idx, axis=0)
         return xp.permute_dims(gr, (0, 2, 1))
 
