@@ -8,6 +8,9 @@ constructed objects are ``torch.nn.Module`` subclasses.
 
 import copy
 import logging
+from functools import (
+    partial,
+)
 
 from deepmd.dpmodel.atomic_model.dp_atomic_model import DPAtomicModel as DPAtomicModelDP
 from deepmd.dpmodel.atomic_model.inner_potential import (
@@ -289,7 +292,9 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
     return NativeSpinEnergyModel(atomic_model_=backbone_model.atomic_model, spin=spin)
 
 
-def _dpa4_family_child_builder(sub: dict) -> "BaseModel | None":
+def _dpa4_family_child_builder(
+    sub: dict, *, composition_pairs: list[list[int]] | None = None
+) -> "BaseModel | None":
     """Route DPA4/SeZM linear children through the family builder.
 
     A ``linear_ener`` child of the DPA4/SeZM model type must get exactly
@@ -305,6 +310,8 @@ def _dpa4_family_child_builder(sub: dict) -> "BaseModel | None":
     sub : dict
         The sub-model config (``type_map`` and any derived clamp radii
         already injected by the shared linear builder).
+    composition_pairs : list of pairs or None
+        Exclusions already resolved on the parent composition.
     """
     family_types = ("dpa4", "sezm")
     model_type = str(sub.get("type", "standard")).lower()
@@ -314,8 +321,13 @@ def _dpa4_family_child_builder(sub: dict) -> "BaseModel | None":
     )
     if model_type not in family_types and descriptor_type not in family_types:
         return None
-    if isinstance(descriptor, dict) and descriptor.get("exclude_types"):
-        sub = {"pair_exclude_types": descriptor["exclude_types"], **sub}
+    if (
+        composition_pairs
+        and "pair_exclude_types" not in sub
+        and isinstance(descriptor, dict)
+        and descriptor.get("exclude_types") == composition_pairs
+    ):
+        sub = {**sub, "pair_exclude_types": composition_pairs}
     return get_sezm_model(sub).atomic_model
 
 
@@ -362,7 +374,10 @@ def get_linear_model(model_params: dict) -> BaseModel:
                 sub["descriptor"]["spin_mode"] = spin_mode
     composed = _model_factory.get_linear_atomic_model(
         model_params,
-        descriptor_child_builder=_dpa4_family_child_builder,
+        descriptor_child_builder=partial(
+            _dpa4_family_child_builder,
+            composition_pairs=model_params.get("pair_exclude_types"),
+        ),
     )
     if spin is not None:
         if not composed.supports_native_spin():

@@ -47,6 +47,7 @@ __all__ = [
     "expand_bridging_method",
     "is_bridged_sezm_config",
     "resolve_bridging_options",
+    "resolve_sezm_pair_exclude_types",
     "route_canonical_learned_options",
 ]
 

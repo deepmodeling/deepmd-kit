@@ -237,6 +237,27 @@ class TestGetModelDPA4(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must match"):
                     get_model(_normalize_model(raw))
 
+    def test_linear_child_pair_exclusion_warning(self) -> None:
+        child = _make_raw_model_config()
+        child["descriptor"]["exclude_types"] = [[0, 1]]
+        model = {
+            "type": "linear_ener",
+            "type_map": child["type_map"],
+            "weights": "sum",
+            "models": [child],
+        }
+        with self.assertWarnsRegex(DeprecationWarning, "pair_exclude_types"):
+            get_model(copy.deepcopy(model))
+        model["pair_exclude_types"] = [[0, 1]]
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error", "Using descriptor.exclude_types", DeprecationWarning
+            )
+            get_model(copy.deepcopy(model))
+        child["pair_exclude_types"] = []
+        with self.assertRaisesRegex(ValueError, "must match"):
+            get_model(model)
+
     def test_pair_exclude_types_consistent(self) -> None:
         """Matching pair_exclude_types and descriptor.exclude_types are accepted."""
         raw = _make_raw_model_config()
