@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cmath>
+#include <type_traits>
 
 namespace deepmd {
 
@@ -58,11 +59,12 @@ inline void spline3_switch(double& vv,
 }
 
 template <typename FPTYPE>
-inline void spline5_switch(FPTYPE& vv,
-                           FPTYPE& dd,
-                           const FPTYPE& xx,
-                           const float& rmin,
-                           const float& rmax) {
+inline void spline5_switch(
+    FPTYPE& vv,
+    FPTYPE& dd,
+    const FPTYPE& xx,
+    const typename std::common_type<FPTYPE>::type& rmin,
+    const typename std::common_type<FPTYPE>::type& rmax) {
   if (xx < rmin) {
     dd = (FPTYPE)0.;
     vv = (FPTYPE)1.;
