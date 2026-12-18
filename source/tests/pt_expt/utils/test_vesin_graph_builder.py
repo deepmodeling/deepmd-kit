@@ -21,6 +21,9 @@ from deepmd.pt_expt.utils.canonical_graph import (
     canonical_graph_from_neighbor_graph,
     validate_canonical_graph_shapes,
 )
+from deepmd.pt_expt.utils.graph_builder import (
+    build_ragged_neighbor_graph,
+)
 
 from ...common.dpmodel.test_neighbor_graph import (
     assert_csr_consistent,
@@ -396,3 +399,66 @@ def test_cached_search_handles_empty_nonempty_transition(
         assert ii.numel() == (2 if distance < 2.0 else 0)
         expected = positions[jj] - positions[ii] if return_vectors else geometry * 0
         torch.testing.assert_close(geometry, expected)
+
+
+@pytest.mark.parametrize("periodic", [True, False])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_packed_vesin_frames(periodic: bool, device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    coord = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=torch.float64,
+        device=device,
+        requires_grad=True,
+    )
+    box = None
+    if periodic:
+        box = 5 * torch.eye(3, dtype=coord.dtype, device=device).repeat(3, 1, 1)
+    with mock.patch.object(
+        VesinNeighborSearch,
+        "compute",
+        autospec=True,
+        side_effect=VesinNeighborSearch.compute,
+    ) as compute:
+        graph = build_ragged_neighbor_graph(
+            "vesin",
+            coord,
+            torch.tensor([0, 1, 0, 1, -1], device=device),
+            torch.tensor([2, 0, 3], device=device),
+            box,
+            1.5,
+            None,
+            with_csr=True,
+        )
+    assert [call.args[1].shape[0] for call in compute.call_args_list] == [2, 3]
+    assert graph.n_node.tolist() == [2, 0, 2]
+    assert sorted(graph.edge_index[:, graph.edge_mask].T.tolist()) == [
+        [0, 1],
+        [1, 0],
+        [2, 3],
+        [3, 2],
+    ]
+    graph.edge_vec.square().sum().backward()
+    torch.testing.assert_close(
+        coord.grad,
+        coord.new_tensor([[-4, 0, 0], [4, 0, 0], [0, -4, 0], [0, 4, 0], [0, 0, 0]]),
+    )
+
+
+@pytest.mark.parametrize("counts", [[2, -1], [1], [1.0, 1.0]])
+def test_invalid_packed_counts(counts: list) -> None:
+    with pytest.raises(ValueError, match="n_node"):
+        vesin_builder.build_neighbor_graph_vesin(
+            torch.zeros((2, 3)),
+            torch.zeros(2, dtype=torch.long),
+            None,
+            1.5,
+            n_node=torch.tensor(counts),
+        )

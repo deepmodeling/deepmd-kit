@@ -195,13 +195,8 @@ def build_ragged_neighbor_graph(
 ) -> "NeighborGraph":
     """Build a carry-all graph over a batch whose node axis is already flat.
 
-    The searches all take a rectangular tensor -- ``dense`` compares every pair
-    of one, and the others derive their per-frame bounds from its shape -- so
-    the frames are widened to a common width here and the resulting graph is
-    narrowed back onto the flat axis. Widening is a scatter and narrowing a
-    renumbering that drops no edge, since no builder draws one to a padded
-    slot. ``nv`` additionally withholds the padded slots from the search
-    itself, so for that backend the widening does not reach the geometry.
+    Vesin searches each frame directly. Rectangular builders use a padded
+    batch and map the resulting graph back to the original node axis.
 
     Parameters
     ----------
@@ -230,6 +225,22 @@ def build_ragged_neighbor_graph(
     from deepmd.dpmodel.utils.neighbor_graph import (
         compact_nodes,
     )
+
+    if method == "vesin":
+        from deepmd.pt_expt.utils.vesin_graph_builder import (
+            build_neighbor_graph_vesin,
+        )
+
+        graph = build_neighbor_graph_vesin(
+            coord,
+            atype,
+            box,
+            rcut,
+            n_node=n_node,
+            pair_excl=pair_excl,
+            with_csr=with_csr,
+        )
+        return compact_nodes(graph, atype >= 0)[0]
 
     nf = int(n_node.shape[0])
     width = int(n_node.max()) if nf else 0
