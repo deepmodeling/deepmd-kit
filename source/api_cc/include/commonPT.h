@@ -406,6 +406,7 @@ struct GraphTensorPack {
   torch::Tensor destination_row_ptr;
   torch::Tensor source_order;
   torch::Tensor source_row_ptr;
+  bool destination_sorted = false;
 };
 
 struct CanonicalGraphTensorPack {
@@ -429,6 +430,10 @@ inline torch::Tensor canonicalIndexBytes(const torch::Tensor& index) {
 
 inline CanonicalGraphTensorPack compactCanonicalGraph(
     const GraphTensorPack& graph) {
+  if (!graph.destination_sorted) {
+    throw deepmd::deepmd_exception(
+        "Compact graph construction requires destination-sorted edges.");
+  }
   const std::int64_t edge_count =
       graph.destination_row_ptr.select(0, graph.destination_row_ptr.size(0) - 1)
           .item<std::int64_t>();
@@ -567,6 +572,7 @@ inline void buildGraphCSRWithTensorOps(GraphTensorPack& pack,
 inline void buildGraphCSR(GraphTensorPack& pack,
                           const std::int64_t node_count,
                           const bool destination_sorted = false) {
+  pack.destination_sorted = destination_sorted;
   if (!pack.edge_index.device().is_cpu()) {
     buildGraphCSRWithTensorOps(pack, node_count, destination_sorted);
     return;
