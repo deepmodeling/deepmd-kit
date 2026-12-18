@@ -772,6 +772,9 @@ def build_low_rank_table(
     stride: float = 0.002,
     *,
     knots: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    min_nbor_dist: float = 0.0,
+    tolerance: float = _LOW_RANK_TOLERANCE,
+    envelope_weighted: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Tabulate a low-rank basis of the scalar-only radial channels.
 
@@ -788,20 +791,23 @@ def build_low_rank_table(
     of channels, so its knot values and derivatives, and therefore its quintic
     coefficients, follow exactly from those of the channels.
 
-    The basis is adopted only when it reproduces, in fp64 and at every knot,
-    every scalar-only channel and its radial derivative to
-    ``_LOW_RANK_TOLERANCE`` of their largest magnitudes. That tolerance lies
-    below the rounding of the single-precision coefficients, so the basis adds
-    no error of its own to the knot data the check covers; the second
-    derivatives are projected onto the same basis but not checked, and within
-    an interval they enter the interpolant at the order of the squared stride.
-    A table whose knots give no more samples than the basis has functions
-    lets any channels pass the check, since the basis then spans every sample,
-    so such a table keeps the direct one, and so does a table whose knot data
-    is not finite. When no basis is adopted, for a profile that admits no
-    expansion, and for a descriptor with more mode profiles than the folded
-    scans carry, both returned tensors are empty and the scan reads the
-    channels directly.
+    By default, the basis is adopted only when it reproduces, in fp64 and at
+    every knot, every scalar-only channel and its radial derivative to
+    ``tolerance`` (default ``_LOW_RANK_TOLERANCE``) of their largest
+    magnitudes. When ``envelope_weighted`` is enabled, both the singular
+    subspace and the reproduction check weight the channels by the outer
+    :math:`C^3` cutoff envelope :math:`\chi(r)` and its exact radial product
+    derivative :math:`\frac{\mathrm{d}}{\mathrm{d}r}[g_c(r)\chi(r)]` over the
+    physical domain :math:`r \ge \text{min\_nbor\_dist}`, avoiding wasted basis
+    rank on unphysical short-range core overlap or :math:`(1 - r / r_c)^4`
+    cutoff-damped tails while tabulating the raw basis channels consumed by
+    the runtime kernel. A table whose knots give no more samples than the
+    basis has functions lets any channels pass the check, since the basis then
+    spans every sample, so such a table keeps the direct one, and so does a
+    table whose knot data is not finite. When no basis is adopted, for a
+    profile that admits no expansion, and for a descriptor with more mode
+    profiles than the folded scans carry, both returned tensors are empty and
+    the scan reads the channels directly.
 
     The basis functions are stored in increasing order of their singular
     values. The expansion sums them in storage order, so the smallest
@@ -817,6 +823,16 @@ def build_low_rank_table(
     knots
         The knot data of the maps at this stride, as ``_radial_knots`` returns
         it, or ``None`` to evaluate it here.
+    min_nbor_dist
+        Minimum physical neighbor distance in Å included in the singular
+        subspace and reproduction check.
+    tolerance
+        Relative reproduction tolerance required to adopt the low-rank basis.
+    envelope_weighted
+        If ``True``, weight values and derivatives by the DPA4 :math:`C^3`
+        cutoff envelope :math:`\chi(r)` and its derivative on
+        :math:`r \ge \text{min\_nbor\_dist}` when fitting and checking the
+        low-rank basis.
 
     Returns
     -------
@@ -833,10 +849,17 @@ def build_low_rank_table(
     Raises
     ------
     ValueError
-        If ``stride`` is not positive.
+        If ``stride`` or ``tolerance`` is not positive and finite, or if
+        ``min_nbor_dist`` is negative or not finite.
     """
-    if stride <= 0.0:
-        raise ValueError(f"`stride` must be positive, got {stride}")
+    if stride <= 0.0 or not math.isfinite(stride):
+        raise ValueError(f"`stride` must be positive and finite, got {stride}")
+    if min_nbor_dist < 0.0 or not math.isfinite(min_nbor_dist):
+        raise ValueError(
+            f"`min_nbor_dist` must be non-negative and finite, got {min_nbor_dist}"
+        )
+    if tolerance <= 0.0 or not math.isfinite(tolerance):
+        raise ValueError(f"`tolerance` must be positive and finite, got {tolerance}")
     profile = descriptor_profile(
         descriptor.channels,
         descriptor.lmax,
@@ -860,13 +883,35 @@ def build_low_rank_table(
     split = profile.degree_channels[1]
     scalar = slice(split, profile.channels)
     tiny = torch.finfo(torch.float64).tiny
-    value_scale = values[:, scalar].abs().amax(0).clamp_min(tiny)
-    slope_scale = first[:, scalar].abs().amax(0)
+
+    r_knots = torch.arange(values.shape[0], dtype=torch.float64, device=values.device)[
+        :, None
+    ] * float(stride)
+    phys_mask = r_knots[:, 0] >= float(min_nbor_dist)
+    if not bool(phys_mask.any()):
+        return empty()
+
+    if envelope_weighted:
+        rcut_f = float(descriptor.rcut)
+        x = (r_knots / rcut_f).clamp(0.0, 1.0)
+        u = 1.0 - x
+        env = (u**4) * (1.0 + x * (4.0 + x * (10.0 + x * (20.0 + x * 35.0))))
+        env_p = (-280.0 / rcut_f) * (x**4) * (u**3)
+        target_val = (values[:, scalar] * env)[phys_mask]
+        target_der = (first[:, scalar] * env + values[:, scalar] * env_p)[phys_mask]
+    else:
+        env = None
+        env_p = None
+        target_val = values[phys_mask, scalar]
+        target_der = first[phys_mask, scalar]
+
+    value_scale = target_val.abs().amax(0).clamp_min(tiny)
+    slope_scale = target_der.abs().amax(0)
 
     # === Step 1. Leading singular subspace of the scaled channels ===
     samples = (
         torch.cat(
-            [values[:, scalar], first[:, scalar] * _LOW_RANK_SLOPE_LENGTH],
+            [target_val, target_der * _LOW_RANK_SLOPE_LENGTH],
             dim=0,
         )
         / value_scale
@@ -886,14 +931,35 @@ def build_low_rank_table(
     basis_first = project(first)
     basis_second = project(second)
 
-    # === Step 2. Adopt the basis only if it reproduces every channel ===
-    value_error = (basis_values @ expansion.T - values[:, scalar]).abs().amax(0)
-    slope_error = (basis_first @ expansion.T - first[:, scalar]).abs().amax(0)
-    if not bool(
-        (value_error <= _LOW_RANK_TOLERANCE * value_scale).all()
-        and (slope_error <= _LOW_RANK_TOLERANCE * slope_scale).all()
-    ):
-        return empty()
+    # === Step 2. Adopt the basis only if it reproduces the target channels ===
+    rec_val = basis_values @ expansion.T
+    rec_fst = basis_first @ expansion.T
+    if envelope_weighted:
+        assert env is not None and env_p is not None
+        phys_val_err = ((rec_val - values[:, scalar]) * env)[phys_mask].abs().amax()
+        phys_der_err = (
+            (
+                (rec_fst - first[:, scalar]) * env
+                + (rec_val - values[:, scalar]) * env_p
+            )[phys_mask]
+            .abs()
+            .amax()
+        )
+        max_phys_val = target_val.abs().amax().clamp_min(tiny)
+        max_phys_der = target_der.abs().amax().clamp_min(tiny)
+        if not bool(
+            phys_val_err <= float(tolerance) * max_phys_val
+            and phys_der_err <= float(tolerance) * max_phys_der
+        ):
+            return empty()
+    else:
+        value_error = (rec_val - values[:, scalar])[phys_mask].abs().amax(0)
+        slope_error = (rec_fst - first[:, scalar])[phys_mask].abs().amax(0)
+        if not bool(
+            (value_error <= float(tolerance) * value_scale).all()
+            and (slope_error <= float(tolerance) * slope_scale).all()
+        ):
+            return empty()
 
     # === Step 3. Tabulate the degree-one channels, the basis and the modes ===
     def columns(knot_data: torch.Tensor, basis: torch.Tensor) -> torch.Tensor:
@@ -917,8 +983,12 @@ def build_low_rank_table(
 def build_compression_artifacts(
     descriptor: Any,
     stride: float = 0.002,
+    *,
+    low_rank_min_nbor_dist: float = 0.0,
+    low_rank_tolerance: float = _LOW_RANK_TOLERANCE,
+    low_rank_envelope_weighted: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Build all immutable tensors consumed by compressed inference.
+    r"""Build all immutable tensors consumed by compressed inference.
 
     Parameters
     ----------
@@ -926,6 +996,16 @@ def build_compression_artifacts(
         Evaluated pt_expt DPA4C descriptor.
     stride
         Uniform radial spline spacing in Å.
+    low_rank_min_nbor_dist
+        Minimum physical neighbor distance in Å forwarded to
+        :func:`build_low_rank_table`.
+    low_rank_tolerance
+        Relative reproduction tolerance forwarded to
+        :func:`build_low_rank_table`.
+    low_rank_envelope_weighted
+        Whether :func:`build_low_rank_table` weights values and derivatives by
+        the DPA4 :math:`C^3` cutoff envelope on
+        :math:`r \\ge \text{low\\_rank\\_min\\_nbor\\_dist}`.
 
     Returns
     -------
@@ -955,7 +1035,14 @@ def build_compression_artifacts(
     )
     knots = _radial_knots(descriptor, stride)
     table, info = build_radial_table(descriptor, stride, knots=knots)
-    basis_table, basis_matrix = build_low_rank_table(descriptor, stride, knots=knots)
+    basis_table, basis_matrix = build_low_rank_table(
+        descriptor,
+        stride,
+        knots=knots,
+        min_nbor_dist=low_rank_min_nbor_dist,
+        tolerance=low_rank_tolerance,
+        envelope_weighted=low_rank_envelope_weighted,
+    )
 
     with torch.no_grad():
         readout_matrices = _build_readout_matrices(descriptor, profile, device)
