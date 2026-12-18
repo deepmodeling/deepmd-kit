@@ -591,6 +591,54 @@ class TestStatSamplingCoverage(unittest.TestCase):
                     bias["energy"].cpu().numpy().ravel(), [3.5, 6.5]
                 )
 
+    def test_pt_make_stat_input_shared_grouping_1d_tensors_and_exact_keys(
+        self,
+    ) -> None:
+        """PT make_stat_input uses shared grouping for 1-D tensors and exact keys."""
+        with torch.device("cpu"):
+            batch_a = {
+                "coord": torch.zeros((1, 6), dtype=torch.float32),
+                "atype": torch.tensor([[0, 0]], dtype=torch.int32),
+                "box": torch.eye(3, dtype=torch.float32).reshape(1, 9),
+                "real_natoms_vec": torch.tensor([[2, 2, 2, 0]], dtype=torch.int32),
+                "pair_margin": torch.tensor([2.0], dtype=torch.float64),
+                "find_pair_margin": np.float32(1.0),
+                "energy": torch.tensor([[7.0]], dtype=torch.float64),
+                "find_energy": np.float32(1.0),
+            }
+            # Compatible 2-frame batch: 1-D pair_margin has length 2 != 1, so it
+            # must still merge into the same bucket under min_concat_ndim=1.
+            batch_b = {
+                "coord": torch.ones((2, 6), dtype=torch.float32),
+                "atype": torch.tensor([[0, 1], [1, 1]], dtype=torch.int32),
+                "box": torch.eye(3, dtype=torch.float32).reshape(1, 9).repeat(2, 1),
+                "real_natoms_vec": torch.tensor(
+                    [[2, 2, 1, 1], [2, 2, 0, 2]], dtype=torch.int32
+                ),
+                "pair_margin": torch.tensor([2.5, 3.0], dtype=torch.float64),
+                "find_pair_margin": np.float32(1.0),
+                "energy": torch.tensor([[10.0], [13.0]], dtype=torch.float64),
+                "find_energy": np.float32(1.0),
+            }
+            # Different key set (includes active fparam) must split into a second bucket.
+            batch_c = {
+                **batch_a,
+                "fparam": torch.tensor([[1.0]], dtype=torch.float64),
+                "find_fparam": np.float32(1.0),
+            }
+            sampled = make_stat_input(
+                [object()],
+                [[batch_a, batch_b, batch_c]],
+                nbatches=3,
+                min_pair_dist=0.5,
+            )
+            self.assertEqual(len(sampled), 2)
+            self.assertEqual(tuple(sampled[0]["pair_margin"].shape), (3,))
+            self.assertEqual(tuple(sampled[0]["coord"].shape), (3, 6))
+            self.assertNotIn("fparam", sampled[0])
+            self.assertEqual(tuple(sampled[1]["coord"].shape), (1, 6))
+            self.assertIn("fparam", sampled[1])
+
 
 class TestObservedTypeStatFile(unittest.TestCase):
     """Test stat file save/load round-trip for observed_type."""

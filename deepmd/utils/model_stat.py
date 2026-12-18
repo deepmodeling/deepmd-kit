@@ -187,9 +187,9 @@ def collect_batches(
         # Keep batches with different layouts or find_* label masks in separate
         # entries so downstream packers never apply batch 0's scalar find_* mask
         # to unlabeled placeholder arrays or drop later labeled batches.
-        for sys_stat, _first_batch in _group_compatible_batches(raw_batches):
+        for group in group_compatible_batches(raw_batches):
             pools[pool_id].append(len(collected))
-            collected.append((ii, sys_stat))
+            collected.append((ii, _stack_batch_group(group)))
 
     pool_extras: dict[int, list[dict[str, Any]]] = {}
     for entry_indices in pools.values():
@@ -553,101 +553,317 @@ def select_missing_type_batches(
     return extra_batches
 
 
-def _batches_have_compatible_layout(
+def _is_numpy_array(value: Any) -> bool:
+    """Return whether ``value`` is a NumPy ndarray."""
+    return isinstance(value, np.ndarray)
+
+
+def _to_int64_type_counts(
+    real_natoms_vec: Any,
+    *,
+    to_numpy: Callable[[Any], np.ndarray] = np.asarray,
+) -> np.ndarray:
+    """Return 1-D int64 per-type atom counts summed over frames."""
+    real_natoms = np.asarray(to_numpy(real_natoms_vec), dtype=np.int64)
+    return real_natoms.reshape(-1, real_natoms.shape[-1])[:, 2:].sum(axis=0)
+
+
+def _stack_batch_group(group: Sequence[dict[str, Any]]) -> dict[str, list[Any]]:
+    """Stack a non-empty list of compatible batch dicts into per-key lists."""
+    return {key: [batch[key] for batch in group] for key in group[0]}
+
+
+def batches_are_compatible(
     reference_batch: Mapping[str, Any],
     candidate_batch: Mapping[str, Any],
     *,
     exact_keys: bool = False,
+    require_real_natoms: bool = False,
+    is_array: Callable[[Any], bool] | None = None,
+    min_concat_ndim: int = 2,
 ) -> bool:
-    """Check whether two single-batch dicts share concatenable array layouts."""
+    """Return whether ``candidate_batch`` can be grouped or appended with ``reference_batch``.
+
+    Shared compatibility decision used by both the common NumPy path and the
+    PyTorch path. Two single-batch dicts are compatible only when:
+
+    1. They have identical non-filter ``find_*`` label availability
+       (:func:`label_availability`), so concatenating frames never applies one
+       batch's scalar label mask to another batch's placeholder zeros.
+    2. Every key in ``reference_batch`` exists in ``candidate_batch`` (and both
+       key sets match exactly when ``exact_keys=True``).
+    3. ``None`` vs non-``None``, array vs non-array, array ``ndim``, and the
+       shape dimensions that must remain invariant under frame-axis concatenation
+       match. Arrays with ``ndim >= min_concat_ndim`` lead with the frame axis
+       so ``shape[1:]`` must match; lower-rank arrays (such as 1-D system-level
+       ``natoms_vec`` in NumPy batches) must match their full ``shape``.
+    """
+    if not reference_batch:
+        return False
+    if require_real_natoms and (
+        "real_natoms_vec" not in candidate_batch
+        or candidate_batch["real_natoms_vec"] is None
+    ):
+        return False
+    if label_availability(reference_batch) != label_availability(candidate_batch):
+        return False
     if exact_keys and set(reference_batch.keys()) != set(candidate_batch.keys()):
         return False
+    array_check = _is_numpy_array if is_array is None else is_array
     for key, reference in reference_batch.items():
         if key not in candidate_batch:
             return False
         value = candidate_batch[key]
         if (reference is None) != (value is None):
             return False
-        if isinstance(reference, np.ndarray) != isinstance(value, np.ndarray):
+        if reference is None:
+            continue
+        ref_is_array = array_check(reference)
+        val_is_array = array_check(value)
+        if ref_is_array != val_is_array:
             return False
-        if isinstance(reference, np.ndarray) and isinstance(value, np.ndarray):
+        if ref_is_array:
             if reference.ndim != value.ndim:
                 return False
             reference_shape = (
-                reference.shape[1:] if reference.ndim >= 2 else reference.shape
+                reference.shape[1:]
+                if reference.ndim >= min_concat_ndim
+                else reference.shape
             )
-            value_shape = value.shape[1:] if value.ndim >= 2 else value.shape
+            value_shape = (
+                value.shape[1:] if value.ndim >= min_concat_ndim else value.shape
+            )
             if reference_shape != value_shape:
                 return False
     return True
 
 
-def _iter_sys_stat_batches(
-    sys_stat: Mapping[str, Sequence[Any]],
+def group_compatible_batches(
+    batches: Sequence[dict[str, Any]],
+    *,
+    is_array: Callable[[Any], bool] | None = None,
+    min_concat_ndim: int = 2,
+) -> list[list[dict[str, Any]]]:
+    """Group sampled batches sharing exact keys, layout, and ``find_*`` masks.
+
+    Shared bucket-selection policy used by :func:`make_stat_input`,
+    :func:`collect_batches`, and PyTorch's ``make_stat_input``. Downstream
+    packers concatenate frame-leading arrays within each group and retain one
+    scalar ``find_*`` mask per group, so grouping by exact keys, concatenable
+    layout, and :func:`label_availability` keeps every group uniform while
+    leaving homogeneous systems as a single group.
+    """
+    groups: list[list[dict[str, Any]]] = []
+    for batch in batches:
+        matched_group: list[dict[str, Any]] | None = None
+        for group in groups:
+            if batches_are_compatible(
+                group[0],
+                batch,
+                exact_keys=True,
+                is_array=is_array,
+                min_concat_ndim=min_concat_ndim,
+            ):
+                matched_group = group
+                break
+        if matched_group is None:
+            groups.append([batch])
+        else:
+            matched_group.append(batch)
+    return groups
+
+
+def _iter_entry_batches(
+    entry: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Build lightweight per-batch dict views from a stacked ``sys_stat`` entry."""
-    if not sys_stat:
+    """Expand one stacked stat entry into lightweight per-batch dict views.
+
+    Supports both common stacked entries (every key maps to a per-batch list)
+    and PyTorch accumulator entries (tensor keys map to per-batch lists while
+    constant metadata such as ``None`` and ``np.float32`` scalars are stored
+    once per entry).
+    """
+    if not entry:
         return []
-    nbatch = (
-        len(sys_stat["real_natoms_vec"])
-        if "real_natoms_vec" in sys_stat
-        else len(next(iter(sys_stat.values())))
-    )
+    if "real_natoms_vec" in entry and isinstance(entry["real_natoms_vec"], list):
+        nbatch = len(entry["real_natoms_vec"])
+    else:
+        nbatch = next(
+            (len(values) for values in entry.values() if isinstance(values, list)),
+            0,
+        )
     return [
         {
-            key: values[batch_idx]
-            for key, values in sys_stat.items()
-            if batch_idx < len(values)
+            key: values[batch_idx] if isinstance(values, list) else values
+            for key, values in entry.items()
+            if not isinstance(values, list) or batch_idx < len(values)
         }
         for batch_idx in range(nbatch)
     ]
 
 
-def _group_compatible_batches(
-    batches: Sequence[dict[str, Any]],
-) -> list[tuple[dict[str, list[Any]], dict[str, Any]]]:
-    """Group sampled batches that share layout and ``find_*`` label availability.
+def accumulate_sampled_coverage(
+    batches: Sequence[Mapping[str, Any]],
+    *,
+    stat_keys: Sequence[str] | None = None,
+    to_numpy: Callable[[Any], np.ndarray] = np.asarray,
+) -> tuple[tuple[str, ...], np.ndarray, dict[str, np.ndarray]]:
+    """Accumulate per-type observed and output-label counts across sampled batches.
 
-    Both :func:`make_stat_input` and TensorFlow's ``_pack_stat_batches``
-    concatenate frame-leading arrays within each entry and read scalar
-    ``find_*`` flags from the entry's first batch. Grouping by layout and label
-    availability guarantees every entry has uniform ``find_*`` masks while
-    leaving homogeneous systems as a single entry.
+    Counts are accumulated per batch using each batch's own ``real_natoms_vec``
+    and ``find_*`` flags so mixed labeled/unlabeled draws never treat unlabeled
+    batches as supplying bias equations.
     """
-    groups: list[tuple[dict[str, list[Any]], dict[str, Any]]] = []
-    for batch in batches:
-        batch_labels = label_availability(batch)
-        matched_stat: dict[str, list[Any]] | None = None
-        for sys_stat, first_batch in groups:
-            if label_availability(
-                first_batch
-            ) == batch_labels and _batches_have_compatible_layout(
-                first_batch, batch, exact_keys=True
-            ):
-                matched_stat = sys_stat
-                break
-        if matched_stat is None:
-            groups.append(({key: [value] for key, value in batch.items()}, batch))
-        else:
-            for key in matched_stat:
-                matched_stat[key].append(batch[key])
-    return groups
+    target_keys = resolve_stat_label_keys(batches, stat_keys)
+    counts_per_batch = [
+        _to_int64_type_counts(batch["real_natoms_vec"], to_numpy=to_numpy)
+        for batch in batches
+    ]
+    ntypes = max((len(counts) for counts in counts_per_batch), default=0)
+    sampled_counts = np.zeros(ntypes, dtype=np.int64)
+    sampled_label_counts = {
+        key: np.zeros(ntypes, dtype=np.int64) for key in target_keys
+    }
+    for batch, batch_counts in zip(batches, counts_per_batch, strict=True):
+        sampled_counts[: len(batch_counts)] += batch_counts
+        for key in target_keys:
+            if batch_has_output_label(batch, key):
+                sampled_label_counts[key][: len(batch_counts)] += batch_counts
+    return target_keys, sampled_counts, sampled_label_counts
 
 
-def _is_compatible_common_batch(
-    sys_stat: dict[str, list[Any]], extra_batch: dict[str, Any]
-) -> bool:
-    """Check whether ``extra_batch`` matches every batch in ``sys_stat``."""
-    if not sys_stat or "real_natoms_vec" not in extra_batch:
-        return False
-    batch_refs = _iter_sys_stat_batches(sys_stat)
+def supplement_missing_type_entries(
+    entries: Sequence[dict[str, Any]],
+    *,
+    stat_keys: Sequence[str] | None = None,
+    has_stat_label: Callable[[str], bool] | None = None,
+    get_possible_types: Callable[[], Sequence[int] | np.ndarray | None] | None = None,
+    get_type_coverage: Callable[
+        [], tuple[np.ndarray | None, Sequence[Sequence[Any]] | None]
+    ]
+    | None = None,
+    load_candidate: Callable[[Any], dict[str, Any] | None] | None = None,
+    append_to_entry: Callable[[dict[str, Any], dict[str, Any]], None],
+    is_array: Callable[[Any], bool] | None = None,
+    min_concat_ndim: int = 2,
+    to_numpy: Callable[[Any], np.ndarray] = np.asarray,
+    source_name: str = "",
+    logger: logging.Logger = log,
+    warning_context: str = "",
+) -> list[dict[str, Any]]:
+    """Check per-label type coverage across ``entries`` and supplement missing types.
+
+    Shared coverage-accounting and supplementation driver used by both the
+    common NumPy path and the PyTorch path, keeping backend-specific
+    normalization, tensor conversion, and dataset scan callbacks at the edges.
+    """
+    mixed_entries = [
+        entry
+        for entry in entries
+        if "real_natoms_vec" in entry
+        and entry["real_natoms_vec"] is not None
+        and len(entry["real_natoms_vec"]) > 0
+    ]
+    if not mixed_entries:
+        return []
+
+    entry_batch_views = [_iter_entry_batches(entry) for entry in mixed_entries]
+    batch_refs = [batch for views in entry_batch_views for batch in views]
     if not batch_refs:
-        return False
-    extra_labels = label_availability(extra_batch)
-    return all(
-        label_availability(ref) == extra_labels
-        and _batches_have_compatible_layout(ref, extra_batch)
-        for ref in batch_refs
+        return []
+
+    target_keys, sampled_counts, sampled_label_counts = accumulate_sampled_coverage(
+        batch_refs,
+        stat_keys=stat_keys,
+        to_numpy=to_numpy,
+    )
+
+    active_stat_keys: list[str] = []
+    for key in target_keys:
+        if (
+            sampled_label_counts[key].sum() > 0
+            or has_stat_label is None
+            or has_stat_label(key)
+        ):
+            active_stat_keys.append(key)
+
+    possible = get_possible_types() if get_possible_types is not None else None
+    if possible is not None and len(possible) > 0:
+        obs_covered = bool(np.all(sampled_counts[possible] > 0))
+        labels_covered = all(
+            bool(np.all(sampled_label_counts[key][possible] > 0))
+            for key in active_stat_keys
+        )
+    else:
+        obs_covered = bool(np.all(sampled_counts > 0))
+        labels_covered = all(
+            bool(np.all(sampled_label_counts[key] > 0)) for key in active_stat_keys
+        )
+    if obs_covered and labels_covered:
+        return []
+
+    if get_type_coverage is None or load_candidate is None:
+        if np.any(sampled_counts == 0):
+            logger.warning(
+                "Skipping mixed-type statistics coverage augmentation for %s "
+                "because it does not expose coverage hooks.",
+                source_name or "data source",
+            )
+        return []
+
+    dataset_counts, candidate_frames = get_type_coverage()
+    if dataset_counts is None or candidate_frames is None:
+        return []
+
+    def _load_candidate_with_counts(
+        token: Any,
+    ) -> tuple[dict[str, Any] | None, np.ndarray | None]:
+        candidate_batch = load_candidate(token)
+        if (
+            candidate_batch is None
+            or "real_natoms_vec" not in candidate_batch
+            or candidate_batch["real_natoms_vec"] is None
+        ):
+            return None, None
+        return candidate_batch, _to_int64_type_counts(
+            candidate_batch["real_natoms_vec"], to_numpy=to_numpy
+        )
+
+    def _find_compatible_entry_index(candidate_batch: dict[str, Any]) -> int | None:
+        for idx, views in enumerate(entry_batch_views):
+            if views and all(
+                batches_are_compatible(
+                    ref,
+                    candidate_batch,
+                    require_real_natoms=True,
+                    is_array=is_array,
+                    min_concat_ndim=min_concat_ndim,
+                )
+                for ref in views
+            ):
+                return idx
+        return None
+
+    def _append_to_base(candidate_batch: dict[str, Any]) -> None:
+        idx = _find_compatible_entry_index(candidate_batch)
+        assert idx is not None
+        target = mixed_entries[idx]
+        append_to_entry(target, candidate_batch)
+        # Track only keys stored in target so extra metadata on one appended
+        # candidate does not narrow compatibility for later candidates.
+        entry_batch_views[idx].append({key: candidate_batch[key] for key in target})
+
+    return select_missing_type_batches(
+        sampled_counts,
+        dataset_counts,
+        candidate_frames,
+        load_candidate=_load_candidate_with_counts,
+        is_compatible=lambda batch: _find_compatible_entry_index(batch) is not None,
+        append_to_base=_append_to_base,
+        stat_keys=active_stat_keys,
+        sampled_label_counts=sampled_label_counts,
+        logger=logger,
+        warning_context=warning_context,
     )
 
 
@@ -665,92 +881,28 @@ def _append_missing_type_frames_for_pool(
     sampled frame compositions. Under ``batch_size="mixed:N"``, every
     statistical system draws from one shared pool, so coverage is checked once
     across all draws in the pool rather than rescanning the pool per draw.
-    Label coverage is accumulated per sampled batch using each batch's own
-    ``real_natoms_vec`` and ``find_*`` flags rather than assuming every batch
-    in an entry shares the first batch's label mask. Frames matching both
-    layout and label availability of an entry in the pool are appended directly
-    to that entry; valid frames with different layout or label availability are
-    returned once as deduplicated separate batches.
+    Delegates per-batch coverage accounting, compatibility matching, and
+    bounded representative selection to :func:`supplement_missing_type_entries`.
     """
     mixed_entries = [
         (sys_idx, sys_stat)
         for sys_idx, sys_stat in pool_entries
-        if "real_natoms_vec" in sys_stat and len(sys_stat["real_natoms_vec"]) > 0
+        if "real_natoms_vec" in sys_stat
+        and sys_stat["real_natoms_vec"] is not None
+        and len(sys_stat["real_natoms_vec"]) > 0
     ]
     if not mixed_entries:
         return []
 
     rep_sys_idx = mixed_entries[0][0]
-    batch_refs = [
-        batch_ref
-        for _sys_idx, sys_stat in mixed_entries
-        for batch_ref in _iter_sys_stat_batches(sys_stat)
-    ]
-    target_keys = resolve_stat_label_keys(batch_refs, stat_keys)
-
-    ntypes = max(
-        int(np.asarray(batch_ref["real_natoms_vec"]).shape[-1]) - 2
-        for batch_ref in batch_refs
-    )
-    sampled_counts = np.zeros(ntypes, dtype=np.int64)
-    sampled_label_counts = {
-        key: np.zeros(ntypes, dtype=np.int64) for key in target_keys
-    }
-    for batch_ref in batch_refs:
-        real_natoms = np.asarray(batch_ref["real_natoms_vec"], dtype=np.int64)
-        batch_counts = real_natoms.reshape(-1, real_natoms.shape[-1])[:, 2:].sum(axis=0)
-        sampled_counts[: len(batch_counts)] += batch_counts
-        for key in target_keys:
-            if batch_has_output_label(batch_ref, key):
-                sampled_label_counts[key][: len(batch_counts)] += batch_counts
-
+    entries = [sys_stat for _sys_idx, sys_stat in mixed_entries]
     has_label_hook = getattr(data, "has_stat_label", None)
-    active_stat_keys: list[str] = []
-    for key in target_keys:
-        if (
-            sampled_label_counts[key].sum() > 0
-            or has_label_hook is None
-            or has_label_hook(rep_sys_idx, key)
-        ):
-            active_stat_keys.append(key)
-
     get_possible = getattr(data, "get_stat_possible_types", None)
-    if get_possible is not None:
-        possible = get_possible(rep_sys_idx)
-        if possible is not None and len(possible) > 0:
-            obs_covered = bool(np.all(sampled_counts[possible] > 0))
-            labels_covered = all(
-                bool(np.all(sampled_label_counts[key][possible] > 0))
-                for key in active_stat_keys
-            )
-            if obs_covered and labels_covered:
-                return []
-    else:
-        obs_covered = bool(np.all(sampled_counts > 0))
-        labels_covered = all(
-            bool(np.all(sampled_label_counts[key] > 0)) for key in active_stat_keys
-        )
-        if obs_covered and labels_covered:
-            return []
-
     get_coverage = getattr(data, "get_stat_type_coverage", None)
     get_frame_batch = getattr(data, "get_stat_frame_batch", None)
-    if get_coverage is None or get_frame_batch is None:
-        if np.any(sampled_counts == 0):
-            log.warning(
-                "Skipping mixed-type statistics coverage augmentation for %s "
-                "because it does not expose coverage hooks.",
-                type(data).__name__,
-            )
-        return []
 
-    dataset_counts, candidate_frames = get_coverage(rep_sys_idx)
-    if dataset_counts is None or candidate_frames is None:
-        return []
-
-    def _load_candidate(
-        token: Any,
-    ) -> tuple[dict[str, Any] | None, np.ndarray | None]:
+    def _load_candidate(token: Any) -> dict[str, Any] | None:
+        assert get_frame_batch is not None
         raw_batch = get_frame_batch(rep_sys_idx, token)
         # Preserve source-specific pair-filter policy attached by GroupedDataSystem
         # before normalize_batch strips DataBatch metadata.
@@ -762,28 +914,12 @@ def _append_missing_type_frames_for_pool(
         candidate_batch = normalize_batch(raw_batch) if normalized else raw_batch
         frame_mask = pair_margin_frame_mask(candidate_batch, candidate_filter_enabled)
         if frame_mask is not None and not frame_mask.all():
-            return None, None
-        if "real_natoms_vec" not in candidate_batch:
-            return None, None
-        frame_counts = (
-            candidate_batch["real_natoms_vec"]
-            .reshape(-1, candidate_batch["real_natoms_vec"].shape[-1])[:, 2:]
-            .sum(axis=0)
-            .astype(np.int64, copy=False)
-        )
-        return candidate_batch, frame_counts
+            return None
+        return candidate_batch
 
-    def _find_compatible_entry(
-        candidate_batch: dict[str, Any],
-    ) -> dict[str, list[Any]] | None:
-        for _sys_idx, sys_stat in mixed_entries:
-            if _is_compatible_common_batch(sys_stat, candidate_batch):
-                return sys_stat
-        return None
-
-    def _append_to_base(candidate_batch: dict[str, Any]) -> None:
-        target = _find_compatible_entry(candidate_batch)
-        assert target is not None
+    def _append_to_entry(
+        target: dict[str, list[Any]], candidate_batch: dict[str, Any]
+    ) -> None:
         for key in target:
             target[key].append(candidate_batch[key])
 
@@ -792,15 +928,23 @@ def _append_missing_type_frames_for_pool(
         if len(mixed_entries) == 1
         else f"sys_idx={rep_sys_idx}, pool_size={len(mixed_entries)}"
     )
-    return select_missing_type_batches(
-        sampled_counts,
-        dataset_counts,
-        candidate_frames,
-        load_candidate=_load_candidate,
-        is_compatible=lambda batch: _find_compatible_entry(batch) is not None,
-        append_to_base=_append_to_base,
-        stat_keys=active_stat_keys,
-        sampled_label_counts=sampled_label_counts,
+    return supplement_missing_type_entries(
+        entries,
+        stat_keys=stat_keys,
+        has_stat_label=(
+            None
+            if has_label_hook is None
+            else lambda key: bool(has_label_hook(rep_sys_idx, key))
+        ),
+        get_possible_types=(
+            None if get_possible is None else lambda: get_possible(rep_sys_idx)
+        ),
+        get_type_coverage=(
+            None if get_coverage is None else lambda: get_coverage(rep_sys_idx)
+        ),
+        load_candidate=None if get_frame_batch is None else _load_candidate,
+        append_to_entry=_append_to_entry,
+        source_name=type(data).__name__,
         logger=log,
         warning_context=warning_context,
     )
@@ -897,9 +1041,9 @@ def make_stat_input(
         # Split batches whose layout or find_* label mask differ so concatenating
         # along axis 0 never applies batch 0's scalar find_* flag to unlabeled
         # frames or discards labels from later batches.
-        for sys_stat, first_batch in _group_compatible_batches(batches):
+        for group in group_compatible_batches(batches):
             pools[pool_id].append(len(collected))
-            collected.append((ii, sys_stat, first_batch))
+            collected.append((ii, _stack_batch_group(group), group[0]))
 
     pool_extras: dict[int, list[dict[str, Any]]] = {}
     for entry_indices in pools.values():

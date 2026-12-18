@@ -29,10 +29,8 @@ from deepmd.pt.utils.utils import (
     to_torch_tensor,
 )
 from deepmd.utils.model_stat import (
-    batch_has_output_label,
-    label_availability,
-    resolve_stat_label_keys,
-    select_missing_type_batches,
+    group_compatible_batches,
+    supplement_missing_type_entries,
 )
 from deepmd.utils.out_stat import (
     ReduScanResult,
@@ -204,7 +202,7 @@ def make_stat_input(
             if filter_enabled_by_system is None
             else filter_enabled_by_system[system_index]
         )
-        sys_stats: list[dict[str, Any]] = []
+        normalized_batches: list[dict[str, Any]] = []
         with torch.device("cpu"):
             dataloader = dataloaders[system_index]
             dataloader_size = len(dataloader)
@@ -229,27 +227,20 @@ def make_stat_input(
                 if frame_mask is not None:
                     stat_data = select_batch_frames(stat_data, frame_mask)
                 accepted_batches += 1
-                normalized_batch = _normalize_pt_stat_batch(stat_data)
-                # Keep batches with differing layouts or find_* masks in separate
-                # accumulators so a later batch never overwrites an earlier
-                # batch's scalar find_* flag.
-                target_stat = next(
-                    (
-                        bucket
-                        for bucket in sys_stats
-                        if _is_compatible_pt_batch(
-                            bucket,
-                            normalized_batch,
-                            require_real_natoms=False,
-                            exact_keys=True,
-                        )
-                    ),
-                    None,
-                )
-                if target_stat is None:
-                    target_stat = {}
-                    sys_stats.append(target_stat)
-                _append_stat_data(target_stat, normalized_batch)
+                normalized_batches.append(_normalize_pt_stat_batch(stat_data))
+            # Group sampled batches with the shared compatibility policy so
+            # batches with differing keys, layouts, or find_* masks stay in
+            # separate accumulators and never overwrite earlier find_* flags.
+            sys_stats: list[dict[str, Any]] = []
+            for group in group_compatible_batches(
+                normalized_batches,
+                is_array=_is_torch_tensor,
+                min_concat_ndim=1,
+            ):
+                bucket: dict[str, Any] = {}
+                for batch in group:
+                    _append_stat_data(bucket, batch)
+                sys_stats.append(bucket)
             extra_batches = _append_missing_type_frames_for_entries(
                 sys_stats,
                 datasets[system_index],
@@ -325,50 +316,16 @@ def _append_stat_data(sys_stat: dict[str, Any], stat_data: dict[str, Any]) -> No
             sys_stat[dd] = value
 
 
-def _is_compatible_pt_batch(
-    sys_stat: dict[str, Any],
-    extra_batch: dict[str, Any],
-    *,
-    require_real_natoms: bool = True,
-    exact_keys: bool = False,
-) -> bool:
-    """Check whether ``extra_batch`` matches ``sys_stat`` in layout and labels."""
-    if require_real_natoms and (
-        "real_natoms_vec" not in extra_batch or extra_batch["real_natoms_vec"] is None
-    ):
-        return False
-    if label_availability(sys_stat) != label_availability(extra_batch):
-        return False
-    if exact_keys and set(sys_stat.keys()) != set(extra_batch.keys()):
-        return False
-    for key, ref_entry in sys_stat.items():
-        if key not in extra_batch:
-            return False
-        value = extra_batch[key]
-        if ref_entry is None:
-            if value is not None:
-                return False
-            continue
-        if isinstance(ref_entry, np.float32):
-            if not isinstance(value, np.float32):
-                return False
-            continue
-        if not isinstance(ref_entry, list) or not ref_entry:
-            return False
-        reference = ref_entry[0]
-        if reference is None:
-            if value is not None:
-                return False
-            continue
-        if not isinstance(reference, torch.Tensor) or not isinstance(
-            value, torch.Tensor
-        ):
-            return False
-        if reference.ndim != value.ndim:
-            return False
-        if reference.ndim >= 2 and reference.shape[1:] != value.shape[1:]:
-            return False
-    return True
+def _is_torch_tensor(value: Any) -> bool:
+    """Return whether ``value`` is a PyTorch tensor."""
+    return isinstance(value, torch.Tensor)
+
+
+def _tensor_to_numpy(value: Any) -> np.ndarray:
+    """Convert a PyTorch tensor (or array-like) to a CPU NumPy array."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
 
 
 def _append_missing_type_frames_for_entries(
@@ -381,144 +338,55 @@ def _append_missing_type_frames_for_entries(
 ) -> list[dict[str, Any]]:
     """Add representative mixed-type frames across one system's stat buckets.
 
-    Global output statistics solve a per-type linear regression from the sampled
-    frame compositions. In mixed-type datasets a random small sample can miss a
-    type or a bias label that exists elsewhere in the dataset, making that
-    type's bias unconstrained. Coverage is accumulated per bucket using each
-    bucket's own ``real_natoms_vec`` and ``find_*`` flags, and the dataset is
-    scanned at most once for the system. Compatible candidates are appended
-    directly to a matching bucket; valid candidates whose label availability
-    (``find_*``) or tensor layout differs from every bucket are returned as
-    separate single-frame batches so system-wide ``find_*`` flags are never
-    overwritten.
+    Delegates per-batch coverage accounting, compatibility matching, and
+    bounded representative selection to
+    :func:`deepmd.utils.model_stat.supplement_missing_type_entries`, keeping
+    PyTorch tensor conversion, normalization, and dataset scan callbacks at the
+    edges.
     """
-    mixed_entries = [
-        sys_stat
-        for sys_stat in sys_stats
-        if "real_natoms_vec" in sys_stat
-        and sys_stat["real_natoms_vec"] is not None
-        and len(sys_stat["real_natoms_vec"]) > 0
-    ]
-    if not mixed_entries:
-        return []
-    target_keys = resolve_stat_label_keys(mixed_entries, stat_keys)
-    ntypes = max(
-        int(batch.shape[-1]) - 2
-        for sys_stat in mixed_entries
-        for batch in sys_stat["real_natoms_vec"]
-    )
-    sampled_counts = np.zeros(ntypes, dtype=np.int64)
-    sampled_label_counts = {
-        key: np.zeros(ntypes, dtype=np.int64) for key in target_keys
-    }
-    for sys_stat in mixed_entries:
-        entry_counts = (
-            torch.cat(sys_stat["real_natoms_vec"], dim=0)[:, 2:]
-            .sum(dim=0)
-            .detach()
-            .cpu()
-            .numpy()
-            .astype(np.int64, copy=False)
-        )
-        sampled_counts[: len(entry_counts)] += entry_counts
-        for key in target_keys:
-            if batch_has_output_label(sys_stat, key):
-                sampled_label_counts[key][: len(entry_counts)] += entry_counts
     has_label_hook = getattr(dataset, "has_stat_label", None)
-    active_stat_keys: list[str] = []
-    for key in target_keys:
-        if (
-            sampled_label_counts[key].sum() > 0
-            or has_label_hook is None
-            or has_label_hook(key, dataloader)
-        ):
-            active_stat_keys.append(key)
-
     get_possible = getattr(dataset, "get_stat_possible_types", None)
-    if get_possible is not None:
-        possible = get_possible(dataloader)
-        if possible is not None and len(possible) > 0:
-            obs_covered = bool(np.all(sampled_counts[possible] > 0))
-            labels_covered = all(
-                bool(np.all(sampled_label_counts[key][possible] > 0))
-                for key in active_stat_keys
-            )
-            if obs_covered and labels_covered:
-                return []
-    else:
-        obs_covered = bool(np.all(sampled_counts > 0))
-        labels_covered = all(
-            bool(np.all(sampled_label_counts[key] > 0)) for key in active_stat_keys
-        )
-        if obs_covered and labels_covered:
-            return []
-
     get_coverage = getattr(dataset, "get_stat_type_coverage", None)
     get_frame_batch = getattr(dataset, "get_stat_frame_batch", None)
-    if get_coverage is None or get_frame_batch is None:
-        if np.any(sampled_counts == 0):
-            log.warning(
-                "Skipping mixed-type statistics coverage augmentation for %s "
-                "because it does not expose coverage hooks.",
-                type(dataset).__name__,
-            )
-        return []
 
-    dataset_counts, candidate_frames = get_coverage(dataloader)
-    if dataset_counts is None or candidate_frames is None:
-        return []
-
-    def _load_candidate(
-        token: Any,
-    ) -> tuple[dict[str, Any] | None, np.ndarray | None]:
+    def _load_candidate(token: Any) -> dict[str, Any] | None:
+        assert get_frame_batch is not None
         with torch.device("cpu"):
             candidate_batch = get_frame_batch(token, dataloader)
             frame_mask = pair_margin_frame_mask(candidate_batch, filter_enabled)
             if frame_mask is not None and not torch.any(frame_mask):
-                return None, None
+                return None
             if frame_mask is not None:
                 candidate_batch = select_batch_frames(candidate_batch, frame_mask)
-            normalized_batch = _normalize_pt_stat_batch(candidate_batch)
-            if (
-                "real_natoms_vec" not in normalized_batch
-                or normalized_batch["real_natoms_vec"] is None
-            ):
-                return None, None
-            frame_counts = (
-                normalized_batch["real_natoms_vec"][:, 2:]
-                .sum(dim=0)
-                .detach()
-                .cpu()
-                .numpy()
-                .astype(np.int64, copy=False)
-            )
-            return normalized_batch, frame_counts
+            return _normalize_pt_stat_batch(candidate_batch)
 
-    def _find_compatible_entry(
-        candidate_batch: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        for sys_stat in mixed_entries:
-            if _is_compatible_pt_batch(sys_stat, candidate_batch):
-                return sys_stat
-        return None
-
-    def _append_to_base(candidate_batch: dict[str, Any]) -> None:
-        target = _find_compatible_entry(candidate_batch)
-        assert target is not None
+    def _append_to_entry(
+        target: dict[str, Any], candidate_batch: dict[str, Any]
+    ) -> None:
         for key in target:
-            value = candidate_batch[key]
             if isinstance(target[key], list):
-                target[key].append(value)
+                target[key].append(candidate_batch[key])
 
-    return select_missing_type_batches(
-        sampled_counts,
-        dataset_counts,
-        candidate_frames,
-        load_candidate=_load_candidate,
-        is_compatible=lambda batch: _find_compatible_entry(batch) is not None,
-        append_to_base=_append_to_base,
-        stat_keys=active_stat_keys,
-        sampled_label_counts=sampled_label_counts,
+    return supplement_missing_type_entries(
+        sys_stats,
+        stat_keys=stat_keys,
+        has_stat_label=(
+            None
+            if has_label_hook is None
+            else lambda key: bool(has_label_hook(key, dataloader))
+        ),
+        get_possible_types=(
+            None if get_possible is None else lambda: get_possible(dataloader)
+        ),
+        get_type_coverage=(
+            None if get_coverage is None else lambda: get_coverage(dataloader)
+        ),
+        load_candidate=None if get_frame_batch is None else _load_candidate,
+        append_to_entry=_append_to_entry,
+        is_array=_is_torch_tensor,
+        min_concat_ndim=1,
+        to_numpy=_tensor_to_numpy,
+        source_name=type(dataset).__name__,
         logger=log,
         warning_context=f"filter_enabled={filter_enabled}",
     )

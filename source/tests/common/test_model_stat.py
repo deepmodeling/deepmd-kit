@@ -32,9 +32,13 @@ from deepmd.utils.data_system import (
 )
 from deepmd.utils.model_stat import (
     _append_missing_type_frames_for_pool,
+    accumulate_sampled_coverage,
+    batches_are_compatible,
     collect_batches,
+    group_compatible_batches,
     make_stat_input,
     select_missing_type_batches,
+    supplement_missing_type_entries,
 )
 
 from .mixed_type_data import (
@@ -1172,6 +1176,86 @@ class TestModelStatSamplingCoverage(unittest.TestCase):
                 np.testing.assert_array_equal(
                     extras[0]["real_natoms_vec"][:, 2:], [[0, 2]]
                 )
+
+    def test_shared_batch_grouping_and_coverage_helpers(self) -> None:
+        """Shared grouping and per-label coverage helpers stay aligned across policies."""
+        base = {
+            "coord": np.zeros((1, 6), dtype=np.float64),
+            "box": np.zeros((1, 9), dtype=np.float64),
+            "natoms_vec": np.array([2, 2, 2, 0], dtype=np.int32),
+            "real_natoms_vec": np.array([[2, 2, 2, 0]], dtype=np.int32),
+            "energy": np.array([[7.0]], dtype=np.float64),
+            "find_energy": np.float32(1.0),
+            "find_force": np.float32(1.0),
+            "find_pair_margin": np.float32(1.0),
+        }
+        same_bucket = {
+            "coord": np.ones((2, 6), dtype=np.float64),
+            "box": np.ones((2, 9), dtype=np.float64),
+            "natoms_vec": np.array([2, 2, 1, 1], dtype=np.int32),
+            "real_natoms_vec": np.array([[2, 2, 1, 1], [2, 2, 1, 1]], dtype=np.int32),
+            "energy": np.array([[10.0], [10.0]], dtype=np.float64),
+            "find_energy": np.float32(1.0),
+            "find_force": np.float32(1.0),
+            "find_pair_margin": np.float32(0.0),
+        }
+        unlabeled = {
+            **base,
+            "real_natoms_vec": np.array([[2, 2, 0, 2]], dtype=np.int32),
+            "energy": np.array([[0.0]], dtype=np.float64),
+            "find_energy": np.float32(0.0),
+        }
+        non_pbc = {**base, "box": None}
+        extra_key = {**base, "fparam": np.zeros((1, 1), dtype=np.float64)}
+        wider_1d = {**base, "natoms_vec": np.array([2, 2, 2, 0, 0], dtype=np.int32)}
+
+        groups = group_compatible_batches(
+            [base, same_bucket, unlabeled, non_pbc, extra_key, wider_1d]
+        )
+        # base + same_bucket share exact keys, trailing shapes, 1-D natoms_vec
+        # shape, and non-filter find_* flags; each remaining variant splits out.
+        self.assertEqual([len(g) for g in groups], [2, 1, 1, 1, 1])
+
+        # With min_concat_ndim=1 (PyTorch's 1-D frame-leading tensor policy),
+        # differing 1-D lengths are concatenable along axis 0.
+        self.assertFalse(
+            batches_are_compatible(base, wider_1d, exact_keys=True, min_concat_ndim=2)
+        )
+        self.assertTrue(
+            batches_are_compatible(base, wider_1d, exact_keys=True, min_concat_ndim=1)
+        )
+
+        # Per-batch coverage accounting treats labeled and unlabeled draws
+        # identically regardless of order and ignores non-bias find_* flags.
+        for pair in ([base, unlabeled], [unlabeled, base]):
+            target_keys, sampled_counts, label_counts = accumulate_sampled_coverage(
+                pair
+            )
+            self.assertEqual(target_keys, ("energy",))
+            np.testing.assert_array_equal(sampled_counts, [2, 2])
+            np.testing.assert_array_equal(label_counts["energy"], [2, 0])
+
+        # Shared supplementation skips the dataset scan when all possible types
+        # already have both observed and active-label coverage.
+        scans = 0
+
+        def _count_scan():
+            nonlocal scans
+            scans += 1
+            return np.array([4, 2], dtype=np.int64), [[0], [1]]
+
+        covered_entry = {key: [base[key], same_bucket[key]] for key in base}
+        extras = supplement_missing_type_entries(
+            [covered_entry],
+            get_possible_types=lambda: np.array([0, 1], dtype=np.int64),
+            get_type_coverage=_count_scan,
+            load_candidate=lambda _tok: None,
+            append_to_entry=lambda target, batch: [
+                target[k].append(batch[k]) for k in target
+            ],
+        )
+        self.assertEqual(extras, [])
+        self.assertEqual(scans, 0)
 
     def test_unsupported_mixed_source_logs_warning(self) -> None:
         """Sources without coverage hooks warn instead of skipping silently."""
