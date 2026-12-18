@@ -57,6 +57,7 @@ def build_neighbor_graph_vesin(
     rcut: float,
     layout: GraphLayout | None = None,
     *,
+    n_node: torch.Tensor | None = None,
     with_csr: bool = False,
     canonicalize: bool = False,
     pair_excl: PairExcludeMask | None = None,
@@ -71,15 +72,17 @@ def build_neighbor_graph_vesin(
     Parameters
     ----------
     coord : torch.Tensor
-        Coordinates with shape ``(nf, nloc, 3)``.
+        Coordinates with shape ``(nf, nloc, 3)`` or packed ``(N, 3)``.
     atype : torch.Tensor
-        Atom types with shape ``(nf, nloc)``.
+        Atom types with shape ``(nf, nloc)`` or packed ``(N,)``.
     box : torch.Tensor or None
         Simulation cells with shape ``(nf, 3, 3)``.
     rcut : float
         Cutoff radius.
     layout : GraphLayout or None
         Edge-axis length policy.
+    n_node : torch.Tensor or None
+        Number of atoms per frame for packed coordinates.
     with_csr : bool
         Whether to construct destination/source CSR views.
     canonicalize : bool
@@ -110,38 +113,40 @@ def build_neighbor_graph_vesin(
 
     xp = array_api_compat.array_namespace(coord)
     dev = array_api_compat.device(coord)
-    nf = coord.shape[0] if coord.ndim == 3 else 1
-    coord = xp.reshape(coord, (nf, -1, 3))
-    nloc = coord.shape[1]
-    periodic = box is not None
-    if periodic:
+    at = torch.as_tensor(atype, device=dev)
+    if n_node is None:
+        nf = coord.shape[0] if coord.ndim == 3 else 1
+        coord = xp.reshape(coord, (nf, -1, 3))
+        nloc = coord.shape[1]
+        counts = torch.full((nf,), nloc, dtype=torch.int64, device=dev)
+        frames = coord
+        at = at.reshape(nf, nloc)
+    else:
+        if n_node.ndim != 1 or n_node.dtype not in (torch.int32, torch.int64):
+            raise ValueError("n_node must be a vector of integer counts")
+        sizes = n_node.tolist()
+        if (
+            any(n < 0 for n in sizes)
+            or coord.shape != (sum(sizes), 3)
+            or at.shape != (coord.shape[0],)
+        ):
+            raise ValueError("packed coord and atype must match n_node")
+        counts = n_node.to(device=dev, dtype=torch.int64)
+        nf = len(sizes)
+        frames = coord.split(sizes)
+    if box is not None:
         box = xp.reshape(box, (nf, 3, 3))
-
-    if nloc == 0:
-        empty_i = torch.zeros((0,), dtype=torch.int64, device=dev)
-        empty_S = torch.zeros((0, 3), dtype=torch.int64, device=dev)
-        empty_nf = torch.zeros((0,), dtype=torch.int64, device=dev)
-        return neighbor_graph_from_ijs(
-            empty_i,
-            empty_i,
-            empty_S,
-            coord,
-            box,
-            empty_nf,
-            torch.full((nf,), nloc, dtype=torch.int64, device=dev),
-            layout=layout,
-            with_csr=with_csr,
-            canonicalize=canonicalize,
-        )
 
     if search is None:
         search = VesinNeighborSearch(
             sorted=(with_csr or canonicalize) and torch.device(dev).type != "cuda"
         )
     i_parts, j_parts, S_parts, nf_parts = [], [], [], []
-    for f in range(nf):
-        cell_f = box[f] if periodic else None
-        ii, jj, ss = search.compute(coord[f], cell_f, rcut, frame=f)
+    for f, frame in enumerate(frames):
+        if frame.shape[0] == 0:
+            continue
+        cell_f = box[f] if box is not None else None
+        ii, jj, ss = search.compute(frame, cell_f, rcut, frame=f)
         i_parts.append(ii)
         j_parts.append(jj)
         S_parts.append(ss)
@@ -149,9 +154,9 @@ def build_neighbor_graph_vesin(
 
     # A single frame already owns contiguous edge arrays. Empty batches retain
     # the same empty-array contract as the backend-independent ASE builder.
-    if nf == 1:
+    if len(i_parts) == 1:
         i_all, j_all, S_all, nf_all = i_parts[0], j_parts[0], S_parts[0], nf_parts[0]
-    elif nf > 1:
+    elif i_parts:
         i_all = torch.cat(i_parts)
         j_all = torch.cat(j_parts)
         S_all = torch.cat(S_parts)
@@ -165,8 +170,11 @@ def build_neighbor_graph_vesin(
     # virtual atoms (atype < 0) are excluded as centers AND neighbors — the
     # World-2 builder contract shared with the dense reference builder; the
     # geometric search above cannot know about them.
-    at = torch.as_tensor(atype, device=dev).reshape(nf, nloc)
-    keep = (at[nf_all, i_all] >= 0) & (at[nf_all, j_all] >= 0)
+    if n_node is None:
+        keep = (at[nf_all, i_all] >= 0) & (at[nf_all, j_all] >= 0)
+    else:
+        offsets = (counts.cumsum(0) - counts)[nf_all]
+        keep = (at[offsets + i_all] >= 0) & (at[offsets + j_all] >= 0)
     indices = torch.nonzero(keep, as_tuple=False).flatten()
     i_all = i_all.index_select(0, indices)
     j_all = j_all.index_select(0, indices)
@@ -184,16 +192,15 @@ def build_neighbor_graph_vesin(
         coord,
         box,
         nf_all,
-        torch.full((nf,), nloc, dtype=torch.int64, device=dev),
+        counts,
         layout=layout,
     )
     if pair_excl is not None:
-        at_flat = torch.as_tensor(atype, device=dev).reshape(-1)
-        graph = apply_pair_exclusion(graph, at_flat, pair_excl, compact=compact)
+        graph = apply_pair_exclusion(graph, at.reshape(-1), pair_excl, compact=compact)
     if with_csr or canonicalize:
         graph = attach_edge_csr(
             graph,
-            nf * nloc,
+            at.numel(),
             canonicalize=canonicalize,
             destination_sorted=search.sorted and (pair_excl is None or compact),
         )
