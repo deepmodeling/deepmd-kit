@@ -30,6 +30,12 @@ from deepmd.utils.compat import (
 torch = pytest.importorskip("torch")
 
 
+@pytest.fixture(autouse=True)
+def _cpu_device():
+    with torch.device("cpu"):
+        yield
+
+
 def _config(
     multi_task: bool, validation: bool, disp_avg: bool, optimizer: str = "Adam"
 ) -> dict[str, Any]:
@@ -339,26 +345,115 @@ def test_legacy_per_parameter_clock(key, value):
     )
 
     assert _optimizer_has_updates({"state": {0: {key: value}}})
-    assert not _optimizer_has_updates({"state": {0: {"P": torch.eye(1)}}})
+    assert not _optimizer_has_updates({"state": {0: {"P": torch.eye(1, device="cpu")}}})
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
 def test_muon_restore_preserves_values(dtype):
-    from deepmd.pt.optimizer.muon import (
-        MuonOptimizer,
+    from deepmd.pt.optimizer.hybrid_muon import (
+        HybridMuonOptimizer,
     )
 
-    param = torch.nn.Parameter(torch.zeros(1, dtype=dtype))
-    optimizer = MuonOptimizer([param], {})
-    checkpoint = optimizer.state_dict()
-    values = {
-        "exp_avg": torch.tensor([0.123456791]),
-        "exp_avg_sq": torch.tensor([1e-8]),
-        "v_buffer": torch.tensor([1e-8]),
-    }
-    checkpoint["state"][0] = values
-    optimizer.load_state_dict(checkpoint)
-    for key, expected in values.items():
-        torch.testing.assert_close(
-            optimizer.state[param][key], expected, rtol=0, atol=0
+    def make_optimizer():
+        params = [
+            torch.nn.Parameter(torch.ones(shape, device="cpu", dtype=dtype))
+            for shape in ((4, 4), (4,))
+        ]
+        return HybridMuonOptimizer(params), params
+
+    optimizer, params = make_optimizer()
+    for param in params:
+        param.grad = torch.full_like(param, 0.123)
+    optimizer.step()
+    params[1].grad = None
+    optimizer.step()
+    restored, targets = make_optimizer()
+    restored.load_state_dict(optimizer.state_dict())
+    checked = set()
+    for param, target in zip(params, targets, strict=True):
+        for key, value in optimizer.state[param].items():
+            if torch.is_tensor(value) and value.dtype == torch.float32:
+                torch.testing.assert_close(
+                    restored.state[target][key], value, rtol=0, atol=0
+                )
+                checked.add(key)
+    assert {"bias_correction1", "bias_correction2", "magma_score"} <= checked
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+def test_adamuon_restore_preserves_small_buffer(dtype):
+    from deepmd.pt.optimizer.adamuon import (
+        AdaMuonOptimizer,
+    )
+
+    param = torch.nn.Parameter(torch.ones(4, 4, device="cpu", dtype=dtype))
+    optimizer = AdaMuonOptimizer([param])
+    param.grad = torch.ones_like(param)
+    optimizer.step()
+    expected = torch.full_like(optimizer.state[param]["v_buffer"], 1e-8)
+    optimizer.state[param]["v_buffer"].copy_(expected)
+    restored = AdaMuonOptimizer([param])
+    restored.load_state_dict(optimizer.state_dict())
+    torch.testing.assert_close(
+        restored.state[param]["v_buffer"], expected, rtol=0, atol=0
+    )
+
+
+def _distributed_window(rank, rendezvous, backend):
+    import torch.distributed as dist
+
+    from deepmd.dpmodel.train import (
+        TrainingMetricAccumulator,
+    )
+    from deepmd.pt.utils.training_metrics import (
+        reduce_metric_sums,
+    )
+
+    if backend == "nccl":
+        torch.cuda.set_device(rank)
+    device = "cuda" if backend == "nccl" else "cpu"
+    dist.init_process_group(backend, init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        metrics = TrainingMetricAccumulator(
+            {"a": ["v", "missing"], "b": ["v"]}, reduce_sum=reduce_metric_sums
         )
+        for length in (4, 3):
+            for step in range(length):
+                value = (
+                    [2.0, float("nan"), 4.0, float("nan")]
+                    if rank == 0
+                    else [12.0, float("nan"), float("nan"), float("nan")]
+                )[step]
+                metrics.add("a", {"v": torch.tensor(value, device=device)})
+                if rank == 0:
+                    metrics.add(
+                        "b",
+                        {
+                            "v": torch.tensor(
+                                [2.0, float("nan"), 4.0, float("nan")][step],
+                                device=device,
+                            )
+                        },
+                    )
+            metrics.synchronize()
+            assert metrics.average("a")["v"] == 6.0
+            assert math.isnan(metrics.average("a")["missing"])
+            assert metrics.average("b")["v"] == 3.0
+            assert metrics.count("b") == length
+            metrics.reset()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("backend", ["gloo", "nccl"])
+def test_distributed_windows(tmp_path, backend):
+    if (
+        not torch.distributed.is_available()
+        or not getattr(torch.distributed, f"is_{backend}_available")()
+    ):
+        pytest.skip("Distributed backend unavailable")
+    if backend == "nccl" and torch.cuda.device_count() < 2:
+        pytest.skip("Two GPUs required")
+    torch.multiprocessing.spawn(
+        _distributed_window, args=((tmp_path / "init").as_uri(), backend), nprocs=2
+    )

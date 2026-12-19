@@ -614,6 +614,8 @@ class AbstractTrainer(ABC):
                 display_step = step + 1
 
                 if self._should_display(display_step):
+                    if self.metric_accumulator is not None:
+                        self.metric_accumulator.synchronize()
                     if self.rank_context.is_chief:
                         train_results, valid_results = self.collect_display_results(
                             tasks,

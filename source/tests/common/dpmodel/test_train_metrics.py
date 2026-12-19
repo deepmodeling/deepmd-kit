@@ -45,11 +45,11 @@ def test_accumulation_does_not_alias_or_modify_backend_buffers() -> None:
 
 
 @pytest.mark.parametrize("metrics", [{}, {"rmse": float("nan")}])
-def test_missing_and_nan_metrics_are_not_silently_zeroed(metrics: dict) -> None:
+def test_missing_and_nan_metrics_are_skipped(metrics: dict) -> None:
     accumulator = TrainingMetricAccumulator({"task": ("rmse",)})
     accumulator.add("task", {"rmse": 1.0})
     accumulator.add("task", metrics)
-    assert math.isnan(accumulator.average("task")["rmse"])
+    assert accumulator.average("task")["rmse"] == 1.0
     assert accumulator.count("task") == 2
 
 

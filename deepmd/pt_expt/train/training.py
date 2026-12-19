@@ -140,6 +140,9 @@ from deepmd.pt.utils.spin_finetune import (
     compute_native_spin_input_stats,
     get_native_spin_finetune_state,
 )
+from deepmd.pt.utils.training_metrics import (
+    reduce_metric_sums,
+)
 from deepmd.pt_expt.loss import (
     DOSLoss,
     EnergyLoss,
@@ -2712,7 +2715,8 @@ class Trainer(AbstractTrainer):
                     {
                         key: loss.training_metric_names
                         for key, loss in self.losses.items()
-                    }
+                    },
+                    reduce_sum=reduce_metric_sums if self.world_size > 1 else None,
                 )
                 if training_params.get("disp_avg", False)
                 else None

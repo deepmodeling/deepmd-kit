@@ -116,6 +116,9 @@ from deepmd.pt.utils.stat import (
     scan_redu_stats,
     select_batch_frames,
 )
+from deepmd.pt.utils.training_metrics import (
+    reduce_metric_sums,
+)
 from deepmd.pt_expt.train.ema import (
     EMA_CHECKPOINT_KEY,
     ModelEMA,
@@ -1545,6 +1548,8 @@ class Trainer:
                 self.num_steps,
                 average=self.metric_accumulator is not None,
             ):
+                if self.metric_accumulator is not None:
+                    self.metric_accumulator.synchronize()
                 self.wrapper.eval()  # Will set to train mode before fininshing validation
 
                 def log_loss_valid(_task_key: str = "Default") -> dict:
@@ -1780,7 +1785,8 @@ class Trainer:
         losses = self.loss if self.multi_task else {"Default": self.loss}
         self.metric_accumulator = (
             TrainingMetricAccumulator(
-                {key: loss.training_metric_names for key, loss in losses.items()}
+                {key: loss.training_metric_names for key, loss in losses.items()},
+                reduce_sum=reduce_metric_sums if self.world_size > 1 else None,
             )
             if self.disp_avg
             else None

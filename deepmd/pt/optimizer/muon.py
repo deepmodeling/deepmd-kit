@@ -16,7 +16,14 @@ class MuonOptimizer(Optimizer):
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         # PyTorch casts floating state to the parameter dtype during loading.
-        keys = ("exp_avg", "exp_avg_sq", "v_buffer")
+        keys = (
+            "exp_avg",
+            "exp_avg_sq",
+            "v_buffer",
+            "bias_correction1",
+            "bias_correction2",
+            "magma_score",
+        )
         saved = state_dict["state"]
         state = {
             i: {k: v for k, v in values.items() if k not in keys}
