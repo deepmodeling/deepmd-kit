@@ -115,6 +115,10 @@ class TestBuildFoldGroups:
 
 
 class TestTrainTestSplit:
+    def test_empty(self):
+        with pytest.raises(ValueError, match="one system"):
+            train_test_split([], group_by="formula")
+
     @pytest.fixture(autouse=True)
     def setup(self, tmp_path):
         self.tmp = tmp_path
@@ -302,6 +306,19 @@ class TestStandardScalerConsistency:
         np.testing.assert_array_almost_equal(pred1, pred2)
 
 
+@pytest.fixture
+def fold_model(monkeypatch):
+    from types import (
+        SimpleNamespace,
+    )
+
+    monkeypatch.setattr(
+        "dpa_adapt.data.desc_cache.get_per_system_descriptor",
+        lambda system, **kwargs: system.features,
+    )
+    return SimpleNamespace(pretrained="model", model_branch=None, pooling="mean")
+
+
 class TestDeterministicCV:
     """Ensures cross_validate with frozen_sklearn + GroupKFold is deterministic."""
 
@@ -311,30 +328,29 @@ class TestDeterministicCV:
     @pytest.mark.parametrize(
         ("granularity", "expected"), [("frame", [6, 3, 0]), ("composition", [3, 3, 0])]
     )
-    def test_manifest_folds(self, tmp_path, monkeypatch, granularity, expected):
-        from types import (
-            SimpleNamespace,
-        )
-
-        with pytest.raises(ValueError, match="one system"):
-            train_test_split([], group_by="formula")
+    @pytest.mark.parametrize("label_key", ["energy", "bandgap"])
+    def test_manifest_folds(
+        self, tmp_path, monkeypatch, granularity, expected, fold_model, label_key
+    ):
         systems = _write_oer_tree(str(tmp_path), ["A", "B", "C", "D"], nsets=2)
         manifest = _make_manifest([["A"], ["B"], ["C"]], test=["D"])
         for system, value in zip(systems, [0, 2, 4, 0, 12, 2, 4, 0], strict=True):
+            system.features = np.arange(6).reshape(3, 2)
             system.data["energies"] = np.full(3, value)
+            np.save(
+                Path(system._dpa_source) / "set.000" / "bandgap.npy",
+                system.data["energies"],
+            )
         cached = []
         monkeypatch.setattr(
             "dpa_adapt.finetuner.ensure_per_system_cache",
             lambda selected, **kwargs: cached.extend(selected),
         )
-        monkeypatch.setattr(
-            "dpa_adapt.data.desc_cache.get_per_system_descriptor",
-            lambda system, **kwargs: np.arange(6).reshape(3, 2),
-        )
-        model = SimpleNamespace(pretrained="model", model_branch=None, pooling="mean")
+        model = fold_model
         result = cross_validate(
             model,
             systems,
+            label_key=label_key,
             manifest=manifest,
             min_groups_warn=4,
             granularity=granularity,
@@ -357,7 +373,7 @@ class TestDeterministicCV:
 
 
 @pytest.mark.parametrize("sizes", [(4,), (3, 1)])
-def test_composition_pooling_weights_frames(monkeypatch, sizes):
+def test_composition_pooling_weights_frames(fold_model, sizes):
     from types import (
         SimpleNamespace,
     )
@@ -376,11 +392,7 @@ def test_composition_pooling_weights_frames(monkeypatch, sizes):
             SimpleNamespace(data={"energies": labels[rows]}, features=descriptors[rows])
         )
         start += size
-    monkeypatch.setattr(
-        "dpa_adapt.data.desc_cache.get_per_system_descriptor",
-        lambda system, **kwargs: system.features,
-    )
-    model = SimpleNamespace(pretrained="model", model_branch=None, pooling="mean")
+    model = fold_model
     read = _fold_reader(systems, ["A"] * len(systems), "energy", "composition", model)
     features, targets = read({"A"})
     np.testing.assert_allclose(features, [[4, 6]])

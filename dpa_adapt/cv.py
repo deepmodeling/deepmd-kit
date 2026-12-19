@@ -29,7 +29,6 @@ from sklearn.preprocessing import (
 
 from dpa_adapt.data.loader import (
     _get_source,
-    _resolve_label_key,
 )
 
 if TYPE_CHECKING:
@@ -132,10 +131,22 @@ def _build_sklearn_head(predictor_type: str, seed: int = 42) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def _load_system_labels(system: Any, label_key: str) -> np.ndarray:
-    """Load labels for a single system, shape (n_frames, ...)."""
-    resolved = _resolve_label_key(label_key)
-    return np.asarray(system.data[resolved])
+def _resolve_groups(systems: list, group_by: str | list[str]) -> list[str]:
+    """Validate explicit groups or derive them from system formulas."""
+    n = len(systems)
+    if isinstance(group_by, str) and group_by == "formula":
+        groups = _formula_to_group(systems)
+    elif isinstance(group_by, (list, tuple)):
+        if len(group_by) != n:
+            raise ValueError(
+                f"group_by list length ({len(group_by)}) must match systems ({n})."
+            )
+        groups = list(group_by)
+    else:
+        raise ValueError(
+            f"group_by must be 'formula' or a list of strings; got {group_by!r}."
+        )
+    return groups
 
 
 def _fold_reader(
@@ -144,6 +155,9 @@ def _fold_reader(
     """Pool compositions once or read frame descriptors on demand."""
     from dpa_adapt.data.desc_cache import (
         get_per_system_descriptor,
+    )
+    from dpa_adapt.finetuner import (
+        _load_labels,
     )
 
     def read(system: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -154,7 +168,7 @@ def _fold_reader(
             pooling=model.pooling,
             type_map=getattr(model, "type_map", None),
         )
-        labels = _load_system_labels(system, label_key)
+        labels = _load_labels([system], label_key)
         if labels.shape not in ((len(desc),), (len(desc), 1)):
             raise ValueError(
                 f"Cross-validation requires one scalar per frame for {label_key!r}, got {labels.shape}."
@@ -270,18 +284,7 @@ def train_test_split(
             "to ensure leak-proof splitting."
         )
 
-    if isinstance(group_by, str) and group_by == "formula":
-        groups = _formula_to_group(systems)
-    elif isinstance(group_by, (list, tuple)):
-        if len(group_by) != n:
-            raise ValueError(
-                f"group_by list length ({len(group_by)}) must match systems ({n})."
-            )
-        groups = list(group_by)
-    else:
-        raise ValueError(
-            f"group_by must be 'formula' or a list of strings; got {group_by!r}."
-        )
+    groups = _resolve_groups(systems, group_by)
 
     unique_groups = sorted(set(groups))
     n_groups = len(unique_groups)
@@ -391,20 +394,11 @@ def cross_validate(
             f"granularity must be 'frame' or 'composition'; got {granularity!r}."
         )
 
-    # ---- resolve groups ----
-    if group_by is None:
-        groups = [f"sys_{i}" for i in range(len(systems))]
-    elif isinstance(group_by, str) and group_by == "formula":
-        groups = _formula_to_group(systems)
-    elif isinstance(group_by, (list, tuple)):
-        if len(group_by) != len(systems):
-            raise ValueError(
-                f"group_by list length ({len(group_by)}) must match "
-                f"systems ({len(systems)})."
-            )
-        groups = list(group_by)
-    else:
-        raise ValueError(f"Invalid group_by: {group_by!r}")
+    groups = (
+        [f"sys_{i}" for i in range(len(systems))]
+        if group_by is None
+        else _resolve_groups(systems, group_by)
+    )
 
     if manifest is not None:
         manifest_folds, _ = _match_manifest(manifest, groups)
