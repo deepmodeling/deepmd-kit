@@ -302,9 +302,7 @@ class FullValidator:
         )
         self.step_column_width = max(len("step"), len(str(num_steps)))
         self._write_mode = "a" if restart_training else "w"
-        self._should_write_header = not (
-            restart_training and self.full_val_file.exists()
-        )
+        self._should_write_header = True
         self.auto_batch_size = AutoBatchSize(silent=True)
         self.table_column_specs = []
         for column_name, metric_key in self.profile.columns(

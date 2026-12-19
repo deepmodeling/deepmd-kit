@@ -625,7 +625,7 @@ ENERGY_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
     ),
     needs_spin=False,
     log_header_note=(
-        "# E uses per-atom energy, F uses component-wise force errors, and "
+        "# E and per-atom V use real atom counts. F uses component-wise force errors, and "
         + _SECOND_RANK_NOTE
     ),
     compute_system_metrics=compute_full_validation_energy_metrics,
@@ -654,7 +654,7 @@ SPIN_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
     ),
     needs_spin=True,
     log_header_note=(
-        "# E uses per-atom energy, FR uses component-wise real-atom force "
+        "# E and per-atom V use real atom counts. FR uses component-wise real-atom force "
         "errors, FM uses magnetic-atom force errors, and " + _SECOND_RANK_NOTE
     ),
     compute_system_metrics=compute_full_validation_spin_metrics,
