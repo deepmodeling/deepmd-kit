@@ -37,16 +37,29 @@ TEST(GraphAssembly, compact_host_payload_on_model_device) {
   const deepmd::SkinTopology topology{{0, 1, 2}, {1, 0}, {1, 0}, 2};
   const double coords[] = {0., 0., 0., 1., 0., 0.};
   const std::int64_t types[] = {0, 1};
-  const int keep[] = {1, 1, 1, 1};
-  for (double cutoff : {0.5, 2.0}) {
+  for (int count : {0, 1, 2}) {
+    const int keep[9] = {0, count >= 1, 0, count == 2};
     auto build = [&](torch::Device device) {
-      auto graph = deepmd::assembleGraph(topology, coords, types, keep, 2,
-                                         cutoff, true, true, device);
+      auto graph = deepmd::assembleGraph(topology, coords, types, keep, 2, 2.0,
+                                         true, true, device);
       graph.atype = torch::tensor({0, 1}, torch::kInt64).to(torch::kCUDA);
       return deepmd::compactCanonicalGraph(graph);
     };
     const auto host = build(torch::kCPU);
     const auto gpu = build(torch::kCUDA);
+    if (count == 1) {
+      EXPECT_TRUE(torch::equal(host.destination_row_ptr.cpu(),
+                               torch::tensor({0, 1, 1}, torch::kInt64)));
+      EXPECT_TRUE(torch::equal(host.source_row_ptr.cpu(),
+                               torch::tensor({0, 0, 1}, torch::kInt64)));
+      EXPECT_TRUE(torch::equal(host.source.cpu(),
+                               torch::tensor({1, 0}, torch::kInt32)));
+      EXPECT_TRUE(torch::equal(host.source_order.cpu(),
+                               torch::tensor({0, 1}, torch::kInt64)));
+      EXPECT_TRUE(torch::equal(
+          host.edge_vec.cpu(),
+          torch::tensor({{1.f, 0.f, 0.f}, {0.f, 0.f, 0.f}}, torch::kFloat32)));
+    }
     EXPECT_TRUE(torch::equal(host.source, gpu.source));
     EXPECT_TRUE(torch::equal(host.edge_vec, gpu.edge_vec));
     EXPECT_TRUE(
