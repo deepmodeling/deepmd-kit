@@ -269,6 +269,20 @@ class TestChangeBias(unittest.TestCase):
             )
             self.assertGreater(relocated.stat().st_size, 0)
 
+        empty = self.temp_path / "empty"
+        empty.mkdir()
+        original = jdata["training"]["training_data"]
+        jdata["training"]["training_data"] = {"systems": str(empty), "batch_size": 1}
+        input_json_path.write_text(json.dumps(jdata))
+        relocated = self.temp_path / "relocated-empty.pb"
+        change_bias(
+            INPUT=str(checkpoint_file),
+            mode="change",
+            system=str(data_dir),
+            output=str(relocated),
+        )
+        self.assertGreater(relocated.stat().st_size, 0)
+        jdata["training"]["training_data"] = original
         shutil.copytree(data_dir, second)
         jdata["training"]["training_data"]["batch_size"] = [1]
         input_json_path.write_text(json.dumps(jdata))

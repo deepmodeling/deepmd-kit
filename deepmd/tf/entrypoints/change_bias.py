@@ -49,7 +49,7 @@ from deepmd.tf.utils.sess import (
     run_sess,
 )
 from deepmd.utils.data_config import (
-    data_group_configs,
+    EmptyDataGroupError,
 )
 from deepmd.utils.data_system import (
     DeepmdDataSystem,
@@ -222,12 +222,6 @@ def _change_bias_checkpoint_file(
     training_params = jdata.get("training", {})
 
     def epoch_length(_: str) -> int:
-        # Discovery can silently omit a missing root from a list of systems.
-        for group in data_group_configs(training_params["training_data"]):
-            roots = group["systems"]
-            for root in [roots] if isinstance(roots, str) else roots:
-                if not Path(root.partition("#")[0]).exists():
-                    raise FileNotFoundError(root)
         schedule_data = get_data(
             training_params["training_data"], 0, jdata["model"].get("type_map"), None
         )
@@ -246,7 +240,7 @@ def _change_bias_checkpoint_file(
                 training_data={},
                 epoch_length=epoch_length,
             ).num_steps
-        except FileNotFoundError:
+        except (FileNotFoundError, EmptyDataGroupError):
             # The restored learning-rate graph needs a step after warmup.
             step = int(tf.train.load_variable(actual_checkpoint_path, "global_step"))
             warmup = jdata.get("learning_rate", {}).get("warmup_steps", 0)
