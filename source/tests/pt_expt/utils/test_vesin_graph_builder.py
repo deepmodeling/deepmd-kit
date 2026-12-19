@@ -410,8 +410,8 @@ def test_packed_vesin_frames(periodic: bool, device: str) -> None:
         [
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
+            [0.2, 0.0, 0.0] if periodic else [0.0, 0.0, 0.0],
+            [6.8, 0.0, 0.0] if periodic else [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0],
         ],
         dtype=torch.float64,
@@ -420,7 +420,9 @@ def test_packed_vesin_frames(periodic: bool, device: str) -> None:
     )
     box = None
     if periodic:
-        box = 5 * torch.eye(3, dtype=coord.dtype, device=device).repeat(3, 1, 1)
+        box = torch.diag_embed(
+            coord.new_tensor([5.0, 6.0, 7.0])[:, None].expand(-1, 3)
+        ).requires_grad_()
     with mock.patch.object(
         VesinNeighborSearch,
         "compute",
@@ -445,11 +447,22 @@ def test_packed_vesin_frames(periodic: bool, device: str) -> None:
         [2, 3],
         [3, 2],
     ]
-    graph.edge_vec.square().sum().backward()
-    torch.testing.assert_close(
-        coord.grad,
-        coord.new_tensor([[-4, 0, 0], [4, 0, 0], [0, -4, 0], [0, 4, 0], [0, 0, 0]]),
+    assert_csr_consistent(graph)
+    assert graph.destination_row_ptr.tolist() == [0, 1, 2, 3, 4]
+    assert graph.source_row_ptr.tolist() == [0, 1, 2, 3, 4]
+    last = [-0.4, 0.0, 0.0] if periodic else [0.0, 1.0, 0.0]
+    vectors = coord.new_tensor(
+        [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], last, [-x for x in last]]
     )
+    centers = graph.edge_index[1, graph.edge_mask]
+    torch.testing.assert_close(graph.edge_vec[graph.edge_mask], vectors[centers])
+    graph.edge_vec.square().sum().backward()
+    torch.testing.assert_close(coord.grad[:4], -4 * vectors)
+    torch.testing.assert_close(coord.grad[4], coord.new_zeros(3))
+    if periodic:
+        expected = torch.zeros_like(box)
+        expected[2, 0, 0] = 1.6
+        torch.testing.assert_close(box.grad, expected)
 
 
 @pytest.mark.parametrize("counts", [[2, -1], [1], [1.0, 1.0]])
