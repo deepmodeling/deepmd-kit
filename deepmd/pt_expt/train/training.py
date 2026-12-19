@@ -3873,9 +3873,12 @@ class Trainer(AbstractTrainer):
             },
         )
 
+        return result
+
+    def on_iteration_end(self) -> None:
+        """Advance the profiler after all events for this step."""
         if self.profiler is not None:
             self.profiler.step()
-        return result
 
     def evaluate_training(
         self,

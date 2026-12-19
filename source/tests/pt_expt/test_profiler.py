@@ -51,6 +51,7 @@ def test_training_trace(tmp_path, monkeypatch, tensorboard_writer, chrome, tenso
     config = _config(path, mode="directory", multitask=False)
     config["training"].update(
         numb_steps=24,
+        save_freq=1,
         profiling=chrome,
         profiling_file="trace.json",
         enable_profiler=tensorboard,
@@ -64,6 +65,11 @@ def test_training_trace(tmp_path, monkeypatch, tensorboard_writer, chrome, tenso
         with torch.profiler.record_function(f"train_tail_{step}"):
             pass
 
+    def mark_checkpoint(step):
+        with torch.profiler.record_function(f"checkpoint_{step}"):
+            pass
+
+    monkeypatch.setattr(trainer, "save_checkpoint", mark_checkpoint)
     monkeypatch.setattr(trainer, "_write_train_event", mark_tail)
     trainer.run()
     assert trainer.profiler is None
@@ -81,13 +87,17 @@ def test_training_trace(tmp_path, monkeypatch, tensorboard_writer, chrome, tenso
         and e.get("name", "").startswith("ProfilerStep#")
     ]
     assert steps == [f"ProfilerStep#{i}" for i in range(16, 19)]
-    tails = [
+    markers = [
         event["name"]
         for event in data
         if event.get("cat") == "user_annotation"
-        and event.get("name", "").startswith("train_tail_")
+        and event.get("name", "").startswith(("train_tail_", "checkpoint_"))
     ]
-    assert tails == ["train_tail_17", "train_tail_18", "train_tail_19"]
+    assert markers == [
+        f"{name}_{step}"
+        for step in (17, 18, 19)
+        for name in ("train_tail", "checkpoint")
+    ]
     assert (
         sum(
             e.get("cat") == "user_annotation"

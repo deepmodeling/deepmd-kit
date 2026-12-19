@@ -669,6 +669,7 @@ class AbstractTrainer(ABC):
                     and display_step % self.trainer_config.save_freq == 0
                 ):
                     self.save_checkpoint(display_step)
+                self.on_iteration_end()
 
             if self._should_save_final_checkpoint():
                 self.save_checkpoint(num_steps)
@@ -691,6 +692,9 @@ class AbstractTrainer(ABC):
     def select_task(self, tasks: TrainingTaskCollection) -> TrainingTask:
         """Select the task for the next optimizer step."""
         return tasks.select()
+
+    def on_iteration_end(self) -> None:
+        """Finish the iteration after periodic validation and checkpointing."""
 
     def collect_display_results(
         self,
