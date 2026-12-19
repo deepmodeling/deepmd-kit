@@ -463,7 +463,9 @@ class TestTorchClamp:
         if not dist.is_available() or not dist.is_gloo_available():
             pytest.skip("Gloo process groups are unavailable")
         mp.spawn(
-            _check_synchronized_contacts, args=(str(tmp_path / "store"), legacy_api), nprocs=2
+            _check_synchronized_contacts,
+            args=(str(tmp_path / "store"), legacy_api),
+            nprocs=2,
         )
 
     def test_a_coincident_contact_keeps_the_read_gradient_finite(self) -> None:
