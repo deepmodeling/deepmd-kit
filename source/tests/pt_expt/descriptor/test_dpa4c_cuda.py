@@ -2054,7 +2054,11 @@ def test_int32_edge_indices() -> None:
     graph32 = dataclasses.replace(
         graph,
         edge_index=graph.edge_index.to(torch.int32),
-        destination_order=graph.destination_order.to(torch.int32),
+        _csr=dataclasses.replace(
+            graph._csr,
+            edge_index=None,
+            destination_order=graph.destination_order.to(torch.int32),
+        ),
     )
     output64, _state64 = torch.ops.deepmd.dpa4c_graph_compress(
         graph.edge_vec,
@@ -3315,10 +3319,12 @@ def _empty_graph(device: str) -> tuple[NeighborGraph, torch.Tensor]:
             edge_index=edge_index,
             edge_vec=edge_vec,
             edge_mask=torch.empty(0, dtype=torch.bool, device=device),
-            destination_order=edge_order,
-            destination_row_ptr=row_pointer,
-            source_order=edge_order,
-            source_row_ptr=row_pointer,
+            _csr=NeighborGraph._CSR(
+                destination_order=edge_order,
+                destination_row_ptr=row_pointer,
+                source_order=edge_order,
+                source_row_ptr=row_pointer,
+            ),
         ),
         torch.empty(0, dtype=torch.int64, device=device),
     )

@@ -139,6 +139,25 @@ TEST(TestNeighborListData, RoundTripWithEmptyRows) {
 }
 
 #ifdef BUILD_PYTORCH
+TEST(TestNeighborListData, CanonicalizeKeepsEdgesAligned) {
+  GraphTensorPack graph;
+  graph.edge_index = torch::tensor({{0, 1, 1, 0}, {1, 0, 0, 1}}, torch::kInt64);
+  graph.edge_mask = torch::tensor({true, false, true, true}, torch::kBool);
+  graph.edge_vec =
+      torch::tensor({{1., 0., 0.}, {2., 0., 0.}, {3., 0., 0.}, {4., 0., 0.}},
+                    torch::kFloat64);
+  canonicalizeGraphPayload(graph, 2);
+  EXPECT_TRUE(graph.destination_sorted());
+  EXPECT_TRUE(torch::equal(graph.edge_index.select(0, 1),
+                           torch::tensor({0, 1, 1, 0}, torch::kInt64)));
+  EXPECT_TRUE(torch::equal(graph.destination_row_ptr,
+                           torch::tensor({0, 1, 3}, torch::kInt64)));
+  EXPECT_TRUE(torch::equal(graph.edge_vec.select(1, 0),
+                           torch::tensor({3., 1., 4., 2.}, torch::kFloat64)));
+  EXPECT_TRUE(torch::equal(graph.source_order,
+                           torch::tensor({1, 2, 0, 3}, torch::kInt64)));
+}
+
 TEST(TestNeighborListData, CompactCanonicalGraphDropsMaskedGuards) {
   GraphTensorPack graph;
   graph.atype = torch::tensor({0}, torch::kInt64);
@@ -149,6 +168,8 @@ TEST(TestNeighborListData, CompactCanonicalGraphDropsMaskedGuards) {
       {{1.5, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}}, torch::kFloat64);
   graph.edge_mask = torch::tensor({true, false, false}, torch::kBool);
   buildGraphCSR(graph);
+  static_assert(!std::is_default_constructible_v<CanonicalGraphTensorPack>);
+  static_assert(!std::is_aggregate_v<CanonicalGraphTensorPack>);
   EXPECT_THROW(compactCanonicalGraph(graph), deepmd_exception);
   canonicalizeGraphPayload(graph, 1);
 
@@ -240,7 +261,8 @@ TEST(TestEdgeTensorPack, CompactFiltersSkinTopologyAndAppendsDummies) {
   GraphTensorPack graph;
   graph.edge_index = compact.edge_index;
   graph.edge_mask = compact.edge_mask;
-  buildGraphCSR(graph, 2, /*destination_sorted=*/true);
+  graph.edge_vec = compact.edge_vec;
+  canonicalizeGraphPayload(graph, 2);
   EXPECT_TRUE(torch::equal(graph.destination_order,
                            torch::tensor({0, 1, 2, 3}, torch::kInt64)));
   EXPECT_TRUE(torch::equal(graph.destination_row_ptr,

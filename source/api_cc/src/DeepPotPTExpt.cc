@@ -677,14 +677,7 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_graph(
 }
 
 std::vector<torch::Tensor> DeepPotPTExpt::run_model_canonical_graph(
-    const torch::Tensor& atype,
-    const torch::Tensor& n_node,
-    const torch::Tensor& n_local,
-    const torch::Tensor& source,
-    const torch::Tensor& edge_vec,
-    const torch::Tensor& destination_row_ptr,
-    const torch::Tensor& source_row_ptr,
-    const torch::Tensor& source_order,
+    const CanonicalGraphTensorPack& graph,
     const torch::Tensor& charge_spin,
     const torch::Tensor& coord,
     const void* world,
@@ -695,11 +688,7 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_canonical_graph(
   // communicator and the cell of a long-range module, and the communicator
   // and the halo exchange of further message-passing blocks.
   const bool reads_halo = canonical_graph_requires_halo();
-  std::vector<torch::Tensor> inputs = {
-      atype,          n_node,
-      n_local,        canonicalIndexBytes(source),
-      edge_vec,       destination_row_ptr,
-      source_row_ptr, source_order};
+  auto inputs = graph.model_inputs();
   if (dchgspin > 0) {
     inputs.push_back(charge_spin);
   }
@@ -762,12 +751,12 @@ void DeepPotPTExpt::join_long_range_exchange(const void* world,
   // The compact lower stores at least two edge slots; without edges both are
   // padding outside every CSR row.
   run_model_canonical_graph(
-      torch::zeros({1}, i64), torch::ones({1}, i64), torch::zeros({1}, i64),
-      torch::zeros({2}, i64.dtype(torch::kInt32)),
-      torch::zeros({2, 3}, i64.dtype(torch::kFloat32)), torch::zeros({2}, i64),
-      torch::zeros({2}, i64), torch::arange(2, i64), canonical_charge_spin_,
-      torch::zeros({1, 3}, i64.dtype(torch::kFloat64)), world, cell_tensor(box),
-      ptexpt::empty_halo(device));
+      {torch::zeros({1}, i64), torch::ones({1}, i64), torch::zeros({1}, i64),
+       torch::zeros({2}, i64.dtype(torch::kInt32)),
+       torch::zeros({2, 3}, i64.dtype(torch::kFloat32)), torch::zeros({2}, i64),
+       torch::zeros({2}, i64), torch::arange(2, i64)},
+      canonical_charge_spin_, torch::zeros({1, 3}, i64.dtype(torch::kFloat64)),
+      world, cell_tensor(box), ptexpt::empty_halo(device));
 }
 
 std::vector<torch::Tensor> DeepPotPTExpt::run_model_with_comm(
@@ -1555,10 +1544,7 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
                 ? ptexpt::halo_tensors(lmp_list, fwd_map, nloc, device)
                 : ptexpt::empty_halo(device);
         flat_outputs = run_model_canonical_graph(
-            compact.atype, compact.n_node, compact.n_local, compact.source,
-            compact.edge_vec, compact.destination_row_ptr,
-            compact.source_row_ptr, compact.source_order, charge_spin_tensor,
-            node_coord, world,
+            compact, charge_spin_tensor, node_coord, world,
             long_range_ ? cell_tensor(long_range_box) : torch::Tensor(), halo);
       } else {
         flat_outputs = run_model_graph(
@@ -1945,9 +1931,7 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
     if (lower_input_is_canonical_) {
       const auto compact = compactCanonicalGraph(graph_tensors);
       flat_outputs = run_model_canonical_graph(
-          compact.atype, compact.n_node, compact.n_local, compact.source,
-          compact.edge_vec, compact.destination_row_ptr, compact.source_row_ptr,
-          compact.source_order, charge_spin_tensor, node_coord,
+          compact, charge_spin_tensor, node_coord,
           /*world=*/nullptr,
           long_range_ ? cell_tensor(long_range_box) : torch::Tensor(),
           ptexpt::empty_halo(compact.atype.device()));
@@ -3030,8 +3014,8 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       std::map<std::string, torch::Tensor> output;
       extract_outputs(
           output, run_model_canonical_graph(
-                      atype, n_node, n_local, source, edge_vec,
-                      destination_row_ptr, source_row_ptr, source_order,
+                      {atype, n_node, n_local, source, edge_vec,
+                       destination_row_ptr, source_row_ptr, source_order},
                       canonical_charge_spin_, coord, world, cell,
                       halo != nullptr ? ptexpt::halo_tensors(*halo, device,
                                                              nloc, nall_nodes)

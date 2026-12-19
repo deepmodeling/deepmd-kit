@@ -1005,11 +1005,13 @@ def build_synthetic_canonical_graph_inputs(
         edge_vec=edge_vec,
         edge_mask=edge_mask,
         n_local=n_local,
-        destination_order=destination_order,
-        destination_row_ptr=destination_row_ptr,
-        source_order=source_order,
-        source_row_ptr=source_row_ptr,
-        destination_sorted=True,
+        _csr=NeighborGraph._CSR(
+            destination_order=destination_order,
+            destination_row_ptr=destination_row_ptr,
+            source_order=source_order,
+            source_row_ptr=source_row_ptr,
+            destination_sorted=True,
+        ),
     )
     compact = canonical_graph_from_neighbor_graph(graph)
     compact_sample = (

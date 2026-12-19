@@ -317,21 +317,25 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
             edge_vec=graph.edge_vec.cpu(),
             edge_index=graph.edge_index.cpu(),
             edge_mask=graph.edge_mask.cpu(),
-            destination_order=(
-                graph.destination_order.cpu()
-                if graph.destination_order is not None
-                else None
-            ),
-            destination_row_ptr=(
-                graph.destination_row_ptr.cpu()
-                if graph.destination_row_ptr is not None
-                else None
-            ),
-            source_order=(
-                graph.source_order.cpu() if graph.source_order is not None else None
-            ),
-            source_row_ptr=(
-                graph.source_row_ptr.cpu() if graph.source_row_ptr is not None else None
+            _csr=graph._CSR(
+                destination_order=(
+                    graph.destination_order.cpu()
+                    if graph.destination_order is not None
+                    else None
+                ),
+                destination_row_ptr=(
+                    graph.destination_row_ptr.cpu()
+                    if graph.destination_row_ptr is not None
+                    else None
+                ),
+                source_order=(
+                    graph.source_order.cpu() if graph.source_order is not None else None
+                ),
+                source_row_ptr=(
+                    graph.source_row_ptr.cpu()
+                    if graph.source_row_ptr is not None
+                    else None
+                ),
             ),
             n_node=graph.n_node.cpu(),
         )
@@ -528,10 +532,12 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             edge_vec=graph.edge_vec.cpu(),
             edge_index=graph.edge_index.cpu(),
             edge_mask=graph.edge_mask.cpu(),
-            destination_order=graph.destination_order.cpu(),
-            destination_row_ptr=graph.destination_row_ptr.cpu(),
-            source_order=graph.source_order.cpu(),
-            source_row_ptr=graph.source_row_ptr.cpu(),
+            _csr=graph._CSR(
+                destination_order=graph.destination_order.cpu(),
+                destination_row_ptr=graph.destination_row_ptr.cpu(),
+                source_order=graph.source_order.cpu(),
+                source_row_ptr=graph.source_row_ptr.cpu(),
+            ),
             n_node=graph.n_node.cpu(),
         )
         g_cpu = run(des_cpu, graph_cpu, atype.cpu(), tebd.cpu())
@@ -622,8 +628,12 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         graph32 = dataclasses.replace(
             graph64,
             edge_index=graph64.edge_index.to(torch.int32),
-            destination_order=graph64.destination_order.to(torch.int32),
-            source_order=graph64.source_order.to(torch.int32),
+            _csr=dataclasses.replace(
+                graph64._csr,
+                edge_index=None,
+                destination_order=graph64.destination_order.to(torch.int32),
+                source_order=graph64.source_order.to(torch.int32),
+            ),
         )
         type_embedding = des.type_embedding.call()
 
@@ -875,11 +885,13 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             edge_index=edge_index,
             edge_vec=edge_vec,
             edge_mask=edge_mask,
-            destination_order=destination_order,
-            destination_row_ptr=destination_row_ptr,
-            source_order=source_order,
-            source_row_ptr=source_row_ptr,
-            destination_sorted=False,
+            _csr=graph._CSR(
+                destination_order=destination_order,
+                destination_row_ptr=destination_row_ptr,
+                source_order=source_order,
+                source_row_ptr=source_row_ptr,
+                destination_sorted=False,
+            ),
         )
         type_embedding = des.type_embedding.call()
 
@@ -946,10 +958,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         graph, atype, _ = self._graph_and_dense(des)
         graph = dataclasses.replace(
             graph,
-            destination_order=None,
-            destination_row_ptr=None,
-            source_order=None,
-            source_row_ptr=None,
+            _csr=None,
         )
         with _CudaLevel("0"):
             descriptor_ref, rotation_ref = des.call_graph(
@@ -982,11 +991,15 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             edge_index=torch.zeros(2, 2, dtype=torch.int64, device=self.device),
             edge_vec=edge_vec,
             edge_mask=torch.zeros(2, dtype=torch.bool, device=self.device),
-            destination_order=order,
-            destination_row_ptr=torch.zeros(1, dtype=torch.int64, device=self.device),
-            source_order=order,
-            source_row_ptr=torch.zeros(1, dtype=torch.int64, device=self.device),
-            destination_sorted=True,
+            _csr=NeighborGraph._CSR(
+                destination_order=order,
+                destination_row_ptr=torch.zeros(
+                    1, dtype=torch.int64, device=self.device
+                ),
+                source_order=order,
+                source_row_ptr=torch.zeros(1, dtype=torch.int64, device=self.device),
+                destination_sorted=True,
+            ),
         )
         atype = torch.empty(0, dtype=torch.int64, device=self.device)
 
@@ -1016,11 +1029,13 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             edge_index=torch.zeros(2, 2, dtype=torch.int64),
             edge_vec=edge_vec,
             edge_mask=torch.zeros(2, dtype=torch.bool),
-            destination_order=order,
-            destination_row_ptr=torch.zeros(1, dtype=torch.int64),
-            source_order=order,
-            source_row_ptr=torch.zeros(1, dtype=torch.int64),
-            destination_sorted=True,
+            _csr=NeighborGraph._CSR(
+                destination_order=order,
+                destination_row_ptr=torch.zeros(1, dtype=torch.int64),
+                source_order=order,
+                source_row_ptr=torch.zeros(1, dtype=torch.int64),
+                destination_sorted=True,
+            ),
         )
         atype = torch.empty(0, dtype=torch.int64)
 
@@ -1524,10 +1539,7 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
                 graph, atype = self._graph(des)
                 graph = dataclasses.replace(
                     graph,
-                    destination_order=None,
-                    destination_row_ptr=None,
-                    source_order=None,
-                    source_row_ptr=None,
+                    _csr=None,
                 )
                 result = des.fused_energy_force_graph(
                     fit,
@@ -2021,11 +2033,13 @@ class TestDpa1GraphCompressEnergyForce(unittest.TestCase):
             edge_index=edge_index,
             edge_vec=edge_vec,
             edge_mask=edge_mask,
-            destination_order=destination_order,
-            destination_row_ptr=destination_row_ptr,
-            source_order=source_order,
-            source_row_ptr=source_row_ptr,
-            destination_sorted=False,
+            _csr=canonical_graph._CSR(
+                destination_order=destination_order,
+                destination_row_ptr=destination_row_ptr,
+                source_order=source_order,
+                source_row_ptr=source_row_ptr,
+                destination_sorted=False,
+            ),
         )
         type_embedding = des.type_embedding.call()
 
@@ -2261,11 +2275,13 @@ class TestEdgeForceVirialCuda(unittest.TestCase):
             edge_vec=edge_vec,
             edge_mask=edge_mask,
             n_local=n_node,
-            destination_order=destination_order,
-            destination_row_ptr=destination_row_ptr,
-            source_order=source_order,
-            source_row_ptr=source_row_ptr,
-            destination_sorted=True,
+            _csr=NeighborGraph._CSR(
+                destination_order=destination_order,
+                destination_row_ptr=destination_row_ptr,
+                source_order=source_order,
+                source_row_ptr=source_row_ptr,
+                destination_sorted=True,
+            ),
         )
         compact = canonical_graph_from_neighbor_graph(graph)
 

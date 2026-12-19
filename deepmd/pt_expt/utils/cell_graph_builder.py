@@ -29,8 +29,10 @@ from deepmd.dpmodel.utils.neighbor_graph import (
     GraphLayout,
     NeighborGraph,
     apply_pair_exclusion,
-    attach_edge_csr,
     neighbor_graph_from_ijs,
+)
+from deepmd.dpmodel.utils.neighbor_graph.csr import (
+    _attach_edge_csr,
 )
 
 if TYPE_CHECKING:
@@ -124,13 +126,15 @@ def build_neighbor_graph_fused(
         edge_index=edge_index,
         edge_vec=edge_vec,
         edge_mask=edge_mask,
-        destination_order=torch.arange(
-            edge_index.shape[1], dtype=torch.int64, device=coord.device
+        _csr=NeighborGraph._CSR(
+            destination_order=torch.arange(
+                edge_index.shape[1], dtype=torch.int64, device=coord.device
+            ),
+            destination_row_ptr=destination_row_ptr,
+            source_order=source_order,
+            source_row_ptr=source_row_ptr,
+            destination_sorted=True,
         ),
-        destination_row_ptr=destination_row_ptr,
-        source_order=source_order,
-        source_row_ptr=source_row_ptr,
-        destination_sorted=True,
     )
 
 
@@ -299,7 +303,7 @@ def build_neighbor_graph_cell(
             compact=compact,
         )
     if with_csr or canonicalize:
-        graph = attach_edge_csr(
+        graph = _attach_edge_csr(
             graph,
             nf * nloc,
             canonicalize=canonicalize,

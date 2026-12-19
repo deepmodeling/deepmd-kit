@@ -7,6 +7,7 @@ from __future__ import (
 
 from dataclasses import (
     dataclass,
+    field,
 )
 from functools import (
     cache,
@@ -80,6 +81,9 @@ def canonical_index_values(storage: torch.Tensor) -> torch.Tensor:
     return (storage.to(torch.int64) << shift).sum(-1)
 
 
+_COMPACT = object()
+
+
 @dataclass(frozen=True)
 class CanonicalGraph:
     """Store a cutoff-compacted destination-major graph without redundant fields.
@@ -123,6 +127,17 @@ class CanonicalGraph:
     destination_row_ptr: torch.Tensor
     source_row_ptr: torch.Tensor
     source_order: torch.Tensor
+    _origin: object = field(kw_only=True, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._origin is not _COMPACT:
+            raise TypeError(
+                "Use canonical_graph_from_neighbor_graph or canonical_graph_from_pairs"
+            )
+
+    @classmethod
+    def _from_tensors(cls, **tensors: torch.Tensor) -> CanonicalGraph:
+        return cls(_origin=_COMPACT, **tensors)
 
 
 @dataclass(frozen=True)
@@ -471,7 +486,7 @@ def canonical_graph_from_neighbor_graph(
             :physical_edge_count
         ].to(torch.int64)
 
-    result = CanonicalGraph(
+    result = CanonicalGraph._from_tensors(
         n_node=graph.n_node.contiguous(),
         n_local=graph.n_local.contiguous(),
         source=source,
@@ -528,11 +543,13 @@ def neighbor_graph_from_canonical(
         edge_vec=graph.edge_vec,
         edge_mask=physical,
         n_local=graph.n_local,
-        destination_order=slot,
-        destination_row_ptr=graph.destination_row_ptr,
-        source_order=graph.source_order,
-        source_row_ptr=graph.source_row_ptr,
-        destination_sorted=True,
+        _csr=NeighborGraph._CSR(
+            destination_order=slot,
+            destination_row_ptr=graph.destination_row_ptr,
+            source_order=graph.source_order,
+            source_row_ptr=graph.source_row_ptr,
+            destination_sorted=True,
+        ),
     )
 
 
@@ -605,7 +622,7 @@ def canonical_graph_from_pairs(
                 )
             )
     n_node = n_node.contiguous()
-    return CanonicalGraph(
+    return CanonicalGraph._from_tensors(
         n_node=n_node,
         n_local=n_node,
         source=source.to(canonical_index_dtype(node_count)),

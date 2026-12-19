@@ -406,18 +406,22 @@ struct GraphTensorPack {
   torch::Tensor destination_row_ptr;
   torch::Tensor source_order;
   torch::Tensor source_row_ptr;
-  bool destination_sorted = false;
-};
+  bool destination_sorted() const { return destination_sorted_; }
 
-struct CanonicalGraphTensorPack {
-  torch::Tensor atype;
-  torch::Tensor n_node;
-  torch::Tensor n_local;
-  torch::Tensor source;
-  torch::Tensor edge_vec;
-  torch::Tensor destination_row_ptr;
-  torch::Tensor source_row_ptr;
-  torch::Tensor source_order;
+ private:
+  bool destination_sorted_ = false;
+  friend void buildGraphCSR(GraphTensorPack&, std::int64_t);
+  friend void canonicalizeGraphPayload(GraphTensorPack&, std::int64_t);
+  template <typename T>
+  friend GraphTensorPack assembleGraph(const struct SkinTopology&,
+                                       const T*,
+                                       const std::int64_t*,
+                                       const int*,
+                                       int,
+                                       double,
+                                       bool,
+                                       bool,
+                                       const torch::Device&);
 };
 
 /** Expose typed canonical indices as a zero-copy byte carrier for AOTInductor.
@@ -428,9 +432,49 @@ inline torch::Tensor canonicalIndexBytes(const torch::Tensor& index) {
   return index.view(torch::kUInt8).view(shape);
 }
 
-inline CanonicalGraphTensorPack compactCanonicalGraph(
+struct CanonicalGraphTensorPack {
+  static CanonicalGraphTensorPack compact(const GraphTensorPack& graph);
+  std::vector<torch::Tensor> model_inputs() const {
+    return {atype,          n_node,
+            n_local,        canonicalIndexBytes(source),
+            edge_vec,       destination_row_ptr,
+            source_row_ptr, source_order};
+  }
+
+  const torch::Tensor atype;
+  const torch::Tensor n_node;
+  const torch::Tensor n_local;
+  const torch::Tensor source;
+  const torch::Tensor edge_vec;
+  const torch::Tensor destination_row_ptr;
+  const torch::Tensor source_row_ptr;
+  const torch::Tensor source_order;
+
+ private:
+  // The device adapters receive destination-major tensors from the compact ABI.
+  friend class DeepPotPTExpt;
+  friend class NativeSpinPTExpt;
+  CanonicalGraphTensorPack(torch::Tensor atype_,
+                           torch::Tensor n_node_,
+                           torch::Tensor n_local_,
+                           torch::Tensor source_,
+                           torch::Tensor edge_vec_,
+                           torch::Tensor destination_row_ptr_,
+                           torch::Tensor source_row_ptr_,
+                           torch::Tensor source_order_)
+      : atype(std::move(atype_)),
+        n_node(std::move(n_node_)),
+        n_local(std::move(n_local_)),
+        source(std::move(source_)),
+        edge_vec(std::move(edge_vec_)),
+        destination_row_ptr(std::move(destination_row_ptr_)),
+        source_row_ptr(std::move(source_row_ptr_)),
+        source_order(std::move(source_order_)) {}
+};
+
+inline CanonicalGraphTensorPack CanonicalGraphTensorPack::compact(
     const GraphTensorPack& graph) {
-  if (!graph.destination_sorted) {
+  if (!graph.destination_sorted()) {
     throw deepmd::deepmd_exception(
         "Compact graph construction requires destination-sorted edges.");
   }
@@ -466,6 +510,11 @@ inline CanonicalGraphTensorPack compactCanonicalGraph(
           graph.destination_row_ptr,
           graph.source_row_ptr,
           source_order};
+}
+
+inline CanonicalGraphTensorPack compactCanonicalGraph(
+    const GraphTensorPack& graph) {
+  return CanonicalGraphTensorPack::compact(graph);
 }
 
 /**
@@ -566,15 +615,12 @@ inline void buildGraphCSRWithTensorOps(GraphTensorPack& pack,
  * Both views store permutations into the original edge payload. Masked
  * padding entries form the suffix of each permutation.
  *
- * ``destination_sorted`` requires a destination-grouped real-edge prefix and
- * a masked suffix. The destination permutation is the identity in this layout.
  */
 inline void buildGraphCSR(GraphTensorPack& pack,
-                          const std::int64_t node_count,
-                          const bool destination_sorted = false) {
-  pack.destination_sorted = destination_sorted;
+                          const std::int64_t node_count) {
+  pack.destination_sorted_ = false;
   if (!pack.edge_index.device().is_cpu()) {
-    buildGraphCSRWithTensorOps(pack, node_count, destination_sorted);
+    buildGraphCSRWithTensorOps(pack, node_count, false);
     return;
   }
   const auto index = pack.edge_index.to(torch::kInt64).contiguous();
@@ -587,11 +633,7 @@ inline void buildGraphCSR(GraphTensorPack& pack,
                    destination_order);
   groupEdgesByNode(index.const_data_ptr<std::int64_t>(), mask_data, edge_count,
                    node_count, pack.source_row_ptr, pack.source_order);
-  pack.destination_order =
-      destination_sorted
-          ? torch::arange(edge_count,
-                          torch::TensorOptions().dtype(torch::kInt64))
-          : destination_order;
+  pack.destination_order = destination_order;
 }
 
 inline void buildGraphCSR(GraphTensorPack& pack) {
@@ -616,7 +658,8 @@ inline void canonicalizeGraphPayload(GraphTensorPack& pack,
     pack.edge_index = pack.edge_index.index_select(1, order).contiguous();
     pack.edge_vec = pack.edge_vec.index_select(0, order).contiguous();
     pack.edge_mask = pack.edge_mask.index_select(0, order).contiguous();
-    buildGraphCSR(pack, node_count, /*destination_sorted=*/true);
+    buildGraphCSRWithTensorOps(pack, node_count, true);
+    pack.destination_sorted_ = true;
     return;
   }
   const auto index = pack.edge_index.to(torch::kInt64).contiguous();
@@ -630,7 +673,8 @@ inline void canonicalizeGraphPayload(GraphTensorPack& pack,
   pack.edge_index = pack.edge_index.index_select(1, order).contiguous();
   pack.edge_vec = pack.edge_vec.index_select(0, order).contiguous();
   pack.edge_mask = pack.edge_mask.index_select(0, order).contiguous();
-  buildGraphCSR(pack, node_count, /*destination_sorted=*/true);
+  buildGraphCSR(pack, node_count);
+  pack.destination_sorted_ = true;
 }
 
 /**

@@ -20,7 +20,7 @@ TEST(GraphAssembly, each_pack_owns_its_cpu_offsets) {
                                    cutoff, true, with_source, torch::kCPU);
     };
     auto first = build(2.);
-    ASSERT_TRUE(first.destination_sorted);
+    ASSERT_TRUE(first.destination_sorted());
     ASSERT_TRUE(torch::equal(first.destination_row_ptr, both));
     auto second = build(0.5);
     EXPECT_TRUE(torch::equal(second.destination_row_ptr, empty));

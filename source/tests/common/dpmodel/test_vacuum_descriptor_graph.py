@@ -222,10 +222,7 @@ def test_empty_and_masked_edges_preserve_conditions(kind) -> None:
             edge_index=np.tile(np.array([[1], [0]], dtype=np.int64), (1, nedges)),
             edge_vec=np.ones((nedges, 3)),
             edge_mask=np.zeros(nedges, dtype=bool),
-            destination_order=None,
-            destination_row_ptr=None,
-            source_order=None,
-            source_row_ptr=None,
+            _csr=None,
         )
         actual = model.descriptor.call_graph(graph, atype, **conditions)[0]
         np.testing.assert_allclose(actual, expected, atol=1e-12)

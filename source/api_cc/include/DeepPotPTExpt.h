@@ -37,6 +37,7 @@ class AOTIModelPackageLoader;
 }
 
 namespace deepmd {
+struct CanonicalGraphTensorPack;
 /**
  * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
  *Potential.
@@ -706,6 +707,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   /**
    * @brief Run a compact canonical ``.pt2`` artifact.
    *
+   * @param[in] graph The compact destination-major graph.
    * @param[in] charge_spin The charge/spin condition, shape ``(1,
    * dim_chg_spin)`` float64 on the model device, appended after the graph for
    * a model that reads it as an input and ignored otherwise.
@@ -724,14 +726,7 @@ class DeepPotPTExpt : public DeepPotBackend {
    * other model ignores.
    */
   std::vector<torch::Tensor> run_model_canonical_graph(
-      const torch::Tensor& atype,
-      const torch::Tensor& n_node,
-      const torch::Tensor& n_local,
-      const torch::Tensor& source,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& destination_row_ptr,
-      const torch::Tensor& source_row_ptr,
-      const torch::Tensor& source_order,
+      const CanonicalGraphTensorPack& graph,
       const torch::Tensor& charge_spin,
       const torch::Tensor& coord,
       const void* world,

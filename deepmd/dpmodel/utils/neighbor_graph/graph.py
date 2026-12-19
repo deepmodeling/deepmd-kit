@@ -58,16 +58,46 @@ class NeighborGraph:
     """(2, A) int  [edge_a, edge_b] sharing a center; into [0, E). None if no angles."""
     angle_mask: Array | None = None
     """(A,) bool  real vs padding on the angle axis. None if no angles."""
-    destination_order: Array | None = field(default=None, kw_only=True)
-    """(E,) edge permutation grouped by destination; same dtype as edge_index."""
-    destination_row_ptr: Array | None = field(default=None, kw_only=True)
-    """(N + 1,) int64 offsets into ``destination_order``."""
-    source_order: Array | None = field(default=None, kw_only=True)
-    """(E,) source-grouped edge permutation; same dtype as edge_index."""
-    source_row_ptr: Array | None = field(default=None, kw_only=True)
-    """(N + 1,) int64 CSR offsets into ``source_order``."""
-    destination_sorted: bool = field(default=False, kw_only=True)
-    """Whether the payload is destination-major and destination_order is identity."""
+
+    @dataclass(frozen=True)
+    class _CSR:
+        destination_order: Array | None
+        destination_row_ptr: Array | None
+        source_order: Array | None
+        source_row_ptr: Array | None
+        destination_sorted: bool = False
+        edge_index: Array | None = field(default=None, repr=False, compare=False)
+
+    _csr: _CSR | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        # Row pointers belong to the edge index. Geometry and cutoff masks may
+        # change without changing the rows of a cached neighbor list.
+        if self._csr is not None:
+            if self._csr.edge_index is None:
+                self._csr = dataclasses.replace(self._csr, edge_index=self.edge_index)
+            elif self._csr.edge_index is not self.edge_index:
+                self._csr = None
+
+    @property
+    def destination_order(self) -> Array | None:
+        return self._csr.destination_order if self._csr is not None else None
+
+    @property
+    def destination_row_ptr(self) -> Array | None:
+        return self._csr.destination_row_ptr if self._csr is not None else None
+
+    @property
+    def source_order(self) -> Array | None:
+        return self._csr.source_order if self._csr is not None else None
+
+    @property
+    def source_row_ptr(self) -> Array | None:
+        return self._csr.source_row_ptr if self._csr is not None else None
+
+    @property
+    def destination_sorted(self) -> bool:
+        return self._csr is not None and self._csr.destination_sorted
 
 
 @dataclass
@@ -287,10 +317,15 @@ def append_isolated_frames(
                 xp.ones((count,), dtype=graph.n_local.dtype, device=device),
             ]
         )
-    for name in ("destination_row_ptr", "source_row_ptr"):
-        row_ptr = getattr(graph, name)
-        if row_ptr is not None:
-            fields[name] = xp.concat([row_ptr, xp.broadcast_to(row_ptr[-1:], (count,))])
+    if graph._csr is not None:
+        rows = {}
+        for name in ("destination_row_ptr", "source_row_ptr"):
+            row_ptr = getattr(graph, name)
+            if row_ptr is not None:
+                rows[name] = xp.concat(
+                    [row_ptr, xp.broadcast_to(row_ptr[-1:], (count,))]
+                )
+        fields["_csr"] = dataclasses.replace(graph._csr, **rows)
     return dataclasses.replace(graph, **fields)
 
 
@@ -396,11 +431,7 @@ def apply_pair_exclusion(
     out = dataclasses.replace(
         graph,
         edge_mask=xp.logical_and(graph.edge_mask, xp.astype(keep, xp.bool)),
-        destination_order=None,
-        destination_row_ptr=None,
-        source_order=None,
-        source_row_ptr=None,
-        destination_sorted=False,
+        _csr=None,
     )
     if compact:
         # Angle fields are a coupled pair (produced together by the angle
@@ -548,11 +579,7 @@ def compact_nodes(
         graph,
         n_node=n_node,
         edge_index=edge_index,
-        destination_order=None,
-        destination_row_ptr=None,
-        source_order=None,
-        source_row_ptr=None,
-        destination_sorted=False,
+        _csr=None,
     )
     if graph.destination_row_ptr is not None:
         from deepmd.dpmodel.utils.neighbor_graph.csr import (

@@ -149,7 +149,6 @@ def attach_edge_csr(
     graph: NeighborGraph,
     n_nodes: int,
     canonicalize: bool = False,
-    destination_sorted: bool = False,
 ) -> NeighborGraph:
     """Attach destination/source CSR views to an edge graph.
 
@@ -161,9 +160,6 @@ def attach_edge_csr(
         Number of nodes on the flat graph axis.
     canonicalize : bool, default: False
         Whether to reorder the payload into destination-major form.
-    destination_sorted : bool, default: False
-        Whether the payload already carries that layout, in which case the
-        reordering is skipped.
 
     Returns
     -------
@@ -175,6 +171,13 @@ def attach_edge_csr(
     ValueError
         If canonicalization is requested for a graph with angle indices.
     """
+    return _attach_edge_csr(graph, n_nodes, canonicalize, graph.destination_sorted)
+
+
+def _attach_edge_csr(
+    graph: NeighborGraph, n_nodes: int, canonicalize: bool, destination_sorted: bool
+) -> NeighborGraph:
+    """Search backends can supply a structurally destination-major payload."""
     if canonicalize and graph.angle_index is not None:
         raise ValueError("cannot canonicalize a graph with angle indices")
     (
@@ -198,11 +201,13 @@ def attach_edge_csr(
         edge_index=edge_index,
         edge_vec=edge_vec,
         edge_mask=edge_mask,
-        destination_order=destination_order,
-        destination_row_ptr=destination_row_ptr,
-        source_order=source_order,
-        source_row_ptr=source_row_ptr,
-        destination_sorted=canonicalize or destination_sorted,
+        _csr=graph._CSR(
+            destination_order=destination_order,
+            destination_row_ptr=destination_row_ptr,
+            source_order=source_order,
+            source_row_ptr=source_row_ptr,
+            destination_sorted=canonicalize or destination_sorted,
+        ),
     )
 
 
