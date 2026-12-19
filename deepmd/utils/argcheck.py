@@ -1099,11 +1099,9 @@ def descrpt_se_zm_args() -> list[Argument]:
     )
 
     doc_exclude_types = (
-        "The excluded pairs of types which have no interaction with each other. "
-        "For example, `[[0, 1]]` means no interaction between type 0 and type 1. "
-        "When the SeZM descriptor is used inside a full SeZM model config, prefer "
-        "the model-level `pair_exclude_types`; if both fields are provided, they "
-        "must match."
+        "Exclude these pairs from the neural network while retaining analytical "
+        "interactions such as ZBL. To exclude them from the entire model, use "
+        "`pair_exclude_types` instead."
     )
     doc_precision = f"The precision of the descriptor parameters, supported options are {list_to_doc(PRECISION_DICT.keys())}."
     doc_eps = "Small epsilon for numerical stability in division and normalization."
@@ -4211,9 +4209,8 @@ def model_args(
     doc_spin = "The settings for systems with spin."
     doc_atom_exclude_types = "Exclude the atomic contribution of the listed atom types"
     doc_pair_exclude_types = (
-        "The listed atom-type pairs are not treated as neighbors. No pairs are "
-        "excluded by default. DPA4/SeZM models and the `bridging_method` shorthand "
-        "inherit `descriptor.exclude_types` when this field is omitted."
+        "Exclude these pairs from the entire model, including ZBL. "
+        "By default, no pairs are excluded."
     )
     doc_preset_out_bias = (
         "Fix the atomic output bias of chosen elements instead of fitting it from the data, keyed by output name. "

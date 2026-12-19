@@ -2608,7 +2608,7 @@ class TestSeZMModelBridging(unittest.TestCase):
         for method in ("none", "ZBL"):
             params = self._build_model_params(bridging_method=method)
             params["descriptor"]["exclude_types"] = [[0, 1]]
-            with self.assertWarnsRegex(DeprecationWarning, "pair_exclude_types"):
+            with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
                 get_sezm_model(params)
 
     def test_zbl_respects_exclusions(self) -> None:

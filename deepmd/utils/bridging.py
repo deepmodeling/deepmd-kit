@@ -312,30 +312,21 @@ def concise_bridging_options(data: dict) -> dict:
 def resolve_sezm_pair_exclude_types(
     data: dict, *, composition_pairs: list[list[int]] | None = None
 ) -> list[list[int]]:
-    """Resolve the pair exclusions shared by a DPA4 model and its descriptor."""
-    descriptor_exclude_types = [
-        list(pair) for pair in (data.get("descriptor", {}).get("exclude_types") or [])
-    ]
-    if "pair_exclude_types" in data:
-        pair_exclude_types = [list(pair) for pair in (data["pair_exclude_types"] or [])]
-        if descriptor_exclude_types and descriptor_exclude_types != pair_exclude_types:
-            raise ValueError(
-                "SeZM `pair_exclude_types` and `descriptor.exclude_types` must match "
-                "when both are provided."
-            )
-    else:
-        pair_exclude_types = descriptor_exclude_types
-        # A matching parent composition has already resolved these exclusions.
-        if descriptor_exclude_types and {
-            frozenset(pair) for pair in descriptor_exclude_types
-        } != {frozenset(pair) for pair in composition_pairs or []}:
+    """Return only model-wide exclusions and flag descriptor-only migration."""
+    pairs = [list(pair) for pair in data.get("pair_exclude_types") or []]
+    local = data.get("descriptor", {}).get("exclude_types")
+    if local:
+        shared = {frozenset(pair) for pair in pairs}
+        shared.update(frozenset(pair) for pair in composition_pairs or [])
+        if any(frozenset(pair) not in shared for pair in local):
             warnings.warn(
-                "Using descriptor.exclude_types to exclude pairs from the entire "
-                "model is deprecated. Set pair_exclude_types on the model instead.",
-                DeprecationWarning,
+                "Using descriptor.exclude_types excludes pairs only from the neural network. "
+                "Leave them there to retain ZBL. To exclude them from the whole model "
+                "as in older DPA4 configurations, move them to model.pair_exclude_types.",
+                FutureWarning,
                 stacklevel=3,
             )
-    return pair_exclude_types
+    return pairs
 
 
 def expand_bridging_method(data: dict) -> dict:
@@ -350,10 +341,7 @@ def expand_bridging_method(data: dict) -> dict:
     training-owned keys (``lora``) stay at the top level; every other key
     stays on the learned child.
 
-    For backward compatibility with the legacy pt ``type: "dpa4"``
-    builder, ``descriptor.exclude_types`` is promoted to the composition's
-    ``pair_exclude_types`` (and the two must match when both are given).
-    Hand-written canonical configs get no such promotion.
+    Descriptor exclusions stay on the learned child.
 
     Parameters
     ----------
@@ -369,8 +357,7 @@ def expand_bridging_method(data: dict) -> dict:
     ------
     ValueError
         If ``bridging_method`` is set on a model type that does not
-        support it, or if ``pair_exclude_types`` and
-        ``descriptor.exclude_types`` are both given and differ.
+        support it.
     """
     method = str(data.get("bridging_method", "none"))
     if method.lower() in ("none", ""):
@@ -386,7 +373,7 @@ def expand_bridging_method(data: dict) -> dict:
     data = copy.deepcopy(data)
     options = concise_bridging_options(data)
 
-    pair_exclude_types = resolve_sezm_pair_exclude_types(data)
+    pair_exclude_types = data.get("pair_exclude_types") or []
 
     learned = {key: value for key, value in data.items() if key not in _NON_CHILD_KEYS}
     learned["type"] = model_type

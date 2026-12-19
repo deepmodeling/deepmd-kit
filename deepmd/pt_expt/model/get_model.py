@@ -169,8 +169,6 @@ def get_sezm_model(
     pair_exclude_types = resolve_sezm_pair_exclude_types(
         data, composition_pairs=composition_pairs
     )
-    data["pair_exclude_types"] = pair_exclude_types
-    data["descriptor"]["exclude_types"] = copy.deepcopy(pair_exclude_types)
 
     descriptor, fitting, _ = _model_factory.get_model_components(data)
     long_range = _model_factory.get_long_range(data, descriptor, fitting)
@@ -240,8 +238,7 @@ def get_native_spin_model(
     injected into the descriptor config (consumed by the descriptor's
     equivariant spin embedding). The non-spin backbone is built by the
     standard builder for the config's model type -- :func:`get_sezm_model`
-    for the DPA4/SeZM family (keeping its bridging/lora/compile rejections
-    and ``exclude_types`` consistency check),
+    for the DPA4/SeZM family,
     else :func:`get_standard_model` -- then re-classed through the
     registered :class:`NativeSpinEnergyModel`. Eligibility is the atomic
     model's own ``supports_native_spin()`` capability, not a descriptor-type
@@ -307,7 +304,7 @@ def _dpa4_family_child_builder(
 
     A ``linear_ener`` child of the DPA4/SeZM model type must get exactly
     the semantics of a standalone ``type: "dpa4"`` model -- the
-    descriptor/fitting type defaults, the exclusion consistency check, and
+    descriptor/fitting type defaults and
     the loud rejections of unsupported options (``lora``, ``use_compile``)
     -- instead of the generic component build that would silently ignore
     them. Returns ``None`` for non-DPA4-family children so the shared

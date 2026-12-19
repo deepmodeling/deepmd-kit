@@ -123,6 +123,21 @@ class PairExcludeMask(_ExcludeMask):
         )
         self.no_exclusion = len(self._exclude_types) == 0
 
+    def edge_mask(
+        self, atype_flat: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+    ) -> torch.Tensor:
+        """Return the active type pairs for a flat edge list."""
+        if self.no_exclusion:
+            return torch.ones_like(src, dtype=torch.bool, device=src.device)
+        type_i = atype_flat.index_select(0, dst)
+        type_j = atype_flat.index_select(0, src)
+        type_i = torch.where(type_i >= 0, type_i, self.ntypes)
+        type_j = torch.where(type_j >= 0, type_j, self.ntypes)
+        type_ij = type_i * (self.ntypes + 1) + type_j
+        type_mask = self.type_mask.to(device=atype_flat.device)
+        keep = type_mask.index_select(0, type_ij.to(dtype=torch.long))
+        return keep.to(dtype=torch.bool)
+
     def get_exclude_types(self) -> set[tuple[int, int]]:
         return self._exclude_types
 

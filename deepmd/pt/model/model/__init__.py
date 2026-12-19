@@ -478,8 +478,6 @@ def get_sezm_model(model_params: dict) -> BaseModel:
     model_params["descriptor"]["ntypes"] = ntypes
     model_params["descriptor"]["type_map"] = copy.deepcopy(model_params["type_map"])
     pair_exclude_types = resolve_sezm_pair_exclude_types(model_params)
-    model_params["pair_exclude_types"] = pair_exclude_types
-    model_params["descriptor"]["exclude_types"] = copy.deepcopy(pair_exclude_types)
 
     # === Bridging parameters ===
     bridging_method = str(model_params.get("bridging_method", "none")).upper()
@@ -579,9 +577,6 @@ def get_sezm_spin_model(model_params: dict) -> BaseModel:
     model_params["descriptor"]["spin_mode"] = parse_spin_scheme(scheme)
 
     pair_exclude_types = resolve_sezm_pair_exclude_types(model_params)
-    model_params["pair_exclude_types"] = pair_exclude_types
-    if pair_exclude_types:
-        model_params["descriptor"]["exclude_types"] = copy.deepcopy(pair_exclude_types)
 
     # === Bridging parameters ===
     bridging_method = str(model_params.get("bridging_method", "none")).upper()

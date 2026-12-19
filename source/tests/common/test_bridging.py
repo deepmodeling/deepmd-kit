@@ -4,7 +4,7 @@
 ``expand_bridging_method`` is the ONE owner of the sugar: it rewrites a
 flag-form config into the canonical ``linear_ener`` composition over the
 learned model and an ``inner_potential`` sub-model. These tests pin the
-key routing, the legacy exclusion promotion, and the rejections.
+key routing, pair exclusion scopes, and the rejections.
 """
 
 import copy
@@ -286,30 +286,15 @@ def test_exclusions_move_to_composition_level() -> None:
     assert "atom_exclude_types" not in learned
 
 
-def test_descriptor_exclude_types_promotion() -> None:
-    """Legacy pt semantics: a descriptor-scoped exclusion on a bridged
-    model also governs the analytical term.
-    """
+@pytest.mark.parametrize("pairs", [[], [[0, 0]], [[1, 0]]])
+def test_descriptor_exclusions_stay_on_learned_child(pairs):
     data = _flag_config()
     data["descriptor"]["exclude_types"] = [[0, 1]]
+    if pairs:
+        data["pair_exclude_types"] = pairs
     out = expand_bridging_method(data)
-    assert out["pair_exclude_types"] == [[0, 1]]
-
-
-def test_descriptor_exclude_types_mismatch_raises() -> None:
-    data = _flag_config()
-    data["descriptor"]["exclude_types"] = [[0, 1]]
-    data["pair_exclude_types"] = [[0, 0]]
-    with pytest.raises(ValueError, match="must match"):
-        expand_bridging_method(data)
-
-
-def test_matching_exclusions_pass() -> None:
-    data = _flag_config()
-    data["descriptor"]["exclude_types"] = [[0, 1]]
-    data["pair_exclude_types"] = [[0, 1]]
-    out = expand_bridging_method(data)
-    assert out["pair_exclude_types"] == [[0, 1]]
+    assert out["pair_exclude_types"] == pairs
+    assert out["models"][0]["descriptor"]["exclude_types"] == [[0, 1]]
 
 
 @pytest.mark.parametrize(
