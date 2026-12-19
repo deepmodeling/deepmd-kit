@@ -190,3 +190,60 @@ def asymmetric_nlist_distinguish_types_cases() -> tuple[
         (nlist_primary, atype_primary, sel, expected_primary),
         (nlist_dynamic, atype_dynamic, sel, expected_dynamic),
     )
+
+
+def empty_nlist_distinguish_types_cases() -> tuple[
+    tuple[str, np.ndarray, np.ndarray, list[int], tuple[int, int, int]],
+    ...,
+]:
+    """Return zero-sized ``(name, nlist, atype, sel, expected_shape)`` cases.
+
+    Covers an empty local axis (``nloc == 0``), an empty neighbor axis
+    (``nnei == 0`` with all-zero caps) and an empty frame axis (``nf == 0``).
+    """
+    sel = [3, 1, 2]
+    return (
+        (
+            "nloc=0",
+            np.empty((2, 0, 6), dtype=np.int64),
+            np.empty((2, 0), dtype=np.int64),
+            sel,
+            (2, 0, sum(sel)),
+        ),
+        (
+            "nnei=0",
+            np.empty((2, 3, 0), dtype=np.int64),
+            np.zeros((2, 5), dtype=np.int64),
+            [0, 0, 0],
+            (2, 3, 0),
+        ),
+        (
+            "nf=0",
+            np.empty((0, 3, 6), dtype=np.int64),
+            np.empty((0, 5), dtype=np.int64),
+            sel,
+            (0, 3, sum(sel)),
+        ),
+    )
+
+
+def large_nall_nlist_distinguish_types_case() -> tuple[
+    np.ndarray, np.ndarray, list[int], np.ndarray
+]:
+    """Return ``(nlist, atype, sel, expected)`` with ``nall >> nnei``.
+
+    ``nlist`` has shape ``(nf=1, nloc=512, nnei=6)`` over ``nall=65536`` atoms,
+    so tiling ``atype`` to ``(nf, nloc, nall)`` would allocate ~268 MB of int64
+    while a direct gather only reads ``nloc * nnei`` entries. Every row
+    references atoms ``0``, ``nall - 1`` and ``2`` (types ``0``, ``1``, ``0``)
+    with ``sel = [2, 2]``, so every output row equals ``[0, 2, nall - 1, -1]``.
+    """
+    nloc, nall, nnei = 512, 65536, 6
+    atype = (np.arange(nall, dtype=np.int64) % 2)[None, :]
+    nlist = np.full((1, nloc, nnei), -1, dtype=np.int64)
+    nlist[0, :, 0] = 0
+    nlist[0, :, 1] = nall - 1
+    nlist[0, :, 2] = 2
+    expected_row = np.array([0, 2, nall - 1, -1], dtype=np.int64)
+    expected = np.broadcast_to(expected_row, (1, nloc, 4)).copy()
+    return nlist, atype, [2, 2], expected

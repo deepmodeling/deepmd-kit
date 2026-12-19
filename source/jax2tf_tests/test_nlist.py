@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 
+from functools import (
+    cache,
+)
+
 import tensorflow as tf
 
 from deepmd.jax.jax2tf.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
+    nlist_distinguish_types,
 )
 from deepmd.jax.jax2tf.region import (
     inter2phys,
@@ -195,79 +200,43 @@ class TestNeighList(tf.test.TestCase):
 
 class TestNlistDistinguishTypesJax2TF(tf.test.TestCase):
     def test_eager_traced_dynamic_shapes_and_no_tile(self) -> None:
-        from deepmd.jax.jax2tf.nlist import (
-            nlist_distinguish_types,
-        )
         from source.tests.common.dpmodel.case_single_frame_with_nlist import (
             asymmetric_nlist_distinguish_types_cases,
+            empty_nlist_distinguish_types_cases,
+            large_nall_nlist_distinguish_types_case,
         )
 
-        primary, dynamic = asymmetric_nlist_distinguish_types_cases()
-        sel = primary[2]
-
-        @tf.function(
-            input_signature=[
-                tf.TensorSpec([None, None, None], dtype=tf.int64),
-                tf.TensorSpec([None, None], dtype=tf.int32),
-            ]
-        )
-        def traced_distinguish(nlist: tf.Tensor, atype: tf.Tensor) -> tf.Tensor:
-            return nlist_distinguish_types(nlist, atype, sel)
-
-        # Deterministic guard: traced graph must not emit a Tile op.
-        concrete_fn = traced_distinguish.get_concrete_function()
-        graph_ops = {node.op for node in concrete_fn.graph.as_graph_def().node}
-        self.assertNotIn("Tile", graph_ops)
-        self.assertIn("GatherV2", graph_ops)
-
-        # Exercise both eager and dynamic-shape traced paths on distinct shapes.
-        for nlist_np, atype_np, _, expected_np in (primary, dynamic):
-            nlist_tf = tf.constant(nlist_np, dtype=tf.int64)
-            atype_tf = tf.constant(atype_np, dtype=tf.int32)
-            self.assertAllEqual(
-                nlist_distinguish_types(nlist_tf, atype_tf, sel), expected_np
+        @cache
+        def traced_for(sel: tuple[int, ...]):
+            @tf.function(
+                input_signature=[
+                    tf.TensorSpec([None, None, None], dtype=tf.int64),
+                    tf.TensorSpec([None, None], dtype=tf.int32),
+                ]
             )
-            self.assertAllEqual(traced_distinguish(nlist_tf, atype_tf), expected_np)
+            def traced(nlist: tf.Tensor, atype: tf.Tensor) -> tf.Tensor:
+                return nlist_distinguish_types(nlist, atype, list(sel))
 
-        # Zero-sized dynamic edge cases through the same traced graph.
-        empty_nloc = traced_distinguish(
-            tf.zeros([2, 0, 6], dtype=tf.int64),
-            tf.zeros([2, 0], dtype=tf.int32),
-        )
-        self.assertEqual(tuple(empty_nloc.shape), (2, 0, sum(sel)))
+            concrete = traced.get_concrete_function()
+            ops = {node.op for node in concrete.graph.as_graph_def().node}
+            self.assertNotIn("Tile", ops)
+            self.assertIn("GatherV2", ops)
+            return concrete
 
-        empty_nf = traced_distinguish(
-            tf.zeros([0, 3, 6], dtype=tf.int64),
-            tf.zeros([0, 5], dtype=tf.int32),
-        )
-        self.assertEqual(tuple(empty_nf.shape), (0, 3, sum(sel)))
+        def as_tf(nlist, atype) -> tuple[tf.Tensor, tf.Tensor]:
+            return tf.constant(nlist, dtype=tf.int64), tf.constant(
+                atype, dtype=tf.int32
+            )
 
-        # Large nall check through a dynamic traced graph with [2, 2].
-        nloc, nall, nnei = 512, 65536, 6
+        for nlist, atype, sel, expected in asymmetric_nlist_distinguish_types_cases():
+            inputs = as_tf(nlist, atype)
+            self.assertAllEqual(nlist_distinguish_types(*inputs, sel), expected)
+            self.assertAllEqual(traced_for(tuple(sel))(*inputs), expected)
 
-        @tf.function(
-            input_signature=[
-                tf.TensorSpec([None, None, None], dtype=tf.int64),
-                tf.TensorSpec([None, None], dtype=tf.int32),
-            ]
-        )
-        def traced_two_types(nlist: tf.Tensor, atype: tf.Tensor) -> tf.Tensor:
-            return nlist_distinguish_types(nlist, atype, [2, 2])
+        for name, nlist, atype, sel, shape in empty_nlist_distinguish_types_cases():
+            with self.subTest(name):
+                result = traced_for(tuple(sel))(*as_tf(nlist, atype))
+                self.assertEqual(tuple(result.shape), shape)
 
-        two_type_ops = {
-            node.op
-            for node in traced_two_types.get_concrete_function()
-            .graph.as_graph_def()
-            .node
-        }
-        self.assertNotIn("Tile", two_type_ops)
-
-        big_atype = tf.expand_dims(tf.range(nall, dtype=tf.int32) % 2, axis=0)
-        col0 = tf.zeros([1, nloc, 1], dtype=tf.int64)
-        col1 = tf.fill([1, nloc, 1], tf.constant(nall - 1, dtype=tf.int64))
-        col2 = tf.fill([1, nloc, 1], tf.constant(2, dtype=tf.int64))
-        pad = tf.fill([1, nloc, nnei - 3], tf.constant(-1, dtype=tf.int64))
-        big_nlist = tf.concat([col0, col1, col2, pad], axis=-1)
-        out = traced_two_types(big_nlist, big_atype)
-        self.assertEqual(tuple(out.shape), (1, nloc, 4))
-        self.assertAllEqual(out[0, 0], [0, 2, nall - 1, -1])
+        nlist, atype, sel, expected = large_nall_nlist_distinguish_types_case()
+        self.assertAllEqual(traced_for(tuple(sel))(*as_tf(nlist, atype)), expected)

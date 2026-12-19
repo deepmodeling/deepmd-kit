@@ -515,63 +515,36 @@ class TestNlistDistinguishTypes(unittest.TestCase):
     def test_matches_reference_and_edge_cases(self) -> None:
         from .case_single_frame_with_nlist import (
             asymmetric_nlist_distinguish_types_cases,
+            empty_nlist_distinguish_types_cases,
         )
 
-        primary, dynamic = asymmetric_nlist_distinguish_types_cases()
-        for nlist, atype, sel, expected in (primary, dynamic):
+        for nlist, atype, sel, expected in asymmetric_nlist_distinguish_types_cases():
             got = nlist_distinguish_types(nlist, atype, sel)
             np.testing.assert_array_equal(got, expected)
 
-        # Zero-sized edge cases (nloc=0, nnei=0, nf=0)
-        sel = primary[2]
-        empty_nloc = nlist_distinguish_types(
-            np.empty((2, 0, 6), dtype=np.int64),
-            np.empty((2, 0), dtype=np.int64),
-            sel,
-        )
-        self.assertEqual(empty_nloc.shape, (2, 0, sum(sel)))
-
-        empty_nnei = nlist_distinguish_types(
-            np.empty((2, 3, 0), dtype=np.int64),
-            np.zeros((2, 5), dtype=np.int64),
-            [0, 0, 0],
-        )
-        self.assertEqual(empty_nnei.shape, (2, 3, 0))
-
-        empty_nf = nlist_distinguish_types(
-            np.empty((0, 3, 6), dtype=np.int64),
-            np.empty((0, 5), dtype=np.int64),
-            sel,
-        )
-        self.assertEqual(empty_nf.shape, (0, 3, sum(sel)))
+        for name, nlist, atype, sel, shape in empty_nlist_distinguish_types_cases():
+            with self.subTest(name):
+                got = nlist_distinguish_types(nlist, atype, sel)
+                self.assertEqual(got.shape, shape)
 
     def test_large_nall_avoids_quadratic_allocation(self) -> None:
-        import tracemalloc
         from unittest.mock import (
             patch,
         )
 
-        # With nloc=512 and nall=65536, tiling (1, nloc, nall) int64 would
-        # allocate ~268 MB; direct gather only touches (1, nloc, nnei).
-        nloc, nall, nnei = 512, 65536, 6
-        atype = (np.arange(nall, dtype=np.int64) % 2)[None, :]
-        nlist = np.full((1, nloc, nnei), -1, dtype=np.int64)
-        nlist[0, :, 0] = 0
-        nlist[0, :, 1] = nall - 1
-        nlist[0, :, 2] = 2
+        import array_api_compat
 
-        tracemalloc.start()
-        try:
-            with patch(
-                "numpy.tile",
-                side_effect=AssertionError("numpy.tile should not be called"),
-            ):
-                out = nlist_distinguish_types(nlist, atype, [2, 2])
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
+        from .case_single_frame_with_nlist import (
+            large_nall_nlist_distinguish_types_case,
+        )
 
-        self.assertEqual(out.shape, (1, nloc, 4))
-        np.testing.assert_array_equal(out[0, 0], np.array([0, 2, nall - 1, -1]))
-        # Quadratic tiling would allocate nloc * nall * 8 bytes (~268 MB).
-        self.assertLess(peak, nloc * nall)
+        nlist, atype, sel, expected = large_nall_nlist_distinguish_types_case()
+        # Resolve (and import) the namespace before patching so the mock only
+        # replaces ``tile`` on that module for this call and is restored after.
+        xp = array_api_compat.array_namespace(nlist, atype)
+        with patch.object(
+            xp, "tile", side_effect=AssertionError("xp.tile should not be called")
+        ):
+            out = nlist_distinguish_types(nlist, atype, sel)
+
+        np.testing.assert_array_equal(out, expected)

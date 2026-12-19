@@ -331,35 +331,45 @@ class TestNlistDistinguishTypesPD(unittest.TestCase):
 
         from ...common.dpmodel.case_single_frame_with_nlist import (
             asymmetric_nlist_distinguish_types_cases,
+            empty_nlist_distinguish_types_cases,
+            large_nall_nlist_distinguish_types_case,
         )
 
-        primary, dynamic = asymmetric_nlist_distinguish_types_cases()
-        for nlist_np, atype_np, sel, expected_np in (primary, dynamic):
-            nlist = paddle.to_tensor(nlist_np, dtype=paddle.int64, place=env.DEVICE)
-            atype = paddle.to_tensor(atype_np, dtype=paddle.int64, place=env.DEVICE)
-            got = nlist_distinguish_types(nlist, atype, sel)
+        def to_device(array: np.ndarray) -> paddle.Tensor:
+            return paddle.to_tensor(array, dtype=paddle.int64, place=env.DEVICE)
+
+        for (
+            nlist_np,
+            atype_np,
+            sel,
+            expected_np,
+        ) in asymmetric_nlist_distinguish_types_cases():
+            got = nlist_distinguish_types(to_device(nlist_np), to_device(atype_np), sel)
             np.testing.assert_array_equal(got.numpy(), expected_np)
 
+        for (
+            name,
+            nlist_np,
+            atype_np,
+            sel,
+            shape,
+        ) in empty_nlist_distinguish_types_cases():
+            with self.subTest(name):
+                got = nlist_distinguish_types(
+                    to_device(nlist_np), to_device(atype_np), sel
+                )
+                self.assertEqual(tuple(got.shape), shape)
+
         # Deterministic guard: large nall must not call paddle.tile
-        nloc, nall, nnei = 512, 65536, 6
-        big_atype = (
-            paddle.arange(nall, dtype=paddle.int64).to(device=env.DEVICE) % 2
-        ).unsqueeze(0)
-        big_nlist = paddle.full((1, nloc, nnei), -1, dtype=paddle.int64).to(
-            device=env.DEVICE
-        )
-        big_nlist[0, :, 0] = 0
-        big_nlist[0, :, 1] = nall - 1
-        big_nlist[0, :, 2] = 2
-        with patch(
-            "paddle.tile",
+        nlist_np, atype_np, sel, expected = large_nall_nlist_distinguish_types_case()
+        nlist, atype = to_device(nlist_np), to_device(atype_np)
+        with patch.object(
+            paddle,
+            "tile",
             side_effect=AssertionError("paddle.tile should not be called"),
         ):
-            out = nlist_distinguish_types(big_nlist, big_atype, [2, 2])
-        self.assertEqual(tuple(out.shape), (1, nloc, 4))
-        np.testing.assert_array_equal(
-            out[0, 0].numpy(), np.array([0, 2, nall - 1, -1], dtype=np.int64)
-        )
+            out = nlist_distinguish_types(nlist, atype, sel)
+        np.testing.assert_array_equal(out.numpy(), expected)
 
     def test_static_export_dynamic_shapes(self) -> None:
         import tempfile
