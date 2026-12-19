@@ -1067,6 +1067,11 @@ def _resolve_derived_requirement(
     frame[f"find_{key}"] = np.float32(1.0)
 
 
+def _normalize_box(box: np.ndarray, config: LmdbDecodeConfig) -> np.ndarray:
+    """Return a flat cell in the requested precision."""
+    return box.reshape(9).astype(_resolve_frame_dtype(config, "box"), copy=False)
+
+
 def decode_lmdb_frame(
     raw: bytes,
     original_key: int,
@@ -1112,11 +1117,7 @@ def decode_lmdb_frame(
             .astype(_resolve_frame_dtype(config, "coord"), copy=False)
         )
     if "box" in frame and isinstance(frame["box"], np.ndarray):
-        frame["box"] = (
-            frame["box"]
-            .reshape(9)
-            .astype(_resolve_frame_dtype(config, "box"), copy=False)
-        )
+        frame["box"] = _normalize_box(frame["box"], config)
     if "energy" in frame:
         value = frame["energy"]
         if isinstance(value, np.ndarray):
@@ -4374,7 +4375,7 @@ class LmdbTestData:
 
         # Keep the original precision for box requirements registered after construction.
         self._probe_box = None
-        self.pbc = True
+        self.pbc = False
         first = next(
             (indices[0] for indices in self._nloc_groups.values() if len(indices)), None
         )
@@ -4384,17 +4385,12 @@ class LmdbTestData:
             if raw is not None:
                 frame = _remap_keys(msgpack.unpackb(raw, raw=False))
                 self._probe_box = _decode_value(frame.get("box"), copy_arrays=True)
-                self.pbc = _is_periodic(self._test_box(self._probe_box))
+                if self._probe_box is not None:
+                    self.pbc = _is_periodic(
+                        _normalize_box(self._probe_box, self._decode_config)
+                    )
 
         self.mixed_type = True
-
-    def _test_box(self, box: np.ndarray | None) -> np.ndarray:
-        """Decode a cell at the precision used for test batches."""
-        dtype = self._resolve_dtype("box")
-        if isinstance(box, np.ndarray):
-            xp = array_api_compat.array_namespace(box)
-            return xp.astype(xp.reshape(box, (9,)), dtype, copy=False)
-        return np.zeros(9, dtype=dtype)
 
     def _select_frames(
         self,
@@ -4620,7 +4616,9 @@ class LmdbTestData:
         )
         self._requirements[key] = requirement.dict
         if key == "box" and self._probe_box is not None:
-            self.pbc = _is_periodic(self._test_box(self._probe_box))
+            self.pbc = _is_periodic(
+                _normalize_box(self._probe_box, self._decode_config)
+            )
         self._uniform_availability = None
         self._availability_indices.clear()
         self._full_availability_index = None
@@ -4646,18 +4644,7 @@ class LmdbTestData:
             )
 
     def _resolve_dtype(self, key: str) -> np.dtype:
-        """Resolve target dtype for a key using registered requirements."""
-        if key in self._requirements:
-            req = self._requirements[key]
-            dtype = req.get("dtype")
-            if dtype is not None:
-                return dtype
-            if req.get("high_prec", False):
-                return GLOBAL_ENER_FLOAT_PRECISION
-            return GLOBAL_NP_FLOAT_PRECISION
-        if key in _HIGH_PREC_KEYS:
-            return GLOBAL_ENER_FLOAT_PRECISION
-        return GLOBAL_NP_FLOAT_PRECISION
+        return _resolve_frame_dtype(self._decode_config, key)
 
     def get_test(self, nloc: int | None = None) -> dict[str, Any]:
         """Return frames stacked as numpy arrays.
@@ -4767,6 +4754,7 @@ class LmdbTestData:
         # Core arrays
         coords = []
         boxes = []
+        zero_box = np.zeros(9, dtype=self._resolve_dtype("box"))
         atypes = []
 
         for frame in frames:
@@ -4776,7 +4764,7 @@ class LmdbTestData:
                     .reshape(natoms * 3)
                     .astype(self._resolve_dtype("coord"))
                 )
-            boxes.append(self._test_box(frame.get("box")))
+            boxes.append(frame["box"] if frame.get("box") is not None else zero_box)
             if "atype" in frame and isinstance(frame["atype"], np.ndarray):
                 atypes.append(frame["atype"].reshape(natoms).astype(np.int64))
 
@@ -4814,7 +4802,12 @@ class LmdbTestData:
                 if fk not in all_keys:
                     all_keys[fk] = {"ndof": None, "atomic": False, "default": 0.0}
         for key, req in self._requirements.items():
-            all_keys[key] = req
+            if key == "box":
+                result["find_box"] = float(
+                    all(_frame_source_available(frame, key) for frame in frames)
+                )
+            else:
+                all_keys[key] = req
 
         for key in all_keys:
             has_key = all(_frame_source_available(frame, key) for frame in frames)
