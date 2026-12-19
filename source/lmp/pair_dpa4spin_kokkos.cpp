@@ -427,13 +427,8 @@ void PairDPA4SpinKokkos<DeviceType>::compute(int eflag, int vflag) {
   }
 
   if (vflag_global) {
-    // Map the 9-component virial of the graph to the LAMMPS global 6 (xx, yy,
-    // zz, xy, xz, yz), matching the standalone pair's index map.
-    const std::vector<double> model_virial = output_virial();
-    const int comp[6] = {0, 4, 8, 3, 6, 7};
-    for (int k = 0; k < 6; ++k) {
-      virial[k] += scale[1][1] * model_virial[comp[k]] * ener_unit_cvt_factor;
-    }
+    compact_graph.add_global_virial(output_virial(),
+                                    scale[1][1] * ener_unit_cvt_factor, virial);
   }
 
   if (eflag_atom) {

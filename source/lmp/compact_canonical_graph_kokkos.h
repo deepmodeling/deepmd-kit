@@ -1280,6 +1280,16 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     d_model2loc = k_model2loc.template view<DeviceType>();
   }
 
+  // Accumulate xx, yy, zz, xy, xz and yz in LAMMPS order.
+  static void add_global_virial(const std::vector<double>& model_virial,
+                                const double scale,
+                                double* virial) {
+    constexpr int components[] = {0, 4, 8, 3, 6, 7};
+    for (int k = 0; k < 6; ++k) {
+      virial[k] += scale * model_virial[components[k]];
+    }
+  }
+
   // Scale the per-node virial into the host centroid tally in LAMMPS order.
   // In the folded graph every model row already belongs to one local atom.
   // Omitted types contribute nothing and other pair styles may have tallied
