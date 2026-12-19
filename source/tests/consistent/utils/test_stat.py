@@ -650,3 +650,32 @@ def test_no_retained_intensive_frames() -> None:
             intensive=True,
             atom_exclude_types=list(range(NTYPES)),
         )
+
+
+@pytest.mark.parametrize(("intensive", "expected"), [(True, 2.0), (False, -0.5)])
+def test_masked_residual(intensive, expected):
+    from deepmd.dpmodel.utils.stat import (
+        compute_output_stats,
+    )
+
+    batch = {
+        "find_p": 1.0,
+        "natoms": np.array([[3, 3, 2, 1]]),
+        "atype": np.array([[0, 0, 1]]),
+        "coord": np.zeros((1, 9)),
+        "box": np.eye(3).reshape(1, 9),
+        "p": np.array([[5.0]]),
+    }
+
+    def forward(*args, **kwargs):
+        return {"p": np.array([[[2.0], [4.0], [0.0]]]), "mask": np.array([[1, 1, 0]])}
+
+    bias, _ = compute_output_stats(
+        [batch],
+        2,
+        ["p"],
+        intensive=intensive,
+        atom_exclude_types=[1],
+        model_forward=forward,
+    )
+    np.testing.assert_allclose(bias["p"].flatten(), [expected, 0])

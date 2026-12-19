@@ -374,6 +374,7 @@ def load_output_stats(
     full_scan: bool = False,
     type_mask: np.ndarray | None = None,
     stats_distinguish_types: bool = True,
+    intensive: bool = False,
 ) -> tuple[dict[str, np.ndarray] | None, dict[str, np.ndarray] | None]:
     """Load output statistics computed with the same preset constraints.
 
@@ -393,6 +394,8 @@ def load_output_stats(
         types, or None for an unconstrained output.
     full_scan
         Whether to replace sampled estimates with a full scan when writable.
+    intensive
+        Whether the fitted output is a mean over retained atoms.
     stats_distinguish_types
         Whether to fit separate statistics for each atom type.
     type_mask
@@ -425,12 +428,14 @@ def load_output_stats(
             if type_mask is None:
                 continue
             mask = path / f"output_type_mask_{key}"
-            mode = path / f"output_distinguish_types_{key}"
+            mode = path / f"output_fitting_mode_{key}"
             if not (
                 mask.is_file()
                 and np.array_equal(mask.load_numpy(), type_mask)
                 and mode.is_file()
-                and np.array_equal(mode.load_numpy(), [stats_distinguish_types])
+                and np.array_equal(
+                    mode.load_numpy(), [stats_distinguish_types, intensive]
+                )
             ):
                 if readonly:
                     raise ValueError(
@@ -472,6 +477,7 @@ def save_output_stats(
     full_scan: bool = False,
     type_mask: np.ndarray | None = None,
     stats_distinguish_types: bool = True,
+    intensive: bool = False,
 ) -> None:
     """Replace output statistics and their preset records in one transaction.
 
@@ -490,6 +496,8 @@ def save_output_stats(
         types, or None for an unconstrained output.
     full_scan
         Whether the output fits used all frames.
+    intensive
+        Whether the fitted output is a mean over retained atoms.
     stats_distinguish_types
         Whether to fit separate statistics for each atom type.
     type_mask
@@ -516,7 +524,7 @@ def save_output_stats(
         "preset_bias",
         _FULL_SCAN_ITEM,
         "output_type_mask",
-        "output_distinguish_types",
+        "output_fitting_mode",
     )
     names = [f"{prefix}_{key}" for prefix in prefixes for key in keys]
     # Sampled fits need an explicit zero only to override a legacy root marker.
@@ -535,7 +543,7 @@ def save_output_stats(
             if type_mask is not None
         },
         **{
-            f"output_distinguish_types_{key}": np.array([stats_distinguish_types])
+            f"output_fitting_mode_{key}": np.array([stats_distinguish_types, intensive])
             for key in bias
             if type_mask is not None
         },

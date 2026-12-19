@@ -490,3 +490,29 @@ def get_redu_stat_scanner(sampler: object) -> ReduStatScanner | None:
     """
     scanner = getattr(sampler, "redu_stat_scanner", None)
     return scanner if isinstance(scanner, ReduStatScanner) else None
+
+
+def reduce_model_prediction(
+    prediction: np.ndarray,
+    mask: np.ndarray,
+    intensive: bool,
+    retained_counts: np.ndarray | None = None,
+) -> np.ndarray:
+    """Reduce atomic predictions, rejecting undefined intensive means."""
+    reduced = np.sum(prediction, axis=1)
+    if intensive:
+        atom_count = np.sum(mask, axis=1)
+        if retained_counts is not None:
+            # Sampled fitting discards rows with no retained atoms.
+            atom_count = np.where(retained_counts == 0, 1, atom_count)
+        empty_frames = np.flatnonzero(atom_count == 0)
+        if empty_frames.size:
+            raise ValueError(
+                "Cannot reduce intensive model predictions for frames with no "
+                f"unmasked atoms: {empty_frames.tolist()}."
+            )
+        atom_count = atom_count.reshape(
+            (atom_count.shape[0],) + (1,) * (reduced.ndim - 1)
+        )
+        reduced = reduced / atom_count
+    return reduced

@@ -217,10 +217,10 @@ def test_update_mode_recomputes_partial_output_group(tmp_path: Path) -> None:
             "std_atom_property",
             "preset_bias_energy",
             "output_type_mask_energy",
-            "output_distinguish_types_energy",
+            "output_fitting_mode_energy",
             "preset_bias_property",
             "output_type_mask_property",
-            "output_distinguish_types_property",
+            "output_fitting_mode_property",
         }
         assert not np.all(file["bias_atom_energy"][:] == 100.0)
 
@@ -250,7 +250,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             "std_atom_energy",
             "preset_bias_energy",
             "output_type_mask_energy",
-            "output_distinguish_types_energy",
+            "output_fitting_mode_energy",
         }
     original = target.read_bytes()
 
@@ -374,7 +374,7 @@ def test_update_mode_preserves_absent_output_pair(tmp_path: Path) -> None:
         file.create_dataset("bias_atom_energy", data=np.zeros((2, 1)))
         file.create_dataset("std_atom_energy", data=np.ones((2, 1)))
         file.create_dataset("preset_bias_energy", data=np.empty(0))
-        file.create_dataset("output_distinguish_types_energy", data=[True])
+        file.create_dataset("output_fitting_mode_energy", data=[True, False])
         file.create_dataset("output_type_mask_energy", data=np.ones(2, dtype=bool))
     original = target.read_bytes()
 

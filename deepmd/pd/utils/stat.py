@@ -34,6 +34,7 @@ from deepmd.utils.out_stat import (
     compute_stats_from_atomic,
     compute_stats_from_redu,
     get_redu_stat_scanner,
+    reduce_model_prediction,
     retained_stat_frames,
     sampled_redu_stats,
 )
@@ -234,8 +235,10 @@ def _compute_model_predict(
     sampled: Callable[[], list[dict]] | list[dict],
     keys: list[str],
     model_forward: Callable[..., paddle.Tensor],
-) -> dict[str, list[paddle.Tensor]]:
+) -> tuple[dict[str, list[np.ndarray]], list[np.ndarray]]:
+    """Collect atomic predictions and their model masks."""
     auto_batch_size = AutoBatchSize()
+    model_mask = []
     model_predict = {kk: [] for kk in keys}
     for system in sampled:
         nframes = system["coord"].shape[0]
@@ -259,13 +262,14 @@ def _compute_model_predict(
         sample_predict = model_forward_auto_batch_size(
             coord, atype, box, fparam=fparam, aparam=aparam
         )
+        model_mask.append(to_numpy_array(sample_predict.get("mask", atype >= 0)))
         for kk in keys:
             model_predict[kk].append(
                 to_numpy_array(
                     sample_predict[kk]  # nf x nloc x odims
                 )
             )
-    return model_predict
+    return model_predict, model_mask
 
 
 def _fill_stat_with_global(
@@ -379,13 +383,16 @@ def compute_output_stats(
         full_scan=redu_scanner is not None,
         type_mask=retained,
         stats_distinguish_types=stats_distinguish_types,
+        intensive=intensive,
     )
 
     if bias_atom_e is None:
         # only get data once, sampled is a list of dict[str, paddle.Tensor]
         sampled = merged() if callable(merged) else merged
         if model_forward is not None:
-            model_pred = _compute_model_predict(sampled, keys, model_forward)
+            model_pred, model_mask = _compute_model_predict(
+                sampled, keys, model_forward
+            )
         else:
             model_pred = None
 
@@ -414,11 +421,20 @@ def compute_output_stats(
 
         # use index to gather model predictions for the corresponding systems.
 
+        retained_counts = {}
+        if intensive and model_pred and not retained.all():
+            for idx, system in enumerate(sampled):
+                counts = system.get("real_natoms_vec", system["natoms"])
+                retained_counts[idx] = to_numpy_array(counts)[:, 2:] @ retained
+
         model_pred_g = (
             {
                 kk: [
-                    np.sum(vv[idx], axis=1) for idx in global_sampled_idx[kk]
-                ]  # sum atomic dim
+                    reduce_model_prediction(
+                        vv[idx], model_mask[idx], intensive, retained_counts.get(idx)
+                    )
+                    for idx in global_sampled_idx[kk]
+                ]
                 for kk, vv in model_pred.items()
             }
             if model_pred
@@ -505,6 +521,7 @@ def compute_output_stats(
                 full_scan=redu_scanner is not None,
                 type_mask=retained,
                 stats_distinguish_types=stats_distinguish_types,
+                intensive=intensive,
             )
 
     bias_atom_e = {kk: to_paddle_tensor(vv) for kk, vv in bias_atom_e.items()}

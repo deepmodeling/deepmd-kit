@@ -33,6 +33,7 @@ from deepmd.utils.out_stat import (
     compute_stats_from_atomic,
     compute_stats_from_redu,
     get_redu_stat_scanner,
+    reduce_model_prediction,
     retained_stat_frames,
     sampled_redu_stats,
 )
@@ -391,7 +392,7 @@ def scan_redu_stats(
                 for key in present:
                     label = to_numpy_array(batch[key])[rows]
                     if model_forward is not None:
-                        prediction = _reduce_model_prediction(
+                        prediction = reduce_model_prediction(
                             predictions[key][0], masks[0], intensive
                         )
                         label = label - prediction.reshape(label.shape)
@@ -502,32 +503,6 @@ def _compute_model_predict(
                 )
             )
     return model_predict, model_mask
-
-
-def _reduce_model_prediction(
-    prediction: np.ndarray,
-    mask: np.ndarray,
-    intensive: bool,
-    retained_counts: np.ndarray | None = None,
-) -> np.ndarray:
-    """Reduce atomic predictions, rejecting undefined intensive means."""
-    reduced = np.sum(prediction, axis=1)
-    if intensive:
-        atom_count = np.sum(mask, axis=1)
-        if retained_counts is not None:
-            # Sampled fitting discards rows with no retained atoms.
-            atom_count = np.where(retained_counts == 0, 1, atom_count)
-        empty_frames = np.flatnonzero(atom_count == 0)
-        if empty_frames.size:
-            raise ValueError(
-                "Cannot reduce intensive model predictions for frames with no "
-                f"unmasked atoms: {empty_frames.tolist()}."
-            )
-        atom_count = atom_count.reshape(
-            (atom_count.shape[0],) + (1,) * (reduced.ndim - 1)
-        )
-        reduced = reduced / atom_count
-    return reduced
 
 
 def _fill_stat_with_global(
@@ -655,6 +630,7 @@ def compute_output_stats(
         full_scan=redu_scanner is not None,
         type_mask=retained,
         stats_distinguish_types=stats_distinguish_types,
+        intensive=intensive,
     )
 
     if bias_atom_e is None:
@@ -722,7 +698,7 @@ def compute_output_stats(
         model_pred_g = (
             {
                 kk: [
-                    _reduce_model_prediction(
+                    reduce_model_prediction(
                         vv[idx],
                         model_mask[idx],
                         intensive,
@@ -817,6 +793,7 @@ def compute_output_stats(
                 full_scan=redu_scanner is not None,
                 type_mask=retained,
                 stats_distinguish_types=stats_distinguish_types,
+                intensive=intensive,
             )
 
     bias_atom_e = {kk: to_torch_tensor(vv) for kk, vv in bias_atom_e.items()}

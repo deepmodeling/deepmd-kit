@@ -158,7 +158,7 @@ def test_full_scan_replaces_a_sampled_cache(tmp_path: Path) -> None:
             "std_atom_energy",
             "preset_bias_energy",
             "output_type_mask_energy",
-            "output_distinguish_types_energy",
+            "output_fitting_mode_energy",
         }
 
     # those values were estimated from batches, which is what the flag exists
@@ -306,7 +306,7 @@ def test_read_stat_file_mode_loads_complete_cache_from_two_readers(
         file.create_dataset("std_atom_energy", data=np.ones((1, 1)))
         file.create_dataset("preset_bias_energy", data=np.empty(0))
         file.create_dataset("output_type_mask_energy", data=np.ones(1, dtype=bool))
-        file.create_dataset("output_distinguish_types_energy", data=[True])
+        file.create_dataset("output_fitting_mode_energy", data=[True, False])
 
     spec = StatFileSpec(str(stat_file), "read")
     with open_stat_file(spec) as reader_one, open_stat_file(spec) as reader_two:
@@ -386,10 +386,10 @@ def test_update_mode_recomputes_partial_multi_output_cache(tmp_path: Path) -> No
             "std_atom_property",
             "preset_bias_energy",
             "output_type_mask_energy",
-            "output_distinguish_types_energy",
+            "output_fitting_mode_energy",
             "preset_bias_property",
             "output_type_mask_property",
-            "output_distinguish_types_property",
+            "output_fitting_mode_property",
         }
         assert not np.all(file["bias_atom_energy"][:] == 100.0)
 
@@ -419,7 +419,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             "std_atom_energy",
             "preset_bias_energy",
             "output_type_mask_energy",
-            "output_distinguish_types_energy",
+            "output_fitting_mode_energy",
         }
     original = stat_file.read_bytes()
 
@@ -825,7 +825,8 @@ def test_legacy_sampled_mask(tmp_path, name, intensive):
 
 
 @pytest.mark.parametrize("name", ["mode", "mode.h5"])
-def test_output_stats_fitting_mode(tmp_path, name):
+@pytest.mark.parametrize("flag", ["distinguish", "intensive"])
+def test_output_stats_fitting_mode(tmp_path, name, flag):
     from deepmd.pt.utils.stat import (
         compute_output_stats,
     )
@@ -844,7 +845,8 @@ def test_output_stats_fitting_mode(tmp_path, name):
             ["p"],
             stat_file_path=path,
             atom_exclude_types=[],
-            stats_distinguish_types=distinguish,
+            stats_distinguish_types=distinguish if flag == "distinguish" else True,
+            intensive=flag == "intensive" and not distinguish,
         )
         return bias["p"].flatten().cpu().numpy()
 
@@ -852,7 +854,9 @@ def test_output_stats_fitting_mode(tmp_path, name):
         np.testing.assert_allclose(fit(path, True), [2, 1])
     for mode in (False, True):
         cold = fit(None, mode)
-        np.testing.assert_allclose(cold, [2, 1] if mode else [1.75, 1.75])
+        np.testing.assert_allclose(
+            cold, [2, 1] if mode else ([4, 2] if flag == "intensive" else [1.75, 1.75])
+        )
         with open_stat_file(StatFileSpec(cache, "read")) as path:
             with pytest.raises(ValueError, match="recompute statistics"):
                 fit(path, mode)
