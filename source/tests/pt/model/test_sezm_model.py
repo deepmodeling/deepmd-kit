@@ -3077,6 +3077,26 @@ class TestSeZMModelModes(unittest.TestCase):
         self.assertNotIn("virial", out)
         self.assertEqual(out["force"].shape, force.shape)
 
+    def test_dens_respects_model_pair_exclusions(self) -> None:
+        from unittest.mock import (
+            patch,
+        )
+
+        config = self._build_model_params()
+        config["pair_exclude_types"] = [[0, 1]]
+        model = get_sezm_model(config)
+        model.set_active_mode("dens")
+        coord, atype, box, force, noise_mask = self._tiny_system()
+        descriptor = model.atomic_model.descriptor
+        with patch.object(
+            descriptor, "forward_with_edges", wraps=descriptor.forward_with_edges
+        ) as forward:
+            model(coord, atype, box=box, force_input=force, noise_mask=noise_mask)
+        inputs = forward.call_args.kwargs
+        # Only the two directed O-O edges remain active.
+        active = inputs["edge_index"][:, inputs["edge_mask"]]
+        self.assertCountEqual(active.T.tolist(), [[0, 2], [2, 0]])
+
     def test_dens_force_reduction_pools_real_atoms(self) -> None:
         for counts in ((1, 2), (2, 2)):
             types = torch.tensor(

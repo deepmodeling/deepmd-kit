@@ -1511,11 +1511,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             descriptor_atype, descriptor_real_atom = self._sanitize_atom_types(
                 extended_atype
             )
-        pair_excl = self.atomic_model.pair_excl
-        if pair_excl is not None:
-            edge_mask = edge_mask & pair_excl.edge_mask(
-                descriptor_atype.reshape(-1), edge_index[0], edge_index[1]
-            )
+        edge_mask = self._apply_pair_exclusions(descriptor_atype, edge_index, edge_mask)
         inter_potential_edge_mask = self._make_inter_potential_edge_mask(
             descriptor_real_atom,
             edge_index,
@@ -1722,6 +1718,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             nlist=nlist,
             mapping=mapping,
         )
+        edge_mask = self._apply_pair_exclusions(atype, edge_index, edge_mask)
 
         # === Step 2. Force embedding ===
         dens_fitting = self.atomic_model.get_dens_fitting_net()
@@ -3186,6 +3183,16 @@ class SeZMModel(DPModelCommon, SeZMModel_):
     # =========================================================================
     # Bridging Helpers
     # =========================================================================
+
+    def _apply_pair_exclusions(
+        self, atype: torch.Tensor, edge_index: torch.Tensor, edge_mask: torch.Tensor
+    ) -> torch.Tensor:
+        pair_excl = self.atomic_model.pair_excl
+        if pair_excl is None:
+            return edge_mask
+        return edge_mask & pair_excl.edge_mask(
+            atype.reshape(-1), edge_index[0], edge_index[1]
+        )
 
     def _make_inter_potential_edge_mask(
         self,
