@@ -286,15 +286,14 @@ def nlist_distinguish_types(
     """
     nf, nloc, nnei = nlist.shape
     ret_nlist = []
-    # nloc x nall
-    tmp_atype = paddle.tile(atype.unsqueeze(1), [1, nloc, 1])
     mask = nlist == -1
+    # Gather directly from (nf, nall) without materializing (nf, nloc, nall).
     # nloc x s(nsel)
     tnlist = paddle.take_along_axis(
-        tmp_atype,
-        axis=2,
-        indices=nlist.masked_fill(mask, 0),
-    )
+        atype,
+        axis=1,
+        indices=nlist.masked_fill(mask, 0).reshape([nf, nloc * nnei]),
+    ).reshape([nf, nloc, nnei])
     tnlist = tnlist.masked_fill(mask, -1)
     snsel = tnlist.shape[2]
     for ii, ss in enumerate(sel):
