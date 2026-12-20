@@ -31,6 +31,10 @@ BatchSize: TypeAlias = int | str | list[int]
 log = logging.getLogger(__name__)
 
 
+class EmptyDataGroupError(ValueError):
+    """A configured data group contains no supported systems."""
+
+
 def check_type_map_consistency(type_maps: Sequence[list[str] | None]) -> list[str]:
     """Return the longest mutually consistent type map."""
     result: list[str] = []
@@ -158,7 +162,9 @@ def resolve_data_groups(
             group["systems"], group.get("rglob_patterns"), formats=formats
         )
         if not systems:
-            raise ValueError(f"Data group {index} contains no supported data systems.")
+            raise EmptyDataGroupError(
+                f"Data group {index} contains no supported data systems."
+            )
         if len(systems) > 1 and any(is_lmdb(path) for path in systems):
             if group.get("auto_prob", "prob_sys_size") not in (
                 "prob_sys_size",
