@@ -167,20 +167,6 @@ def build_neighbor_graph_vesin(
         S_all = torch.zeros((0, 3), dtype=torch.int64, device=dev)
         nf_all = torch.zeros((0,), dtype=torch.int64, device=dev)
 
-    # virtual atoms (atype < 0) are excluded as centers AND neighbors — the
-    # World-2 builder contract shared with the dense reference builder; the
-    # geometric search above cannot know about them.
-    if n_node is None:
-        keep = (at[nf_all, i_all] >= 0) & (at[nf_all, j_all] >= 0)
-    else:
-        offsets = (counts.cumsum(0) - counts)[nf_all]
-        keep = (at[offsets + i_all] >= 0) & (at[offsets + j_all] >= 0)
-    indices = torch.nonzero(keep, as_tuple=False).flatten()
-    i_all = i_all.index_select(0, indices)
-    j_all = j_all.index_select(0, indices)
-    nf_all = nf_all.index_select(0, indices)
-    S_all = S_all.index_select(0, indices)
-
     # i = center (dst), j = neighbor (src); pass ORIGINAL coord/box
     # (grad-carrying). Unlike the nv builder, vesin's cell list handles
     # out-of-cell (unwrapped) positions natively, so no normalize_coord is
@@ -193,6 +179,7 @@ def build_neighbor_graph_vesin(
         box,
         nf_all,
         counts,
+        node_mask=at.reshape(-1) >= 0,
         layout=layout,
     )
     if pair_excl is not None:

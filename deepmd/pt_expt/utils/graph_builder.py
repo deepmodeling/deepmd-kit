@@ -223,6 +223,7 @@ def build_ragged_neighbor_graph(
         A graph whose node axis is the one described by ``n_node``.
     """
     from deepmd.dpmodel.utils.neighbor_graph import (
+        attach_edge_csr,
         compact_nodes,
     )
 
@@ -232,16 +233,20 @@ def build_ragged_neighbor_graph(
         )
 
         graph = build_neighbor_graph_vesin(
-            coord,
-            atype,
-            box,
-            rcut,
-            n_node=n_node,
-            pair_excl=pair_excl,
-            with_csr=with_csr,
+            coord, atype, box, rcut, n_node=n_node, pair_excl=pair_excl
         )
-        return compact_nodes(graph, atype >= 0)[0]
+    else:
+        coord, atype = _pad_frames(coord, atype, n_node)
+        graph = build_neighbor_graph_for_method(
+            method, coord, atype, box, rcut, pair_excl
+        )
+    graph, kept = compact_nodes(graph, atype.reshape(-1) >= 0)
+    return attach_edge_csr(graph, kept.shape[0]) if with_csr else graph
 
+
+def _pad_frames(
+    coord: torch.Tensor, atype: torch.Tensor, n_node: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
     nf = int(n_node.shape[0])
     width = int(n_node.max()) if nf else 0
     # Position of each flat node in the padded batch, built without a pass over
@@ -266,10 +271,7 @@ def build_ragged_neighbor_graph(
     padded_coord = padded_coord.reshape(nf, width, 3)
     padded_atype = padded_atype.reshape(nf, width)
 
-    graph = build_neighbor_graph_for_method(
-        method, padded_coord, padded_atype, box, rcut, pair_excl, with_csr=with_csr
-    )
-    return compact_nodes(graph, padded_atype.reshape(-1) >= 0)[0]
+    return padded_coord, padded_atype
 
 
 def build_neighbor_graph_for_method(

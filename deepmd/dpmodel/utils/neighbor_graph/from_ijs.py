@@ -53,6 +53,7 @@ def neighbor_graph_from_ijs(
     n_node: Array,
     layout: GraphLayout | None = None,
     *,
+    node_mask: Array | None = None,
     with_csr: bool = False,
     canonicalize: bool = False,
     destination_sorted: bool = False,
@@ -84,6 +85,8 @@ def neighbor_graph_from_ijs(
         common width is the special case where every entry is that width.
     layout
         edge-axis length policy; ``None`` => dynamic (torch) with ``min_edges`` guards.
+    node_mask
+        Optional flat mask of valid nodes. Both edge endpoints must be valid.
     with_csr
         Whether to construct destination/source CSR views for a consumer that
         requires edge-grouped reductions.
@@ -120,6 +123,14 @@ def neighbor_graph_from_ijs(
         offset = xp.take(xp.cumulative_sum(n_node) - n_node, nframe_id, axis=0)
         i_flat = i + offset
         j_flat = j + offset
+    if node_mask is not None:
+        keep = xp.take(node_mask, i_flat, axis=0) & xp.take(node_mask, j_flat, axis=0)
+        indices = xp.nonzero(keep)[0]
+        i_flat = xp.take(i_flat, indices, axis=0)
+        j_flat = xp.take(j_flat, indices, axis=0)
+        if box is not None:
+            nframe_id = xp.take(nframe_id, indices, axis=0)
+            S = xp.take(xp.asarray(S, device=dev), indices, axis=0)
     r_i = xp.take(coord_flat, i_flat, axis=0)
     r_j = xp.take(coord_flat, j_flat, axis=0)
     edge_vec = r_j - r_i

@@ -423,12 +423,19 @@ def test_packed_vesin_frames(periodic: bool, device: str) -> None:
         box = torch.diag_embed(
             coord.new_tensor([5.0, 6.0, 7.0])[:, None].expand(-1, 3)
         ).requires_grad_()
-    with mock.patch.object(
-        VesinNeighborSearch,
-        "compute",
-        autospec=True,
-        side_effect=VesinNeighborSearch.compute,
-    ) as compute:
+    from deepmd.dpmodel.utils.neighbor_graph import (
+        csr,
+    )
+
+    with (
+        mock.patch.object(
+            VesinNeighborSearch,
+            "compute",
+            autospec=True,
+            side_effect=VesinNeighborSearch.compute,
+        ) as compute,
+        mock.patch.object(csr, "build_edge_csr", wraps=csr.build_edge_csr) as build,
+    ):
         graph = build_ragged_neighbor_graph(
             "vesin",
             coord,
@@ -439,6 +446,7 @@ def test_packed_vesin_frames(periodic: bool, device: str) -> None:
             None,
             with_csr=True,
         )
+    build.assert_called_once()
     assert [call.args[1].shape[0] for call in compute.call_args_list] == [2, 3]
     assert graph.n_node.tolist() == [2, 0, 2]
     assert sorted(graph.edge_index[:, graph.edge_mask].T.tolist()) == [
