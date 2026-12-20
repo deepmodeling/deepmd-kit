@@ -34,7 +34,7 @@ from deepmd.utils.out_stat import (
     compute_stats_from_atomic,
     compute_stats_from_redu,
     get_redu_stat_scanner,
-    reduce_model_prediction,
+    reduce_model_predictions,
     retained_stat_frames,
     sampled_redu_stats,
 )
@@ -421,22 +421,16 @@ def compute_output_stats(
 
         # use index to gather model predictions for the corresponding systems.
 
-        retained_counts = {}
-        if intensive and model_pred and not retained.all():
-            for idx, system in enumerate(sampled):
-                counts = system.get("real_natoms_vec", system["natoms"])
-                retained_counts[idx] = to_numpy_array(counts)[:, 2:] @ retained
-
         model_pred_g = (
-            {
-                kk: [
-                    reduce_model_prediction(
-                        vv[idx], model_mask[idx], intensive, retained_counts.get(idx)
-                    )
-                    for idx in global_sampled_idx[kk]
-                ]
-                for kk, vv in model_pred.items()
-            }
+            reduce_model_predictions(
+                model_pred,
+                model_mask,
+                global_sampled_idx,
+                sampled,
+                retained,
+                intensive,
+                to_numpy_array,
+            )
             if model_pred
             else None
         )

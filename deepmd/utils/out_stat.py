@@ -492,6 +492,34 @@ def get_redu_stat_scanner(sampler: object) -> ReduStatScanner | None:
     return scanner if isinstance(scanner, ReduStatScanner) else None
 
 
+def reduce_model_predictions(
+    predictions: dict[str, list[np.ndarray]],
+    masks: list[np.ndarray],
+    indices: dict[str, list[int]],
+    sampled: list[dict],
+    retained: np.ndarray,
+    intensive: bool,
+    to_numpy: Callable,
+) -> dict[str, list[np.ndarray]]:
+    """Reduce labeled systems with the same retained counts for every output."""
+    counts = {}
+    if intensive and not retained.all():
+        for idx, system in enumerate(sampled):
+            natoms = (
+                system["real_natoms_vec"]
+                if "real_natoms_vec" in system
+                else system["natoms"]
+            )
+            counts[idx] = to_numpy(natoms)[:, 2:] @ retained
+    return {
+        key: [
+            reduce_model_prediction(values[idx], masks[idx], intensive, counts.get(idx))
+            for idx in indices[key]
+        ]
+        for key, values in predictions.items()
+    }
+
+
 def reduce_model_prediction(
     prediction: np.ndarray,
     mask: np.ndarray,
