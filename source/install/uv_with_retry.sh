@@ -33,15 +33,15 @@ attempt=0
 while true; do
 	# Reset captured stderr on each attempt so a stale network error from an
 	# earlier attempt cannot trigger a retry after a non-retryable failure.
-	: > "${tmpstderr}"
+	: >"${tmpstderr}"
 	if [ "${use_fifo}" -eq 1 ]; then
-		tee "${tmpstderr}" < "${tmpfifo}" >&2 &
+		tee "${tmpstderr}" <"${tmpfifo}" >&2 &
 		tee_pid=$!
-		uv "$@" 2> "${tmpfifo}"
+		uv "$@" 2>"${tmpfifo}"
 		exit_code=$?
 		wait "${tee_pid}"
 	else
-		uv "$@" 2> "${tmpstderr}"
+		uv "$@" 2>"${tmpstderr}"
 		exit_code=$?
 		cat "${tmpstderr}" >&2
 	fi

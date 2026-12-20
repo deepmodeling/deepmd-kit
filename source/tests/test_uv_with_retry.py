@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Unit tests for the CI uv retry wrapper script."""
 
-from __future__ import annotations
+from __future__ import (
+    annotations,
+)
 
 import os
 import subprocess
