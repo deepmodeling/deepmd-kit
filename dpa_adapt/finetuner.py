@@ -93,9 +93,23 @@ def _load_labels(
             if source is not None:
                 npy_paths = _find_label_npys(source, resolved)
                 if npy_paths:
-                    all_labels.append(
-                        np.concatenate([np.load(p) for p in npy_paths], axis=0)
-                    )
+                    labels = []
+                    for directory in sorted(Path(source).glob("set.*")):
+                        count = _set_nframes(directory)
+                        path = directory / f"{resolved}.npy"
+                        if count is None and not path.exists():
+                            continue
+                        if count is None or not path.is_file():
+                            raise DPADataError(
+                                f"{directory} requires both coord.npy and {path.name}"
+                            )
+                        values = np.load(path)
+                        if values.ndim == 0 or len(values) != count:
+                            raise DPADataError(
+                                f"{path} must match the {count} coordinate frames, got shape {values.shape}"
+                            )
+                        labels.append(values)
+                    all_labels.append(np.concatenate(labels, axis=0))
                     continue
 
             # Neither dpdata nor direct .npy found — build a clear error.

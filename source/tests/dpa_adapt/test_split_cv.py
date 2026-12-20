@@ -397,3 +397,32 @@ def test_composition_pooling_weights_frames(fold_model, sizes):
     features, targets = read({"A"})
     np.testing.assert_allclose(features, [[4, 6]])
     np.testing.assert_allclose(targets, [3])
+
+
+@pytest.mark.parametrize("sizes", [(2, 4), (3, None)])
+def test_sidecar_matches_each_coordinate_set(tmp_path, fold_model, sizes):
+    from types import (
+        SimpleNamespace,
+    )
+
+    from dpa_adapt.cv import (
+        _fold_reader,
+    )
+    from dpa_adapt.data.loader import (
+        _SOURCE_ATTR,
+    )
+    from dpa_adapt.finetuner import (
+        DPADataError,
+    )
+
+    for idx, size in enumerate(sizes):
+        folder = tmp_path / f"set.{idx:03d}"
+        folder.mkdir()
+        np.save(folder / "coord.npy", np.zeros((3, 6)))
+        if size is not None:
+            np.save(folder / "bandgap.npy", np.arange(size))
+    system = SimpleNamespace(data={}, features=np.ones((6, 2)))
+    setattr(system, _SOURCE_ATTR, str(tmp_path))
+    read = _fold_reader([system], ["A"], "bandgap", "frame", fold_model)
+    with pytest.raises(DPADataError, match=r"bandgap\.npy"):
+        read({"A"})
