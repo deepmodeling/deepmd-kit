@@ -109,6 +109,50 @@ def test_descriptor_config_warning_skips_default_only_difference(caplog):
     assert caplog.text == ""
 
 
+def test_finetune_warns_about_overwriting_but_not_reusing_runtime_options(caplog):
+    pretrained = _model_config(["O", "H"])
+    target = _model_config(["O", "H"])
+    pretrained["descriptor"] = {"type": "dpa4", "use_amp": True, "seed": 42}
+    target["descriptor"] = {"type": "dpa4", "use_amp": False, "seed": None}
+
+    with caplog.at_level(logging.WARNING):
+        normal, _ = finetune.FinetuneRuleBuilder(
+            pretrained, target, change_model_params=False
+        ).build()
+        finetune.warn_configuration_mismatch_during_finetune(
+            normal["descriptor"], pretrained["descriptor"]
+        )
+        assert not caplog.text
+        copied, _ = finetune.FinetuneRuleBuilder(
+            pretrained, target, change_model_params=True
+        ).build()
+
+    assert normal["descriptor"]["use_amp"] is False
+    assert normal["descriptor"]["seed"] is None
+    assert copied["descriptor"]["use_amp"] is True
+    assert copied["descriptor"]["seed"] == 42
+    assert "use_amp: False -> True" in caplog.text
+    assert "seed: None -> 42" in caplog.text
+
+
+def test_finetune_hybrid_warning_distinguishes_runtime_and_cutoff(caplog):
+    target = {
+        "type": "hybrid",
+        "list": [{"type": "se_e2_a", "sel": [8, 8], "rcut": 6.0, "seed": None}],
+    }
+    pretrained = deepcopy(target)
+    pretrained["list"][0]["seed"] = 42
+
+    with caplog.at_level(logging.WARNING):
+        finetune.warn_configuration_mismatch_during_finetune(target, pretrained)
+        assert not caplog.text
+        pretrained["list"][0]["rcut"] = 7.0
+        finetune.warn_configuration_mismatch_during_finetune(target, pretrained)
+
+    assert "list[0].rcut: input=6.0, pretrained=7.0" in caplog.text
+    assert "seed:" not in caplog.text
+
+
 def test_descriptor_config_warning_falls_back_to_raw_if_normalization_fails(
     monkeypatch, caplog
 ):
