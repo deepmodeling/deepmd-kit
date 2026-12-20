@@ -15,6 +15,13 @@ export UV_HTTP_RETRIES="${UV_HTTP_RETRIES:-5}"
 max_retries="${UV_RETRY_MAX:-3}"
 retry_delay="${UV_RETRY_DELAY:-5}"
 
+case "${max_retries}" in
+'' | *[!0-9]*)
+	echo "Invalid UV_RETRY_MAX: ${max_retries}" >&2
+	exit 2
+	;;
+esac
+
 tmpdir=$(mktemp -d)
 tmpstderr="${tmpdir}/stderr.log"
 tmpfifo="${tmpdir}/stderr.fifo"
@@ -27,7 +34,10 @@ if mkfifo "${tmpfifo}" 2>/dev/null; then
 	use_fifo=1
 fi
 
-retryable_pattern="error decoding response body|network timeout|operation timed out|timed out|I/O operation failed during extraction|Failed to download|Failed to fetch|Request failed after|error sending request|connection reset|unexpected end of file|temporarily unavailable"
+# Match transient transport, timeout, extraction, and retryable HTTP causes
+# rather than uv's outer `Failed to download` / `Failed to fetch` wrappers so
+# permanent client errors (such as HTTP 404/403) fail on the first attempt.
+retryable_pattern='error decoding response body|error reading a body from connection|network timeout|timed out|I/O operation failed during extraction|Request failed after [0-9]+ retr(y|ies)|error sending request|connection reset|connection closed before message completed|unexpected end of file|unexpected eof|temporarily unavailable|temporary failure in name resolution|HTTP status server error \(5(0[0234]|2[0-4])|HTTP status client error \((408|429)'
 
 attempt=0
 while true; do
@@ -50,7 +60,7 @@ while true; do
 		exit 0
 	fi
 
-	if grep -qE "${retryable_pattern}" "${tmpstderr}"; then
+	if grep -qiE "${retryable_pattern}" "${tmpstderr}"; then
 		if [ "${attempt}" -ge "${max_retries}" ]; then
 			echo "Max retry (${max_retries}) reached, exiting..." >&2
 			exit "${exit_code}"

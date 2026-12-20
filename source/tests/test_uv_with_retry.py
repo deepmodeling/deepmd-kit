@@ -30,11 +30,25 @@ def _run_wrapper(
     args: list[str],
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    # Strip inherited wrapper settings so ambient shell exports do not leak
+    # into default-behavior assertions.
     env = {
-        **os.environ,
-        "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-        "UV_RETRY_DELAY": "0",
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "UV_HTTP_TIMEOUT",
+            "UV_HTTP_RETRIES",
+            "UV_RETRY_MAX",
+            "UV_RETRY_DELAY",
+        }
     }
+    env.update(
+        {
+            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+            "UV_RETRY_DELAY": "0",
+        }
+    )
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
@@ -129,6 +143,107 @@ sys.exit(17)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires POSIX bash tools")
+@pytest.mark.parametrize(
+    "stderr_output",
+    [
+        pytest.param(
+            "error: Failed to download `missing-pkg==1.0.0`\n"
+            "  cause: Failed to fetch: `https://download.pytorch.org/whl/cu128/missing_pkg-1.0.0.whl`\n"
+            "  cause: HTTP status client error (404 Not Found) for url "
+            "(https://download.pytorch.org/whl/cu128/missing_pkg-1.0.0.whl)\n",
+            id="404-cause-chain",
+        ),
+        pytest.param(
+            "  \u00d7 Failed to download `missing-pkg @ https://example.invalid/missing_pkg-1.0.0.whl`\n"
+            "  ├─▶ Failed to fetch: `https://example.invalid/missing_pkg-1.0.0.whl`\n"
+            "  ╰─▶ HTTP status client error (404 Not Found) for url "
+            "(https://example.invalid/missing_pkg-1.0.0.whl)\n",
+            id="404-tree-format",
+        ),
+        pytest.param(
+            "  \u00d7 Failed to download `private-pkg==1.0.0`\n"
+            "  ├─▶ Failed to fetch: `https://example.invalid/private_pkg-1.0.0.whl`\n"
+            "  ╰─▶ HTTP status client error (403 Forbidden) for url "
+            "(https://example.invalid/private_pkg-1.0.0.whl)\n",
+            id="403-tree-format",
+        ),
+    ],
+)
+def test_permanent_download_errors_do_not_retry(tmp_path: Path, stderr_output: str):
+    """Permanent HTTP 404/403 errors nested under Failed to download/fetch must not retry."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_mock_uv(
+        bin_dir,
+        f"""
+import sys
+from pathlib import Path
+
+count_file = Path("attempts.txt")
+attempt = int(count_file.read_text()) + 1 if count_file.exists() else 1
+count_file.write_text(str(attempt))
+sys.stderr.write({stderr_output!r})
+sys.exit(2)
+""",
+    )
+    res = _run_wrapper(tmp_path, bin_dir, ["pip", "install", "missing-pkg==1.0.0"])
+    assert res.returncode == 2
+    assert (tmp_path / "attempts.txt").read_text() == "1"
+    assert "Retrying uv" not in res.stderr
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires POSIX bash tools")
+@pytest.mark.parametrize(
+    "cause_line",
+    [
+        pytest.param("  ╰─▶ operation timed out\n", id="operation-timed-out"),
+        pytest.param(
+            "  ╰─▶ Connection reset by peer (os error 104)\n",
+            id="connection-reset",
+        ),
+        pytest.param(
+            "  ╰─▶ HTTP status server error (503 Service Unavailable) for url (https://example.invalid/a.whl)\n",
+            id="http-503",
+        ),
+        pytest.param(
+            "  ╰─▶ HTTP status client error (429 Too Many Requests) for url (https://example.invalid/a.whl)\n",
+            id="http-429",
+        ),
+    ],
+)
+def test_retries_transient_download_causes_without_retry_banner(
+    tmp_path: Path, cause_line: str
+):
+    """Transient transport and HTTP 5xx/429 causes still retry even without uv's retry banner."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stderr_output = (
+        "  \u00d7 Failed to download `foo==1.0.0`\n"
+        "  ├─▶ Failed to fetch: `https://example.invalid/a.whl`\n" + cause_line
+    )
+    _write_mock_uv(
+        bin_dir,
+        f"""
+import sys
+from pathlib import Path
+
+count_file = Path("attempts.txt")
+attempt = int(count_file.read_text()) + 1 if count_file.exists() else 1
+count_file.write_text(str(attempt))
+if attempt == 1:
+    sys.stderr.write({stderr_output!r})
+    sys.exit(2)
+print("recovered ok")
+""",
+    )
+    res = _run_wrapper(tmp_path, bin_dir, ["pip", "install", "foo==1.0.0"])
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "attempts.txt").read_text() == "2"
+    assert "recovered ok" in res.stdout
+    assert "Retrying uv (1/3)" in res.stderr
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires POSIX bash tools")
 def test_exhausts_max_retries_and_preserves_exit_code(tmp_path: Path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -141,7 +256,11 @@ from pathlib import Path
 count_file = Path("attempts.txt")
 attempt = int(count_file.read_text()) + 1 if count_file.exists() else 1
 count_file.write_text(str(attempt))
-sys.stderr.write("error: Failed to fetch: https://example.invalid/a.whl\\n")
+sys.stderr.write(
+    "error: Failed to download `foo==1.0`\\n"
+    "  cause: Failed to fetch: https://example.invalid/a.whl\\n"
+    "  cause: operation timed out\\n"
+)
 sys.exit(2)
 """,
     )
@@ -155,3 +274,28 @@ sys.exit(2)
     # 1 initial attempt + 2 retries = 3 total invocations.
     assert (tmp_path / "attempts.txt").read_text() == "3"
     assert "Max retry (2) reached" in res.stderr
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires POSIX bash tools")
+@pytest.mark.parametrize("invalid_value", ["abc", "-1"])
+def test_rejects_invalid_retry_max(tmp_path: Path, invalid_value: str):
+    """Non-numeric UV_RETRY_MAX fails fast before invoking uv."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_mock_uv(
+        bin_dir,
+        """
+from pathlib import Path
+
+Path("attempts.txt").write_text("1")
+""",
+    )
+    res = _run_wrapper(
+        tmp_path,
+        bin_dir,
+        ["pip", "install", "foo"],
+        extra_env={"UV_RETRY_MAX": invalid_value},
+    )
+    assert res.returncode == 2
+    assert f"Invalid UV_RETRY_MAX: {invalid_value}" in res.stderr
+    assert not (tmp_path / "attempts.txt").exists()
