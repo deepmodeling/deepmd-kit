@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import dataclasses
 import unittest
 
 import numpy as np
@@ -141,6 +142,20 @@ class TestBuildEdgeCSR(unittest.TestCase):
             result.edge_index, edge_index[:, np.array([1, 0, 2])]
         )
         np.testing.assert_array_equal(result.destination_order, np.arange(3))
+
+    def test_canonicalize_after_cutoff_change(self) -> None:
+        graph = NeighborGraph(
+            n_node=np.array([2]),
+            edge_index=np.array([[1, 0, 0], [0, 1, 1]]),
+            edge_vec=np.arange(9).reshape(3, 3),
+            edge_mask=np.ones(3, dtype=bool),
+        )
+        ordered = canonicalize_neighbor_graph(graph, 2)
+        changed = dataclasses.replace(ordered, edge_mask=np.array([False, True, True]))
+        rebuilt = canonicalize_neighbor_graph(changed, 2)
+        assert_csr_consistent(rebuilt)
+        np.testing.assert_array_equal(rebuilt.edge_mask, [True, True, False])
+        np.testing.assert_array_equal(rebuilt.edge_vec, graph.edge_vec[[1, 2, 0]])
 
     def test_raw_graph_cannot_claim_destination_order(self) -> None:
         graph = NeighborGraph(

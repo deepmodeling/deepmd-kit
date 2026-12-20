@@ -171,7 +171,7 @@ def attach_edge_csr(
     ValueError
         If canonicalization is requested for a graph with angle indices.
     """
-    return _attach_edge_csr(graph, n_nodes, canonicalize, graph.destination_sorted)
+    return _attach_edge_csr(graph, n_nodes, canonicalize, destination_sorted=False)
 
 
 def _attach_edge_csr(

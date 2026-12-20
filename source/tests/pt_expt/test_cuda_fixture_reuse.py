@@ -21,12 +21,9 @@ def graph_cache():
 
 
 def _assert_same_graph(left, right):
-    for field in dataclasses.fields(left[0]):
-        actual, expected = getattr(left[0], field.name), getattr(right[0], field.name)
-        if isinstance(actual, torch.Tensor):
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        else:
-            assert actual == expected
+    torch.testing.assert_close(
+        dataclasses.asdict(left[0]), dataclasses.asdict(right[0]), atol=0, rtol=0
+    )
     torch.testing.assert_close(left[1], right[1], atol=0, rtol=0)
 
 
@@ -85,6 +82,7 @@ def test_graph_cache_returns_independent_tensors(graph_cache, monkeypatch):
         tensor = getattr(first[0], field.name)
         if isinstance(tensor, torch.Tensor):
             tensor.zero_()
+    first[0].destination_row_ptr.zero_()
     first[1].fill_(7)
     second = dpa4c._build_graph(descriptor, canonical=True)
     _assert_same_graph(second, expected)
