@@ -28,6 +28,10 @@ from deepmd.pt.utils.utils import (
     to_numpy_array,
     to_torch_tensor,
 )
+from deepmd.utils.model_stat import (
+    group_compatible_batches,
+    supplement_missing_type_entries,
+)
 from deepmd.utils.out_stat import (
     ReduScanResult,
     ReduStatAccumulator,
@@ -158,6 +162,7 @@ def make_stat_input(
     min_pair_dist: float = 0.0,
     *,
     filter_enabled_by_system: Sequence[bool] | None = None,
+    stat_keys: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Pack data for statistics.
 
@@ -177,6 +182,11 @@ def make_stat_input(
     filter_enabled_by_system
         Optional source-specific filter policies for grouped datasets. The
         registered requirements retain each source's filter radius.
+    stat_keys
+        Optional output label keys whose bias statistics are being constrained.
+        When ``None``, candidate output-bias keys are inferred from the sampled
+        batches' ``find_*`` flags, excluding inputs, filters, weights, and
+        derivative labels.
 
     Returns
     -------
@@ -192,7 +202,7 @@ def make_stat_input(
             if filter_enabled_by_system is None
             else filter_enabled_by_system[system_index]
         )
-        sys_stat = {}
+        normalized_batches: list[dict[str, Any]] = []
         with torch.device("cpu"):
             dataloader = dataloaders[system_index]
             dataloader_size = len(dataloader)
@@ -217,27 +227,29 @@ def make_stat_input(
                 if frame_mask is not None:
                     stat_data = select_batch_frames(stat_data, frame_mask)
                 accepted_batches += 1
-                if (
-                    "find_fparam" in stat_data
-                    and "fparam" in stat_data
-                    and stat_data["find_fparam"] == 0.0
-                ):
-                    # for model using default fparam
-                    stat_data.pop("fparam")
-                    stat_data.pop("find_fparam")
-                for dd in stat_data:
-                    if stat_data[dd] is None:
-                        sys_stat[dd] = None
-                    elif isinstance(stat_data[dd], torch.Tensor):
-                        if dd not in sys_stat:
-                            sys_stat[dd] = []
-                        sys_stat[dd].append(stat_data[dd])
-                    elif isinstance(stat_data[dd], np.float32):
-                        sys_stat[dd] = stat_data[dd]
-                    else:
-                        pass
+                normalized_batches.append(_normalize_pt_stat_batch(stat_data))
+            # Group sampled batches with the shared compatibility policy so
+            # batches with differing keys, layouts, or find_* masks stay in
+            # separate accumulators and never overwrite earlier find_* flags.
+            sys_stats: list[dict[str, Any]] = []
+            for group in group_compatible_batches(
+                normalized_batches,
+                is_array=_is_torch_tensor,
+                min_concat_ndim=1,
+            ):
+                bucket: dict[str, Any] = {}
+                for batch in group:
+                    _append_stat_data(bucket, batch)
+                sys_stats.append(bucket)
+            extra_batches = _append_missing_type_frames_for_entries(
+                sys_stats,
+                datasets[system_index],
+                filter_enabled=filter_enabled,
+                dataloader=dataloader,
+                stat_keys=stat_keys,
+            )
 
-        if not sys_stat:
+        if not sys_stats:
             if min_pair_dist > 0.0:
                 log.info(
                     "Skipping data system %d in statistics because no frame "
@@ -251,16 +263,151 @@ def make_stat_input(
                     system_index,
                 )
             continue
-        for key in sys_stat:
-            if isinstance(sys_stat[key], np.float32):
-                pass
-            elif sys_stat[key] is None or sys_stat[key][0] is None:
-                sys_stat[key] = None
-            elif isinstance(sys_stat[key], list):
-                sys_stat[key] = torch.cat(sys_stat[key], dim=0)
-        dict_to_device(sys_stat)
-        lst.append(sys_stat)
+        for sys_stat in sys_stats:
+            _finalize_stat_system(sys_stat)
+            dict_to_device(sys_stat)
+            lst.append(sys_stat)
+        for extra_batch in extra_batches:
+            extra_sys: dict[str, Any] = {}
+            _append_stat_data(extra_sys, extra_batch)
+            _finalize_stat_system(extra_sys)
+            dict_to_device(extra_sys)
+            lst.append(extra_sys)
     return lst
+
+
+def _finalize_stat_system(sys_stat: dict[str, Any]) -> None:
+    """Concatenate per-batch tensor lists in one accumulated system dict."""
+    for key in sys_stat:
+        if isinstance(sys_stat[key], np.float32):
+            pass
+        elif sys_stat[key] is None or sys_stat[key][0] is None:
+            sys_stat[key] = None
+        elif isinstance(sys_stat[key], list):
+            sys_stat[key] = torch.cat(sys_stat[key], dim=0)
+
+
+def _normalize_pt_stat_batch(stat_data: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy containing only fields kept in PT stat accumulators."""
+    normalized: dict[str, Any] = {}
+    skip_fparam = (
+        "find_fparam" in stat_data
+        and "fparam" in stat_data
+        and stat_data["find_fparam"] == 0.0
+    )
+    for key, value in stat_data.items():
+        if skip_fparam and key in {"fparam", "find_fparam"}:
+            continue
+        if value is None or isinstance(value, (torch.Tensor, np.float32)):
+            normalized[key] = value
+    return normalized
+
+
+def _append_stat_data(sys_stat: dict[str, Any], stat_data: dict[str, Any]) -> None:
+    """Append one statistics batch to the per-system accumulator."""
+    for dd, value in _normalize_pt_stat_batch(stat_data).items():
+        if value is None:
+            sys_stat[dd] = None
+        elif isinstance(value, torch.Tensor):
+            if dd not in sys_stat:
+                sys_stat[dd] = []
+            sys_stat[dd].append(value)
+        elif isinstance(value, np.float32):
+            sys_stat[dd] = value
+
+
+def _is_torch_tensor(value: Any) -> bool:
+    """Return whether ``value`` is a PyTorch tensor."""
+    return isinstance(value, torch.Tensor)
+
+
+def _tensor_to_numpy(value: Any) -> np.ndarray:
+    """Convert a PyTorch tensor (or array-like) to a CPU NumPy array."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
+def _append_missing_type_frames_for_entries(
+    sys_stats: Sequence[dict[str, Any]],
+    dataset: Any,
+    filter_enabled: bool = False,
+    *,
+    dataloader: Any = None,
+    stat_keys: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Add representative mixed-type frames across one system's stat buckets.
+
+    Delegates per-batch coverage accounting, compatibility matching, and
+    bounded representative selection to
+    :func:`deepmd.utils.model_stat.supplement_missing_type_entries`, keeping
+    PyTorch tensor conversion, normalization, and dataset scan callbacks at the
+    edges.
+    """
+    has_label_hook = getattr(dataset, "has_stat_label", None)
+    get_possible = getattr(dataset, "get_stat_possible_types", None)
+    get_coverage = getattr(dataset, "get_stat_type_coverage", None)
+    get_frame_batch = getattr(dataset, "get_stat_frame_batch", None)
+
+    def _load_candidate(token: Any) -> dict[str, Any] | None:
+        assert get_frame_batch is not None
+        with torch.device("cpu"):
+            candidate_batch = get_frame_batch(token, dataloader)
+            frame_mask = pair_margin_frame_mask(candidate_batch, filter_enabled)
+            if frame_mask is not None and not torch.any(frame_mask):
+                return None
+            if frame_mask is not None:
+                candidate_batch = select_batch_frames(candidate_batch, frame_mask)
+            return _normalize_pt_stat_batch(candidate_batch)
+
+    def _append_to_entry(
+        target: dict[str, Any], candidate_batch: dict[str, Any]
+    ) -> None:
+        for key in target:
+            if isinstance(target[key], list):
+                target[key].append(candidate_batch[key])
+
+    return supplement_missing_type_entries(
+        sys_stats,
+        stat_keys=stat_keys,
+        has_stat_label=(
+            None
+            if has_label_hook is None
+            else lambda key: bool(has_label_hook(key, dataloader))
+        ),
+        get_possible_types=(
+            None if get_possible is None else lambda: get_possible(dataloader)
+        ),
+        get_type_coverage=(
+            None if get_coverage is None else lambda: get_coverage(dataloader)
+        ),
+        load_candidate=None if get_frame_batch is None else _load_candidate,
+        append_to_entry=_append_to_entry,
+        is_array=_is_torch_tensor,
+        min_concat_ndim=1,
+        to_numpy=_tensor_to_numpy,
+        source_name=type(dataset).__name__,
+        logger=log,
+        warning_context=f"filter_enabled={filter_enabled}",
+    )
+
+
+def _append_missing_type_frames(
+    sys_stat: dict[str, Any],
+    dataset: Any,
+    filter_enabled: bool = False,
+    *,
+    dataloader: Any = None,
+    stat_keys: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Add representative mixed-type frames for atom types missed by sampling."""
+    return _append_missing_type_frames_for_entries(
+        [sys_stat],
+        dataset,
+        filter_enabled=filter_enabled,
+        dataloader=dataloader,
+        stat_keys=stat_keys,
+    )
 
 
 def _full_pass_loader(dataloader: Any) -> Any:

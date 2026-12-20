@@ -29,6 +29,7 @@ from deepmd.utils.data_sampling import (
 )
 from deepmd.utils.model_stat import (
     _get_stat_batch,
+    _get_stat_batches,
     _get_stat_nsystems,
     _get_stat_pass_length,
 )
@@ -36,6 +37,7 @@ from deepmd.utils.model_stat import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Hashable,
         Iterator,
         Mapping,
         Sequence,
@@ -303,6 +305,56 @@ class GroupedDataSystem:
             sys_idx, [_get_stat_nsystems(source) for source in self.children]
         )
         return self._batch_context(_get_stat_batch(self.children[child], local), child)
+
+    def get_stat_batches(self, sys_idx: int) -> list[dict[str, Any]]:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        return [
+            self._batch_context(batch, child)
+            for batch in _get_stat_batches(self.children[child], local)
+        ]
+
+    def get_stat_coverage_pool(self, sys_idx: int) -> tuple[int, Hashable]:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        hook = getattr(self.children[child], "get_stat_coverage_pool", None)
+        local_pool = local if hook is None else hook(local)
+        return (child, local_pool)
+
+    def has_stat_label(self, sys_idx: int, key: str) -> bool:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        hook = getattr(self.children[child], "has_stat_label", None)
+        return True if hook is None else bool(hook(local, key))
+
+    def get_stat_possible_types(self, sys_idx: int) -> np.ndarray | None:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        hook = getattr(self.children[child], "get_stat_possible_types", None)
+        return None if hook is None else hook(local)
+
+    def get_stat_type_coverage(
+        self, sys_idx: int
+    ) -> tuple[np.ndarray | None, list[list[Any]] | None]:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        hook = getattr(self.children[child], "get_stat_type_coverage", None)
+        if hook is None:
+            return None, None
+        return hook(local)
+
+    def get_stat_frame_batch(self, sys_idx: int, token: Any) -> dict[str, Any]:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        return self._batch_context(
+            self.children[child].get_stat_frame_batch(local, token), child
+        )
 
     def add_data_requirements(self, requirements: list[DataRequirementItem]) -> None:
         for child in self.children:
