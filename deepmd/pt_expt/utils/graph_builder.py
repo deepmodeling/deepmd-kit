@@ -195,7 +195,7 @@ def build_ragged_neighbor_graph(
 ) -> "NeighborGraph":
     """Build a carry-all graph over a batch whose node axis is already flat.
 
-    Vesin searches each frame directly. Rectangular builders use a padded
+    ASE, Vesin and NV search the packed batch directly. Rectangular builders use a padded
     batch and map the resulting graph back to the original node axis.
 
     Parameters
@@ -227,19 +227,12 @@ def build_ragged_neighbor_graph(
         compact_nodes,
     )
 
-    if method == "vesin":
-        from deepmd.pt_expt.utils.vesin_graph_builder import (
-            build_neighbor_graph_vesin,
-        )
-
-        graph = build_neighbor_graph_vesin(
-            coord, atype, box, rcut, n_node=n_node, pair_excl=pair_excl
-        )
-    else:
+    if method in ("dense", "cell"):
         coord, atype = _pad_frames(coord, atype, n_node)
-        graph = build_neighbor_graph_for_method(
-            method, coord, atype, box, rcut, pair_excl
-        )
+        n_node = None
+    graph = build_neighbor_graph_for_method(
+        method, coord, atype, box, rcut, pair_excl, n_node=n_node
+    )
     graph, kept = compact_nodes(graph, atype.reshape(-1) >= 0)
     return attach_edge_csr(graph, kept.shape[0]) if with_csr else graph
 
@@ -283,6 +276,7 @@ def build_neighbor_graph_for_method(
     pair_excl: "PairExcludeMask | None",
     *,
     with_csr: bool = False,
+    n_node: torch.Tensor | None = None,
 ) -> "NeighborGraph":
     """Build a carry-all graph with one concrete pt_expt backend."""
     if method == "dense":
@@ -308,6 +302,7 @@ def build_neighbor_graph_for_method(
             atype,
             box,
             rcut,
+            n_node=n_node,
             with_csr=with_csr,
             pair_excl=pair_excl,
         )
@@ -334,6 +329,7 @@ def build_neighbor_graph_for_method(
             atype,
             box,
             rcut,
+            n_node=n_node,
             with_csr=with_csr,
             pair_excl=pair_excl,
         )
@@ -347,6 +343,7 @@ def build_neighbor_graph_for_method(
             atype,
             box,
             rcut,
+            n_node=n_node,
             with_csr=with_csr,
             pair_excl=pair_excl,
         )

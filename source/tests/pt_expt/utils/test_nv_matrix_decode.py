@@ -34,6 +34,18 @@ def _edge_set(i, j, s, f):
 
 
 class TestNvMatrixDecode:
+    def test_packed_frame_offsets_with_virtual_nodes(self) -> None:
+        i, j, _, frame = nv_matrix_to_ijs(
+            torch.tensor([[1], [0], [3], [2]]),
+            torch.ones(4, dtype=torch.long),
+            torch.zeros(4, 1, 3, dtype=torch.long),
+            torch.tensor([3, 0, 2]),
+            node_index=torch.tensor([0, 2, 3, 4]),
+        )
+        assert frame.tolist() == [0, 0, 2, 2]
+        assert i.tolist() == [0, 2, 0, 1]
+        assert j.tolist() == [2, 0, 1, 0]
+
     def test_two_frames_hand_checked(self) -> None:
         """nf=2, nloc=3, max_neighbors=2; edges and shifts checked by hand."""
         nloc = 3
