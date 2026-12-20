@@ -628,22 +628,16 @@ def test_linear_composition_takes_the_exclusions_of_the_composition(
     config = copy.deepcopy(composition)
     config.pop("pair_exclude_types")
     config["models"][0]["descriptor"]["exclude_types"] = [[0, 1]]
+    local = get_model(config)
+    assert not local.atomic_model.pair_exclude_types
+    assert local.atomic_model.models[0].descriptor.exclude_types
     if descriptor == "dpa4":
-        # DPA4 promotes its descriptor mask to a model-wide exclusion.
-        with pytest.raises(ValueError, match="from the composition"):
-            get_model(config)
-        # The shorthand already supplies the promoted pair on the composition.
         bridged = get_model(
             dict(config["models"][0], type_map=["O", "H"], bridging_method="ZBL")
         )
-        record = bridged.serialize()
-        type(bridged).deserialize(record)
-        record["pair_exclude_types"] = []
-        with pytest.raises(ValueError, match="from the composition"):
-            type(bridged).deserialize(record)
-    else:
-        # A standard DPA4C descriptor can exclude a short-range edge alone.
-        get_model(config)
+        restored = type(bridged).deserialize(bridged.serialize())
+        assert not restored.atomic_model.pair_exclude_types
+        assert restored.atomic_model.models[0].descriptor.exclude_types
     # a periodic module shares its composition with no other long-range module
     periodic = copy.deepcopy(child)
     periodic["long_range"]["periodic"] = True
