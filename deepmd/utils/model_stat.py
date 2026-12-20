@@ -51,6 +51,20 @@ def _get_stat_batch(data: Any, sys_idx: int) -> dict[str, Any]:
     return data.get_batch(sys_idx=sys_idx)
 
 
+def _get_stat_batches(data: Any, sys_idx: int) -> list[dict[str, Any]]:
+    """Return one statistical draw as availability-homogeneous batch dicts.
+
+    Data sources that assemble multiple singleton draws into one batch (such as
+    ``batch_size="mixed:N"``) may implement ``get_stat_batches(sys_idx)`` to
+    keep frames with differing ``find_*`` label availability in separate
+    homogeneous batches before downstream grouping and merging.
+    """
+    get_stat_batches = getattr(data, "get_stat_batches", None)
+    if get_stat_batches is not None:
+        return list(get_stat_batches(sys_idx))
+    return [_get_stat_batch(data, sys_idx)]
+
+
 def _get_stat_pass_length(data: Any, sys_idx: int) -> int:
     """Return the batch count of one pass over a statistical system."""
     get_stat_numb_batches = getattr(data, "get_stat_numb_batches", None)
@@ -99,20 +113,31 @@ def _collect_stat_batches(
     if min_pair_dist > 0.0:
         scan_limit = max(target, _get_stat_pass_length(data, sys_idx))
     batches: list[dict[str, Any]] = []
+    # Count accepted draws rather than output sub-batches: one mixed:N draw can
+    # split into multiple availability-homogeneous sub-batches while still
+    # representing a single batch draw toward the nbatches budget.
+    accepted_draws = 0
     for _ in range(scan_limit):
-        if len(batches) == target:
+        if accepted_draws == target:
             break
-        stat_data = _get_stat_batch(data, sys_idx)
-        if "natoms_vec" in stat_data:
-            stat_data["natoms_vec"] = stat_data["natoms_vec"].astype(np.int32)
-        batch = normalize_batch(stat_data)
-        filter_enabled = getattr(stat_data, "pair_filter_enabled", min_pair_dist > 0.0)
-        frame_mask = pair_margin_frame_mask(batch, filter_enabled)
-        if frame_mask is not None and not frame_mask.all():
-            if not frame_mask.any():
-                continue
-            batch = select_frames(batch, frame_mask)
-        batches.append(batch)
+        draw_batches: list[dict[str, Any]] = []
+        for stat_data in _get_stat_batches(data, sys_idx):
+            if "natoms_vec" in stat_data:
+                stat_data["natoms_vec"] = stat_data["natoms_vec"].astype(np.int32)
+            batch = normalize_batch(stat_data)
+            filter_enabled = getattr(
+                stat_data, "pair_filter_enabled", min_pair_dist > 0.0
+            )
+            frame_mask = pair_margin_frame_mask(batch, filter_enabled)
+            if frame_mask is not None and not frame_mask.all():
+                if not frame_mask.any():
+                    continue
+                batch = select_frames(batch, frame_mask)
+            draw_batches.append(batch)
+        if not draw_batches:
+            continue
+        batches.extend(draw_batches)
+        accepted_draws += 1
     return batches
 
 
@@ -152,9 +177,10 @@ def collect_batches(
     data
         The data source. It must support ``get_nsystems()`` and
         ``get_batch(sys_idx=)``. Optional ``get_stat_nsystems()``,
-        ``get_stat_numb_batches(sys_idx)``, and ``get_stat_batch(sys_idx)``
-        hooks may expose shape-compatible logical systems and their available
-        batches specifically for statistics.
+        ``get_stat_numb_batches(sys_idx)``, ``get_stat_batch(sys_idx)``, and
+        ``get_stat_batches(sys_idx)`` hooks may expose shape- and
+        availability-homogeneous logical systems and batches specifically for
+        statistics.
     nbatches : int
         The number of batches per system
     merge_sys : bool (True)
@@ -179,10 +205,10 @@ def collect_batches(
     for ii in range(_get_stat_nsystems(data)):
         raw_batches: list[dict[str, Any]] = []
         for jj in range(_get_stat_numb_batches(data, ii, nbatches)):
-            stat_data = _get_stat_batch(data, ii)
-            if "natoms_vec" in stat_data:
-                stat_data["natoms_vec"] = stat_data["natoms_vec"].astype(np.int32)
-            raw_batches.append(stat_data)
+            for stat_data in _get_stat_batches(data, ii):
+                if "natoms_vec" in stat_data:
+                    stat_data["natoms_vec"] = stat_data["natoms_vec"].astype(np.int32)
+                raw_batches.append(stat_data)
         pool_id = _get_stat_coverage_pool(data, ii)
         # Keep batches with different layouts or find_* label masks in separate
         # entries so downstream packers never apply batch 0's scalar find_* mask
@@ -256,12 +282,20 @@ def _find_flag_is_available(value: Any) -> bool:
     return bool(float(value) > 0.5)
 
 
-def label_availability(batch: Mapping[str, Any]) -> dict[str, bool]:
-    """Return boolean availability for every non-filter ``find_*`` flag."""
+def label_availability(
+    batch: Mapping[str, Any], *, include_filter_flags: bool = False
+) -> dict[str, bool]:
+    """Return boolean availability for every ``find_*`` flag.
+
+    By default ``find_pair_margin`` is excluded so post-filter compatibility
+    grouping ignores filter metadata. Pass ``include_filter_flags=True`` when
+    partitioning pre-filter frames before merging scalar ``find_*`` flags.
+    """
     return {
         key: _find_flag_is_available(value)
         for key, value in batch.items()
-        if key.startswith("find_") and key != "find_pair_margin"
+        if key.startswith("find_")
+        and (include_filter_flags or key != "find_pair_margin")
     }
 
 
@@ -991,9 +1025,10 @@ def make_stat_input(
     data
         The multi-system data manager. It must support ``get_nsystems()`` and
         ``get_batch(sys_idx=)``. Optional ``get_stat_nsystems()``,
-        ``get_stat_numb_batches(sys_idx)``, and ``get_stat_batch(sys_idx)``
-        hooks may expose shape-compatible logical systems and their available
-        batches specifically for statistics.
+        ``get_stat_numb_batches(sys_idx)``, ``get_stat_batch(sys_idx)``, and
+        ``get_stat_batches(sys_idx)`` hooks may expose shape- and
+        availability-homogeneous logical systems and batches specifically for
+        statistics.
     nbatches : int
         Number of batches to collect per system.
     min_pair_dist : float

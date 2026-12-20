@@ -29,6 +29,7 @@ from deepmd.utils.data_sampling import (
 )
 from deepmd.utils.model_stat import (
     _get_stat_batch,
+    _get_stat_batches,
     _get_stat_nsystems,
     _get_stat_pass_length,
 )
@@ -304,6 +305,15 @@ class GroupedDataSystem:
             sys_idx, [_get_stat_nsystems(source) for source in self.children]
         )
         return self._batch_context(_get_stat_batch(self.children[child], local), child)
+
+    def get_stat_batches(self, sys_idx: int) -> list[dict[str, Any]]:
+        child, local = self._locate(
+            sys_idx, [_get_stat_nsystems(source) for source in self.children]
+        )
+        return [
+            self._batch_context(batch, child)
+            for batch in _get_stat_batches(self.children[child], local)
+        ]
 
     def get_stat_coverage_pool(self, sys_idx: int) -> tuple[int, Hashable]:
         child, local = self._locate(

@@ -599,14 +599,8 @@ class DeepmdDataSystem:
         b_data["default_mesh"] = self.default_mesh[self.pick_idx]
         return b_data
 
-    def get_batch_mixed(self) -> dict:
-        """Get a batch of data from the data systems in the mixed way.
-
-        Returns
-        -------
-        dict
-            The batch data
-        """
+    def _draw_mixed_batch_frames(self) -> list[dict[str, Any]]:
+        """Draw ``batch_size`` singleton frames from the mixed-system pool."""
         # mixed systems have a global batch size
         batch_size = self.batch_size[0]
         batch_data = []
@@ -618,8 +612,63 @@ class DeepmdDataSystem:
             bb_data["natoms_vec"] = self.natoms_vec[self.pick_idx]
             bb_data["default_mesh"] = self.default_mesh[self.pick_idx]
             batch_data.append(bb_data)
-        b_data = self._merge_batch_data(batch_data)
-        return b_data
+        return batch_data
+
+    def get_batch_mixed(self) -> dict:
+        """Get a batch of data from the data systems in the mixed way.
+
+        Returns
+        -------
+        dict
+            The batch data
+        """
+        return self._merge_batch_data(self._draw_mixed_batch_frames())
+
+    def get_stat_batches(self, sys_idx: int) -> list[dict[str, Any]]:
+        """Return one statistical draw as availability-homogeneous batches.
+
+        Standard systems draw a single system batch as usual. Under
+        ``batch_size="mixed:N"``, the ``N`` singleton draws are partitioned by
+        exact keys, ``None``-valued fields, ``default_mesh`` shape, and all
+        ``find_*`` availability flags before calling :meth:`_merge_batch_data`,
+        so merging never overwrites later frames' label availability with the
+        first draw's scalar ``find_*`` flags.
+        """
+        if not self.mixed_systems:
+            return [self.get_batch(sys_idx=sys_idx)]
+        from deepmd.utils.model_stat import (
+            label_availability,
+        )
+
+        frames = self._draw_mixed_batch_frames()
+        # Preserve first-seen partition order while keeping frames with
+        # differing label availability, key sets, None presence, or PBC mesh
+        # encoding separate before _merge_batch_data collapses find_* to
+        # batch_data[0]'s scalar flags.
+        groups: dict[
+            tuple[
+                frozenset[str],
+                frozenset[str],
+                tuple[int, ...] | None,
+                tuple[tuple[str, bool], ...],
+            ],
+            list[dict[str, Any]],
+        ] = {}
+        for frame in frames:
+            default_mesh = frame.get("default_mesh")
+            mesh_shape = (
+                None if default_mesh is None else tuple(np.asarray(default_mesh).shape)
+            )
+            group_key = (
+                frozenset(frame.keys()),
+                frozenset(key for key, value in frame.items() if value is None),
+                mesh_shape,
+                tuple(
+                    sorted(label_availability(frame, include_filter_flags=True).items())
+                ),
+            )
+            groups.setdefault(group_key, []).append(frame)
+        return [self._merge_batch_data(group) for group in groups.values()]
 
     def _merge_batch_data(self, batch_data: list[dict]) -> dict:
         """Merge batch data from different systems.
