@@ -146,11 +146,22 @@ jobs:
       - name: Install the host compiler for the editable build and Inductor
         run: sudo apt-get update && sudo apt-get install -y build-essential
       - name: Install a PyTorch wheel compatible with the runner GPU
+        env:
+          # Bound parallel downloads so large CUDA wheels do not saturate the
+          # self-hosted GPU runner's network link.
+          UV_CONCURRENT_DOWNLOADS: "4"
         run: |
           capability=$(nvidia-smi --id=0 --query-gpu=compute_cap --format=csv,noheader)
           wheel=cu128
           if (( ${capability%%.*} < 8 )); then wheel=cu126; fi
-          source/install/uv_with_retry.sh pip install --system torch==2.11.0 --index-url "https://download.pytorch.org/whl/$wheel"
+          # Prefer PyPI (files.pythonhosted.org) for transitive nvidia-* CUDA
+          # wheels and resolve only torch itself from download.pytorch.org so
+          # installs do not stall on pypi.nvidia.com timeouts.
+          source/install/uv_with_retry.sh pip install --system \
+            --index https://pypi.org/simple \
+            --index "https://download.pytorch.org/whl/$wheel" \
+            --index-strategy unsafe-best-match \
+            "torch==2.11.0+$wheel"
       - run: |
           torch_version=$(python -c 'from importlib.metadata import version; print(version("torch"))')
           source/install/uv_with_retry.sh pip install --system -e '.[torch,test]' "torch==$torch_version"

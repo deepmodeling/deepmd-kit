@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Check CUDA Python timing reports without launching a GPU workflow."""
 
+import json
 import os
 import shlex
 import subprocess
@@ -120,3 +121,65 @@ def test_python_report_command_preserves_exit_status(
     assert {path.name for path in (tmp_path / "test-reports").iterdir()} == {
         f"python-{shard}.xml"
     }
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires GNU/Linux shell tools")
+@pytest.mark.parametrize(
+    ("compute_cap", "expected_wheel"),
+    [("7.5", "cu126"), ("8.0", "cu128"), ("9.0", "cu128")],
+)
+def test_compile_job_prefers_pypi_for_cuda_wheel_dependencies(
+    tmp_path, compute_cap, expected_wheel
+):
+    """Ensure test_compile resolves transitive nvidia-* wheels from PyPI first."""
+    config = yaml.safe_load((ROOT / ".github/workflows/test_cuda.yml").read_text())
+    compile_steps = config["jobs"]["test_compile"]["steps"]
+    install_step = next(
+        step
+        for step in compile_steps
+        if step.get("name") == "Install a PyTorch wheel compatible with the runner GPU"
+    )
+    assert install_step["env"]["UV_CONCURRENT_DOWNLOADS"] == "4"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    nvidia_smi = bin_dir / "nvidia-smi"
+    nvidia_smi.write_text(f"#!/bin/bash\necho {compute_cap}\n")
+    nvidia_smi.chmod(0o755)
+
+    install_dir = tmp_path / "source/install"
+    install_dir.mkdir(parents=True)
+    mock_uv_wrapper = install_dir / "uv_with_retry.sh"
+    mock_uv_wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "Path('args.json').write_text(json.dumps(sys.argv[1:]))\n"
+    )
+    mock_uv_wrapper.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", install_step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    args = json.loads((tmp_path / "args.json").read_text())
+    assert args == [
+        "pip",
+        "install",
+        "--system",
+        "--index",
+        "https://pypi.org/simple",
+        "--index",
+        f"https://download.pytorch.org/whl/{expected_wheel}",
+        "--index-strategy",
+        "unsafe-best-match",
+        f"torch==2.11.0+{expected_wheel}",
+    ]
