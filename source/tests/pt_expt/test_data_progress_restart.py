@@ -1287,6 +1287,64 @@ def test_two_rank_restart_preserves_each_rank(
     )
 
 
+def test_restart_validates_padded_frames(tmp_path, monkeypatch):
+    from types import (
+        SimpleNamespace,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(numb_steps=3, save_freq=3)
+    config["validating"] = {
+        "full_validation": True,
+        "full_val_start": 3,
+        "validation_freq": 1,
+        "validation_metric": "F:MAE",
+        "save_best": True,
+        "max_best_ckpt": 1,
+    }
+    get_trainer(deepcopy(config)).run()
+    best = next(tmp_path.glob("best.ckpt-3.t-*.pt"))
+    log = Path("val.log")
+    legacy = "# step E F\n3 500 1\n"
+    log.write_text(legacy)
+    config["training"]["numb_steps"] = 5
+    resumed = get_trainer(config, restart_model=str(best))
+    frame = {
+        "type": np.array([[0, 1, -1, -1]]),
+        "coord": np.zeros((1, 12)),
+        "energy": np.zeros((1, 1)),
+        "force": np.zeros((1, 12)),
+        "find_energy": 1.0,
+        "find_force": 1.0,
+    }
+    system = SimpleNamespace(pbc=False, get_test=lambda: frame)
+    validator = resumed.full_validator
+    monkeypatch.setattr(validator, "_iter_validation_data_systems", lambda: [system])
+    predictions = iter(
+        [
+            {"energy": np.array([[2.0]]), "force": np.zeros((1, 12))},
+            {"energy": np.zeros((1, 1)), "force": np.ones((1, 12))},
+        ]
+    )
+    monkeypatch.setattr(
+        validator, "_predict_outputs", lambda **kwargs: next(predictions)
+    )
+    resumed.run()
+    text = log.read_text()
+    assert text.startswith(legacy)
+    assert text.count("real atom counts") == 1
+    row = next(
+        line.split() for line in text.splitlines() if line.strip().startswith("4 ")
+    )
+    assert float(row[1]) == pytest.approx(1000)
+    (selected,) = tmp_path.glob("best.ckpt-*.pt")
+    assert selected.name.startswith("best.ckpt-4.t-")
+    assert get_trainer(config, restart_model=str(selected)).start_step == 4
+
+
 def test_restart_preserves_legacy_best_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
