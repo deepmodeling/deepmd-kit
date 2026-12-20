@@ -445,6 +445,8 @@ PairDeepBaseModel::PairDeepBaseModel(LAMMPS* lmp,
                                      const char* cite_user_package,
                                      deepmd_compat::DeepBaseModel& deep_model)
     : Pair(lmp), deep_base(deep_model), model_deviation(lmp) {
+  // Folded ghost forces no longer carry the periodic image offsets.
+  no_virial_fdotr_compute = 1;
   if (lmp->citeme) {
     lmp->citeme->add(cite_user_package);
   }
