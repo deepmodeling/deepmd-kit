@@ -2739,6 +2739,8 @@ class Trainer(AbstractTrainer):
             validation_data=self.validation_data if not self.multi_task else None,
         )
 
+        self._validate_trace_destination()
+
         if is_node_main_process(self.rank):
             log_parameter_counts(
                 {key: count_parameters(self.models[key]) for key in self.model_keys},
@@ -2750,6 +2752,31 @@ class Trainer(AbstractTrainer):
         self._restore_data_progress(
             data_progress, reset=training_params.get("reset_data_progress", False)
         )
+
+    def _validate_trace_destination(self) -> None:
+        """Keep profiler traces separate from training outputs."""
+        target = self.trace_output.destination
+        if target is None:
+            return
+        path = target.resolve()
+        outputs = [Path(self.disp_file)]
+        for store in (self.ckpt_store, self.ema_ckpt_store):
+            outputs.append(Path(f"{store.prefix}{store.suffix}"))
+            if store.pointer_file is not None:
+                outputs.append(store.pointer_file)
+            if store.holds(path):
+                raise ValueError(f"profiling_file conflicts with checkpoint {target}")
+        for validator in (self.full_validator, self.ema_full_validator):
+            if validator is not None:
+                outputs.append(validator.full_val_file)
+                if (
+                    path.parent == validator.checkpoint_dir.resolve()
+                    and validator.best_checkpoint_pattern.fullmatch(path.name)
+                ):
+                    raise ValueError(
+                        f"profiling_file conflicts with best checkpoint {target}"
+                    )
+        self.trace_output.check_paths(*outputs)
 
     def _create_full_validators(
         self,

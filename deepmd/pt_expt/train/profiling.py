@@ -59,6 +59,27 @@ class TraceOutput:
         )
         return cls(profile_file, profile_log_dir, rank, world_size)
 
+    @property
+    def destination(self) -> Path | None:
+        """Return the effective Chrome trace path for this rank."""
+        path = self.profile_file
+        if path is not None and self.world_size > 1:
+            suffix = ".json.gz" if path.name.endswith(".json.gz") else path.suffix
+            path = path.with_name(
+                f"{path.name.removesuffix(suffix)}.rank{self.rank}{suffix}"
+            )
+        return path
+
+    def check_paths(self, *outputs: Path) -> None:
+        """Reject trace paths shared with another training artifact."""
+        target = self.destination
+        if target is not None:
+            path = target.resolve()
+            if any(path == output.resolve() for output in outputs):
+                raise ValueError(
+                    f"profiling_file conflicts with training output {target}"
+                )
+
     def create_profiler(self, steps: int) -> torch.profiler.profile | None:
         if steps <= 0 or (self.profile_file is None and self.profile_log_dir is None):
             return None
@@ -79,12 +100,7 @@ class TraceOutput:
         import shutil
         import tempfile
 
-        path = self.profile_file
-        if path is not None and self.world_size > 1:
-            suffix = ".json.gz" if path.name.endswith(".json.gz") else path.suffix
-            path = path.with_name(
-                f"{path.name.removesuffix(suffix)}.rank{self.rank}{suffix}"
-            )
+        path = self.destination
         event = None
         if self.profile_log_dir is not None:
             self.profile_log_dir.mkdir(parents=True, exist_ok=True)

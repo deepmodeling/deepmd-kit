@@ -170,6 +170,52 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
             assert json.loads(content)["rank"] == rank
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "./lcurve.out",
+        "curve-link",
+        "checkpoint",
+        "model.ckpt.pt",
+        "model.ckpt-1.pt",
+        "val.log",
+    ],
+)
+def test_trace_rejects_training_outputs(tmp_path, monkeypatch, name):
+    monkeypatch.chdir(tmp_path)
+    _write_directory(tmp_path / "data")
+    config = _config(tmp_path / "data", mode="directory", multitask=False)
+    config["training"].update(numb_steps=3, profiling=True, profiling_file=name)
+    config["validating"] = {"full_validation": True, "full_val_start": 3}
+    if name == "curve-link":
+        try:
+            Path(name).symlink_to("lcurve.out")
+        except OSError:
+            pytest.skip("Cannot create symbolic links")
+    with pytest.raises(ValueError, match="profiling_file conflicts"):
+        get_trainer(config)
+
+
+def test_ranked_trace_rejects_config_path(tmp_path):
+    output = TraceOutput(tmp_path / "out.json", None, 1, 2)
+    with pytest.raises(ValueError, match="profiling_file conflicts"):
+        output.check_paths(tmp_path / "input.json", tmp_path / "out.rank1.json")
+
+
+def test_trace_replaces_previous_trace(profile_outputs):
+    import gzip
+
+    profiler = Mock()
+    profiler.export_chrome_trace.side_effect = lambda path: Path(path).write_text(
+        '{"traceEvents":[]}'
+    )
+    profile_outputs.write(profiler)
+    path = profile_outputs.profile_file
+    read = gzip.open if path.suffix == ".gz" else open
+    with read(path, "rt") as stream:
+        assert json.load(stream) == {"traceEvents": []}
+
+
 def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     data = tmp_path / "data"
