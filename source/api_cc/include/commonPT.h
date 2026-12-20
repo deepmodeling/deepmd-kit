@@ -437,30 +437,29 @@ inline CanonicalGraphTensorPack compactCanonicalGraph(
       canonical_index_width(graph.atype.size(0)) == DP_CANONICAL_INDEX32
           ? torch::kInt32
           : torch::kInt64;
-  auto source = torch::zeros({storage_count},
-                             graph.edge_index.options().dtype(index_type));
-  auto edge_vec = torch::zeros({storage_count, 3},
-                               graph.edge_vec.options().dtype(torch::kFloat32));
-  auto source_order = torch::arange(
-      storage_count, graph.edge_index.options().dtype(torch::kInt64));
-  if (edge_count > 0) {
-    source.slice(0, 0, edge_count)
-        .copy_(graph.edge_index.select(0, 0)
-                   .slice(0, 0, edge_count)
-                   .to(index_type));
-    edge_vec.slice(0, 0, edge_count)
-        .copy_(graph.edge_vec.slice(0, 0, edge_count).to(torch::kFloat32));
-    source_order.slice(0, 0, edge_count)
-        .copy_(graph.source_order.slice(0, 0, edge_count));
+  // Only the compact payload crosses devices when the host assembled the graph.
+  const auto device = graph.atype.device();
+  auto source =
+      graph.edge_index.select(0, 0).slice(0, 0, edge_count).to(index_type);
+  auto edge_vec = graph.edge_vec.slice(0, 0, edge_count).to(torch::kFloat32);
+  auto source_order = graph.source_order.slice(0, 0, edge_count);
+  if (edge_count < storage_count) {
+    const auto padding = storage_count - edge_count;
+    source = torch::cat({source, torch::zeros({padding}, source.options())});
+    edge_vec =
+        torch::cat({edge_vec, torch::zeros({padding, 3}, edge_vec.options())});
+    source_order =
+        torch::cat({source_order, torch::arange(edge_count, storage_count,
+                                                source_order.options())});
   }
   return {graph.atype,
           graph.n_node,
           graph.n_local,
-          source,
-          edge_vec,
-          graph.destination_row_ptr,
-          graph.source_row_ptr,
-          source_order};
+          source.to(device),
+          edge_vec.to(device),
+          graph.destination_row_ptr.to(device),
+          graph.source_row_ptr.to(device),
+          source_order.to(device)};
 }
 
 /**
