@@ -34,6 +34,7 @@ from deepmd.dpmodel.train import (
 )
 from deepmd.dpmodel.train.validation import (
     record_virial_convention,
+    validation_checkpoint_prefix,
 )
 from deepmd.dpmodel.utils.lmdb_data import (
     LmdbTestData,
@@ -260,6 +261,12 @@ class FullValidator:
         self.metric_name_info_key = metric_name_info_key
         self.topk_records_info_key = topk_records_info_key
         self.stale_state_keys = stale_state_keys
+        best_checkpoint_prefix = validation_checkpoint_prefix(
+            state_store,
+            metric_name_info_key,
+            topk_records_info_key,
+            best_checkpoint_prefix,
+        )
         self.best_checkpoint_prefix = best_checkpoint_prefix
         self.best_checkpoint_suffix = best_checkpoint_suffix
         self.best_checkpoint_glob = build_best_checkpoint_glob(
@@ -295,9 +302,7 @@ class FullValidator:
         )
         self.step_column_width = max(len("step"), len(str(num_steps)))
         self._write_mode = "a" if restart_training else "w"
-        self._should_write_header = not (
-            restart_training and self.full_val_file.exists()
-        )
+        self._should_write_header = True
         self.auto_batch_size = AutoBatchSize(silent=True)
         self.table_column_specs = []
         for column_name, metric_key in self.profile.columns(

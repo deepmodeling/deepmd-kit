@@ -33,6 +33,7 @@ from deepmd.pt.utils.lmdb_dataset import (
 from deepmd.pt_expt.train.validation import (
     BEST_METRIC_NAME_INFO_KEY,
     TOPK_RECORDS_INFO_KEY,
+    FullValidationResult,
     FullValidator,
     resolve_full_validation_start_step,
 )
@@ -412,9 +413,53 @@ class TestValidationHelpers(unittest.TestCase):
             )
             self.assertEqual(train_infos[BEST_METRIC_NAME_INFO_KEY], "e:mae")
 
+    def test_resumed_force_ranking_marks_real_atom_normalization(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log = Path(tmpdir) / "val.log"
+            legacy = "# step E F\n1 500 0\n"
+            log.write_text(legacy)
+            validator = FullValidator(
+                validating_params={
+                    "full_validation": True,
+                    "validation_freq": 1,
+                    "save_best": False,
+                    "validation_metric": "F:MAE",
+                    "full_val_file": str(log),
+                    "full_val_start": 0.0,
+                },
+                validation_data=_DummyValidationData(),
+                model=_DummyModel(),
+                state_store={},
+                num_steps=10,
+                rank=0,
+                restart_training=True,
+                checkpoint_dir=Path(tmpdir),
+            )
+            prediction = {"energy": np.array([[2.0]]), "force": np.zeros((1, 12))}
+            labels = {
+                "find_energy": 1.0,
+                "energy": np.zeros((1, 1)),
+                "find_force": 1.0,
+                "force": np.zeros((1, 12)),
+            }
+            metrics = compute_full_validation_energy_metrics(
+                prediction, labels, natoms=np.array([2]), has_pbc=False
+            )
+            values = {key: value[0] for key, value in metrics.items()}
+            self.assertEqual(values["mae_e_per_atom"], 1.0)
+            for step in (2, 3):
+                validator._write_log_file(
+                    FullValidationResult(step, values, validator.metric_key, 0.0, None)
+                )
+            text = log.read_text()
+            self.assertTrue(text.startswith(legacy))
+            self.assertEqual(text.count("real atom counts"), 1)
+            self.assertEqual(text.splitlines()[-1].split()[0], "3")
+
     def test_full_validator_restores_top_k_checkpoints(self) -> None:
         train_infos = {
             BEST_METRIC_NAME_INFO_KEY: "e:mae",
+            f"{TOPK_RECORDS_INFO_KEY}_normalization": "current",
             TOPK_RECORDS_INFO_KEY: [
                 {"metric": 1.0, "step": 20},
                 {"metric": 2.0, "step": 10},

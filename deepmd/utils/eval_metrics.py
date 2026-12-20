@@ -202,10 +202,29 @@ def _compute_stress_error_stat(
     )
 
 
+def real_atom_mask(atype: np.ndarray, nframes: int, natoms: int) -> np.ndarray:
+    """Select non-padding atoms, broadcasting fixed types across frames."""
+    return np.broadcast_to(np.reshape(atype, [-1, natoms]) >= 0, (nframes, natoms))
+
+
+def _per_atom_error(
+    prediction: np.ndarray, reference: np.ndarray, counts: int | np.ndarray
+) -> ErrorStat | None:
+    """Normalize each frame before reducing over populated frames."""
+    if np.ndim(counts) == 0:
+        return compute_error_stat(prediction, reference, scale=1.0 / counts)
+    counts = np.asarray(counts).reshape(-1)
+    valid = counts > 0
+    if not np.any(valid):
+        return None
+    scale = counts[valid, None]
+    return compute_error_stat(prediction[valid] / scale, reference[valid] / scale)
+
+
 def compute_energy_type_metrics(
     prediction: dict[str, np.ndarray],
     test_data: dict[str, np.ndarray],
-    natoms: int,
+    natoms: int | np.ndarray,
     has_pbc: bool,
     *,
     symm_virial: bool = False,
@@ -215,6 +234,15 @@ def compute_energy_type_metrics(
     ``symm_virial`` projects both virials before any second-rank metric,
     including stress. The nine-component normalization is retained.
     """
+    if np.ndim(natoms) == 0 and "type" in test_data:
+        types = np.asarray(test_data["type"])
+        if np.any(types < 0):
+            nframes = (
+                len(test_data["coord"])
+                if "coord" in test_data
+                else len(prediction["energy"])
+            )
+            natoms = real_atom_mask(types, nframes, int(natoms)).sum(axis=1)
     energy = None
     energy_per_atom = None
     force = None
@@ -227,10 +255,10 @@ def compute_energy_type_metrics(
             prediction["energy"].reshape(-1, 1),
             test_data["energy"].reshape(-1, 1),
         )
-        energy_per_atom = compute_error_stat(
+        energy_per_atom = _per_atom_error(
             prediction["energy"].reshape(-1, 1),
             test_data["energy"].reshape(-1, 1),
-            scale=1.0 / natoms,
+            natoms,
         )
 
     if bool(test_data.get("find_force", 0.0)):
@@ -246,9 +274,7 @@ def compute_energy_type_metrics(
             virial_prediction = symmetrize_virial(virial_prediction)
             virial_reference = symmetrize_virial(virial_reference)
         virial = compute_error_stat(virial_prediction, virial_reference)
-        virial_per_atom = compute_error_stat(
-            virial_prediction, virial_reference, scale=1.0 / natoms
-        )
+        virial_per_atom = _per_atom_error(virial_prediction, virial_reference, natoms)
         stress = _compute_stress_error_stat(
             virial_prediction, virial_reference, test_data.get("box")
         )
@@ -337,7 +363,7 @@ def _spin_force_metrics_from_prediction(
 def compute_full_validation_energy_metrics(
     prediction: dict[str, np.ndarray],
     test_data: dict[str, np.ndarray],
-    natoms: int,
+    natoms: int | np.ndarray,
     has_pbc: bool,
     *,
     symm_virial: bool = False,
@@ -372,7 +398,7 @@ def compute_full_validation_energy_metrics(
 def compute_full_validation_spin_metrics(
     prediction: dict[str, np.ndarray],
     test_data: dict[str, np.ndarray],
-    natoms: int,
+    natoms: int | np.ndarray,
     has_pbc: bool,
     *,
     symm_virial: bool = False,
@@ -599,7 +625,7 @@ ENERGY_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
     ),
     needs_spin=False,
     log_header_note=(
-        "# E uses per-atom energy, F uses component-wise force errors, and "
+        "# E and per-atom V use real atom counts. F uses component-wise force errors, and "
         + _SECOND_RANK_NOTE
     ),
     compute_system_metrics=compute_full_validation_energy_metrics,
@@ -628,7 +654,7 @@ SPIN_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
     ),
     needs_spin=True,
     log_header_note=(
-        "# E uses per-atom energy, FR uses component-wise real-atom force "
+        "# E and per-atom V use real atom counts. FR uses component-wise real-atom force "
         "errors, FM uses magnetic-atom force errors, and " + _SECOND_RANK_NOTE
     ),
     compute_system_metrics=compute_full_validation_spin_metrics,
