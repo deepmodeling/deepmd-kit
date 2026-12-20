@@ -468,7 +468,7 @@ def _distributed_window(rank, rendezvous, backend):
                             )
                         },
                     )
-            with pytest.raises(FloatingPointError, match="a/v"):
+            with pytest.raises(RuntimeError, match="a/v"):
                 metrics.synchronize()
             metrics.reset()
     finally:

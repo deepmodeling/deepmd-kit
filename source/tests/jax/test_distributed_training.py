@@ -123,7 +123,7 @@ def test_grouped_display():
     assert window.average("task")["rmse_e"] == pytest.approx(2.0)
     metrics["rmse_e"] = jnp.array([1.0, jnp.nan])
     window.add("task", metrics, flags)
-    with pytest.raises(FloatingPointError, match="rmse_e"):
+    with pytest.raises(RuntimeError, match="rmse_e"):
         window.synchronize()
 
 

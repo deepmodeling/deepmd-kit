@@ -46,7 +46,13 @@ def test_accumulation_does_not_alias_or_modify_backend_buffers() -> None:
 
 @pytest.mark.parametrize("length", [4, 3])
 @pytest.mark.parametrize("name", ["rmse", "rmse_e"])
-def test_missing_label_and_computed_nan(length: int, name: str) -> None:
+@pytest.mark.parametrize(
+    ("invalid", "kind"),
+    [(float("nan"), "NaN"), (float("inf"), "Infinity"), (-float("inf"), "Infinity")],
+)
+def test_missing_label_and_nonfinite_metric(
+    length: int, name: str, invalid: float, kind: str
+) -> None:
     from deepmd.dpmodel.train.metrics import (
         metric_validity,
     )
@@ -61,8 +67,10 @@ def test_missing_label_and_computed_nan(length: int, name: str) -> None:
     assert accumulator.average("task") == {"rmse": 2.0, "rmse_e": 4.0}
     accumulator.reset()
     for step in range(length):
-        accumulator.add("task", {name: float("nan") if step == 1 else 2.0})
-    with pytest.raises(FloatingPointError, match=name):
+        accumulator.add("task", {name: invalid if step == 1 else 2.0})
+    with pytest.raises(
+        RuntimeError, match=f"{kind} detected in training metric task/{name}"
+    ):
         accumulator.synchronize()
 
 

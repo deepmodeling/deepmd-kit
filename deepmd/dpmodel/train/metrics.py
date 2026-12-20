@@ -135,8 +135,9 @@ class TrainingMetricAccumulator:
         for task, totals in self._totals.items():
             for name, value in totals.items():
                 if not math.isfinite(value):
-                    raise FloatingPointError(
-                        f"Non-finite training metric {task}/{name}"
+                    kind = "NaN" if math.isnan(value) else "Infinity"
+                    raise RuntimeError(
+                        f"{kind} detected in training metric {task}/{name}"
                     )
 
     def count(self, task_key: str) -> int:
