@@ -4375,7 +4375,6 @@ class LmdbTestData:
 
         # Keep the original precision for box requirements registered after construction.
         self._probe_box = None
-        self.pbc = False
         first = next(
             (indices[0] for indices in self._nloc_groups.values() if len(indices)), None
         )
@@ -4385,12 +4384,13 @@ class LmdbTestData:
             if raw is not None:
                 frame = _remap_keys(msgpack.unpackb(raw, raw=False))
                 self._probe_box = _decode_value(frame.get("box"), copy_arrays=True)
-                if self._probe_box is not None:
-                    self.pbc = _is_periodic(
-                        _normalize_box(self._probe_box, self._decode_config)
-                    )
-
+        self._refresh_pbc()
         self.mixed_type = True
+
+    def _refresh_pbc(self) -> None:
+        self.pbc = self._probe_box is not None and _is_periodic(
+            _normalize_box(self._probe_box, self._decode_config)
+        )
 
     def _select_frames(
         self,
@@ -4615,10 +4615,8 @@ class LmdbTestData:
             source_policy=source_policy,
         )
         self._requirements[key] = requirement.dict
-        if key == "box" and self._probe_box is not None:
-            self.pbc = _is_periodic(
-                _normalize_box(self._probe_box, self._decode_config)
-            )
+        if key == "box":
+            self._refresh_pbc()
         self._uniform_availability = None
         self._availability_indices.clear()
         self._full_availability_index = None
@@ -4801,13 +4799,7 @@ class LmdbTestData:
                     continue
                 if fk not in all_keys:
                     all_keys[fk] = {"ndof": None, "atomic": False, "default": 0.0}
-        for key, req in self._requirements.items():
-            if key == "box":
-                result["find_box"] = float(
-                    all(_frame_source_available(frame, key) for frame in frames)
-                )
-            else:
-                all_keys[key] = req
+        all_keys.update(self._requirements)
 
         for key in all_keys:
             has_key = all(_frame_source_available(frame, key) for frame in frames)
@@ -4815,6 +4807,9 @@ class LmdbTestData:
             if requirement is None and not has_key:
                 # An unregistered field that only part of the group carries
                 # has no complete column and remains outside the result.
+                continue
+            result[f"find_{key}"] = float(has_key)
+            if key == "box":
                 continue
             arrays: list[np.ndarray] = []
             for frame in frames:
@@ -4831,7 +4826,6 @@ class LmdbTestData:
                         f"{frame.get('fid', '<unknown>')} of {self.lmdb_path}"
                     )
             result[key] = np.stack(arrays)
-            result[f"find_{key}"] = 1.0 if has_key else 0.0
 
         return result
 
