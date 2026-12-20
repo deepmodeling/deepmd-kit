@@ -242,17 +242,16 @@ class TestChangeBias(unittest.TestCase):
             str(cm.exception),
         )
 
-        # Now test change_bias on the real checkpoint file (this is the real test)
-        change_bias(
-            INPUT=str(checkpoint_file),
-            mode="change",
-            system=str(data_dir),
-            output=str(output_file),
-        )
+        def change_checkpoint(destination: Path) -> None:
+            change_bias(
+                INPUT=str(checkpoint_file),
+                mode="change",
+                system=str(data_dir),
+                output=str(destination),
+            )
+            self.assertGreater(destination.stat().st_size, 0)
 
-        # Verify that output model file was created
-        self.assertTrue(output_file.exists())
-        self.assertTrue(output_file.stat().st_size > 0, "Output model file is empty")
+        change_checkpoint(output_file)
 
         tf = change_bias_module.tf
         warmup_checkpoint = str(checkpoint_file) + "-5"
@@ -260,39 +259,20 @@ class TestChangeBias(unittest.TestCase):
         tf.train.update_checkpoint_state(str(checkpoint_dir), warmup_checkpoint)
         for removed in (second / "set.000", second):
             shutil.rmtree(removed)
-            relocated = self.temp_path / f"relocated-{removed.name}.pb"
-            change_bias(
-                INPUT=str(checkpoint_file),
-                mode="change",
-                system=str(data_dir),
-                output=str(relocated),
-            )
-            self.assertGreater(relocated.stat().st_size, 0)
+            change_checkpoint(self.temp_path / f"relocated-{removed.name}.pb")
 
         empty = self.temp_path / "empty"
         empty.mkdir()
         original = jdata["training"]["training_data"]
         jdata["training"]["training_data"] = {"systems": str(empty), "batch_size": 1}
         input_json_path.write_text(json.dumps(jdata))
-        relocated = self.temp_path / "relocated-empty.pb"
-        change_bias(
-            INPUT=str(checkpoint_file),
-            mode="change",
-            system=str(data_dir),
-            output=str(relocated),
-        )
-        self.assertGreater(relocated.stat().st_size, 0)
+        change_checkpoint(self.temp_path / "relocated-empty.pb")
         jdata["training"]["training_data"] = original
         shutil.copytree(data_dir, second)
         jdata["training"]["training_data"]["batch_size"] = [1]
         input_json_path.write_text(json.dumps(jdata))
         with self.assertRaisesRegex(ValueError, "batch_size"):
-            change_bias(
-                INPUT=str(checkpoint_file),
-                mode="change",
-                system=str(data_dir),
-                output=str(output_file),
-            )
+            change_checkpoint(self.temp_path / "invalid.pb")
         jdata["training"]["training_data"]["batch_size"] = 1
 
         # Load original model to verify structure
