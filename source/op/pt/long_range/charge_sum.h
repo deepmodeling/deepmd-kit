@@ -104,6 +104,12 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
 // ``0 <= count == coord.size(0)`` on every rank. This avoids a per-step D2H
 // readback of ``n_node_per_frame`` and a host MPI validation barrier before
 // spreading.
+//
+// Collective contract: because midtown_sum_slab skips its blocking
+// ``domain_allreduce_and`` validation when this hint matches ``coord.size(0)``,
+// opting in (setting ``count == coord.size(0)`` vs ``-1``) MUST be strictly
+// rank-uniform across every rank in the communicator — never conditioned on
+// per-rank counts such as ``owned < node_count`` or ``node_count == 0``.
 class ScopedSlabNodeCountHint {
  public:
   explicit ScopedSlabNodeCountHint(int64_t count);

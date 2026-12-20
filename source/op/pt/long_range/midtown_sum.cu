@@ -1360,6 +1360,9 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
               "the slab midtown backend takes one frame");
   const int64_t total_rows = coord.size(0);
   int64_t count = 0;
+  // Collective branch: callers using ScopedSlabNodeCountHint MUST opt in
+  // uniformly across all ranks in *communicator so every rank either skips or
+  // executes domain_allreduce_and together (see charge_sum.h).
   if (g_slab_node_count_hint >= 0 && g_slab_node_count_hint == total_rows) {
     count = g_slab_node_count_hint;
   } else {

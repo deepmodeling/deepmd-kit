@@ -101,7 +101,9 @@ def test_dpa4_long_range_supports_edge_parallel() -> None:
     assert model.compression_needs_min_nbor_dist() is False
     model.atomic_model.enable_compression(0.5)
     assert _needs_with_comm_artifact(model, CANONICAL_LOWER_KIND) is False
-    assert _needs_with_comm_artifact(model, "graph") is True
+    # Multi-rank long-range models deploy via ``dpa_canonical`` rather than
+    # ``graph_with_comm``, which carries no topology inputs.
+    assert _needs_with_comm_artifact(model, "graph") is False
 
 
 @pytest.mark.skipif(
@@ -117,11 +119,12 @@ def test_dpa4_long_range_selects_and_traces_canonical_lower(n_blocks: int) -> No
         .eval()
     )
     assert canonical_lower_evaluator(model) == "graph"
-    exported, metadata, _model_json, _keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
         lower_kind=CANONICAL_LOWER_KIND,
         do_atomic_virial=True,
     )
+    exported, metadata = lower.program, lower.metadata
     assert metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
     assert metadata["canonical_evaluator"] == "graph"
     assert metadata["has_comm_artifact"] is False

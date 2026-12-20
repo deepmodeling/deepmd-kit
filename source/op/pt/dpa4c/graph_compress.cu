@@ -3235,12 +3235,15 @@ dpa4c_canonical_compress_long_range_energy_force(
     virial.zero_();
     // On a multi-rank evaluation an empty subdomain rank must still join the
     // distributed long-range collectives so partner ranks never deadlock.
+    // Opt into ScopedSlabNodeCountHint with the exact same rank-uniform
+    // condition (frame_count == 1) as the non-empty path below.
     if (deepmd::long_range::domain_count(communicator) > 1) {
       auto empty_charge = torch::empty({0, 1}, f32);
       auto empty_charged =
           torch::empty({0}, edge_vec.options().dtype(torch::kBool));
       auto zero_n_node = torch::zeros({1}, i64);
-      deepmd::long_range::ScopedSlabNodeCountHint count_hint(0);
+      deepmd::long_range::ScopedSlabNodeCountHint count_hint(
+          frame_count == 1 ? 0 : -1);
       deepmd::long_range::latent_charge_sum(
           coord, empty_charge, empty_charged, zero_n_node, total_charge, box,
           coefficient, communicator, kernel, channel, prefactor, order, spacing,
@@ -3374,7 +3377,12 @@ dpa4c_canonical_compress_long_range_energy_force(
     // ghost spread/gather work, and unnecessary memory allocation.
     const bool narrow_lr = (frame_count == 1 && owned < node_count);
     const long lr_count = narrow_lr ? owned : node_count;
-    const bool trust_slab_hint = narrow_lr || has_local_hint;
+    // ScopedSlabNodeCountHint controls whether midtown_sum_slab skips its
+    // blocking domain_allreduce_and check, so opting in must be strictly
+    // rank-uniform across the communicator (frame_count == 1 on every rank,
+    // matching the empty-rank early path above and independent of per-rank
+    // ghost counts or LocalNodeExtent).
+    const bool use_slab_hint = (frame_count == 1);
     const bool charge_all_fused = charge_runs.all_fused();
     auto raw_charge =
         node_buffer(!narrow_lr && block_count > 0, {lr_count}, f64);
@@ -3393,7 +3401,7 @@ dpa4c_canonical_compress_long_range_energy_force(
     // frame, which the frame totals form with those of the descriptor.
     const auto sum_long_range = [&] {
       deepmd::long_range::ScopedSlabNodeCountHint count_hint(
-          trust_slab_hint ? lr_count : -1);
+          use_slab_hint ? lr_count : -1);
       if (narrow_lr) {
         long_range = deepmd::long_range::latent_charge_sum(
             coord.narrow(0, 0, lr_count),
