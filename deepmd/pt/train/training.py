@@ -38,6 +38,9 @@ from deepmd.dpmodel.train import (
 from deepmd.dpmodel.train.data import (
     add_training_data_requirements,
 )
+from deepmd.dpmodel.train.metrics import (
+    metric_validity,
+)
 from deepmd.dpmodel.train.trainer import (
     should_display_step,
 )
@@ -1539,6 +1542,7 @@ class Trainer:
                         for name, value in more_loss.items()
                         if "l2_" not in name
                     },
+                    metric_validity(more_loss, label_dict, losses[task_key]),
                 )
 
             # Log and persist
@@ -1786,7 +1790,9 @@ class Trainer:
         self.metric_accumulator = (
             TrainingMetricAccumulator(
                 {key: loss.training_metric_names for key, loss in losses.items()},
-                reduce_sum=reduce_metric_sums if self.world_size > 1 else None,
+                reduce_sum=(lambda values: reduce_metric_sums(values, DEVICE))
+                if self.world_size > 1
+                else None,
             )
             if self.disp_avg
             else None

@@ -400,6 +400,10 @@ def test_adamuon_restore_preserves_small_buffer(dtype):
 
 
 def _distributed_window(rank, rendezvous, backend):
+    from unittest.mock import (
+        patch,
+    )
+
     import torch.distributed as dist
 
     from deepmd.dpmodel.train import (
@@ -409,13 +413,14 @@ def _distributed_window(rank, rendezvous, backend):
         reduce_metric_sums,
     )
 
-    if backend == "nccl":
+    if "nccl" in backend:
         torch.cuda.set_device(rank)
-    device = "cuda" if backend == "nccl" else "cpu"
+    device = torch.device("cuda", rank) if "nccl" in backend else torch.device("cpu")
     dist.init_process_group(backend, init_method=rendezvous, rank=rank, world_size=2)
     try:
         metrics = TrainingMetricAccumulator(
-            {"a": ["v", "missing"], "b": ["v"]}, reduce_sum=reduce_metric_sums
+            {"a": ["v", "missing"], "b": ["v"]},
+            reduce_sum=lambda values: reduce_metric_sums(values, device),
         )
         for length in (4, 3):
             for step in range(length):
@@ -424,7 +429,15 @@ def _distributed_window(rank, rendezvous, backend):
                     if rank == 0
                     else [12.0, float("nan"), float("nan"), float("nan")]
                 )[step]
-                metrics.add("a", {"v": torch.tensor(value, device=device)})
+                metrics.add(
+                    "a",
+                    {"v": torch.tensor(value, device=device)},
+                    {
+                        "v": torch.tensor(
+                            step == 0 or (rank == 0 and step == 2), device=device
+                        )
+                    },
+                )
                 if rank == 0:
                     metrics.add(
                         "b",
@@ -434,25 +447,43 @@ def _distributed_window(rank, rendezvous, backend):
                                 device=device,
                             )
                         },
+                        {"v": step % 2 == 0},
                     )
-            metrics.synchronize()
+            with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+                metrics.synchronize()
+                assert reduce.call_count == 1
+                assert reduce.call_args.args[0].device == device
             assert metrics.average("a")["v"] == 6.0
             assert math.isnan(metrics.average("a")["missing"])
             assert metrics.average("b")["v"] == 3.0
             assert metrics.count("b") == length
             metrics.reset()
+            if rank == 0:
+                for step in range(length):
+                    metrics.add(
+                        "a",
+                        {
+                            "v": torch.tensor(
+                                float("nan") if step == 1 else 2.0, device=device
+                            )
+                        },
+                    )
+            with pytest.raises(FloatingPointError, match="a/v"):
+                metrics.synchronize()
+            metrics.reset()
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl"])
+@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
 def test_distributed_windows(tmp_path, backend):
     if (
         not torch.distributed.is_available()
-        or not getattr(torch.distributed, f"is_{backend}_available")()
+        or ("nccl" in backend and not torch.distributed.is_nccl_available())
+        or ("gloo" in backend and not torch.distributed.is_gloo_available())
     ):
         pytest.skip("Distributed backend unavailable")
-    if backend == "nccl" and torch.cuda.device_count() < 2:
+    if "nccl" in backend and torch.cuda.device_count() < 2:
         pytest.skip("Two GPUs required")
     torch.multiprocessing.spawn(
         _distributed_window, args=((tmp_path / "init").as_uri(), backend), nprocs=2

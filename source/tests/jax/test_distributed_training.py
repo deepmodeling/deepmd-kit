@@ -88,6 +88,45 @@ def _model_config() -> dict[str, Any]:
     }
 
 
+def test_grouped_display():
+    from deepmd.dpmodel.train.metrics import (
+        TrainingMetricAccumulator,
+        metric_validity,
+    )
+
+    loss = EnergyLoss(
+        starter_learning_rate=0.001,
+        start_pref_e=1.0,
+        limit_pref_e=1.0,
+        start_pref_f=0.0,
+        limit_pref_f=0.0,
+    )
+    labels = {
+        "data_group": jnp.arange(2),
+        "group_find_energy": jnp.array([False, True]),
+        "energy": jnp.zeros((2, 1)),
+    }
+    model = {"mask": jnp.ones((2, 1), dtype=bool), "energy": jnp.array([[1.0], [2.0]])}
+    _, metrics = DistributedTraining.evaluate_loss(
+        SimpleNamespace(device_count=2),
+        loss,
+        0.001,
+        1,
+        model,
+        labels,
+        grouped_metrics=True,
+    )
+    flags = metric_validity(metrics, {"find_energy": labels["group_find_energy"]}, loss)
+    window = TrainingMetricAccumulator({"task": list(metrics)})
+    window.add("task", metrics, flags)
+    window.synchronize()
+    assert window.average("task")["rmse_e"] == pytest.approx(2.0)
+    metrics["rmse_e"] = jnp.array([1.0, jnp.nan])
+    window.add("task", metrics, flags)
+    with pytest.raises(FloatingPointError, match="rmse_e"):
+        window.synchronize()
+
+
 def _raw_batch() -> dict[str, Any]:
     rng = np.random.default_rng(19)
     return {

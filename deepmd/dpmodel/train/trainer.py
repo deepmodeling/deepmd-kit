@@ -331,6 +331,7 @@ class TrainStepResult:
     step: int
     payload: Any = None
     train_results: Mapping[str, Any] | None = None
+    metric_validity: Mapping[str, Any] | None = None
 
 
 class LearningCurveWriter:
@@ -610,7 +611,9 @@ class AbstractTrainer(ABC):
                         raise RuntimeError(
                             "Averaged display requires train_step to return metrics."
                         )
-                    self.metric_accumulator.add(task.key, step_result.train_results)
+                    self.metric_accumulator.add(
+                        task.key, step_result.train_results, step_result.metric_validity
+                    )
                 display_step = step + 1
 
                 if self._should_display(display_step):
