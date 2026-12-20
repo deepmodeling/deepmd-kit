@@ -171,6 +171,12 @@ See the documentation of a specific descriptor to see whether it supports model 
 - softplus
 - sigmoid
 
+## Grid alignment and legacy compressed models
+
+When compressing a model, every non-final tabulation region (`[lower, upper]` for all compressible descriptors, and additionally `[-max, lower]` for symmetric `se_e3`/`se_e3_tebd` descriptors) must be evenly divisible by its stride in the model's tabulation precision so the spline knots match the native row locators. Choose aligned bounds, extrapolation factors, and `--step` values (for example, standard decimal steps such as `0.01` or `0.001` on integer bounds; upward IEEE-754 rounding of mathematically divisible decimal steps such as `--step 0.001` in `float32` is handled automatically by a 1-ULP downward adjustment). Genuinely non-divisible grids (for example, `--step 0.009` on `[0, 1]`) are rejected with `ValueError` at compression time instead of writing a misaligned table.
+
+At load and inference time, the native tabulation operators keep the legacy row locator unchanged while validating table metadata and coefficient tensor sizes before indexing. Existing legacy compressed models whose stored tables contain enough rows for every reachable locator index continue to load and run with unchanged numerical behavior. Legacy compressed archives with insufficient coefficients (for example, older `extrapolate == 1` or truncated fractional-stride tables that could previously read past the end of the table) now fail with a validation error rather than continuing; recompress any rejected old table from its original uncompressed frozen model using aligned bounds and `--step` settings.
+
 ## Requirements of installation {{ pytorch_icon }}
 
 When compressing models in the PyTorch-TorchScript backend, the customized OP library for the Python interface must be installed when [freezing the model](../freeze/freeze.md).

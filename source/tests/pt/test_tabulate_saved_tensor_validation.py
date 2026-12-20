@@ -15,6 +15,9 @@ from deepmd.dpmodel.utils.nlist import (
     extend_coord_with_ghosts as dp_extend_coord_with_ghosts,
 )
 from deepmd.dpmodel.utils.tabulate import tabulate_fusion as dpmodel_tabulate_fusion
+from deepmd.infer import (
+    DeepPot,
+)
 from deepmd.pt.cxx_op import (
     ENABLE_CUSTOMIZED_OP,
 )
@@ -24,6 +27,12 @@ from deepmd.pt.model.model import (
 )
 from deepmd.pt.utils import (
     env,
+)
+from deepmd.pt.utils.tabulate import (
+    DPTabulate,
+)
+from deepmd.pt.utils.utils import (
+    ActivationFn,
 )
 from deepmd.utils.tabulate import (
     BaseTabulate,
@@ -612,3 +621,314 @@ def test_dpmodel_float32_compression_step_001_and_nondivisible() -> None:
     )
     comp = _eval(descrpt)
     np.testing.assert_allclose(comp, ref, atol=1e-4, rtol=1e-4)
+
+
+def _build_legacy_se_a_hermite_table(
+    vv: np.ndarray,
+    dd: np.ndarray,
+    d2: np.ndarray,
+    lower: float,
+    upper: float,
+    extrapolate: float,
+    stride0: float,
+    stride1: float,
+    last_layer_size: int,
+    data_type: type,
+) -> np.ndarray:
+    """Assemble fifth-order Hermite spline coefficients using the legacy formula.
+
+    Reproduces the pre-PR #5932 ``BaseTabulate`` row-count and interval-width
+    calculation without calling ``_build_tabulate_grid`` or
+    ``_resolve_aligned_stride`` so tests can construct genuine legacy compressed
+    artifacts.
+    """
+    nspline = int((upper - lower) / stride0 + (extrapolate * upper - upper) / stride1)
+    coeffs = np.zeros([nspline, 6 * last_layer_size], dtype=data_type)
+    tt = np.full((nspline, last_layer_size), stride1, dtype=np.float64)
+    tt[: int((upper - lower) / stride0), :] = stride0
+    hh = vv[1 : nspline + 1, :last_layer_size] - vv[:nspline, :last_layer_size]
+
+    coeffs[:, : 6 * last_layer_size : 6] = vv[:nspline, :last_layer_size]
+    coeffs[:, 1 : 6 * last_layer_size : 6] = dd[:nspline, :last_layer_size]
+    coeffs[:, 2 : 6 * last_layer_size : 6] = 0.5 * d2[:nspline, :last_layer_size]
+    coeffs[:, 3 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**3)) * (
+        20.0 * hh
+        - (
+            8.0 * dd[1 : nspline + 1, :last_layer_size]
+            + 12.0 * dd[:nspline, :last_layer_size]
+        )
+        * tt
+        - (3.0 * d2[:nspline, :last_layer_size] - d2[1 : nspline + 1, :last_layer_size])
+        * tt
+        * tt
+    )
+    coeffs[:, 4 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**4)) * (
+        -30.0 * hh
+        + (
+            14.0 * dd[1 : nspline + 1, :last_layer_size]
+            + 16.0 * dd[:nspline, :last_layer_size]
+        )
+        * tt
+        + (
+            3.0 * d2[:nspline, :last_layer_size]
+            - 2.0 * d2[1 : nspline + 1, :last_layer_size]
+        )
+        * tt
+        * tt
+    )
+    coeffs[:, 5 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**5)) * (
+        12.0 * hh
+        - 6.0
+        * (dd[1 : nspline + 1, :last_layer_size] + dd[:nspline, :last_layer_size])
+        * tt
+        + (d2[1 : nspline + 1, :last_layer_size] - d2[:nspline, :last_layer_size])
+        * tt
+        * tt
+    )
+    return coeffs
+
+
+def _build_legacy_pt_se_a_tables(
+    descrpt: torch.nn.Module,
+    min_nbor_dist: float,
+    extrapolate: float,
+    stride0: float,
+    stride1: float,
+) -> tuple[dict[str, torch.Tensor], dict[str, int], dict[str, int]]:
+    """Build legacy pre-PR #5932 SE-A tables for a PyTorch descriptor."""
+    data = descrpt.serialize()
+    tab = DPTabulate(
+        descrpt,
+        data["neuron"],
+        data["type_one_side"],
+        data["exclude_types"],
+        ActivationFn(data["activation_function"]),
+    )
+    lower, upper = tab._get_env_mat_range(min_nbor_dist)
+    if lower.ndim > 1:
+        lower = np.min(lower, axis=tuple(range(1, lower.ndim)))
+        upper = np.max(upper, axis=tuple(range(1, upper.ndim)))
+
+    lower_dict: dict[str, int] = {}
+    upper_dict: dict[str, int] = {}
+    table_data: dict[str, torch.Tensor] = {}
+    for ii in range(tab.table_size):
+        net = f"filter_-1_net_{ii}"
+        idx = [
+            (type_i, ii) not in tab.exclude_types and tab.sel_a[type_i] > 0
+            for type_i in range(tab.ntypes)
+        ]
+        ll = int(np.min(lower[idx]))
+        uu = int(np.max(upper[idx]))
+        xx = np.arange(ll, uu, stride0, dtype=tab.data_type)
+        xx = np.append(
+            xx, np.arange(uu, extrapolate * uu, stride1, dtype=tab.data_type)
+        )
+        xx = np.append(xx, np.array([extrapolate * uu], dtype=tab.data_type))
+        vv, dd, d2 = tab._make_data(xx, ii)
+        coeffs = _build_legacy_se_a_hermite_table(
+            vv,
+            dd,
+            d2,
+            ll,
+            uu,
+            extrapolate,
+            stride0,
+            stride1,
+            tab.last_layer_size,
+            tab.data_type,
+        )
+        lower_dict[net] = ll
+        upper_dict[net] = uu
+        table_data[net] = torch.tensor(coeffs, device=env.DEVICE)
+    return table_data, lower_dict, upper_dict
+
+
+@pytest.mark.parametrize("precision", ("float64", "float32"))
+def test_legacy_compressed_pth_loading_and_numerical_parity(
+    tmp_path: Path, precision: str
+) -> None:
+    """Pin positive-control loading/parity for adequate legacy ``.pth`` archives.
+
+    Also verifies that an inadequate legacy ``extrapolate=1`` archive (100 rows
+    vs. 101 required rows) fails cleanly at inference and recovers when
+    recompressed from the original uncompressed frozen model.
+    """
+    model_params = {
+        "type_map": ["O", "H"],
+        "descriptor": {
+            "type": "se_e2_a",
+            "sel": [4, 4],
+            "rcut_smth": 5.5,
+            "rcut": 6.0,
+            "neuron": [6, 12],
+            "axis_neuron": 4,
+            "type_one_side": True,
+            "seed": 42,
+            "precision": precision,
+        },
+        "fitting_net": {
+            "neuron": [8, 8],
+            "seed": 42,
+            "precision": precision,
+        },
+    }
+    np_dtype = np.float32 if precision == "float32" else np.float64
+    torch_dtype = torch.float32 if precision == "float32" else torch.float64
+
+    uncompressed_model = get_model(model_params).to(env.DEVICE)
+    uncompressed_model.min_nbor_dist = torch.tensor(
+        1.0, dtype=torch_dtype, device=env.DEVICE
+    )
+    uncompressed_pth = tmp_path / f"uncompressed_{precision}.pth"
+    torch.jit.save(torch.jit.script(uncompressed_model), str(uncompressed_pth))
+
+    # Build an adequate legacy compressed archive (extrapolate=5, step=0.01 ->
+    # 140 rows with raw unadjusted legacy strides in compress_info).
+    legacy_model = get_model(model_params).to(env.DEVICE)
+    legacy_model.load_state_dict(uncompressed_model.state_dict())
+    legacy_model.min_nbor_dist = torch.tensor(1.0, dtype=torch_dtype, device=env.DEVICE)
+    legacy_data, legacy_lower, legacy_upper = _build_legacy_pt_se_a_tables(
+        legacy_model.atomic_model.descriptor,
+        min_nbor_dist=1.0,
+        extrapolate=5,
+        stride0=0.01,
+        stride1=0.1,
+    )
+    legacy_model.atomic_model.descriptor.sea.enable_compression(
+        legacy_data, [5, 0.01, 0.1, -1], legacy_lower, legacy_upper
+    )
+    legacy_model.atomic_model.descriptor.compress = True
+    legacy_pth = tmp_path / f"legacy_adequate_{precision}.pth"
+    torch.jit.save(torch.jit.script(legacy_model), str(legacy_pth))
+
+    # Verify the serialized archive contains the untouched legacy metadata/shape.
+    reloaded_jit = torch.jit.load(str(legacy_pth), map_location=env.DEVICE)
+    state = reloaded_jit.state_dict()
+    info0 = state["atomic_model.descriptor.sea.compress_info.0"].detach().cpu().numpy()
+    table0 = state["atomic_model.descriptor.sea.compress_data.0"].detach().cpu().numpy()
+    assert info0.tolist()[:5] == pytest.approx(
+        [0.0, 1.0, 5.0, float(np_dtype(0.01)), float(np_dtype(0.1))]
+    )
+    assert info0[3] == np_dtype(0.01)
+    assert info0[4] == np_dtype(0.1)
+    assert table0.shape == (140, 6 * 12)
+
+    # Positive control: load through DeepPot and confirm numerical parity across
+    # both fine (r >= 1.0) and coarse (r < 1.0) neighbor distances.
+    dp_ref = DeepPot(str(uncompressed_pth))
+    dp_legacy = DeepPot(str(legacy_pth))
+    box = np.diag([15.0, 15.0, 15.0]).reshape(1, 9)
+    atype = [0, 1, 1]
+    coords_frames = [
+        np.array([[0.0, 0.0, 0.0], [1.25, 0.0, 0.0], [0.0, 1.5, 0.0]]),
+        np.array([[0.0, 0.0, 0.0], [0.65, 0.0, 0.0], [0.0, 1.005, 0.0]]),
+    ]
+    atol = 1e-4 if precision == "float32" else 1e-6
+    rtol = 1e-4 if precision == "float32" else 1e-5
+    for coords in coords_frames:
+        e_ref, f_ref, v_ref = dp_ref.eval(coords.reshape(1, -1), box, atype)
+        e_leg, f_leg, v_leg = dp_legacy.eval(coords.reshape(1, -1), box, atype)
+        np.testing.assert_allclose(e_leg, e_ref, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(f_leg, f_ref, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(v_leg, v_ref, atol=atol, rtol=rtol)
+
+    # Negative control: a legacy extrapolate=1 archive has only 100 rows while
+    # the native high-tail locator reaches index 100 (101 rows required).
+    short_legacy_model = get_model(model_params).to(env.DEVICE)
+    short_legacy_model.load_state_dict(uncompressed_model.state_dict())
+    short_legacy_model.min_nbor_dist = torch.tensor(
+        1.0, dtype=torch_dtype, device=env.DEVICE
+    )
+    short_data, short_lower, short_upper = _build_legacy_pt_se_a_tables(
+        short_legacy_model.atomic_model.descriptor,
+        min_nbor_dist=1.0,
+        extrapolate=1,
+        stride0=0.01,
+        stride1=0.1,
+    )
+    assert short_data["filter_-1_net_0"].shape[0] == 100
+    short_legacy_model.atomic_model.descriptor.sea.enable_compression(
+        short_data, [1, 0.01, 0.1, -1], short_lower, short_upper
+    )
+    short_legacy_model.atomic_model.descriptor.compress = True
+    short_legacy_pth = tmp_path / f"legacy_short_extrap1_{precision}.pth"
+    torch.jit.save(torch.jit.script(short_legacy_model), str(short_legacy_pth))
+
+    dp_short_legacy = DeepPot(str(short_legacy_pth))
+    with pytest.raises(
+        RuntimeError, match="table does not contain enough coefficients"
+    ):
+        dp_short_legacy.eval(coords_frames[0].reshape(1, -1), box, atype)
+
+    # Documented recovery: recompressing from the original uncompressed frozen
+    # model produces an adequately sized 101-row table that loads and matches.
+    recompressed_pth = tmp_path / f"recompressed_extrap1_{precision}.pth"
+    pt_compress.enable_compression(
+        str(uncompressed_pth),
+        str(recompressed_pth),
+        stride=0.01,
+        extrapolate=1,
+    )
+    dp_recomp = DeepPot(str(recompressed_pth))
+    e_ref, f_ref, v_ref = dp_ref.eval(coords_frames[0].reshape(1, -1), box, atype)
+    e_rec, f_rec, v_rec = dp_recomp.eval(coords_frames[0].reshape(1, -1), box, atype)
+    np.testing.assert_allclose(e_rec, e_ref, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(f_rec, f_ref, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(v_rec, v_ref, atol=atol, rtol=rtol)
+    # High-tail input (r = 0.65 -> s = 1.54 > max = 1.0) must evaluate safely
+    # using the 101st row (index 100) without error.
+    e_tail, f_tail, v_tail = dp_recomp.eval(coords_frames[1].reshape(1, -1), box, atype)
+    assert np.all(np.isfinite(e_tail))
+    assert np.all(np.isfinite(f_tail))
+    assert np.all(np.isfinite(v_tail))
+
+
+def test_legacy_locator_unchanged_for_adequate_float32_step_001_table() -> None:
+    """Keep legacy native ``locate_xx`` semantics unchanged for adequate tables.
+
+    An older ``float32`` table with raw ``stride0 = float32(0.001)`` and 1400
+    rows satisfies ``required_rows == 1399``, so it must still execute and
+    preserve ``first_upper = int(1.0f / 0.001f) == 999`` at ``x = 1.0``.
+    """
+    stride0 = 0.001
+    stride1 = 0.01
+    xx = np.arange(0.0, 1.0, stride0, dtype=np.float32)
+    xx = np.append(xx, np.arange(1.0, 5.0, stride1, dtype=np.float32))
+    xx = np.append(xx, np.array([5.0], dtype=np.float32))
+    vv, dd, d2 = _DummyTabulate.eval_embedding(xx)
+    legacy_table = _build_legacy_se_a_hermite_table(
+        vv.astype(np.float32),
+        dd.astype(np.float32),
+        d2.astype(np.float32),
+        0.0,
+        1.0,
+        5.0,
+        stride0,
+        stride1,
+        last_layer_size=2,
+        data_type=np.float32,
+    )
+    assert legacy_table.shape == (1400, 12)
+
+    table = torch.as_tensor(legacy_table, dtype=torch.float32, device=env.DEVICE)
+    # Raw unadjusted float32(0.001) stride — NOT the new 1-ULP adjusted stride.
+    table_info = torch.tensor(
+        [0.0, 1.0, 5.0, stride0, stride1, -1.0], dtype=torch.float32, device="cpu"
+    )
+    xs = np.array([0.25, 0.75, 1.0], dtype=np.float32)
+    actual = _eval_native_op_per_sample("se_a", table, table_info, xs, torch.float32)
+
+    # Fine-region probes match the analytic embedding.
+    fine_expected = torch.tensor(
+        _expected_extrapolated_values(xs[:2], 0.0, 5.0),
+        dtype=torch.float32,
+        device=env.DEVICE,
+    )
+    torch.testing.assert_close(actual[:2], fine_expected, atol=2e-4, rtol=1e-5)
+    # At x = 1.0 (dx = 0 in the upper coarse branch), unchanged locate_xx reads
+    # row 999's constant term (a0 = legacy_table[999, 0::6]), NOT row 1000.
+    row_999_a0 = torch.as_tensor(
+        legacy_table[999, 0::6], dtype=torch.float32, device=env.DEVICE
+    )
+    torch.testing.assert_close(actual[2], row_999_a0, atol=1e-6, rtol=1e-6)

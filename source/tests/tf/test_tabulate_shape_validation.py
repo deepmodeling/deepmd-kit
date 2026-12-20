@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 
@@ -427,6 +431,245 @@ class TestTabulateShapeValidation(unittest.TestCase):
                 stride0=0.009,
                 stride1=0.09,
             )
+
+    @staticmethod
+    def _build_legacy_se_a_table(
+        lower: float,
+        upper: float,
+        extrapolate: float,
+        stride0: float,
+        stride1: float,
+        dtype: type,
+    ) -> np.ndarray:
+        """Build an SE-A table using the pre-PR #5932 legacy ``np.arange`` formula."""
+        xx = np.arange(lower, upper, stride0, dtype=dtype)
+        xx = np.append(xx, np.arange(upper, extrapolate * upper, stride1, dtype=dtype))
+        xx = np.append(xx, np.array([extrapolate * upper], dtype=dtype))
+        vv, dd, d2 = _TfDummyTabulate.eval_embedding(xx)
+        vv = vv.astype(dtype)
+        dd = dd.astype(dtype)
+        d2 = d2.astype(dtype)
+
+        nspline = int(
+            (upper - lower) / stride0 + (extrapolate * upper - upper) / stride1
+        )
+        last_layer_size = 2
+        coeffs = np.zeros([nspline, 6 * last_layer_size], dtype=dtype)
+        tt = np.full((nspline, last_layer_size), stride1, dtype=np.float64)
+        tt[: int((upper - lower) / stride0), :] = stride0
+        hh = vv[1 : nspline + 1, :last_layer_size] - vv[:nspline, :last_layer_size]
+
+        coeffs[:, : 6 * last_layer_size : 6] = vv[:nspline, :last_layer_size]
+        coeffs[:, 1 : 6 * last_layer_size : 6] = dd[:nspline, :last_layer_size]
+        coeffs[:, 2 : 6 * last_layer_size : 6] = 0.5 * d2[:nspline, :last_layer_size]
+        coeffs[:, 3 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**3)) * (
+            20.0 * hh
+            - (
+                8.0 * dd[1 : nspline + 1, :last_layer_size]
+                + 12.0 * dd[:nspline, :last_layer_size]
+            )
+            * tt
+            - (
+                3.0 * d2[:nspline, :last_layer_size]
+                - d2[1 : nspline + 1, :last_layer_size]
+            )
+            * tt
+            * tt
+        )
+        coeffs[:, 4 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**4)) * (
+            -30.0 * hh
+            + (
+                14.0 * dd[1 : nspline + 1, :last_layer_size]
+                + 16.0 * dd[:nspline, :last_layer_size]
+            )
+            * tt
+            + (
+                3.0 * d2[:nspline, :last_layer_size]
+                - 2.0 * d2[1 : nspline + 1, :last_layer_size]
+            )
+            * tt
+            * tt
+        )
+        coeffs[:, 5 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**5)) * (
+            12.0 * hh
+            - 6.0
+            * (dd[1 : nspline + 1, :last_layer_size] + dd[:nspline, :last_layer_size])
+            * tt
+            + (d2[1 : nspline + 1, :last_layer_size] - d2[:nspline, :last_layer_size])
+            * tt
+            * tt
+        )
+        return coeffs
+
+    def test_legacy_compressed_pb_loading_and_numerical_parity(self) -> None:
+        """Pin loading and parity for adequate legacy frozen ``.pb`` tables.
+
+        Serializes legacy pre-PR #5932 tables into a frozen TensorFlow ``.pb``
+        GraphDef, reloads the archive into a fresh Graph, and verifies:
+        - adequate legacy tables (``extrapolate=5, step=0.01``, 140 rows) load
+          and match the analytic embedding across fine, coarse, boundary, and
+          extrapolation probes in both ``float64`` and ``float32``;
+        - inadequate legacy tables (``extrapolate=1, step=0.01``, 100 rows < 101
+          required) fail cleanly at inference; and
+        - an adequate legacy ``float32`` ``step=0.001`` table (1400 rows, raw
+          ``float32(0.001)`` stride) still runs with unchanged legacy locator
+          indexing (mapping ``x = 1.0`` to row ``999``).
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            for dtype in (np.float64, np.float32):
+                tf_dtype = tf.float32 if dtype is np.float32 else tf.float64
+                fp = np.dtype(dtype).type
+                legacy_table = self._build_legacy_se_a_table(
+                    0.0, 1.0, 5.0, 0.01, 0.1, dtype
+                )
+                self.assertEqual(legacy_table.shape, (140, 12))
+
+                pb_path = tmp_path / f"legacy_adequate_{dtype.__name__}.pb"
+                with tf.Graph().as_default() as build_graph:
+                    em_x_ph = tf.placeholder(tf_dtype, shape=[None, 1], name="em_x")
+                    em_ph = tf.placeholder(tf_dtype, shape=[None, 1, 4], name="em")
+                    table_const = tf.constant(
+                        legacy_table, dtype=tf_dtype, name="table"
+                    )
+                    info_const = tf.constant(
+                        [0.0, 1.0, 5.0, 0.01, 0.1, -1.0],
+                        dtype=tf_dtype,
+                        name="table_info",
+                    )
+                    out = op_module.tabulate_fusion_se_a(
+                        table_const, info_const, em_x_ph, em_ph, last_layer_size=2
+                    )
+                    tf.identity(out[:, 0, :], name="out")
+                    pb_path.write_bytes(build_graph.as_graph_def().SerializeToString())
+
+                reloaded_def = tf.GraphDef()
+                reloaded_def.ParseFromString(pb_path.read_bytes())
+                probes = np.array(
+                    [
+                        -0.25,
+                        0.0,
+                        0.355,
+                        float(np.nextafter(fp(1.0), fp(0.0), dtype=fp)),
+                        1.0,
+                        2.35,
+                        5.0,
+                        5.4,
+                    ],
+                    dtype=dtype,
+                )
+                v, _, _ = _TfDummyTabulate.eval_embedding(probes)
+                v_min, d_min, _ = _TfDummyTabulate.eval_embedding(np.array([0.0]))
+                v_max, d_max, _ = _TfDummyTabulate.eval_embedding(np.array([5.0]))
+                expected = v.copy()
+                low_mask = probes < 0.0
+                expected[low_mask] = v_min[0] + d_min[0] * (
+                    probes[low_mask, None] - 0.0
+                )
+                high_mask = probes >= 5.0
+                expected[high_mask] = v_max[0] + d_max[0] * (
+                    probes[high_mask, None] - 5.0
+                )
+
+                em_np = np.zeros((len(probes), 1, 4), dtype=dtype)
+                em_np[:, 0, 0] = 1.0
+                atol = 2e-4 if dtype is np.float32 else 1e-7
+                rtol = 1e-5 if dtype is np.float32 else 1e-6
+                with (
+                    self.subTest(case="adequate_legacy_pb", dtype=dtype.__name__),
+                    tf.Graph().as_default() as load_graph,
+                ):
+                    tf.import_graph_def(reloaded_def, name="")
+                    with tf.Session(graph=load_graph) as sess:
+                        actual = sess.run(
+                            load_graph.get_tensor_by_name("out:0"),
+                            feed_dict={
+                                load_graph.get_tensor_by_name("em_x:0"): probes.reshape(
+                                    -1, 1
+                                ),
+                                load_graph.get_tensor_by_name("em:0"): em_np,
+                            },
+                        )
+                        np.testing.assert_allclose(
+                            actual, expected, atol=atol, rtol=rtol
+                        )
+
+            # Negative control: inadequate legacy extrapolate=1 .pb (100 rows < 101).
+            short_table = self._build_legacy_se_a_table(
+                0.0, 1.0, 1.0, 0.01, 0.1, np.float64
+            )
+            self.assertEqual(short_table.shape, (100, 12))
+            short_pb_path = tmp_path / "legacy_short_extrap1.pb"
+            with tf.Graph().as_default() as build_graph:
+                em_x_ph = tf.placeholder(tf.float64, shape=[None, 1], name="em_x")
+                em_ph = tf.placeholder(tf.float64, shape=[None, 1, 4], name="em")
+                out = op_module.tabulate_fusion_se_a(
+                    tf.constant(short_table, dtype=tf.float64),
+                    tf.constant([0.0, 1.0, 1.0, 0.01, 0.1, -1.0], dtype=tf.float64),
+                    em_x_ph,
+                    em_ph,
+                    last_layer_size=2,
+                )
+                tf.identity(out[:, 0, :], name="out")
+                short_pb_path.write_bytes(
+                    build_graph.as_graph_def().SerializeToString()
+                )
+
+            short_def = tf.GraphDef()
+            short_def.ParseFromString(short_pb_path.read_bytes())
+            with (
+                self.subTest(case="short_legacy_pb"),
+                tf.Graph().as_default() as load_graph,
+            ):
+                tf.import_graph_def(short_def, name="")
+                with (
+                    self.assertRaisesRegex(
+                        tf.errors.InvalidArgumentError, "table does not contain enough"
+                    ),
+                    tf.Session(graph=load_graph) as sess,
+                ):
+                    sess.run(
+                        load_graph.get_tensor_by_name("out:0"),
+                        feed_dict={
+                            load_graph.get_tensor_by_name("em_x:0"): np.array(
+                                [[0.5]], dtype=np.float64
+                            ),
+                            load_graph.get_tensor_by_name("em:0"): np.ones(
+                                (1, 1, 4), dtype=np.float64
+                            ),
+                        },
+                    )
+
+            # Unchanged legacy locator check: legacy float32 step=0.001 (1400 rows
+            # >= 1399 required, raw float32(0.001) stride) executes and maps x=1.0
+            # to row int(1.0f / 0.001f) == 999.
+            legacy_f32_001 = self._build_legacy_se_a_table(
+                0.0, 1.0, 5.0, 0.001, 0.01, np.float32
+            )
+            self.assertEqual(legacy_f32_001.shape, (1400, 12))
+            xs = np.array([0.25, 0.75, 1.0], dtype=np.float32)
+            em_np = np.zeros((len(xs), 1, 4), dtype=np.float32)
+            em_np[:, 0, 0] = 1.0
+            with (
+                self.subTest(case="legacy_locator_unchanged_f32_001"),
+                tf.Graph().as_default() as graph,
+            ):
+                op = op_module.tabulate_fusion_se_a(
+                    tf.constant(legacy_f32_001, dtype=tf.float32),
+                    tf.constant([0.0, 1.0, 5.0, 0.001, 0.01, -1.0], dtype=tf.float32),
+                    tf.constant(xs.reshape(-1, 1), dtype=tf.float32),
+                    tf.constant(em_np, dtype=tf.float32),
+                    last_layer_size=2,
+                )[:, 0, :]
+                with tf.Session(graph=graph) as sess:
+                    actual = sess.run(op)
+                fine_expected, _, _ = _TfDummyTabulate.eval_embedding(xs[:2])
+                np.testing.assert_allclose(
+                    actual[:2], fine_expected, atol=2e-4, rtol=1e-5
+                )
+                np.testing.assert_allclose(
+                    actual[2], legacy_f32_001[999, 0::6], atol=1e-6, rtol=1e-6
+                )
 
 
 if __name__ == "__main__":
