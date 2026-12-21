@@ -640,14 +640,16 @@ class TestComputeOutputStatNoMutationPD:
         )
 
 
-def test_no_retained_intensive_frames() -> None:
+@pytest.mark.parametrize("intensive", [True, False])
+def test_no_retained_frames(intensive: bool) -> None:
     sampled, _, _ = _make_data(True, False, True, [])
     with pytest.raises(RuntimeError, match="no retained frames"):
         compute_output_stats_dp(
             sampled,
             NTYPES,
             ["energy"],
-            intensive=True,
+            intensive=intensive,
+            stats_distinguish_types=False,
             atom_exclude_types=list(range(NTYPES)),
         )
 

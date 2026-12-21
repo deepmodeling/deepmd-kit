@@ -19,10 +19,8 @@ from deepmd.env import (
 def retained_stat_frames(
     natoms: np.ndarray, type_mask: np.ndarray | None
 ) -> tuple[np.ndarray, slice | np.ndarray]:
-    """Return retained atom counts and the corresponding rows of intensive labels."""
-    if type_mask is None:
-        return natoms, slice(None)
-    counts = natoms * type_mask
+    """Return retained atom counts and the corresponding nonempty label rows."""
+    counts = natoms if type_mask is None else natoms * type_mask
     keep = counts.sum(axis=1) > 0
     if keep.all():
         return counts, slice(None)
@@ -37,6 +35,8 @@ def sampled_redu_stats(
     intensive: bool,
     type_mask: np.ndarray | None,
     predictions: dict[str, np.ndarray] | None,
+    *,
+    distinguish_types: bool = True,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Align sampled counts and residual labels after atom exclusions."""
     counts, labels = {}, {}
@@ -49,13 +49,27 @@ def sampled_redu_stats(
         values = np.concatenate([to_numpy(sampled[i][key]) for i in systems])
         if predictions is not None:
             values = values - predictions[key].reshape(values.shape)
-        if intensive:
+        if intensive or not distinguish_types:
             atoms, rows = retained_stat_frames(atoms, type_mask)
             values = values[rows]
         elif type_mask is not None:
             atoms *= type_mask
         counts[key], labels[key] = atoms, values
     return counts, labels
+
+
+def sampled_fit_rmse(
+    counts: np.ndarray, labels: np.ndarray, bias: np.ndarray, intensive: bool
+) -> float | None:
+    """Compute per-atom error on frames with retained atoms."""
+    atoms = counts.sum(axis=1, keepdims=True)
+    keep = atoms[:, 0] > 0
+    if not keep.any():
+        return None
+    fit = counts[keep] @ bias.reshape(counts.shape[1], -1)
+    target = labels.reshape(len(counts), -1)[keep]
+    error = fit / atoms[keep] - target if intensive else (fit - target) / atoms[keep]
+    return float(np.sqrt(np.mean(np.square(error))))
 
 
 def compute_stats_from_redu(

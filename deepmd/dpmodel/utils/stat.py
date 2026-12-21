@@ -19,6 +19,7 @@ from deepmd.utils.out_stat import (
     compute_stats_from_atomic,
     compute_stats_from_redu,
     reduce_model_predictions,
+    sampled_fit_rmse,
     sampled_redu_stats,
 )
 from deepmd.utils.path import (
@@ -448,6 +449,7 @@ def _compute_output_stats_global(
         intensive,
         output_stat_mask(type_mask, sampled, ntypes),
         model_pred,
+        distinguish_types=stats_distinguish_types,
     )
     nf = {key: len(rows) for key, rows in merged_natoms.items()}
     if assigned_bias is None:
@@ -480,24 +482,12 @@ def _compute_output_stats_global(
             continue
     bias_atom_e, std_atom_e = _post_process_stat(bias_atom_e, std_atom_e)
 
-    # compute and log rmse
-    def rmse(x: np.ndarray) -> float:
-        return np.sqrt(np.mean(np.square(x)))
-
-    unbias_e = {}
-    for kk in bias_atom_e.keys():
-        coeffs = merged_natoms[kk]
-        if intensive:
-            total_atoms = coeffs.sum(axis=1, keepdims=True)
-            coeffs = coeffs / total_atoms
-        recon = coeffs @ bias_atom_e[kk].reshape(ntypes, -1)
-        unbias_e[kk] = recon
-
-    for kk in bias_atom_e.keys():
-        diff = unbias_e[kk].reshape(nf[kk], -1) - stats_input[kk].reshape(nf[kk], -1)
-        if not intensive:
-            diff /= merged_natoms[kk].sum(axis=-1, keepdims=True)
-        rmse_ae = rmse(diff)
+    for kk in bias_atom_e:
+        rmse_ae = sampled_fit_rmse(
+            merged_natoms[kk], stats_input[kk], bias_atom_e[kk], intensive
+        )
+        if rmse_ae is None:
+            continue
         stat_type = "per atom " if not intensive else ""
         log.info(
             f"RMSE of {kk} {stat_type}after linear regression is: {rmse_ae} in the unit of {kk}."

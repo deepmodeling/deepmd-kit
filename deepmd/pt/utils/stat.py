@@ -36,6 +36,7 @@ from deepmd.utils.out_stat import (
     reduce_model_prediction,
     reduce_model_predictions,
     retained_stat_frames,
+    sampled_fit_rmse,
     sampled_redu_stats,
 )
 from deepmd.utils.path import (
@@ -829,6 +830,7 @@ def _compute_output_stats_global(
         intensive,
         type_mask,
         model_pred,
+        distinguish_types=stats_distinguish_types,
     )
     nf = {key: len(values) for key, values in stats_input.items()}
     if assigned_bias is None:
@@ -882,33 +884,20 @@ def _compute_output_stats_global(
             continue
     bias_atom_e, std_atom_e = _post_process_stat(bias_atom_e, std_atom_e)
 
-    # unbias_e is only used for print rmse
-
-    unbias_e = {}
-    for kk in bias_atom_e.keys():
-        if kk in scanned_keys or kk not in merged_natoms:
-            continue
-        coeffs = merged_natoms[kk]
-        if intensive:
-            total_atoms = coeffs.sum(axis=1, keepdims=True)
-            coeffs = coeffs / total_atoms
-        recon = coeffs @ bias_atom_e[kk].reshape(ntypes, -1)
-        unbias_e[kk] = recon
-
-    def rmse(x: np.ndarray) -> float:
-        return np.sqrt(np.mean(np.square(x)))
-
     for kk in scanned_keys:
         log.info(
             f"Std of {kk} residual after linear regression over "
             f"{scan.stats[kk].nframes} frames is: {std_atom_e[kk].reshape(-1)[0]} "
             f"in the unit of {kk}."
         )
-    for kk in unbias_e.keys():
-        diff = unbias_e[kk].reshape(nf[kk], -1) - stats_input[kk].reshape(nf[kk], -1)
-        if not intensive:
-            diff /= merged_natoms[kk].sum(axis=-1, keepdims=True)
-        rmse_ae = rmse(diff)
+    for kk in bias_atom_e:
+        if kk in scanned_keys or kk not in merged_natoms:
+            continue
+        rmse_ae = sampled_fit_rmse(
+            merged_natoms[kk], stats_input[kk], bias_atom_e[kk], intensive
+        )
+        if rmse_ae is None:
+            continue
         stat_type = "per atom " if not intensive else ""
         log.info(
             f"RMSE of {kk} {stat_type}after linear regression is: {rmse_ae} in the unit of {kk}."
