@@ -85,14 +85,14 @@ _CONFIG = {
 _SIDE = 7.0
 
 
-def _model(variant: str) -> torch.nn.Module:
+def _model(variant: str, config: dict | None = None) -> torch.nn.Module:
     """The configuration of a variant with every zero parameter redrawn.
 
     DPA4 zero-initializes its residual output projections, so an untrained
     model reads no edge; redrawing them makes every block and condition change
     the outputs.
     """
-    config = copy.deepcopy(_CONFIG)
+    config = copy.deepcopy(_CONFIG if config is None else config)
     if variant == "spin":
         config["spin"] = {"scheme": "native", "use_spin": [True, True, False]}
     if variant == "zbl":
@@ -395,6 +395,75 @@ def test_halo_rows_match_the_folded_frame(variant: str, swaps: str) -> None:
         value = result[key].reshape(rows.shape[0], -1)
         folded = value.new_zeros(owned, value.shape[1]).index_add_(0, owner, value)
         _assert_close(folded, reference[key].reshape(owned, -1))
+
+
+@_CUDA
+@pytest.mark.parametrize(("cuda_level", "triton_level"), [(1, 0), (2, 2)])
+def test_sphere_freeze_nopbc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cuda_level: int, triton_level: int
+) -> None:
+    """The narrow sphere freeze preserves coordinate derivatives with separated clusters."""
+    from deepmd.infer import (
+        DeepPot,
+    )
+    from deepmd.pt_expt.utils.serialization import (
+        deserialize_to_file,
+    )
+    from deepmd.utils.model_preset import (
+        expand_model_preset,
+    )
+
+    config = expand_model_preset(
+        {
+            "preset": "dpa4.5-nano-v20261111",
+            "type_map": ["O", "H"],
+            "descriptor": {"sel": 20, "seed": 1},
+            "fitting_net": {"seed": 1},
+        }
+    )
+    # Without periodic images, the two groups do not share an attention neighborhood.
+    coords = np.array(
+        [
+            [12.83, 2.56, 2.18],
+            [12.09, 2.87, 2.74],
+            [0.25, 3.32, 1.68],
+            [3.36, 3.00, 1.81],
+            [3.51, 2.51, 2.60],
+            [4.27, 3.22, 1.56],
+        ]
+    )
+    types = np.array([0, 1, 1, 0, 1, 1])
+    monkeypatch.setenv("DP_AMP_INFER", "0")
+    with monkeypatch.context() as eager:
+        eager.setenv("DP_CUDA_INFER", "0")
+        eager.setenv("DP_TRITON_INFER", "0")
+        model = _model("plain", config)
+        reference = model(
+            torch.as_tensor(coords[None], device=env.DEVICE),
+            torch.as_tensor(types[None], device=env.DEVICE),
+            do_atomic_virial=True,
+        )
+    monkeypatch.setenv("DP_CUDA_INFER", str(cuda_level))
+    monkeypatch.setenv("DP_TRITON_INFER", str(triton_level))
+    path = tmp_path / "sphere.pt2"
+    deserialize_to_file(
+        str(path), {"model": model.serialize()}, lower_kind="auto", with_comm=False
+    )
+    with zipfile.ZipFile(path) as archive:
+        metadata = json.loads(archive.read("model/extra/metadata.json"))
+    assert metadata["freeze_profile"] == [127, 30]
+    assert metadata["autotune_gemm"]
+    outputs = DeepPot(str(path)).eval(coords, None, types, atomic=True)
+    for key in ("force", "virial"):
+        assert reference[key].abs().max() > 1e-6
+    for key, actual in zip(
+        ("energy", "force", "virial", "atom_energy", "atom_virial"),
+        outputs,
+        strict=True,
+    ):
+        assert np.isfinite(actual).all(), key
+        expected = reference[key].detach().cpu()
+        _assert_close(torch.from_numpy(actual).reshape_as(expected), expected)
 
 
 @_CUDA

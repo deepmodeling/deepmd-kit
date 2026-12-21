@@ -1249,6 +1249,34 @@ class TestPtExptLoadPtNativeSpinDPA4(unittest.TestCase):
             self.ref["mask_mag"].reshape(-1),
         )
 
+        first = (energy, force, virial, force_mag, mask_mag)
+        types = np.asarray(self.ATYPE).reshape(-1)
+        order = np.roll(np.arange(types.size), 1)
+        coords = np.asarray(self.COORD).reshape(-1, 3)
+        spins = np.asarray(self.SPIN).reshape(-1, 3)
+        box = np.asarray(self.BOX).reshape(9)
+        other_coords = coords[order].copy()
+        other_coords[0, 0] += 0.05
+        other_spin = spins[order] * 0.8
+        other_box = box.copy()
+        other_box[0] = 13.2
+        second = dp.eval(other_coords, other_box, types[order], spin=other_spin)
+        batch = dp.eval(
+            np.stack([coords, other_coords]),
+            np.stack([box, other_box]),
+            np.stack([types, types[order]]),
+            spin=np.stack([spins, other_spin]),
+            mixed_type=True,
+        )
+        for actual, left, right in zip(batch, first, second, strict=True):
+            np.testing.assert_allclose(
+                actual,
+                np.concatenate([left, right]),
+                rtol=1e-9,
+                atol=1e-10,
+                equal_nan=False,
+            )
+
 
 class _SpinFilesMixin:
     """Build .pt + .pte for the chosen ``spin_config`` once per class."""

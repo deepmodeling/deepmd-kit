@@ -149,6 +149,10 @@ from deepmd.utils.finetune import (
 from deepmd.utils.out_stat import (
     ReduStatScanner,
 )
+from deepmd.utils.pt_checkpoint import (
+    apply_pt_checkpoint_defaults,
+    normalize_pt_model_params,
+)
 
 if torch.__version__.startswith("2"):
     import torch._dynamo
@@ -214,6 +218,18 @@ class Trainer:
         has_initial_state = resuming or init_frz_model is not None
         self.restart_training = restart_model is not None
         model_params = config["model"]
+        if resuming:
+            resume_state = torch.load(
+                resume_model, map_location="cpu", weights_only=True
+            )
+            if "model" in resume_state:
+                resume_state = resume_state["model"]
+            resume_model_params = resume_state.get("_extra_state", {}).get(
+                "model_params"
+            )
+            if isinstance(resume_model_params, dict):
+                apply_pt_checkpoint_defaults(model_params, resume_model_params)
+            del resume_state
         training_params = config["training"]
         optimizer_params = config.get("optimizer", {})
 
@@ -725,7 +741,9 @@ class Trainer:
                     new_state_dict = {}
                     target_state_dict = self.wrapper.state_dict()
                     # pretrained_model
-                    pretrained_model_params = state_dict["_extra_state"]["model_params"]
+                    pretrained_model_params = normalize_pt_model_params(
+                        state_dict["_extra_state"]["model_params"]
+                    )
                     with scoped_env_defaults(eval_env_defaults):
                         pretrained_model = get_model_for_wrapper(
                             pretrained_model_params
@@ -973,6 +991,22 @@ class Trainer:
                         f"[LoRA] injected: rank={_lora_cfg['rank']}, "
                         f"alpha={_lora_cfg.get('alpha', _lora_cfg['rank'])}"
                     )
+
+        self.bias_tasks = []
+        if self.change_bias_after_training and self.num_steps > self.start_step:
+            from deepmd.pt.model.model.spin_model import (
+                SpinModel,
+            )
+
+            for key, model in self.wrapper.model.items():
+                sampler = (
+                    self.get_sample_func[key]
+                    if self.multi_task
+                    else self.get_sample_func
+                )
+                if isinstance(model, SpinModel):
+                    model.validate_stat_sampler(sampler)
+                self.bias_tasks.append((model, sampler))
 
         if self.is_distributed:
             torch.cuda.set_device(LOCAL_RANK)
@@ -1773,21 +1807,12 @@ class Trainer:
                 self._discarded_training_batches,
             )
 
-        if self.change_bias_after_training and self.num_steps > self.start_step:
+        if self.bias_tasks:
             if self.rank == 0 or dist.get_rank() == 0:
-                if not self.multi_task:
-                    self.model = model_change_out_bias(
-                        self.model,
-                        self.get_sample_func,
-                        _bias_adjust_mode="change-by-statistic",
+                for model, sampler in self.bias_tasks:
+                    model_change_out_bias(
+                        model, sampler, _bias_adjust_mode="change-by-statistic"
                     )
-                else:
-                    for model_key in self.model_keys:
-                        self.model[model_key] = model_change_out_bias(
-                            self.model[model_key],
-                            self.get_sample_func[model_key],
-                            _bias_adjust_mode="change-by-statistic",
-                        )
             self._save_training_checkpoint(
                 step=self.num_steps - 1,
                 display_step=self.num_steps,

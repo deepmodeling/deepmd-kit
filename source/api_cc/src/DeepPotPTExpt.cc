@@ -1447,11 +1447,8 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
       // #18/A4): the exported graph lower consumes a pre-excluded payload and
       // never re-applies it -- same seam as the non-comm graph route, folded
       // into the assembly predicate so an excluded edge is never allocated.
-      const at::Tensor host_atype =
-          node_atype.to(torch::kCPU).to(torch::kInt64).contiguous();
       GraphTensorPack graph_pack = deepmd::assembleGraph(
-          skin_topology_, dcoord.data(),
-          host_atype.const_data_ptr<std::int64_t>(),
+          skin_topology_, dcoord.data(), atype_64.data(),
           pair_exclude_host_.empty() ? nullptr : pair_exclude_host_.data(),
           ntypes, static_cast<double>(rcut), graph_edge_fp32_,
           /*with_source_csr=*/true, device);
@@ -1532,14 +1529,12 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
       // extend_graph_aparam).
       at::Tensor graph_aparam =
           extend_graph_aparam(aparam_tensor, n_node_count, nloc, daparam);
-      const at::Tensor host_atype =
-          node_atype.to(torch::kCPU).to(torch::kInt64).contiguous();
       GraphTensorPack graph_pack = deepmd::assembleGraph(
-          skin_topology_, dcoord.data(),
-          host_atype.const_data_ptr<std::int64_t>(),
+          skin_topology_, dcoord.data(), atype_64.data(),
           pair_exclude_host_.empty() ? nullptr : pair_exclude_host_.data(),
           ntypes, static_cast<double>(rcut), graph_edge_fp32_,
-          graph_reads_source_csr_ || lower_input_is_canonical_, device);
+          graph_reads_source_csr_ || lower_input_is_canonical_,
+          lower_input_is_canonical_ ? torch::Device(torch::kCPU) : device);
       graph_pack.atype = node_atype;
       graph_pack.n_node = n_node_tensor;
       graph_pack.n_local = n_local_tensor;

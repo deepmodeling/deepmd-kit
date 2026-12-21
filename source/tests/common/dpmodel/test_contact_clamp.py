@@ -311,7 +311,7 @@ def test_support_must_be_positive(support) -> None:
         ContactClamp(TYPE_MAP, support=support)
 
 
-def _check_synchronized_contacts(rank: int, store: str) -> None:
+def _check_synchronized_contacts(rank: int, store: str, legacy_api: bool) -> None:
     import torch
     import torch.distributed as dist
 
@@ -333,7 +333,14 @@ def _check_synchronized_contacts(rank: int, store: str) -> None:
         "gloo", init_method=f"file://{store}", rank=rank, world_size=2
     )
     try:
-        synchronize_contact_edges(module)
+        # Expose only one name while still running the real Gloo collective.
+        gather = getattr(dist, "all_gather_single", None) or dist.all_gather_into_tensor
+        current, legacy = "all_gather_single", "all_gather_into_tensor"
+        available, absent = (legacy, current) if legacy_api else (current, legacy)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(dist, available, gather, raising=False)
+            patch.delattr(dist, absent, raising=False)
+            synchronize_contact_edges(module)
         torch.testing.assert_close(
             module.clamp.contacts[0, 1], values.new_tensor([0.5, 0.6])
         )
@@ -446,14 +453,19 @@ class TestTorchClamp:
         synchronize_contact_edges(module)
         np.testing.assert_array_equal(module.clamp.edges.numpy(), start.numpy())
 
-    def test_ranks_adopt_the_same_contact_record(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("legacy_api", [False, True], ids=["current", "legacy"])
+    def test_ranks_adopt_the_same_contact_record(
+        self, tmp_path: Path, legacy_api: bool
+    ) -> None:
         import torch.distributed as dist
         import torch.multiprocessing as mp
 
         if not dist.is_available() or not dist.is_gloo_available():
             pytest.skip("Gloo process groups are unavailable")
         mp.spawn(
-            _check_synchronized_contacts, args=(str(tmp_path / "store"),), nprocs=2
+            _check_synchronized_contacts,
+            args=(str(tmp_path / "store"), legacy_api),
+            nprocs=2,
         )
 
     def test_a_coincident_contact_keeps_the_read_gradient_finite(self) -> None:

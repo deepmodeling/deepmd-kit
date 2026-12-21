@@ -135,7 +135,9 @@ def synchronize_contact_edges(module: torch.nn.Module) -> None:
     world_size = dist.get_world_size()
     # The collective concatenates the inputs of the ranks into one flat output.
     gathered = flat.new_empty(world_size * flat.numel())
-    dist.all_gather_into_tensor(gathered, flat)
+    # PyTorch 2.13 deprecated the old name for this collective.
+    all_gather = getattr(dist, "all_gather_single", None) or dist.all_gather_into_tensor
+    all_gather(gathered, flat)
     gathered = gathered.reshape(world_size, flat.numel())
     offset = 0
     for clamp in clamps:

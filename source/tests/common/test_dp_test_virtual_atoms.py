@@ -14,6 +14,9 @@ from deepmd.infer.model_test.base import (
 from deepmd.infer.model_test.ener import (
     EnerTester,
 )
+from deepmd.utils.eval_metrics import (
+    compute_full_validation_energy_metrics,
+)
 from deepmd.utils.weight_avg import (
     merge_weighted_errors,
     weighted_average,
@@ -48,9 +51,9 @@ class _Evaluator:
         """Return controlled predictions in the energy-model output order."""
         nframes = len(coord)
         return (
-            np.zeros((nframes, 1)),
+            np.full((nframes, 1), 2.0),
             self.force,
-            np.zeros((nframes, 9)),
+            np.full((nframes, 9), 1.0),
             self.hessian,
         )
 
@@ -63,6 +66,7 @@ def _evaluate(
     find_force=1.0,
     mixed_type=True,
     zero_real_pref=False,
+    periodic=False,
 ):
     """Evaluate padding cases together and per frame for reduction checks."""
     types = np.asarray(types)
@@ -79,21 +83,21 @@ def _evaluate(
         atom_pref[valid] = 0.0
     labels = {
         "type": types,
-        "box": np.zeros((nframes, 9)),
+        "box": np.tile(np.eye(3).reshape(1, 9), (nframes, 1)),
         "coord": np.zeros((nframes, natoms * 3)),
-        "energy": np.zeros((nframes, 1)),
-        "virial": np.zeros((nframes, 9)),
+        "energy": np.full((nframes, 1), 6.0),
+        "virial": np.full((nframes, 9), 4.0),
         "force": np.zeros_like(force),
         "hessian": np.zeros((nframes, (natoms * 3) ** 2)),
         "atom_pref": atom_pref,
-        "find_energy": 0.0,
+        "find_energy": float(periodic),
         "find_force": find_force,
-        "find_virial": 0.0,
+        "find_virial": float(periodic),
         "find_atom_pref": 1.0,
     }
     context = ChunkContext("padding", detail_file, False, 0)
     tester = EnerTester(_Evaluator(force, hessian), atomic=False)
-    data = SimpleNamespace(mixed_type=mixed_type, pbc=False)
+    data = SimpleNamespace(mixed_type=mixed_type, pbc=periodic)
     errors = tester.evaluate_chunk(data, labels, context)
 
     chunks = []
@@ -178,9 +182,93 @@ def test_missing_force_labels_do_not_report_force():
     assert errors.keys() == {"mae_h", "rmse_h"}
 
 
-def test_padding_keeps_detail_file_layout(tmp_path):
-    """Detail files retain the padded force and Hessian row counts."""
-    detail = str(tmp_path / "details")
-    _evaluate([[0, -1], [-1, 0]], 10.0, detail_file=detail)
-    assert np.loadtxt(detail + ".f.out").shape == (4, 6)
-    assert np.loadtxt(detail + ".h.out").shape == (72, 2)
+def test_per_atom_metrics_match_details(tmp_path):
+    detail = str(tmp_path / "counts")
+    types = np.array([[0, -1], [0, 1], [-1, -1]])
+    validation = compute_full_validation_energy_metrics(
+        {"energy": np.full((3, 1), 2.0), "virial": np.ones((3, 9))},
+        {
+            "type": types,
+            "energy": np.full((3, 1), 6.0),
+            "virial": np.full((3, 9), 4.0),
+            "find_energy": 1.0,
+            "find_virial": 1.0,
+        },
+        2,
+        True,
+    )
+    errors, chunks, *_ = _evaluate(types, 10.0, detail_file=detail, periodic=True)
+    assert np.loadtxt(detail + ".f.out").shape == (6, 6)
+    assert np.loadtxt(detail + ".h.out").shape == (108, 2)
+    for key, ref, pred, size in [("e", 6, 2, 1), ("v", 4, 1, 9)]:
+        rows = np.loadtxt(f"{detail}.{key}_peratom.out")
+        expected = np.repeat(
+            [[ref, pred], [ref / 2, pred / 2], [np.nan, np.nan]], size, axis=1
+        )
+        np.testing.assert_allclose(rows, expected)
+        diff = rows[:2, 0] - rows[:2, size]
+        for metric in ("mae", "rmse"):
+            np.testing.assert_allclose(
+                validation[f"{metric}_{key}_per_atom"], errors[f"{metric}_{key}a"]
+            )
+        for result in (errors, merge_weighted_errors(chunks)):
+            np.testing.assert_allclose(
+                result[f"mae_{key}a"], (np.mean(abs(diff)), 2 * size)
+            )
+            np.testing.assert_allclose(
+                result[f"rmse_{key}a"], (np.sqrt(np.mean(diff**2)), 2 * size)
+            )
+            np.testing.assert_allclose(result[f"rmse_{key}"], (ref - pred, 3 * size))
+
+
+@pytest.mark.parametrize("metric", ["e", "v"])
+def test_resume_per_atom_ranking(tmp_path, metric):
+    from deepmd.dpmodel.train.validation import (
+        FullValidatorBase,
+    )
+
+    class Validator(FullValidatorBase):
+        def evaluate_all_systems(self):
+            raise NotImplementedError
+
+    state = {
+        "full_validation_metric": f"{metric}:mae",
+        "full_validation_topk_records": [{"step": 1, "metric": 0.5}],
+    }
+    old = tmp_path / "best.ckpt-1.t-1.pt"
+    old.write_bytes(b"original")
+
+    def resume():
+        return Validator(
+            validating_params={
+                "validation_metric": f"{metric}:mae",
+                "full_validation": True,
+            },
+            state_store=state,
+            num_steps=10,
+            rank=0,
+            restart_training=True,
+            checkpoint_dir=tmp_path,
+            best_checkpoint_suffix=".pt",
+        )
+
+    validator = resume()
+    scores = compute_full_validation_energy_metrics(
+        {"energy": np.ones((2, 1)), "virial": np.ones((2, 9))},
+        {
+            "type": np.array([[0, -1], [0, 1]]),
+            "energy": np.zeros((2, 1)),
+            "virial": np.zeros((2, 9)),
+            "find_energy": 1.0,
+            "find_virial": 1.0,
+        },
+        2,
+        True,
+    )
+    score = scores[f"mae_{metric}_per_atom"][0]
+    assert score == pytest.approx(0.75)
+    path = validator._update_best_state(display_step=2, selected_metric_value=score)
+    assert path is not None
+    validator._best_checkpoint_path(2, 1).touch()
+    assert resume().topk_records[0].step == 2
+    assert old.read_bytes() == b"original"

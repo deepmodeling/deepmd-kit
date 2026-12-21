@@ -440,29 +440,9 @@ void PairDPA4SpinKokkos<DeviceType>::compute(int eflag, int vflag) {
   }
 
   if (cvflag_atom) {
-    // Centroid per-atom virial is reported on owned atoms. Contributions
-    // carried by extended ghost nodes are folded to their owners explicitly
-    // because the KOKKOS full-list path runs with newton pair disabled.
-    auto h_av = Kokkos::create_mirror_view(d_atom_virial);
-    Kokkos::deep_copy(h_av, d_atom_virial);
-    auto h_m2l = compact_graph.k_model2loc.view_host();
-    const double vscale = scale[1][1] * ener_unit_cvt_factor;
-    const int map9[9] = {0, 4, 8, 3, 6, 7, 1, 2, 5};
-    std::vector<double> atom_virial(static_cast<std::size_t>(9) * nall, 0.0);
-    for (int m = 0; m < nnode_m; ++m) {
-      const int ii = h_m2l(m);
-      for (int k = 0; k < 9; ++k) {
-        atom_virial[9 * ii + k] = vscale * h_av(9 * m + map9[k]);
-      }
-    }
-    if (multi_rank) {
-      ghost_fold.fold(comm, world, this, atom_virial, 9);
-    }
-    for (int i = 0; i < nlocal; ++i) {
-      for (int k = 0; k < 9; ++k) {
-        cvatom[i][k] += atom_virial[9 * i + k];
-      }
-    }
+    compact_graph.add_atom_virials(d_atom_virial,
+                                   scale[1][1] * ener_unit_cvt_factor, cvatom,
+                                   ghost_fold, this);
   }
 
   // === Evaluate the further models of an ensemble ===

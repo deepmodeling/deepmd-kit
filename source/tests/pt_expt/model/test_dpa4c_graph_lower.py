@@ -728,25 +728,25 @@ def test_graph_force_loss_trains_descriptor() -> None:
 
 def test_graph_export() -> None:
     model = get_model(_config()).to("cpu").eval()
-    exported, _metadata, _model_json, _output_keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
         lower_kind="graph",
         do_atomic_virial=True,
     )
-    assert isinstance(exported, torch.export.ExportedProgram)
+    assert isinstance(lower.program, torch.export.ExportedProgram)
 
 
 def test_compressed_graph_export(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     model = get_model(_compressed_config()).to("cpu").eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    exported, metadata, _model_json, _output_keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
         lower_kind="graph",
         do_atomic_virial=True,
     )
-    assert isinstance(exported, torch.export.ExportedProgram)
-    assert metadata["graph_edge_dtype"] == "float32"
+    assert isinstance(lower.program, torch.export.ExportedProgram)
+    assert lower.metadata["graph_edge_dtype"] == "float32"
 
 
 def test_charge_state_with_comm_is_rejected_before_compilation(
@@ -761,11 +761,10 @@ def test_charge_state_with_comm_is_rejected_before_compilation(
     monkeypatch.setattr(
         serialization,
         "_trace_and_export",
-        lambda *args, **kwargs: (
-            object(),
-            {"has_comm_artifact": True},
-            {},
-            [],
+        lambda *args, **kwargs: serialization._TracedLower(
+            program=object(),
+            metadata={"has_comm_artifact": True, "output_keys": []},
+            cuda_profile=None,
         ),
     )
     monkeypatch.setattr(
@@ -796,17 +795,17 @@ def test_compact_canonical_graph_export(
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     model = get_model(_compressed_config(channels)).to("cpu").eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    exported, metadata, _model_json, _output_keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
         lower_kind="dpa_canonical",
         do_atomic_virial=True,
     )
-    assert isinstance(exported, torch.export.ExportedProgram)
-    assert metadata["lower_input_kind"] == "dpa_canonical"
-    assert metadata["canonical_evaluator"] == "dpa4c"
-    assert metadata["graph_edge_dtype"] == "float32"
-    assert metadata["canonical_index_dtype"] == "auto"
-    assert metadata["canonical_index_storage"] == "byte_words"
+    assert isinstance(lower.program, torch.export.ExportedProgram)
+    assert lower.metadata["lower_input_kind"] == "dpa_canonical"
+    assert lower.metadata["canonical_evaluator"] == "dpa4c"
+    assert lower.metadata["graph_edge_dtype"] == "float32"
+    assert lower.metadata["canonical_index_dtype"] == "auto"
+    assert lower.metadata["canonical_index_storage"] == "byte_words"
 
 
 @_GPU
@@ -829,7 +828,7 @@ def test_compact_canonical_export_accepts_source_csr_placeholders(
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     model = get_model(_compressed_config(channels)).to("cpu").eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    exported, _metadata, _model_json, _output_keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
         lower_kind="dpa_canonical",
         do_atomic_virial=True,
@@ -839,11 +838,11 @@ def test_compact_canonical_export_accepts_source_csr_placeholders(
     # device the program was exported for.
     device = next(
         node.meta["val"].device
-        for node in exported.graph_module.graph.nodes
+        for node in lower.program.graph_module.graph.nodes
         if node.op == "placeholder"
     )
     inputs = build_synthetic_canonical_graph_inputs(model, 4096, device=device)
-    program = exported.module()
+    program = lower.program.module()
     complete = program(*inputs)
     declined = program(*inputs[:6], inputs[6].new_zeros(2), inputs[7].new_zeros(2))
     assert complete["atom_virial"].any()
@@ -873,17 +872,17 @@ def test_a_multi_block_export_reads_its_border_plan(
     config["descriptor"]["n_blocks"] = 2
     model = get_model(config).to("cpu").eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    exported, metadata, _model_json, _output_keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
         lower_kind="dpa_canonical",
         do_atomic_virial=True,
     )
-    assert metadata["has_message_passing"]
-    assert metadata["canonical_requires_reciprocal"]
-    user_inputs = exported.graph_signature.user_inputs
+    assert lower.metadata["has_message_passing"]
+    assert lower.metadata["canonical_requires_reciprocal"]
+    user_inputs = lower.program.graph_signature.user_inputs
     placeholders = {
         node.name: node
-        for node in exported.graph_module.graph.nodes
+        for node in lower.program.graph_module.graph.nodes
         if node.op == "placeholder"
     }
     for name, expected in zip(
@@ -1031,18 +1030,18 @@ def test_a_case_embedding_reaches_the_fused_fitting_operator(
     config["fitting_net"]["dim_case_embd"] = 3
     model = get_model(config).to(env.DEVICE).eval()
     model.get_fitting_net().set_case_embd(1)
-    exported, metadata, _model_json, _output_keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
         lower_kind="graph",
         do_atomic_virial=True,
     )
-    targets = {str(node.target) for node in exported.graph_module.graph.nodes}
+    targets = {str(node.target) for node in lower.program.graph_module.graph.nodes}
     assert "deepmd.graph_fitting.default" in targets
-    dtype = getattr(torch, metadata["graph_edge_dtype"])
+    dtype = getattr(torch, lower.metadata["graph_edge_dtype"])
     sample = build_synthetic_graph_inputs(
         model, e_max=None, nframes=2, nloc=7, dtype=dtype, device=env.DEVICE
     )
-    _assert_exported_outputs(exported.module()(*sample), _run_graph(model, dtype))
+    _assert_exported_outputs(lower.program.module()(*sample), _run_graph(model, dtype))
 
 
 @_GPU
@@ -1066,7 +1065,7 @@ def test_a_case_embedding_deploys_on_the_compact_canonical_lower(
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     data = {"model": model.serialize()}
     assert _resolve_lower_kind("model.pt2", data, "auto") == "dpa_canonical"
-    exported, _metadata, _model_json, _output_keys = _trace_and_export(
+    lower = _trace_and_export(
         data,
         lower_kind="dpa_canonical",
         do_atomic_virial=True,
@@ -1099,7 +1098,7 @@ def test_a_case_embedding_deploys_on_the_compact_canonical_lower(
         graph.source_row_ptr,
         graph.source_order[:physical].to(torch.int64).contiguous(),
     )
-    deployed = exported.module()(*inputs)
+    deployed = lower.program.module()(*inputs)
     _assert_exported_outputs(deployed, reference)
 
 
@@ -1173,16 +1172,16 @@ def test_an_uncompressed_export_keeps_the_charge_state_as_a_runtime_input() -> N
     config["descriptor"]["add_chg_spin_ebd"] = True
     config["descriptor"]["default_chg_spin"] = [2.0, 3.0]
     model = get_model(config).to("cpu").eval()
-    exported, metadata, _model_json, _output_keys = _trace_and_export(
+    lower = _trace_and_export(
         {"model": model.serialize()},
         lower_kind="graph",
         do_atomic_virial=True,
     )
-    assert metadata["dim_chg_spin"] == 2
-    assert metadata["default_chg_spin"] == [2.0, 3.0]
+    assert lower.metadata["dim_chg_spin"] == 2
+    assert lower.metadata["default_chg_spin"] == [2.0, 3.0]
     placeholders = [
         node.name
-        for node in exported.graph_module.graph.nodes
+        for node in lower.program.graph_module.graph.nodes
         if node.op == "placeholder"
     ]
     assert placeholders[-1].startswith("charge_spin")

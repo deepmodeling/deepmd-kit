@@ -207,6 +207,10 @@ from deepmd.utils.data_system import (
 from deepmd.utils.finetune import (
     warn_configuration_mismatch_during_finetune,
 )
+from deepmd.utils.pt_checkpoint import (
+    apply_pt_checkpoint_defaults,
+    normalize_pt_model_params,
+)
 from deepmd.utils.stat_file import (
     StatFileSpec,
     open_stat_file,
@@ -1959,7 +1963,28 @@ class Trainer(AbstractTrainer):
         self.restart_training = restart_model is not None
 
         model_params = config["model"]
+        if resuming and not resume_model.endswith((".pte", ".pt2")):
+            resume_state = torch.load(
+                resume_model, map_location="cpu", weights_only=True
+            )
+            if "model" in resume_state:
+                resume_state = resume_state["model"]
+            resume_model_params = resume_state.get("_extra_state", {}).get(
+                "model_params"
+            )
+            if isinstance(resume_model_params, dict):
+                apply_pt_checkpoint_defaults(model_params, resume_model_params)
+            del resume_state
         training_params = config["training"]
+        self.tensorboard_dir = (
+            training_params.get("tensorboard_log_dir", "log")
+            if training_params.get("tensorboard")
+            else None
+        )
+        self.tensorboard_freq = training_params.get("tensorboard_freq", 1)
+        if self.tensorboard_dir is not None and self.tensorboard_freq < 1:
+            raise ValueError("tensorboard_freq must be positive")
+        self.writer = None
         self._configured_data_seed = training_params.get("seed")
         optimizer_params = config.get("optimizer", {})
         validating_params = config.get("validating", {}) or {}
@@ -2364,7 +2389,9 @@ class Trainer(AbstractTrainer):
                     pretrained_model_params = data["model_def_script"]
                     pretrained_model = BaseModel.deserialize(data["model"]).to(DEVICE)
                 else:
-                    pretrained_model_params = state_dict["_extra_state"]["model_params"]
+                    pretrained_model_params = normalize_pt_model_params(
+                        state_dict["_extra_state"]["model_params"]
+                    )
 
                 # Build pretrained model (single-task or multi-task)
                 if "model_dict" not in pretrained_model_params:
@@ -2575,6 +2602,18 @@ class Trainer(AbstractTrainer):
                 # the same architecture initializes the plain part of an MoE
                 # model; the terms of MoE keep their initial zero.
                 target_state = self._unwrapped.state_dict()
+                # Keep the effective model parameters from the current
+                # construction.  Legacy checkpoints omit property
+                # ``distinguish_types``; restoring their extra state here
+                # would make a subsequent save lose an explicit config value.
+                current_extra_state = target_state["_extra_state"]
+                if self.restart_training:
+                    state_dict["_extra_state"] = {
+                        **state_dict.get("_extra_state", {}),
+                        "model_params": current_extra_state["model_params"],
+                    }
+                else:
+                    state_dict["_extra_state"] = current_extra_state
                 check_expert_state(
                     [name for name in target_state if name not in state_dict],
                     [name for name in state_dict if name not in target_state],
@@ -3708,6 +3747,51 @@ class Trainer(AbstractTrainer):
     def on_train_begin(self, tasks: TrainingTaskCollection) -> None:
         """Switch the wrapper to training mode."""
         self.wrapper.train()
+        if self.tensorboard_dir is not None:
+            self._last_event_time = time.monotonic()
+            if self.rank_context.is_chief:
+                from torch.utils.tensorboard import (
+                    SummaryWriter,
+                )
+
+                self.writer = SummaryWriter(
+                    log_dir=self.tensorboard_dir,
+                    purge_step=self.start_step + 1,
+                )
+
+    def on_train_end(self, tasks: TrainingTaskCollection) -> None:
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except Exception:
+                if not self._training_failed:
+                    raise
+                log.exception("Could not close the training writer")
+            finally:
+                self.writer = None
+
+    def _write_train_event(
+        self, task_key: str, step: int, metrics: dict[str, Any], lr: float
+    ) -> None:
+        values = self._more_loss_to_float(metrics)
+        records = [(task_key, values)]
+        if self.is_distributed:
+            records = [None] * self.world_size if self.rank_context.is_chief else None
+            dist.gather_object((task_key, values), records, dst=0)
+        if self.writer is None:
+            return
+        grouped = {}
+        for task_name, rank_values in records:
+            for key, value in rank_values.items():
+                grouped.setdefault((task_name, key), []).append(value)
+        for (task_name, key), samples in grouped.items():
+            self.writer.add_scalar(f"{task_name}/train/{key}", np.mean(samples), step)
+        self.writer.add_scalar("train/learning_rate", lr, step)
+        now = time.monotonic()
+        self.writer.add_scalar(
+            "train/interval_seconds", now - self._last_event_time, step
+        )
+        self._last_event_time = now
 
     def collect_display_results(
         self,
@@ -3774,6 +3858,10 @@ class Trainer(AbstractTrainer):
         synchronize_contact_edges(self.wrapper)
         if self.model_ema is not None:
             self.model_ema.update()
+        if self.tensorboard_dir is not None and (
+            step == 0 or (step + 1) % self.tensorboard_freq == 0
+        ):
+            self._write_train_event(task_key, step + 1, more_loss, cur_lr_sched)
         return TrainStepResult(
             task_key=task_key,
             step=step,
@@ -3856,6 +3944,9 @@ class Trainer(AbstractTrainer):
             valid_results = {
                 key: value / sum_natoms for key, value in valid_results.items()
             }
+        if self.writer is not None:
+            for key, value in valid_results.items():
+                self.writer.add_scalar(f"{task.key}/validation/{key}", value, step + 1)
         return valid_results
 
     def learning_rate(self, step: int) -> float:

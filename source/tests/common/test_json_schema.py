@@ -222,19 +222,21 @@ def test_multi_task_branch_preset_and_shared_references(
 
 
 @pytest.mark.parametrize("descriptor", ["dpa4", "dpa4c"])
+@pytest.mark.parametrize("scheme", ["native:soc", "native:nonsoc"])
 def test_native_mode_has_one_public_configuration_entry(
-    validators: dict[bool, Draft202012Validator], descriptor: str
+    validators: dict[bool, Draft202012Validator], descriptor: str, scheme: str
 ) -> None:
     data = _input(
         {
             "type_map": ["Fe"],
             "descriptor": {"type": descriptor},
             "fitting_net": {"type": "ener"},
-            "spin": {"scheme": "native:exchange", "use_spin": [True]},
+            "spin": {"scheme": scheme, "use_spin": [True]},
         }
     )
     _assert_valid(validators[False], data)
     normalized = normalize(data)
+    assert normalized["model"]["spin"]["scheme"] == scheme
     assert "spin_mode" not in normalized["model"]["descriptor"]
     data["model"]["descriptor"]["spin_mode"] = "exchange"
     with pytest.raises(ArgumentKeyError, match="spin_mode"):
