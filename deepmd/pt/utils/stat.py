@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import functools
 import logging
 from collections import (
     defaultdict,
 )
 from collections.abc import (
     Callable,
+    Iterator,
     Sequence,
 )
 from typing import (
@@ -22,6 +24,10 @@ from deepmd.pt.utils import (
 )
 from deepmd.pt.utils.auto_batch_size import (
     AutoBatchSize,
+)
+from deepmd.pt.utils.dataset import (
+    collate_batch,
+    collate_stat_batches,
 )
 from deepmd.pt.utils.utils import (
     dict_to_device,
@@ -155,6 +161,45 @@ def select_batch_frames(
     return selected
 
 
+class _SingleBatchDrawIterable:
+    """Re-iterable adapter wrapping each pre-collated batch in a 1-item draw."""
+
+    def __init__(self, dataloader: Any) -> None:
+        self._dataloader = dataloader
+
+    def __iter__(self) -> Iterator[list[dict[str, Any]]]:
+        for batch in self._dataloader:
+            yield [batch]
+
+    def __len__(self) -> int:
+        return len(self._dataloader)
+
+
+def _stat_batches_loader(dataloader: Any) -> Any:
+    """Wrap a statistics dataloader to partition frames before collation.
+
+    For a PyTorch :class:`~torch.utils.data.DataLoader` with auto-collation
+    (``batch_sampler is not None``), construct a statistics-only CPU
+    ``DataLoader`` reusing ``dataloader.dataset`` and
+    ``dataloader.batch_sampler`` while wrapping ``dataloader.collate_fn`` with
+    :func:`~deepmd.pt.utils.dataset.collate_stat_batches`. Each draw partitions
+    raw frames by label availability before scalar ``find_*`` flags collapse,
+    leaving the original training ``DataLoader`` untouched.
+    """
+    if isinstance(dataloader, DataLoader) and dataloader.batch_sampler is not None:
+        base_collate = dataloader.collate_fn or collate_batch
+        with torch.device("cpu"):
+            return DataLoader(
+                dataloader.dataset,
+                batch_sampler=dataloader.batch_sampler,
+                num_workers=0,
+                collate_fn=functools.partial(
+                    collate_stat_batches, collate_fn=base_collate
+                ),
+            )
+    return _SingleBatchDrawIterable(dataloader)
+
+
 def make_stat_input(
     datasets: list[Any],
     dataloaders: list[Any],
@@ -205,29 +250,38 @@ def make_stat_input(
         normalized_batches: list[dict[str, Any]] = []
         with torch.device("cpu"):
             dataloader = dataloaders[system_index]
+            # Partition raw frames before collation so mixed labeled/unlabeled
+            # frames in one batch never collapse find_* flags to batch[0],
+            # while keeping the original training dataloader untouched.
+            stat_loader = _stat_batches_loader(dataloader)
             dataloader_size = len(dataloader)
             target_batches = min(nbatches, dataloader_size)
             scan_limit = dataloader_size if filter_enabled else target_batches
-            iterator = iter(dataloader)
+            iterator = iter(stat_loader)
             accepted_batches = 0
             scanned_batches = 0
             while accepted_batches < target_batches and scanned_batches < scan_limit:
                 try:
-                    stat_data = next(iterator)
+                    raw_draw_batches = next(iterator)
                 except StopIteration:
-                    iterator = iter(dataloader)
+                    iterator = iter(stat_loader)
                     try:
-                        stat_data = next(iterator)
+                        raw_draw_batches = next(iterator)
                     except StopIteration:
                         break
                 scanned_batches += 1
-                frame_mask = pair_margin_frame_mask(stat_data, filter_enabled)
-                if frame_mask is not None and not torch.any(frame_mask):
+                draw_batches: list[dict[str, Any]] = []
+                for stat_data in raw_draw_batches:
+                    frame_mask = pair_margin_frame_mask(stat_data, filter_enabled)
+                    if frame_mask is not None and not torch.any(frame_mask):
+                        continue
+                    if frame_mask is not None:
+                        stat_data = select_batch_frames(stat_data, frame_mask)
+                    draw_batches.append(_normalize_pt_stat_batch(stat_data))
+                if not draw_batches:
                     continue
-                if frame_mask is not None:
-                    stat_data = select_batch_frames(stat_data, frame_mask)
+                normalized_batches.extend(draw_batches)
                 accepted_batches += 1
-                normalized_batches.append(_normalize_pt_stat_batch(stat_data))
             # Group sampled batches with the shared compatibility policy so
             # batches with differing keys, layouts, or find_* masks stay in
             # separate accumulators and never overwrite earlier find_* flags.
@@ -416,8 +470,8 @@ def _full_pass_loader(dataloader: Any) -> Any:
     Training loaders may carry a distributed or weighted sampler, which would
     hide part of the data from a scan that is meant to be exhaustive.
     """
-    if dataloader.batch_size is None:
-        # a custom batch sampler owns the batching; leave it alone
+    if not isinstance(dataloader, DataLoader) or dataloader.batch_size is None:
+        # a custom batch sampler (or non-DataLoader iterable) owns the batching; leave it alone
         return dataloader
     with torch.device("cpu"):
         return DataLoader(
@@ -487,32 +541,36 @@ def scan_redu_stats(
                 if filter_enabled_by_system is None
                 else filter_enabled_by_system[system_index]
             )
-            for batch in _full_pass_loader(dataloader):
-                frame_mask = pair_margin_frame_mask(batch, filter_enabled)
-                if frame_mask is not None:
-                    if not torch.any(frame_mask):
-                        continue
-                    batch = select_batch_frames(batch, frame_mask)
-                natoms_key = (
-                    "real_natoms_vec" if "real_natoms_vec" in batch else "natoms"
-                )
-                # natoms is [nframes, 2 + ntypes]; the first two are nall/nloc
-                natoms = to_numpy_array(batch[natoms_key])[:, 2:]
-                natoms_total += natoms.sum(axis=0).astype(np.int64)
-                nframes += natoms.shape[0]
-                for key in keys:
-                    if key not in batch or float(batch.get(f"find_{key}", 0.0)) <= 0.0:
-                        continue
-                    label = to_numpy_array(batch[key])
-                    if key not in stats:
-                        var_shape = list(label.shape[1:])
-                        stats[key] = ReduStatAccumulator(
-                            ntypes,
-                            int(np.prod(var_shape)) if var_shape else 1,
-                            var_shape,
-                            intensive=intensive,
-                        )
-                    stats[key].add(label, natoms)
+            for raw_draw_batches in _stat_batches_loader(_full_pass_loader(dataloader)):
+                for batch in raw_draw_batches:
+                    frame_mask = pair_margin_frame_mask(batch, filter_enabled)
+                    if frame_mask is not None:
+                        if not torch.any(frame_mask):
+                            continue
+                        batch = select_batch_frames(batch, frame_mask)
+                    natoms_key = (
+                        "real_natoms_vec" if "real_natoms_vec" in batch else "natoms"
+                    )
+                    # natoms is [nframes, 2 + ntypes]; the first two are nall/nloc
+                    natoms = to_numpy_array(batch[natoms_key])[:, 2:]
+                    natoms_total += natoms.sum(axis=0).astype(np.int64)
+                    nframes += natoms.shape[0]
+                    for key in keys:
+                        if (
+                            key not in batch
+                            or float(batch.get(f"find_{key}", 0.0)) <= 0.0
+                        ):
+                            continue
+                        label = to_numpy_array(batch[key])
+                        if key not in stats:
+                            var_shape = list(label.shape[1:])
+                            stats[key] = ReduStatAccumulator(
+                                ntypes,
+                                int(np.prod(var_shape)) if var_shape else 1,
+                                var_shape,
+                                intensive=intensive,
+                            )
+                        stats[key].add(label, natoms)
     log.info(
         "Scanned %d frames; %d of %d types observed",
         nframes,

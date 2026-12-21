@@ -279,6 +279,8 @@ _NON_BIAS_FIND_KEYS = frozenset(
 
 def _find_flag_is_available(value: Any) -> bool:
     """Return whether one scalar ``find_*`` flag indicates label availability."""
+    if value is None:
+        return False
     return bool(float(value) > 0.5)
 
 
@@ -297,6 +299,56 @@ def label_availability(
         if key.startswith("find_")
         and (include_filter_flags or key != "find_pair_margin")
     }
+
+
+def frame_label_signature(
+    frame: Mapping[str, Any],
+) -> tuple[
+    frozenset[str],
+    frozenset[str],
+    tuple[int, ...] | None,
+    tuple[tuple[str, bool], ...],
+]:
+    """Return the pre-merge homogeneity signature of one frame dictionary.
+
+    Shared by NumPy mixed-batch statistics draws and the PyTorch statistics
+    collator. Frames sharing this signature have identical keys, ``None``-valued
+    fields, PBC ``default_mesh`` shape (when present), and boolean availability
+    for every ``find_*`` flag (including ``find_pair_margin``). Partitioning by
+    this signature before merging or collating ensures scalar ``find_*`` flags
+    copied from the first frame faithfully describe every frame in the batch.
+    """
+    default_mesh = frame.get("default_mesh")
+    if default_mesh is None:
+        mesh_shape: tuple[int, ...] | None = None
+    elif hasattr(default_mesh, "shape"):
+        mesh_shape = tuple(int(dim) for dim in default_mesh.shape)
+    else:
+        mesh_shape = tuple(np.asarray(default_mesh).shape)
+    return (
+        frozenset(frame.keys()),
+        frozenset(key for key, value in frame.items() if value is None),
+        mesh_shape,
+        tuple(sorted(label_availability(frame, include_filter_flags=True).items())),
+    )
+
+
+def partition_frames_by_label_availability(
+    frames: Sequence[dict[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """Partition frames by :func:`frame_label_signature`, preserving first-seen order."""
+    groups: dict[
+        tuple[
+            frozenset[str],
+            frozenset[str],
+            tuple[int, ...] | None,
+            tuple[tuple[str, bool], ...],
+        ],
+        list[dict[str, Any]],
+    ] = {}
+    for frame in frames:
+        groups.setdefault(frame_label_signature(frame), []).append(frame)
+    return list(groups.values())
 
 
 def batch_has_output_label(batch: Mapping[str, Any], key: str) -> bool:

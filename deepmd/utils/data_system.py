@@ -628,47 +628,23 @@ class DeepmdDataSystem:
         """Return one statistical draw as availability-homogeneous batches.
 
         Standard systems draw a single system batch as usual. Under
-        ``batch_size="mixed:N"``, the ``N`` singleton draws are partitioned by
-        exact keys, ``None``-valued fields, ``default_mesh`` shape, and all
-        ``find_*`` availability flags before calling :meth:`_merge_batch_data`,
-        so merging never overwrites later frames' label availability with the
-        first draw's scalar ``find_*`` flags.
+        ``batch_size="mixed:N"``, the ``N`` singleton draws are partitioned via
+        :func:`deepmd.utils.model_stat.partition_frames_by_label_availability`
+        before calling :meth:`_merge_batch_data`, so merging never overwrites
+        later frames' label availability with the first draw's scalar
+        ``find_*`` flags.
         """
         if not self.mixed_systems:
             return [self.get_batch(sys_idx=sys_idx)]
         from deepmd.utils.model_stat import (
-            label_availability,
+            partition_frames_by_label_availability,
         )
 
         frames = self._draw_mixed_batch_frames()
-        # Preserve first-seen partition order while keeping frames with
-        # differing label availability, key sets, None presence, or PBC mesh
-        # encoding separate before _merge_batch_data collapses find_* to
-        # batch_data[0]'s scalar flags.
-        groups: dict[
-            tuple[
-                frozenset[str],
-                frozenset[str],
-                tuple[int, ...] | None,
-                tuple[tuple[str, bool], ...],
-            ],
-            list[dict[str, Any]],
-        ] = {}
-        for frame in frames:
-            default_mesh = frame.get("default_mesh")
-            mesh_shape = (
-                None if default_mesh is None else tuple(np.asarray(default_mesh).shape)
-            )
-            group_key = (
-                frozenset(frame.keys()),
-                frozenset(key for key, value in frame.items() if value is None),
-                mesh_shape,
-                tuple(
-                    sorted(label_availability(frame, include_filter_flags=True).items())
-                ),
-            )
-            groups.setdefault(group_key, []).append(frame)
-        return [self._merge_batch_data(group) for group in groups.values()]
+        return [
+            self._merge_batch_data(group)
+            for group in partition_frames_by_label_availability(frames)
+        ]
 
     def _merge_batch_data(self, batch_data: list[dict]) -> dict:
         """Merge batch data from different systems.

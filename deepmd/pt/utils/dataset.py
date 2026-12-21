@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 
+from collections.abc import (
+    Callable,
+    Mapping,
+)
 from typing import (
     Any,
 )
@@ -24,6 +28,9 @@ from deepmd.utils.data import (
     DataRequirementItem,
     DeepmdData,
 )
+from deepmd.utils.model_stat import (
+    partition_frames_by_label_availability,
+)
 
 
 def collate_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
@@ -45,6 +52,29 @@ def collate_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
                     [torch.as_tensor(d[key]) for d in batch]
                 )
     return result
+
+
+def collate_stat_batches(
+    batch: list[dict[str, Any]],
+    collate_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] = collate_batch,
+) -> list[dict[str, Any]]:
+    """Partition raw frames by label availability before collating for statistics.
+
+    Normal training batches use :func:`collate_batch`, which copies scalar
+    ``find_*`` flags from ``batch[0]``. During statistics collection, frames
+    drawn together from different sets of one system may disagree on label
+    availability; partitioning them via
+    :func:`deepmd.utils.model_stat.partition_frames_by_label_availability`
+    before calling ``collate_fn`` keeps each collated sub-batch homogeneous
+    without changing normal training batches.
+    """
+    if not batch:
+        return []
+    if not all(isinstance(frame, Mapping) for frame in batch):
+        return [collate_fn(batch)]
+    return [
+        collate_fn(group) for group in partition_frames_by_label_availability(batch)
+    ]
 
 
 class DeepmdDataSetForLoader(Dataset):

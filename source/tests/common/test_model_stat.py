@@ -35,8 +35,10 @@ from deepmd.utils.model_stat import (
     accumulate_sampled_coverage,
     batches_are_compatible,
     collect_batches,
+    frame_label_signature,
     group_compatible_batches,
     make_stat_input,
+    partition_frames_by_label_availability,
     select_missing_type_batches,
     supplement_missing_type_entries,
 )
@@ -1476,6 +1478,30 @@ class TestModelStatSamplingCoverage(unittest.TestCase):
         )
         self.assertEqual(extras, [])
         self.assertEqual(scans, 0)
+
+        # Shared pre-merge frame partitioning preserves first-seen order and
+        # separates differing keys, None values, mesh shapes, and all find_*
+        # flags (including find_pair_margin).
+        f_base = {
+            "coord": np.zeros((1, 6)),
+            "box": np.zeros((1, 9)),
+            "default_mesh": np.zeros((6,), dtype=np.int32),
+            "find_energy": np.float32(1.0),
+            "find_pair_margin": np.float32(1.0),
+        }
+        f_same = {**f_base, "coord": np.ones((1, 6))}
+        f_unlabeled = {**f_base, "find_energy": np.float32(0.0)}
+        f_no_margin = {**f_base, "find_pair_margin": np.float32(0.0)}
+        f_non_pbc = {**f_base, "box": None}
+        f_diff_mesh = {**f_base, "default_mesh": np.zeros((7,), dtype=np.int32)}
+        self.assertEqual(frame_label_signature(f_base), frame_label_signature(f_same))
+        self.assertNotEqual(
+            frame_label_signature(f_base), frame_label_signature(f_no_margin)
+        )
+        parts = partition_frames_by_label_availability(
+            [f_base, f_unlabeled, f_same, f_no_margin, f_non_pbc, f_diff_mesh]
+        )
+        self.assertEqual([len(part) for part in parts], [2, 1, 1, 1, 1])
 
     def test_unsupported_mixed_source_logs_warning(self) -> None:
         """Sources without coverage hooks warn instead of skipping silently."""

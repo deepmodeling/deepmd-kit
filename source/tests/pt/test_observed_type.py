@@ -25,6 +25,9 @@ from deepmd.pt.utils.dataset import (
     DeepmdDataSetForLoader,
 )
 from deepmd.pt.utils.dataset import collate_batch as dataset_collate_batch
+from deepmd.pt.utils.dataset import (
+    collate_stat_batches,
+)
 from deepmd.pt.utils.lmdb_dataset import (
     LmdbDataset,
 )
@@ -35,9 +38,11 @@ from deepmd.pt.utils.stat import (
     collect_observed_types,
     compute_output_stats,
     make_stat_input,
+    scan_redu_stats,
 )
 from deepmd.utils.data import (
     DataRequirementItem,
+    min_pair_dist_requirement,
 )
 from deepmd.utils.data_group import (
     GroupedDataset,
@@ -638,6 +643,271 @@ class TestStatSamplingCoverage(unittest.TestCase):
             self.assertNotIn("fparam", sampled[0])
             self.assertEqual(tuple(sampled[1]["coord"].shape), (1, 6))
             self.assertIn("fparam", sampled[1])
+
+    def test_real_npy_pt_batch_size2_preserves_per_frame_label_availability_in_both_orders(
+        self,
+    ) -> None:
+        """Public PT NPY stats path partitions mixed-label batches before collation."""
+        cc_labeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+            "energy": [7.0],
+        }
+        oo_unlabeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.2, 0.0, 0.0]],
+            "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+            "energy": None,
+        }
+        oo_labeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.4, 0.0, 0.0]],
+            "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+            "energy": [13.0],
+        }
+        energy_req = [
+            DataRequirementItem("energy", 1, atomic=False, must=False, high_prec=True),
+        ]
+
+        for order_name, first_two, cc_frame_idx in (
+            ("labeled_first", [cc_labeled, oo_unlabeled], 0),
+            ("unlabeled_first", [oo_unlabeled, cc_labeled], 1),
+        ):
+            sys_dir = write_mixed_npy_system(
+                self.tmpdir / f"pt_bs2_{order_name}",
+                [*first_two, oo_labeled],
+                type_map=["C", "O"],
+                type_raw=[0, 0],
+            )
+            for entry_name in ("dp_loader_set", "grouped_dataset"):
+                with self.subTest(order=order_name, entry=entry_name):
+                    loader = DpLoaderSet(
+                        [str(sys_dir)],
+                        batch_size=2,
+                        type_map=["C", "O"],
+                        shuffle=False,
+                    )
+                    if entry_name == "grouped_dataset":
+                        source: DpLoaderSet | GroupedDataset = GroupedDataset(
+                            [loader],
+                            [{"systems": [str(sys_dir)]}],
+                            [1.0],
+                        )
+                    else:
+                        source = loader
+                    source.add_data_requirement(energy_req)
+
+                    source_scans = 0
+                    orig_cov = loader.systems[0].data_system.get_mixed_type_coverage
+
+                    def _count_cov(fn=orig_cov):
+                        nonlocal source_scans
+                        source_scans += 1
+                        return fn()
+
+                    loader.systems[0].data_system.get_mixed_type_coverage = _count_cov  # type: ignore[method-assign]
+
+                    loaded_tokens: list[int] = []
+                    orig_frame_batch = loader.systems[0].get_stat_frame_batch
+
+                    def _record_token(
+                        token: int,
+                        dataloader: object = None,
+                        fn=orig_frame_batch,
+                        tokens=loaded_tokens,
+                    ) -> dict:
+                        tokens.append(int(token))
+                        return fn(token, dataloader)
+
+                    loader.systems[0].get_stat_frame_batch = _record_token  # type: ignore[method-assign]
+
+                    sampled = make_stat_input(
+                        source.systems, source.dataloaders, nbatches=1
+                    )
+
+                    # The labeled C-C frame must survive in both draw orders so
+                    # supplementation only fetches the missing O-O energy frame.
+                    self.assertEqual(source_scans, 1)
+                    self.assertNotIn(cc_frame_idx, loaded_tokens)
+                    self.assertIn(2, loaded_tokens)
+                    self.assertEqual(
+                        collect_observed_types(sampled, ["C", "O"]), ["C", "O"]
+                    )
+                    bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+                    np.testing.assert_allclose(
+                        bias["energy"].cpu().numpy().ravel(), [3.5, 6.5]
+                    )
+
+                    # Normal training loader must remain completely unchanged.
+                    self.assertIs(loader.dataloaders[0].collate_fn, collate_batch)
+                    with torch.device("cpu"):
+                        train_batch = next(iter(loader.dataloaders[0]))
+                    self.assertEqual(train_batch["coord"].shape[0], 2)
+                    self.assertEqual(
+                        float(train_batch["find_energy"]),
+                        1.0 if order_name == "labeled_first" else 0.0,
+                    )
+
+            # Full-pass reduced scan (data_stat_full) must also preserve
+            # per-frame availability under batch_size=2 in both orders.
+            with self.subTest(order=order_name, entry="scan_redu_stats"):
+                full_loader = DpLoaderSet(
+                    [str(sys_dir)],
+                    batch_size=2,
+                    type_map=["C", "O"],
+                    shuffle=False,
+                )
+                full_loader.add_data_requirement(energy_req)
+                scan_result = scan_redu_stats(
+                    full_loader.dataloaders, ntypes=2, keys=["energy"]
+                )
+                self.assertEqual(scan_result.nframes, 3)
+                bias, _ = scan_result.stats["energy"].solve()
+                np.testing.assert_allclose(bias.ravel(), [3.5, 6.5])
+
+        # Homogeneous batch_size=2 draws stay merged in a single 2-frame batch
+        # without extra coverage scans.
+        homog_dir = write_mixed_npy_system(
+            self.tmpdir / "pt_bs2_homogeneous",
+            [cc_labeled, oo_labeled],
+            type_map=["C", "O"],
+            type_raw=[0, 0],
+        )
+        homog_loader = DpLoaderSet(
+            [str(homog_dir)], batch_size=2, type_map=["C", "O"], shuffle=False
+        )
+        homog_loader.add_data_requirement(energy_req)
+        homog_scans = 0
+        orig_homog_cov = homog_loader.systems[0].data_system.get_mixed_type_coverage
+
+        def _count_homog_cov(fn=orig_homog_cov):
+            nonlocal homog_scans
+            homog_scans += 1
+            return fn()
+
+        homog_loader.systems[0].data_system.get_mixed_type_coverage = _count_homog_cov  # type: ignore[method-assign]
+        homog_sampled = make_stat_input(
+            homog_loader.systems, homog_loader.dataloaders, nbatches=1
+        )
+        self.assertEqual(homog_scans, 0)
+        self.assertEqual(len(homog_sampled), 1)
+        self.assertEqual(homog_sampled[0]["coord"].shape[0], 2)
+        bias, _ = compute_output_stats(homog_sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 6.5])
+
+        # Full-system single draw (batch_size=3) partitions labeled frames away
+        # from the leading unlabeled frame and fits both biases with zero scans.
+        bs3_dir = write_mixed_npy_system(
+            self.tmpdir / "pt_bs3_unlabeled_first",
+            [oo_unlabeled, cc_labeled, oo_labeled],
+            type_map=["C", "O"],
+            type_raw=[0, 0],
+        )
+        bs3_loader = DpLoaderSet(
+            [str(bs3_dir)], batch_size=3, type_map=["C", "O"], shuffle=False
+        )
+        bs3_loader.add_data_requirement(energy_req)
+        bs3_scans = 0
+        orig_bs3_cov = bs3_loader.systems[0].data_system.get_mixed_type_coverage
+
+        def _count_bs3_cov(fn=orig_bs3_cov):
+            nonlocal bs3_scans
+            bs3_scans += 1
+            return fn()
+
+        bs3_loader.systems[0].data_system.get_mixed_type_coverage = _count_bs3_cov  # type: ignore[method-assign]
+        bs3_sampled = make_stat_input(
+            bs3_loader.systems, bs3_loader.dataloaders, nbatches=1
+        )
+        self.assertEqual(bs3_scans, 0)
+        self.assertEqual(len(bs3_sampled), 2)
+        bias, _ = compute_output_stats(bs3_sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 6.5])
+
+    def test_real_npy_pt_batch_size2_pair_filter_preserves_labels(self) -> None:
+        """Pair filtering drops close-contact sub-batches while preserving valid labels."""
+        cc_too_close = {
+            "coord": [[0.0, 0.0, 0.0, 0.2, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+            "energy": [999.0],
+        }
+        oo_unlabeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.2, 0.0, 0.0]],
+            "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+            "energy": None,
+        }
+        cc_labeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.0, 0.0, 0.0]],
+            "real_atom_types": np.array([[0, 0]], dtype=np.int32),
+            "energy": [7.0],
+        }
+        oo_labeled = {
+            "coord": [[0.0, 0.0, 0.0, 2.4, 0.0, 0.0]],
+            "real_atom_types": np.array([[1, 1]], dtype=np.int32),
+            "energy": [13.0],
+        }
+        sys_dir = write_mixed_npy_system(
+            self.tmpdir / "pt_bs2_pair_filter",
+            [cc_too_close, oo_unlabeled, cc_labeled, oo_labeled],
+            type_map=["C", "O"],
+            type_raw=[0, 0],
+        )
+        req = min_pair_dist_requirement(1.0)
+        assert req is not None
+        loader = DpLoaderSet(
+            [str(sys_dir)], batch_size=2, type_map=["C", "O"], shuffle=False
+        )
+        loader.add_data_requirement(
+            [
+                DataRequirementItem(
+                    "energy", 1, atomic=False, must=False, high_prec=True
+                ),
+                req,
+            ]
+        )
+        sampled = make_stat_input(
+            loader.systems, loader.dataloaders, nbatches=1, min_pair_dist=1.0
+        )
+        for entry in sampled:
+            self.assertTrue(torch.all(entry["pair_margin"] >= 1.0))
+        self.assertEqual(collect_observed_types(sampled, ["C", "O"]), ["C", "O"])
+        bias, _ = compute_output_stats(sampled, ntypes=2, keys=["energy"])
+        np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [3.5, 6.5])
+
+    def test_collate_stat_batches_partitions_by_shared_label_signature(self) -> None:
+        """collate_stat_batches partitions by keys, None fields, and all find_* flags."""
+        self.assertEqual(collate_stat_batches([]), [])
+
+        base = {
+            "coord": np.zeros((2, 3), dtype=np.float32),
+            "box": np.eye(3, dtype=np.float32).reshape(-1),
+            "atype": np.array([0, 0], dtype=np.int32),
+            "energy": np.array([7.0], dtype=np.float64),
+            "find_energy": np.float32(1.0),
+            "find_pair_margin": np.float32(1.0),
+        }
+        same_sig = {
+            **base,
+            "coord": np.ones((2, 3), dtype=np.float32),
+            "atype": np.array([1, 1], dtype=np.int32),
+            "energy": np.array([13.0], dtype=np.float64),
+        }
+        unlabeled = {**base, "energy": np.array([0.0]), "find_energy": np.float32(0.0)}
+        no_margin = {**base, "find_pair_margin": np.float32(0.0)}
+        non_pbc = {**base, "box": None}
+
+        with torch.device("cpu"):
+            batches = collate_stat_batches(
+                [base, unlabeled, same_sig, no_margin, non_pbc]
+            )
+        self.assertEqual(len(batches), 4)
+        # First-seen signature combines base + same_sig into one 2-frame batch.
+        self.assertEqual(batches[0]["coord"].shape[0], 2)
+        self.assertEqual(float(batches[0]["find_energy"]), 1.0)
+        self.assertEqual(float(batches[0]["find_pair_margin"]), 1.0)
+        # Remaining variants stay separated with their own flags / None fields.
+        self.assertEqual(batches[1]["coord"].shape[0], 1)
+        self.assertEqual(float(batches[1]["find_energy"]), 0.0)
+        self.assertEqual(float(batches[2]["find_pair_margin"]), 0.0)
+        self.assertIsNone(batches[3]["box"])
 
 
 class TestObservedTypeStatFile(unittest.TestCase):
