@@ -11,12 +11,10 @@ import numpy as np
 
 from deepmd.dpmodel.utils.multi_task import (
     apply_shared_links,
+    set_descriptor_component,
 )
 from deepmd.dpmodel.utils.multi_task import (
     preprocess_shared_params as preprocess_shared_params_common,
-)
-from deepmd.dpmodel.utils.multi_task import (
-    set_descriptor_component,
 )
 from deepmd.jax.descriptor.base_descriptor import (
     BaseDescriptor,
