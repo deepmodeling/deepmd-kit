@@ -323,9 +323,7 @@ def _build_single(
     nghost = int(ghost_j.shape[0])
 
     min_ghosts = (
-        _MIN_GHOSTS_FOR_DEDUP_CPU
-        if device.type == "cpu"
-        else _MIN_GHOSTS_FOR_DEDUP_GPU
+        _MIN_GHOSTS_FOR_DEDUP_CPU if device.type == "cpu" else _MIN_GHOSTS_FOR_DEDUP_GPU
     )
     if nghost < min_ghosts:
         max_nn = int(counts.max()) if counts.numel() > 0 else 0

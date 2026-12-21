@@ -841,9 +841,7 @@ def _make_below_threshold_system(
         ),
     ],
 )
-def test_vesin_builder_skips_dedup_below_threshold(
-    case: str, device_type: str
-) -> None:
+def test_vesin_builder_skips_dedup_below_threshold(case: str, device_type: str) -> None:
     """Systems below the device-specific threshold keep the direct per-edge path."""
     from unittest.mock import (
         patch,
