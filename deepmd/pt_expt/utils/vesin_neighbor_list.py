@@ -199,11 +199,17 @@ class VesinNeighborList(NeighborList):
 
 # Minimum number of periodic ghost edges required before paying the fixed
 # overhead of deduplication (bit-packing + torch.unique + index remap).
-# Sparse / low-reuse systems below this threshold (e.g. a few dozen ghosts)
-# keep the direct per-edge path on all devices; on CPU we additionally require
-# ``nghost > nloc`` so large zero-reuse systems (e.g. isolated dimers with one
-# shifted edge per atom) avoid sort overhead while bounding ``nall <= 2 * nloc``.
-_MIN_GHOSTS_FOR_DEDUP = 256
+# Because downstream neighbor-list grouping is O(nloc * nnei) rather than
+# O(nloc * nall), direct per-edge ghost materialization is faster below these
+# device-specific crossover points:
+#   - CPU: packed 1D sort overhead (~0.05-0.13 ms) breaks even around ~2,400
+#     ghosts and wins consistently above 4,096 across single- and
+#     multi-threaded runs.
+#   - CUDA / accelerators: torch.unique's radix sort and output-size host sync
+#     dominate small and medium boxes; build+backward breaks even around ~270k
+#     ghosts (~12k condensed atoms), with net latency and memory gains above.
+_MIN_GHOSTS_FOR_DEDUP_CPU = 4096
+_MIN_GHOSTS_FOR_DEDUP_GPU = 262_144
 
 
 def _deduplicate_ghosts(
@@ -316,7 +322,12 @@ def _build_single(
     ghost_s = ss[out_mask]
     nghost = int(ghost_j.shape[0])
 
-    if nghost < _MIN_GHOSTS_FOR_DEDUP or (device.type == "cpu" and nghost <= nloc):
+    min_ghosts = (
+        _MIN_GHOSTS_FOR_DEDUP_CPU
+        if device.type == "cpu"
+        else _MIN_GHOSTS_FOR_DEDUP_GPU
+    )
+    if nghost < min_ghosts:
         max_nn = int(counts.max()) if counts.numel() > 0 else 0
         out_idx = ghost_j
         out_shifts = ghost_s.to(positions.dtype)
