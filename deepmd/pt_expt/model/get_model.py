@@ -8,9 +8,6 @@ constructed objects are ``torch.nn.Module`` subclasses.
 
 import copy
 import logging
-from functools import (
-    partial,
-)
 
 from deepmd.dpmodel.atomic_model.dp_atomic_model import DPAtomicModel as DPAtomicModelDP
 from deepmd.dpmodel.atomic_model.inner_potential import (
@@ -56,6 +53,7 @@ from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
 )
 from deepmd.utils.bridging import (
+    composition_pairs_for_child,
     expand_bridging_method,
     resolve_sezm_pair_exclude_types,
 )
@@ -372,9 +370,9 @@ def get_linear_model(model_params: dict) -> BaseModel:
                 sub["descriptor"]["spin_mode"] = spin_mode
     composed = _model_factory.get_linear_atomic_model(
         model_params,
-        descriptor_child_builder=partial(
-            _dpa4_family_child_builder,
-            composition_pairs=model_params.get("pair_exclude_types"),
+        descriptor_child_builder=lambda sub: _dpa4_family_child_builder(
+            sub,
+            composition_pairs=composition_pairs_for_child(model_params, sub),
         ),
     )
     if spin is not None:

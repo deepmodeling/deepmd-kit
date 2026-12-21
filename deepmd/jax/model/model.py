@@ -38,6 +38,7 @@ from deepmd.jax.model.native_spin_model import (
     NativeSpinEnergyModel,
 )
 from deepmd.utils.bridging import (
+    composition_pairs_for_child,
     expand_bridging_method,
     resolve_sezm_pair_exclude_types,
 )
@@ -195,7 +196,7 @@ def get_linear_model(data: dict) -> BaseModel:
     atomic_model = _model_factory.get_linear_atomic_model(
         data,
         descriptor_child_builder=lambda sub: _dpa4_child(
-            sub, data.get("pair_exclude_types")
+            sub, composition_pairs_for_child(data, sub)
         ),
     )
     if spin is not None:

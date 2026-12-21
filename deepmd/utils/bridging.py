@@ -37,10 +37,15 @@ from typing import (
     Any,
 )
 
+from deepmd.utils.finetune import (
+    map_pair_exclude_types,
+)
+
 __all__ = [
     "DEFAULT_CLAMP",
     "DEFAULT_SUPPORT",
     "DEFAULT_TRUNCATION",
+    "composition_pairs_for_child",
     "concise_bridging_options",
     "drop_retired_descriptor_options",
     "drop_retired_window_options",
@@ -307,6 +312,18 @@ def concise_bridging_options(data: dict) -> dict:
             "support": data.get("bridging_support", DEFAULT_SUPPORT),
         }
     )
+
+
+def composition_pairs_for_child(parent: dict, child: dict) -> list[list[int]]:
+    """Express composition exclusions in the child type order for migration checks."""
+    pairs = parent.get("pair_exclude_types") or []
+    source = parent.get("type_map")
+    target = child.get("type_map")
+    if not pairs or not source or not target or source == target:
+        return pairs
+    parent_index = {name: i for i, name in enumerate(source)}
+    indices = [parent_index.get(name, -1) for name in target]
+    return [list(pair) for pair in map_pair_exclude_types(pairs, indices)]
 
 
 def resolve_sezm_pair_exclude_types(

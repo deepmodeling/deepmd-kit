@@ -359,6 +359,29 @@ def test_coordinate_correction_preserves_total_virial() -> None:
     assert np.linalg.norm(delta) > 1e-8
 
 
+def test_reordered_child_exclusion() -> None:
+    child = model_config()
+    child["type_map"] = ["O", "C", "H"]
+    model = {
+        "type": "linear_ener",
+        "type_map": ["O", "H", "C"],
+        "weights": "sum",
+        "models": [child],
+        "pair_exclude_types": [[0, 1]],
+    }
+    child["descriptor"]["exclude_types"] = [[0, 1]]
+    with pytest.warns(FutureWarning, match="pair_exclude_types"):
+        get_model(copy.deepcopy(model))
+    child["descriptor"]["exclude_types"] = [[0, 2]]
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error", "Using descriptor.exclude_types", FutureWarning
+        )
+        get_model(copy.deepcopy(model))
+        model["type_map"] = ["O", "H"]
+        get_model(copy.deepcopy(model))
+
+
 def test_shared_exclusion_in_bridged_model() -> None:
     config = model_config(bridging=True)
     config["descriptor"]["exclude_types"] = [[0, 1]]
