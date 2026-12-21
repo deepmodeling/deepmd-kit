@@ -426,3 +426,26 @@ def test_sidecar_matches_each_coordinate_set(tmp_path, fold_model, sizes):
     read = _fold_reader([system], ["A"], "bandgap", "frame", fold_model)
     with pytest.raises(DPADataError, match=r"bandgap\.npy"):
         read({"A"})
+
+
+@pytest.mark.parametrize("key", ["energy", "energies"])
+def test_standard_energy_matches_each_set(tmp_path, key):
+    from shutil import (
+        copytree,
+    )
+
+    from dpa_adapt.data.errors import (
+        DPADataError,
+    )
+    from dpa_adapt.finetuner import (
+        _load_labels,
+    )
+
+    _write_system(str(tmp_path))
+    first = tmp_path / "set.000"
+    second = copytree(first, tmp_path / "set.001")
+    assert _load_labels(load_data(tmp_path), key).size == 6
+    for folder, size in [(first, 2), (second, 4)]:
+        np.save(folder / "energy.npy", np.ones((size, 1)))
+    with pytest.raises(DPADataError, match=r"energy\.npy"):
+        load_data(tmp_path)

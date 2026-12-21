@@ -43,6 +43,7 @@ from dpa_adapt.data.loader import (
     _find_label_npys,
     _get_source,
     _resolve_label_key,
+    _set_nframes,
     load_data,
 )
 from dpa_adapt.data.type_map import (
@@ -93,22 +94,7 @@ def _load_labels(
             if source is not None:
                 npy_paths = _find_label_npys(source, resolved)
                 if npy_paths:
-                    labels = []
-                    for directory in sorted(Path(source).glob("set.*")):
-                        count = _set_nframes(directory)
-                        path = directory / f"{resolved}.npy"
-                        if count is None and not path.exists():
-                            continue
-                        if count is None or not path.is_file():
-                            raise DPADataError(
-                                f"{directory} requires both coord.npy and {path.name}"
-                            )
-                        values = np.load(path)
-                        if values.ndim == 0 or len(values) != count:
-                            raise DPADataError(
-                                f"{path} must match the {count} coordinate frames, got shape {values.shape}"
-                            )
-                        labels.append(values)
+                    labels = [np.load(path) for path in npy_paths]
                     all_labels.append(np.concatenate(labels, axis=0))
                     continue
 
@@ -137,19 +123,6 @@ def _load_labels(
     if len(columns) == 1:
         return columns[0]
     return np.column_stack(columns)
-
-
-def _set_nframes(set_dir: Path) -> int | None:
-    """Frame count of a deepmd/npy ``set.*`` directory.
-
-    Read from the ``coord.npy`` header (memory-mapped, so no array data is
-    loaded).  Returns ``None`` when the set has no ``coord.npy`` to count
-    against.
-    """
-    coord = set_dir / "coord.npy"
-    if not coord.is_file():
-        return None
-    return int(np.load(str(coord), mmap_mode="r").shape[0])
 
 
 def _read_fparam_from_systems(
