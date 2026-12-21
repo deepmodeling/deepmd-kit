@@ -509,3 +509,42 @@ class TestNeighList(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(ecoord_jax), ecoord_np, atol=1e-6)
         np.testing.assert_array_equal(np.asarray(eatype_jax), eatype_np)
         np.testing.assert_array_equal(np.asarray(mapping_jax), mapping_np)
+
+
+class TestNlistDistinguishTypes(unittest.TestCase):
+    def test_matches_reference_and_edge_cases(self) -> None:
+        from .case_single_frame_with_nlist import (
+            asymmetric_nlist_distinguish_types_cases,
+            empty_nlist_distinguish_types_cases,
+        )
+
+        for nlist, atype, sel, expected in asymmetric_nlist_distinguish_types_cases():
+            got = nlist_distinguish_types(nlist, atype, sel)
+            np.testing.assert_array_equal(got, expected)
+
+        for name, nlist, atype, sel, shape in empty_nlist_distinguish_types_cases():
+            with self.subTest(name):
+                got = nlist_distinguish_types(nlist, atype, sel)
+                self.assertEqual(got.shape, shape)
+
+    def test_large_nall_avoids_quadratic_allocation(self) -> None:
+        from unittest.mock import (
+            patch,
+        )
+
+        import array_api_compat
+
+        from .case_single_frame_with_nlist import (
+            large_nall_nlist_distinguish_types_case,
+        )
+
+        nlist, atype, sel, expected = large_nall_nlist_distinguish_types_case()
+        # Resolve (and import) the namespace before patching so the mock only
+        # replaces ``tile`` on that module for this call and is restored after.
+        xp = array_api_compat.array_namespace(nlist, atype)
+        with patch.object(
+            xp, "tile", side_effect=AssertionError("xp.tile should not be called")
+        ):
+            out = nlist_distinguish_types(nlist, atype, sel)
+
+        np.testing.assert_array_equal(out, expected)

@@ -273,12 +273,15 @@ def nlist_distinguish_types(
 
     """
     xp = array_api_compat.array_namespace(nlist, atype)
-    nf, nloc, _ = nlist.shape
+    nf, nloc, nnei = nlist.shape
     ret_nlist = []
-    tmp_atype = xp.tile(atype[:, None, :], (1, nloc, 1))
     mask = nlist == -1
     tnlist_0 = xp.where(mask, xp.zeros_like(nlist), nlist)
-    tnlist = xp_take_along_axis(tmp_atype, tnlist_0, axis=2)
+    # Gather directly from (nf, nall) without materializing (nf, nloc, nall).
+    tnlist = xp.reshape(
+        xp_take_along_axis(atype, xp.reshape(tnlist_0, (nf, nloc * nnei)), axis=1),
+        (nf, nloc, nnei),
+    )
     tnlist = xp.where(mask, xp.full_like(tnlist, -1), tnlist)
     for ii, ss in enumerate(sel):
         pick_mask = xp.astype(tnlist == ii, xp.int32)
