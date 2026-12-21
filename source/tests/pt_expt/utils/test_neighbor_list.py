@@ -794,9 +794,7 @@ def test_vesin_builder_cpu_skips_dedup_when_nghost_le_nloc() -> None:
         patch,
     )
 
-    from deepmd.pt_expt.utils import (
-        vesin_neighbor_list as vnl,
-    )
+    from deepmd.pt_expt.utils import vesin_neighbor_list as vnl
 
     # 128 isolated dimers straddling x=0/L -> 256 local atoms, 256 distinct shifted edges.
     n_dimers = 128
