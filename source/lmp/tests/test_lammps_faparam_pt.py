@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Test LAMMPS with default_fparam (PyTorch backend)."""
 
-import os
+import importlib
 from pathlib import (
     Path,
 )
 
 import numpy as np
 import pytest
-from lammps import (
-    PyLammps,
-)
+from lammps import lammps as Lammps
 from lammps_test_utils import (
-    make_atomic_lammps,
+    atomic_lammps_commands,
+    remove_test_files,
+    require_backend,
 )
 from write_lmp_data import (
     write_lmp_data,
@@ -76,20 +76,26 @@ type_OH = np.array([1, 1, 1, 1, 1, 1])
 
 
 def setup_module() -> None:
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip(
-            "Skip test because PyTorch support is not enabled.",
-        )
+    require_backend("ENABLE_PYTORCH", "PyTorch")
+    # Initialize Python autograd before the LAMMPS C++ backend uses it.
+    importlib.import_module("torch")
     write_lmp_data(box, coord, type_OH, data_file)
 
 
 def teardown_module() -> None:
-    if data_file.exists():
-        os.remove(data_file)
+    remove_test_files(data_file)
 
 
-def _lammps(data_file, units="metal") -> PyLammps:
-    return make_atomic_lammps(data_file, units, masses=(16,))
+def _lammps(data_file) -> Lammps:
+    lmp = Lammps(cmdargs=["-log", "none", "-screen", "none"])
+    lmp.commands_list(atomic_lammps_commands(data_file, masses=(16,)))
+    return lmp
+
+
+def _forces(lmp) -> np.ndarray:
+    count = lmp.extract_global("nlocal")
+    tags = lmp.numpy.extract_atom("id")[:count]
+    return lmp.numpy.extract_atom("f")[:count][np.argsort(tags)].copy()
 
 
 @pytest.fixture
@@ -99,29 +105,87 @@ def lammps():
     lmp.close()
 
 
-def test_pair_deepmd_default_fparam(lammps) -> None:
-    """Test that model with default_fparam works without providing fparam."""
-    lammps.pair_style(f"deepmd {pth_file.resolve()} aparam 0.25852028")
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    lammps.run(1)
-
-
-def test_pair_deepmd_default_fparam_explicit(lammps) -> None:
-    """Test that explicit fparam still works with default_fparam model."""
-    lammps.pair_style(
-        f"deepmd {pth_file.resolve()} fparam 0.25852028 aparam 0.25852028"
+def _check_parameters(lammps, fparam, aparam, derivative_source=None) -> None:
+    """Compare LAMMPS with direct model evaluation on the initial coordinates."""
+    from deepmd.infer import (
+        DeepPot,
     )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
+
+    potential = DeepPot(str(pth_file))
+
+    def evaluate(frame_parameter):
+        return potential.eval(
+            coord.reshape(1, -1),
+            np.diag(box[1:6:2]).reshape(1, -1),
+            type_OH - 1,
+            fparam=np.array([[frame_parameter]]),
+            aparam=aparam.reshape(1, -1),
         )
-    lammps.run(1)
+
+    energy, force, _ = evaluate(fparam)
+    assert lammps.get_thermo("pe") == pytest.approx(energy.item())
+    np.testing.assert_allclose(_forces(lammps), force[0], rtol=1.0e-6, atol=1.0e-8)
+    if derivative_source is not None:
+        eps = 1.0e-6
+        energies = [evaluate(fparam + offset)[0].item() for offset in [-eps, eps]]
+        reference = (energies[1] - energies[0]) / (2.0 * eps)
+        assert lammps.extract_compute("dedn", 0, 0) == pytest.approx(
+            reference, rel=1.0e-4, abs=1.0e-4
+        )
+
+
+@pytest.mark.parametrize("fparam", [None, 0.5], ids=["default", "explicit"])
+def test_pair_deepmd_default_fparam(lammps, fparam) -> None:
+    """Check the model default and a constant override with the same aparam."""
+    aparam = 0.25852028
+    options = f"aparam {aparam}"
+    if fparam is not None:
+        options = f"fparam {fparam} {options}"
+    lammps.command(f"pair_style deepmd {pth_file.resolve()} {options}")
+    lammps.command("pair_coeff * *")
+    lammps.command("run 0")
+    if fparam is None:
+        assert lammps.get_thermo("pe") == pytest.approx(expected_e)
+        np.testing.assert_allclose(
+            _forces(lammps), expected_f, rtol=1.0e-6, atol=1.0e-8
+        )
+    else:
+        _check_parameters(lammps, fparam, np.full(len(coord), aparam))
+    lammps.command("run 1")
+
+
+@pytest.mark.parametrize("source", ["compute", "fix", "atom_compute"])
+def test_parameter_source_lookup(lammps, source) -> None:
+    """Read fix/compute parameters through the supported LAMMPS API."""
+    # A missing global source must not silently pass via default_fparam.
+    fparam = 0.5
+    aparam = np.full(len(coord), 0.25852028)
+    # Keep coordinates fixed while ave/time samples its input.
+    lammps.command("unfix 1")
+    if source == "compute":
+        lammps.command(f"variable atom_parameter atom {fparam}")
+        lammps.command("compute parameter all reduce ave v_atom_parameter")
+        options = f"fparam_from_compute parameter aparam {aparam[0]}"
+        derivative_source = "c_parameter"
+    elif source == "fix":
+        lammps.command(f"variable parameter equal {fparam}")
+        lammps.command("fix parameter all ave/time 1 1 1 v_parameter")
+        options = f"fparam_from_fix parameter aparam {aparam[0]}"
+        derivative_source = "f_parameter"
+    else:
+        # Assign by atom ID so a broadcast or reordering changes the result.
+        aparam = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+        lammps.command("fix values all property/atom d_parameter")
+        for atom_id, value in enumerate(aparam, start=1):
+            lammps.command(f"set atom {atom_id} d_parameter {value}")
+        lammps.command("compute parameter all property/atom d_parameter")
+        options = f"fparam {fparam} aparam_from_compute parameter"
+        derivative_source = None
+    lammps.command(f"pair_style deepmd {pth_file.resolve()} {options}")
+    lammps.command("pair_coeff * *")
+    lammps.command("run 1")
+    if derivative_source is not None:
+        lammps.command(f"compute dedn all deepmd/fparam/dedn {derivative_source}")
+        lammps.command("thermo_style custom step pe c_dedn")
+    lammps.command("run 0")
+    _check_parameters(lammps, fparam, aparam, derivative_source)

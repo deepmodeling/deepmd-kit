@@ -1097,6 +1097,66 @@ class TestLmdbDataReader(unittest.TestCase):
             keys.__getitem__.assert_not_called()
             np.testing.assert_array_equal(groups[0], [1, 0])
 
+    def _merge_source(self, name, *, reverse=False, legacy=False, invalid=False):
+        rows = [["energy"], ["force"]]
+        ids = [0, 1]
+        if reverse:
+            rows.reverse()
+            ids = [1, 0, 1]
+        path = _create_lmdb(f"{self._tmpdir.name}/{name}", nframes=len(ids))
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            for j, index in enumerate(ids):
+                key = format(j, "012d").encode()
+                if reverse and j == 0:
+                    txn.delete(key)
+                    continue
+                frame = _make_frame()
+                del frame["forces" if rows[index] == ["energy"] else "energies"]
+                txn.put(key, msgpack.packb(frame, use_bin_type=True))
+            if not legacy:
+                meta = lmdb_data_module._read_metadata(txn)
+                meta["label_availability"] = {
+                    "version": 1,
+                    "signatures": rows,
+                    "frame_ids": b"" if invalid else bytes(ids),
+                }
+                txn.put(b"__metadata__", msgpack.packb(meta, use_bin_type=True))
+        return path
+
+    def test_bad_label_index_preserves_destination(self):
+        src = self._merge_source("bad", invalid=True)
+        dst = _create_lmdb(f"{self._tmpdir.name}/destination", nframes=3)
+        with self.assertRaisesRegex(ValueError, "frame_ids"):
+            lmdb_data_module.merge_lmdb([src], dst)
+        self.assertEqual(lmdb_data_module._read_metadata_of(dst)["nframes"], 3)
+
+    def test_merge_label_availability(self):
+        for legacy in (True, False):
+            paths = [
+                self._merge_source(f"source-{legacy}"),
+                self._merge_source(f"reverse-{legacy}", reverse=True, legacy=legacy),
+            ]
+            dst = lmdb_data_module.merge_lmdb(
+                paths, f"{self._tmpdir.name}/merge-{legacy}"
+            )
+            self.assertEqual(
+                "label_availability" in lmdb_data_module._read_metadata_of(dst),
+                not legacy,
+            )
+            reader = LmdbDataReader(dst, self._type_map)
+            try:
+                reader.add_data_requirement(
+                    [DataRequirementItem("force", 3, atomic=True, must=False)]
+                )
+                groups = reader.availability_groups(np.arange(4))
+                self.assertEqual(sorted(sorted(g) for g in groups), [[0, 3], [1, 2]])
+                for group in groups:
+                    self.assertEqual(
+                        len({float(reader[i]["find_force"]) for i in group}), 1
+                    )
+            finally:
+                reader.close()
+
     def test_stored_index_uses_original_frame_positions(self):
         path = _create_mixed_sid_nloc_lmdb(
             f"{self._tmpdir.name}/filtered-index.lmdb", [(2, 6), (2, 12), (2, 6)]

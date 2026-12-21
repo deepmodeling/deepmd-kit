@@ -32,6 +32,7 @@ from deepmd.utils.eval_metrics import (
     compute_energy_type_metrics,
     compute_error_stat,
     compute_weighted_error_stat,
+    real_atom_mask,
 )
 from deepmd.utils.loss import (
     symmetrize_virial,
@@ -48,11 +49,6 @@ __all__ = ["EnerTester", "SpinEnerTester"]
 def _reshape_force_by_atom(force_array: np.ndarray, natoms: int) -> np.ndarray:
     """Reshape flattened force arrays into `[nframes, natoms, 3]`."""
     return np.reshape(force_array, [-1, natoms, 3])
-
-
-def _real_atom_mask(atype: np.ndarray, nframes: int, natoms: int) -> np.ndarray:
-    """Select non-padding atoms, broadcasting fixed types across frames."""
-    return np.broadcast_to(np.reshape(atype, [-1, natoms]) >= 0, (nframes, natoms))
 
 
 def _concat_force_rows(
@@ -135,7 +131,7 @@ def _align_spin_force_arrays(
     force_real_prediction = prediction_force_by_atom.reshape(-1, 3)
     force_real_reference = reference_force_by_atom.reshape(-1, 3)
     if exclude_padding:
-        real_mask = _real_atom_mask(
+        real_mask = real_atom_mask(
             atype, prediction_force_by_atom.shape[0], natoms
         ).reshape(-1)
         force_real_prediction = force_real_prediction[real_mask]
@@ -157,7 +153,7 @@ def _write_energy_test_details(
     *,
     detail_path: Path,
     system: str,
-    natoms: int,
+    atom_counts: np.ndarray,
     append_detail: bool,
     reference_energy: np.ndarray,
     prediction_energy: np.ndarray,
@@ -192,7 +188,8 @@ def _write_energy_test_details(
         header=f"{system}: data_e pred_e",
         append=append_detail,
     )
-    pe_atom = pe / natoms
+    denominator = np.where(atom_counts > 0, atom_counts, np.nan)[:, None]
+    pe_atom = pe / denominator
     save_txt_file(
         detail_path.with_suffix(".e_peratom.out"),
         pe_atom,
@@ -270,7 +267,7 @@ def _write_energy_test_details(
             "pred_vyy pred_vyz pred_vzx pred_vzy pred_vzz",
             append=append_detail,
         )
-        pv_atom = pv / natoms
+        pv_atom = pv / denominator
         save_txt_file(
             detail_path.with_suffix(".v_peratom.out"),
             pv_atom,
@@ -517,8 +514,9 @@ class EnerTester(ModelTester):
             find_atom_pref=find_atom_pref,
         )
 
-        real_atoms = _real_atom_mask(atype, nframes, natoms)
-        has_real_atoms = bool(np.any(real_atoms))
+        real_atoms = real_atom_mask(atype, nframes, natoms)
+        atom_counts = real_atoms.sum(axis=1)
+        has_real_atoms = bool(np.any(atom_counts))
         metric_force = force
         metric_reference_force = test_data["force"]
         if self.reports_plain_force:
@@ -550,21 +548,24 @@ class EnerTester(ModelTester):
                     else {}
                 ),
             },
-            natoms=natoms,
+            natoms=atom_counts,
             has_pbc=data.pbc,
         )
         errors.update(
             shared_metrics.as_weighted_average_errors(DP_TEST_WEIGHTED_METRIC_KEYS)
         )
         if find_energy == 1 and (
-            shared_metrics.energy is None or shared_metrics.energy_per_atom is None
+            shared_metrics.energy is None
+            or (has_real_atoms and shared_metrics.energy_per_atom is None)
         ):
             raise RuntimeError("Energy metrics are unavailable for dp test.")
 
         prediction_stress = None
         reference_stress = None
         if reports_virial:
-            if shared_metrics.virial is None or shared_metrics.virial_per_atom is None:
+            if shared_metrics.virial is None or (
+                has_real_atoms and shared_metrics.virial_per_atom is None
+            ):
                 raise RuntimeError("Virial metrics are unavailable for dp test.")
             # Stress sigma = -virial / volume, in eV/Å³ (tensile-positive
             # convention). The errors come from the shared metrics; the
@@ -606,7 +607,7 @@ class EnerTester(ModelTester):
                 detail_path=context.detail_path,
                 system=context.system,
                 symm_virial=self.symm_virial,
-                natoms=natoms,
+                atom_counts=atom_counts,
                 append_detail=context.append_detail,
                 reference_energy=test_data["energy"],
                 prediction_energy=energy,
@@ -673,7 +674,7 @@ class EnerTester(ModelTester):
             forces the shared detail writer already covers.
         """
         if find_force == 1 and find_atom_pref == 1:
-            real_atoms = _real_atom_mask(atype, prediction_force.shape[0], natoms)
+            real_atoms = real_atom_mask(atype, prediction_force.shape[0], natoms)
             if not np.any(real_atoms):
                 return _ForceDetails()
             weighted_force = compute_weighted_error_stat(

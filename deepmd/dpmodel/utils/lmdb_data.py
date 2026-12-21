@@ -32,6 +32,9 @@ from concurrent.futures.process import (
 from dataclasses import (
     dataclass,
 )
+from functools import (
+    cached_property,
+)
 from itertools import (
     islice,
 )
@@ -522,6 +525,48 @@ class _StoredAvailability:
     signatures: tuple[frozenset[str], ...]
     frame_ids: np.ndarray | None
 
+    @staticmethod
+    def _id_dtype(size: int) -> np.dtype:
+        return np.dtype(np.min_scalar_type(max(0, size - 1))).newbyteorder("<")
+
+    @classmethod
+    def for_merge(
+        cls, indexes: list["_StoredAvailability | None"], nframes: int
+    ) -> "_StoredAvailability | None":
+        """Allocate one output index when all sources have exact labels."""
+        rows: dict[frozenset[str], None] = {}
+        for index in indexes:
+            if index is None:
+                return None
+            rows.update(dict.fromkeys(index.signatures))
+        if not rows:
+            return None
+        ids = (
+            np.empty(nframes, dtype=cls._id_dtype(len(rows))) if len(rows) > 1 else None
+        )
+        return cls(tuple(rows), ids)
+
+    def remap(self, source: "_StoredAvailability | None") -> np.ndarray:
+        """Map each source signature to its output ID."""
+        assert source is not None and self.frame_ids is not None
+        return np.asarray(
+            [self._codes[row] for row in source.signatures], dtype=self.frame_ids.dtype
+        )
+
+    @cached_property
+    def _codes(self) -> dict[frozenset[str], int]:
+        return {row: i for i, row in enumerate(self.signatures)}
+
+    def to_metadata(self, written: int) -> dict[str, Any]:
+        """Serialize IDs for successfully copied frames only."""
+        result: dict[str, Any] = {
+            "version": 1,
+            "signatures": [sorted(row) for row in self.signatures],
+        }
+        if self.frame_ids is not None:
+            result["frame_ids"] = self.frame_ids[:written].tobytes()
+        return result
+
     @classmethod
     def from_metadata(cls, meta: dict, nframes: int) -> "_StoredAvailability | None":
         if "label_availability" not in meta:
@@ -557,7 +602,7 @@ class _StoredAvailability:
         if len(rows) == 1 and "frame_ids" not in index:
             return cls(signatures, None)
         # The signature count fixes the width; the wire representation is little endian.
-        dtype = np.dtype(np.min_scalar_type(max(0, len(rows) - 1))).newbyteorder("<")
+        dtype = cls._id_dtype(len(rows))
         raw = index.get("frame_ids")
         if not isinstance(raw, bytes) or len(raw) != nframes * dtype.itemsize:
             raise ValueError(
@@ -4912,15 +4957,24 @@ def _copy_lmdb_source(
     frame_nlocs: list[int],
     frame_system_ids: list[int],
     system_id_offset: int,
+    parsed: tuple[int, str, list[int]],
+    index: _StoredAvailability | None,
+    merged: _StoredAvailability | None,
 ) -> tuple[int, dict, int]:
     """Copy one validated source under a ref-counted environment lease.
 
     The caller supplies metadata collected during the validation preflight so
     this copy pass does not read and decode it a second time.
     """
-    src_env = _open_lmdb(src_path)
+    src_env = _open_lmdb(src_path, sequential=True)
     try:
-        nframes, src_format, natoms_per_type = _parse_metadata(metadata)
+        nframes, src_format, natoms_per_type = parsed
+        merged_ids = merged.frame_ids if merged is not None else None
+        remap = (
+            merged.remap(index)
+            if merged_ids is not None and merged is not None
+            else None
+        )
         fallback_natoms = sum(natoms_per_type)
         source_nlocs = metadata.get("frame_nlocs")
         source_system_ids = metadata.get("frame_system_ids")
@@ -4933,6 +4987,10 @@ def _copy_lmdb_source(
                     continue
                 destination_key = format(frame_idx, dst_format).encode()
                 dst_txn.put(destination_key, raw)
+                if merged_ids is not None and remap is not None and index is not None:
+                    merged_ids[frame_idx] = remap[
+                        0 if index.frame_ids is None else index.frame_ids[source_index]
+                    ]
 
                 if source_nlocs is not None:
                     frame_nlocs.append(int(source_nlocs[source_index]))
@@ -5043,14 +5101,14 @@ def merge_lmdb(
                 pending.extend(
                     reversed(target.parts[1:] if target.is_absolute() else target.parts)
                 )
-    source_metadata: list[tuple[str, dict[str, Any]]] = []
-    for src_path in src_paths:
-        src_env = _open_lmdb(src_path)
-        try:
-            with src_env.begin() as txn:
-                source_metadata.append((src_path, _read_metadata(txn)))
-        finally:
-            _close_lmdb(src_path)
+    source_metadata = [(path, _read_metadata_of(path)) for path in src_paths]
+    parsed = [_parse_metadata(meta) for _, meta in source_metadata]
+    indexes = [
+        _StoredAvailability.from_metadata(meta, info[0])
+        for (_, meta), info in zip(source_metadata, parsed, strict=True)
+    ]
+    merged = _StoredAvailability.for_merge(indexes, sum(info[0] for info in parsed))
+
     merged_type_map = _validate_merge_type_maps(source_metadata)
 
     if os.path.exists(dst_path):
@@ -5063,7 +5121,9 @@ def merge_lmdb(
     first_system_info: dict | None = None
     sys_id_offset = 0
     try:
-        for src_path, metadata in source_metadata:
+        for (src_path, metadata), info, index in zip(
+            source_metadata, parsed, indexes, strict=True
+        ):
             (
                 frame_idx,
                 source_system_info,
@@ -5077,6 +5137,9 @@ def merge_lmdb(
                 frame_nlocs,
                 frame_system_ids,
                 sys_id_offset,
+                info,
+                index,
+                merged,
             )
             if first_system_info is None:
                 first_system_info = source_system_info
@@ -5088,6 +5151,8 @@ def merge_lmdb(
             "frame_nlocs": frame_nlocs,
             "frame_system_ids": frame_system_ids,
         }
+        if merged is not None:
+            merged_meta["label_availability"] = merged.to_metadata(frame_idx)
         if merged_type_map is not None:
             merged_meta["type_map"] = merged_type_map
         with dst_env.begin(write=True) as transaction:

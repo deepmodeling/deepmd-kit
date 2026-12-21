@@ -37,6 +37,14 @@ if TYPE_CHECKING:
     )
 
 
+def run_pressure(lmp: Any) -> np.ndarray:
+    """Run zero steps and return the six pressure components."""
+    lmp.command("run 0")
+    return np.array(
+        [lmp.get_thermo(key) for key in ("pxx", "pyy", "pzz", "pxy", "pxz", "pyz")]
+    )
+
+
 def require_backend(environment_variable: str, backend_name: str) -> None:
     """Skip the current module when its compiled backend is unavailable."""
     if os.environ.get(environment_variable, "1") != "1":
@@ -69,6 +77,38 @@ def write_water_data_variants(
     )
 
 
+def atomic_lammps_commands(
+    data_file: Path,
+    units: str = "metal",
+    *,
+    boundary: str = "p p p",
+    atom_map: str | None = None,
+    masses: tuple[float, ...] = (16, 2),
+) -> list[str]:
+    """Build the atomic setup shared by the core and PyLammps interfaces."""
+    if units not in {"metal", "real", "si"}:
+        raise ValueError("units should be metal, real, or si")
+
+    commands = [f"units {units}", f"boundary {boundary}", "atom_style atomic"]
+    if atom_map is not None and atom_map != "no":
+        commands.append(f"atom_modify map {atom_map}")
+    commands.extend(
+        [
+            "neighbor 2.0e-10 bin" if units == "si" else "neighbor 2.0 bin",
+            "neigh_modify every 10 delay 0 check no",
+            f"read_data {data_file.resolve()}",
+        ]
+    )
+    for atom_type, mass in enumerate(masses, start=1):
+        if units == "si":
+            commands.append(f"mass {atom_type} {mass * constants.mass_metal2si:.10e}")
+        else:
+            commands.append(f"mass {atom_type} {mass:g}")
+    timestep = {"metal": 0.0005, "real": 0.5, "si": 5e-16}[units]
+    commands.extend([f"timestep {timestep}", "fix 1 all nve"])
+    return commands
+
+
 def make_atomic_lammps(
     data_file: Path,
     units: str = "metal",
@@ -87,25 +127,11 @@ def make_atomic_lammps(
         PyLammps,
     )
 
-    if units not in {"metal", "real", "si"}:
-        raise ValueError("units should be metal, real, or si")
-
+    commands = atomic_lammps_commands(
+        data_file, units, boundary=boundary, atom_map=atom_map, masses=masses
+    )
     lammps = PyLammps()
-    lammps.units(units)
-    lammps.boundary(boundary)
-    lammps.atom_style("atomic")
-    if atom_map is not None and atom_map != "no":
-        lammps.atom_modify(f"map {atom_map}")
-    lammps.neighbor("2.0e-10 bin" if units == "si" else "2.0 bin")
-    lammps.neigh_modify("every 10 delay 0 check no")
-    lammps.read_data(data_file.resolve())
-    for atom_type, mass in enumerate(masses, start=1):
-        if units == "si":
-            lammps.mass(f"{atom_type} {mass * constants.mass_metal2si:.10e}")
-        else:
-            lammps.mass(f"{atom_type} {mass:g}")
-    lammps.timestep({"metal": 0.0005, "real": 0.5, "si": 5e-16}[units])
-    lammps.fix("1 all nve")
+    lammps.lmp.commands_list(commands)
     return lammps
 
 

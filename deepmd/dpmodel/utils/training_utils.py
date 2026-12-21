@@ -123,7 +123,10 @@ def resolve_model_prob(
         raise ValueError("Model prob must be finite.")
     if np.any(model_prob < 0.0):
         raise ValueError("Model prob must be non-negative.")
-    sum_prob = float(np.sum(model_prob))
+    with np.errstate(over="ignore"):
+        sum_prob = float(np.sum(model_prob))
+    if not np.isfinite(sum_prob):
+        raise ValueError("Sum of model probabilities must be finite.")
     if sum_prob <= 0.0:
         raise ValueError("Sum of model prob must be larger than 0!")
     return model_prob / sum_prob
@@ -201,8 +204,11 @@ def resolve_model_prob_from_epochs(
         raise ValueError("Per-task total batches must be finite.")
     if np.any(per_task_total <= 0.0):
         raise ValueError("Per-task total batches must be positive.")
-    per_task_steps = per_task_total * epoch_targets
-    total_target_steps = float(np.sum(per_task_steps))
+    with np.errstate(over="ignore"):
+        per_task_steps = per_task_total * epoch_targets
+        total_target_steps = float(np.sum(per_task_steps))
+    if not np.isfinite(total_target_steps):
+        raise ValueError("Sum of target steps must be finite.")
     if total_target_steps <= 0.0:
         raise ValueError("Sum of target steps must be positive.")
     model_prob = per_task_steps / total_target_steps

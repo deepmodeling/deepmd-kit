@@ -53,8 +53,9 @@ import pytest
 from expected_ref import (
     read_expected_ref,
 )
-from lammps import (
-    PyLammps,
+from lammps_test_utils import (
+    make_atomic_lammps,
+    run_pressure,
 )
 from write_lmp_data import (
     write_lmp_data,
@@ -159,26 +160,9 @@ def teardown_module() -> None:
             os.remove(f)
 
 
-def _lammps(data_file, units="metal", atom_map: str = "yes") -> PyLammps:
-    lammps = PyLammps()
-    lammps.units(units)
-    lammps.boundary("p p p")
-    lammps.atom_style("atomic")
-    if atom_map != "no":
-        lammps.atom_modify(f"map {atom_map}")
-    lammps.neighbor("2.0 bin")
-    lammps.neigh_modify("every 10 delay 0 check no")
-    lammps.read_data(data_file.resolve())
-    lammps.mass("1 16")
-    lammps.mass("2 2")
-    lammps.timestep(0.0005)
-    lammps.fix("1 all nve")
-    return lammps
-
-
 @pytest.fixture
 def lammps():
-    lmp = _lammps(data_file=data_file)
+    lmp = make_atomic_lammps(data_file, atom_map="yes")
     yield lmp
     lmp.close()
 
@@ -250,7 +234,7 @@ def test_pair_deepmd_graph_matches_nlist_ref() -> None:
     energy and force (and, at the Python level already, the *total* virial)
     are convention-independent.
     """
-    lmp_graph = _lammps(data_file=data_file)
+    lmp_graph = make_atomic_lammps(data_file, atom_map="yes")
     lmp_graph.pair_style(f"deepmd {pb_file.resolve()}")
     lmp_graph.pair_coeff("* *")
     lmp_graph.run(0)
@@ -259,7 +243,7 @@ def test_pair_deepmd_graph_matches_nlist_ref() -> None:
     id_graph = [lmp_graph.atoms[ii].id for ii in range(6)]
     lmp_graph.close()
 
-    lmp_nlist = _lammps(data_file=data_file)
+    lmp_nlist = make_atomic_lammps(data_file, atom_map="yes")
     lmp_nlist.pair_style(f"deepmd {nlist_ref_file.resolve()}")
     lmp_nlist.pair_coeff("* *")
     lmp_nlist.run(0)
@@ -273,6 +257,33 @@ def test_pair_deepmd_graph_matches_nlist_ref() -> None:
     assert id_graph == id_nlist
     assert e_graph == pytest.approx(e_nlist, rel=0, abs=1e-6)
     np.testing.assert_allclose(f_graph, f_nlist, atol=1e-6, rtol=0)
+
+
+@pytest.mark.skipif(not pb_file.exists(), reason="requires the DPA4 graph fixture")
+@pytest.mark.parametrize(
+    "style", ["hybrid/overlay", "hybrid/scaled", "hybrid/scaled/omp"]
+)
+def test_hybrid_global_pressure(lammps, style: str) -> None:
+    scaled = style.startswith("hybrid/scaled")
+    lammps.thermo_style("custom step pe pxx pyy pzz pxy pxz pyz")
+
+    lammps.pair_style(f"deepmd {pb_file.resolve()}")
+    lammps.pair_coeff("* *")
+    standalone = run_pressure(lammps.lmp)
+    assert np.linalg.norm(standalone) > 0
+    if scaled:
+        factor = "0.5"
+        if style.endswith("/omp"):
+            lammps.variable("scale equal 0.5")
+            factor = "v_scale"
+        lammps.pair_style(f"{style} {factor} deepmd {pb_file.resolve()}")
+        lammps.pair_coeff("* * deepmd")
+    else:
+        lammps.pair_style(f"{style} deepmd {pb_file.resolve()} zero 4.0")
+        lammps.pair_coeff("* * deepmd")
+        lammps.pair_coeff("* * zero")
+    expected = 0.5 * standalone if scaled else standalone
+    np.testing.assert_allclose(run_pressure(lammps.lmp), expected, rtol=1e-6, atol=1e-6)
 
 
 # ---------------------------------------------------------------------------

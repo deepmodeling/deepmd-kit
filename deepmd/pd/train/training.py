@@ -28,9 +28,8 @@ from paddle.framework import (
 from deepmd.common import (
     symlink_prefix_files,
 )
-from deepmd.dpmodel.utils import (
-    resolve_model_prob,
-    resolve_model_prob_from_epochs,
+from deepmd.dpmodel.train.schedule import (
+    resolve_step_schedule,
 )
 from deepmd.dpmodel.utils.learning_rate import (
     BaseLR,
@@ -139,12 +138,6 @@ class Trainer:
             else 1
         )
         self.num_model = len(self.model_keys)
-        self.model_prob = None
-
-        # Iteration config
-        self.num_steps = training_params.get("numb_steps")
-        self.num_epoch = training_params.get("numb_epoch")
-        self.num_epoch_dict = training_params.get("num_epoch_dict")
         self.acc_freq: int = training_params.get(
             "acc_freq", 1
         )  # gradient accumulation steps
@@ -370,67 +363,22 @@ class Trainer:
                         f"validation in {model_key}"
                     )
 
-        per_task_total = []
-        if not self.multi_task:
-            if self.num_steps is None:
-                if self.num_epoch is None:
-                    raise ValueError(
-                        "Either training.numb_steps or training.num_epoch must be set."
-                    )
-                if self.num_epoch <= 0:
-                    raise ValueError("training.num_epoch must be positive.")
-                total_numb_batch = self.training_dataloader.epoch_length
-                if total_numb_batch <= 0:
-                    raise ValueError(
-                        "Total number of training batches must be positive."
-                    )
-                self.num_steps = int(np.ceil(self.num_epoch * total_numb_batch))
-                log.info(
-                    "Computed num_steps=%d from num_epoch=%s and total_numb_batch=%d.",
-                    self.num_steps,
-                    self.num_epoch,
-                    total_numb_batch,
-                )
-        else:
-            if self.num_epoch_dict:
-                if self.num_steps is not None:
-                    raise ValueError(
-                        "training.numb_steps and training.num_epoch_dict "
-                        "are mutually exclusive."
-                    )
-                for model_key in self.model_keys:
-                    per_task_total.append(
-                        self.training_dataloader[model_key].epoch_length
-                    )
-                (
-                    self.model_prob,
-                    self.num_steps,
-                    per_task_steps,
-                ) = resolve_model_prob_from_epochs(
-                    self.model_keys,
-                    self.num_epoch_dict,
-                    np.asarray(per_task_total, dtype=np.float64),
-                )
-                log.info(
-                    "Computed model_prob=%s and num_steps=%d from num_epoch_dict=%s "
-                    "with per-task target steps: %s.",
-                    self.model_prob,
-                    self.num_steps,
-                    self.num_epoch_dict,
-                    {k: int(np.ceil(v)) for k, v in per_task_steps.items()},
-                )
-            else:
-                if self.num_steps is None:
-                    raise ValueError(
-                        "Either training.numb_steps (multi-task only) or "
-                        "training.num_epoch_dict must be set."
-                    )
-                self.model_prob = resolve_model_prob(
-                    self.model_keys,
-                    training_params.get("model_prob"),
-                    training_data,
-                    rank=self.rank,
-                )
+        def epoch_length(key: str) -> int:
+            loader = self.training_dataloader
+            return (loader[key] if self.multi_task else loader).epoch_length
+
+        schedule = resolve_step_schedule(
+            training_params,
+            multi_task=self.multi_task,
+            model_keys=self.model_keys,
+            training_data=training_data
+            if self.multi_task
+            else {"Default": training_data},
+            epoch_length=epoch_length,
+            rank=self.rank,
+        )
+        self.num_steps = schedule.num_steps
+        self.model_prob = schedule.model_prob
 
         # Learning rate
         self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)

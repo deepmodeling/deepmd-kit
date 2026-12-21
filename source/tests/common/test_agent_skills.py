@@ -88,7 +88,7 @@ def test_real_detail_writer_keeps_two_system_outputs(tmp_path: Path) -> None:
         _write_energy_test_details(
             detail_path=detail_path,
             system=detail_path.name,
-            natoms=1,
+            atom_counts=np.array([1]),
             append_detail=False,
             reference_energy=np.array([energy]),
             prediction_energy=np.array([energy + 0.5]),
