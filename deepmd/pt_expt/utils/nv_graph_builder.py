@@ -344,50 +344,39 @@ def build_neighbor_graph_nv(
     atype_flat = atype.reshape(-1)
     node_index = torch.nonzero(atype_flat >= 0, as_tuple=False).flatten()
     if node_index.numel() == 0:
-        empty_i = torch.zeros((0,), dtype=torch.int64, device=device)
-        empty_S = torch.zeros((0, 3), dtype=torch.int64, device=device)
-        return neighbor_graph_from_ijs(
-            empty_i,
-            empty_i,
-            empty_S,
+        center = neighbor = frame_idx = node_index
+        shift = node_index.new_empty((0, 3))
+        box_out = box
+    else:
+        # Carry-all: grow capacity until every neighbor fits (no sel cap).
+        # NOTE: unlike the vesin builder (which searches the ORIGINAL coords --
+        # vesin handles unwrapped positions natively), nvalchemiops requires
+        # in-cell positions, so BOTH the search and the edge_vec recomputation use
+        # the normalized coords; S then matches the coords the search actually saw.
+        # The 0.25 density preserves a 25% margin over the estimator's 0.2
+        # baseline without using the safety_factor argument deprecated in Ops 0.4.
+        initial_capacity = max(
+            64,
+            estimate_max_neighbors(float(rcut), atomic_density=0.25),
+        )
+        coord, cell, neighbor_matrix, num_neighbors, shifts = nv_search_matrix(
             coord,
             box,
-            empty_i,
-            counts,
-            layout=layout,
-            with_csr=with_csr,
-            canonicalize=canonicalize,
+            rcut,
+            start_capacity=initial_capacity,
+            node_index=node_index,
+            n_node=None if n_node is None else counts,
         )
+        box_out = cell  # edge_vec is recomputed from these (normalized) coords
 
-    # Carry-all: grow capacity until every neighbor fits (no sel cap).
-    # NOTE: unlike the vesin builder (which searches the ORIGINAL coords --
-    # vesin handles unwrapped positions natively), nvalchemiops requires
-    # in-cell positions, so BOTH the search and the edge_vec recomputation use
-    # the normalized coords; S then matches the coords the search actually saw.
-    # The 0.25 density preserves a 25% margin over the estimator's 0.2
-    # baseline without using the safety_factor argument deprecated in Ops 0.4.
-    initial_capacity = max(
-        64,
-        estimate_max_neighbors(float(rcut), atomic_density=0.25),
-    )
-    coord, cell, neighbor_matrix, num_neighbors, shifts = nv_search_matrix(
-        coord,
-        box,
-        rcut,
-        start_capacity=initial_capacity,
-        node_index=node_index,
-        n_node=None if n_node is None else counts,
-    )
-    box_out = cell  # edge_vec is recomputed from these (normalized) coords
-
-    center, neighbor, shift, frame_idx = nv_matrix_to_ijs(
-        neighbor_matrix,
-        num_neighbors,
-        shifts,
-        nloc,
-        node_index=node_index,
-        flat_indices=True,
-    )
+        center, neighbor, shift, frame_idx = nv_matrix_to_ijs(
+            neighbor_matrix,
+            num_neighbors,
+            shifts,
+            nloc,
+            node_index=node_index,
+            flat_indices=True,
+        )
 
     graph = neighbor_graph_from_ijs(
         center,

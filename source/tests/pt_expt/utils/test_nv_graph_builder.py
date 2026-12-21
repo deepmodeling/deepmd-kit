@@ -99,6 +99,23 @@ def test_nv_edge_vec_is_differentiable():
     assert coord.grad is not None and torch.any(coord.grad != 0)
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_nv_all_virtual_exclusion(compact: bool) -> None:
+    graph = nv_builder.build_neighbor_graph_nv(
+        torch.zeros((1, 3), device="cuda", dtype=torch.float64),
+        torch.tensor([-1], device="cuda"),
+        None,
+        2.0,
+        n_node=torch.tensor([1], device="cuda"),
+        pair_excl=PairExcludeMask(1, [(0, 0)]),
+        compact=compact,
+        canonicalize=True,
+    )
+    assert graph.edge_mask.numel() == (0 if compact else 2)
+    assert not graph.edge_mask.any()
+    assert_csr_consistent(graph)
+
+
 def test_nv_excludes_virtual_atoms_like_dense():
     """Virtual atoms (atype < 0) excluded as center AND neighbor (dense contract)."""
     dev = torch.device("cuda")
