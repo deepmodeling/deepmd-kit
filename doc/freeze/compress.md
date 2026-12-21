@@ -171,11 +171,15 @@ See the documentation of a specific descriptor to see whether it supports model 
 - softplus
 - sigmoid
 
-## Grid alignment and legacy compressed models
+## Tabulation step size and legacy compressed models
 
-When compressing a model, every non-final tabulation region (`[lower, upper]` for all compressible descriptors, and additionally `[-max, lower]` for symmetric `se_e3`/`se_e3_tebd` descriptors) must be evenly divisible by its stride in the model's tabulation precision so the spline knots match the native row locators. Choose aligned bounds, extrapolation factors, and `--step` values (for example, standard decimal steps such as `0.01` or `0.001` on integer bounds; upward IEEE-754 rounding of mathematically divisible decimal steps such as `--step 0.001` in `float32` is handled automatically by a 1-ULP downward adjustment). Genuinely non-divisible grids (for example, `--step 0.009` on `[0, 1]`) are rejected with `ValueError` at compression time instead of writing a misaligned table.
+`dp compress` determines the tabulation range automatically from the model and uses `--step 0.01` by default. Change `--step` when you want to trade off accuracy against compressed model size (smaller values improve accuracy at the cost of a larger table), or if compression raises a `ValueError` because a custom `--step` (such as `--step 0.009`) does not evenly divide the automatically detected range. In that case, choose a decimal divisor such as `0.01`, `0.005`, or `0.001`:
 
-At load and inference time, the native tabulation operators keep the legacy row locator unchanged while validating table metadata and coefficient tensor sizes before indexing. Existing legacy compressed models whose stored tables contain enough rows for every reachable locator index continue to load and run with unchanged numerical behavior. Legacy compressed archives with insufficient coefficients (for example, older `extrapolate == 1` or truncated fractional-stride tables that could previously read past the end of the table) now fail with a validation error rather than continuing; recompress any rejected old table from its original uncompressed frozen model using aligned bounds and `--step` settings.
+```bash
+dp compress -i graph.pb -o graph-compress.pb --step 0.001
+```
+
+At load and inference time, DeePMD-kit validates stored tabulation metadata and table sizes before evaluation. Existing legacy compressed models with complete tables continue to load and run with unchanged numerical behavior. Legacy compressed archives with insufficient table entries (for example, older archives compressed with `--extrapolate 1` or a non-dividing `--step`) now fail with a validation error instead of continuing. If an old compressed archive is rejected, recompress it from the original uncompressed frozen model with a valid `--step` (for example, the default `--step 0.01`, or `--step 0.001` as shown above).
 
 ## Requirements of installation {{ pytorch_icon }}
 
