@@ -485,7 +485,6 @@ class TestInferDpa4cCanonicalPtExpt : public ::testing::Test {
         static_cast<int>(coord_cpy.size() / 3), dp.cutoff(), device,
         /*row_centers=*/nullptr, fold);
     deepmd::canonicalizeGraphPayload(graph, graph.atype.size(0));
-    graph.edge_vec = graph.edge_vec.to(torch::kFloat32);
     graph.atype = graph.atype.to(torch::kInt64).contiguous();
     Graph result{deepmd::compactCanonicalGraph(graph)};
     const auto& compact = result.tensors;

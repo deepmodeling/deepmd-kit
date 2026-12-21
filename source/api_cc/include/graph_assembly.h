@@ -332,15 +332,15 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
 
   // === Step 3. Publish the row pointers and the two permutations ===
   GraphTensorPack pack;
-  pack.edge_index = edge_index.to(device);
-  pack.edge_vec = edge_vec.to(device);
-  pack.edge_mask = edge_mask.to(device);
+  pack.edge_index_ = edge_index.to(device);
+  pack.edge_vec_ = edge_vec.to(device);
+  pack.edge_mask_ = edge_mask.to(device);
   // Destination grouping is structural here, so the permutation is the
   // identity and is left empty: the consumers read the rows directly, and
   // materializing it would cost eight bytes per edge -- 157 MB on a
   // 125,000-atom system -- of pure redundancy, allocated and filled every step.
-  pack.destination_order = torch::empty({0}, index_options.device(device));
-  pack.destination_row_ptr = offsets.to(device);
+  pack.destination_order_ = torch::empty({0}, index_options.device(device));
+  pack.destination_row_ptr_ = offsets.to(device);
   pack.destination_sorted_ = true;
   if (with_source_csr) {
     // The operator library owns the source view: its grouping is the same
@@ -355,16 +355,16 @@ inline GraphTensorPack assembleGraph(const SkinTopology& topology,
             .typed<BuildGraphCSR>();
     torch::Tensor unused_order;
     torch::Tensor unused_row_ptr;
-    std::tie(unused_order, unused_row_ptr, pack.source_order,
-             pack.source_row_ptr) =
+    std::tie(unused_order, unused_row_ptr, pack.source_order_,
+             pack.source_row_ptr_) =
         build_graph_csr.call(edge_index, c10::SymInt(node_count),
                              c10::SymInt(real_edges));
-    pack.source_order = pack.source_order.to(device);
-    pack.source_row_ptr = pack.source_row_ptr.to(device);
+    pack.source_order_ = pack.source_order_.to(device);
+    pack.source_row_ptr_ = pack.source_row_ptr_.to(device);
   } else {
     // The consumer never reads the source views; the axes still have to exist.
-    pack.source_row_ptr = pack.destination_row_ptr;
-    pack.source_order = pack.destination_order;
+    pack.source_row_ptr_ = pack.destination_row_ptr_;
+    pack.source_order_ = pack.destination_order_;
   }
   return pack;
 }

@@ -614,13 +614,14 @@ std::vector<torch::Tensor> NativeSpinPTExpt::run_model_graph(
       graph.atype,
       graph.n_node,
       graph.n_local,
-      graph.edge_index,
-      graph_edge_fp32_ ? graph.edge_vec.to(torch::kFloat32) : graph.edge_vec,
-      graph.edge_mask,
-      graph.destination_order,
-      graph.destination_row_ptr,
-      graph.source_order,
-      graph.source_row_ptr,
+      graph.edge_index(),
+      graph_edge_fp32_ ? graph.edge_vec().to(torch::kFloat32)
+                       : graph.edge_vec(),
+      graph.edge_mask(),
+      graph.destination_order(),
+      graph.destination_row_ptr(),
+      graph.source_order(),
+      graph.source_row_ptr(),
       spin};
   if (dfparam > 0) {
     inputs.push_back(fparam);
@@ -652,9 +653,9 @@ std::map<std::string, torch::Tensor> NativeSpinPTExpt::run_graph_payload(
     const std::vector<double>& charge_spin,
     const void* world,
     const ptexpt::HaloTensors* halo) {
-  graph.edge_mask =
-      deepmd::applyPairExclusion(graph.edge_index, graph.edge_mask, graph.atype,
-                                 pair_exclude_table_, ntypes);
+  graph.set_mask(deepmd::applyPairExclusion(graph.edge_index(),
+                                            graph.edge_mask(), graph.atype,
+                                            pair_exclude_table_, ntypes));
   canonicalizeGraphPayload(graph, node_count);
   std::map<std::string, torch::Tensor> output_map;
   const torch::Device device = graph.atype.device();
@@ -842,9 +843,7 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
   graph.n_node = torch::full({1}, node_count, int_option).to(device);
   graph.n_local =
       torch::full({1}, static_cast<std::int64_t>(nloc), int_option).to(device);
-  graph.edge_index = edges.edge_index;
-  graph.edge_vec = edges.edge_vec;
-  graph.edge_mask = edges.edge_mask;
+  graph.set_edges(edges.edge_index, edges.edge_vec, edges.edge_mask);
   // Further message-passing blocks refresh the features of the ghost nodes
   // of an extended node set from their owners through the swaps of the
   // neighbor list; a folded node set holds no ghost nodes.

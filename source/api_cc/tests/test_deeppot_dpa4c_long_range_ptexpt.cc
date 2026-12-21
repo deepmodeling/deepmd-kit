@@ -579,7 +579,6 @@ class TestInferDeepPotDpa4cLongRangeDevicePtExpt : public ::testing::Test {
         nlist, coord_ext, atype_ext, mapping_64, nloc, nall, dp.cutoff(),
         device, /*row_centers=*/nullptr, fold);
     deepmd::canonicalizeGraphPayload(pack, pack.atype.size(0));
-    pack.edge_vec = pack.edge_vec.to(torch::kFloat32);
     pack.atype = pack.atype.to(torch::kInt64).contiguous();
     Graph graph{deepmd::compactCanonicalGraph(pack)};
     const auto& compact = graph.tensors;
