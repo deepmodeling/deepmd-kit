@@ -786,3 +786,50 @@ def test_vesin_builder_skips_dedup_below_threshold() -> None:
     assert _per_atom_neighbor_dists(
         ec_v[0].cpu().numpy(), nl_v[0].cpu().numpy(), coord_np[0]
     ) == _per_atom_neighbor_dists(ec_d, nl_d[0], coord_np[0])
+
+
+def test_vesin_builder_cpu_skips_dedup_when_nghost_le_nloc() -> None:
+    """Zero-reuse CPU systems with nghost >= threshold but nghost <= nloc skip dedup."""
+    from unittest.mock import (
+        patch,
+    )
+
+    from deepmd.pt_expt.utils import (
+        vesin_neighbor_list as vnl,
+    )
+
+    # 128 isolated dimers straddling x=0/L -> 256 local atoms, 256 distinct shifted edges.
+    n_dimers = 128
+    box_len = 14.0
+    coord_np = np.zeros((1, 2 * n_dimers, 3), dtype=np.float64)
+    for k in range(n_dimers):
+        y = box_len * (k + 0.5)
+        coord_np[0, 2 * k] = (0.8, y, 7.0)
+        coord_np[0, 2 * k + 1] = (13.2, y, 7.0)
+    atype_np = np.tile(np.array([0, 1], dtype=np.int64), n_dimers)[None, :]
+    box_np = np.diag([box_len, box_len * n_dimers, box_len]).reshape(1, 9)
+    rcut, sel = 6.0, [20, 20]
+
+    coord_t = torch.tensor(coord_np, dtype=torch.float64, device="cpu")
+    atype_t = torch.tensor(atype_np, dtype=torch.int64, device="cpu")
+    box_t = torch.tensor(box_np, dtype=torch.float64, device="cpu")
+
+    builder = VesinNeighborList()
+    _, _, ss = builder._search.compute(
+        coord_t[0], box_t[0].reshape(3, 3), rcut, frame=0
+    )
+    ghost_edges = int(torch.any(ss != 0, dim=1).sum())
+    assert ghost_edges == 2 * n_dimers
+    assert ghost_edges >= vnl._MIN_GHOSTS_FOR_DEDUP
+
+    with patch.object(
+        vnl,
+        "_deduplicate_ghosts",
+        side_effect=AssertionError("CPU dedup should be skipped when nghost <= nloc"),
+    ):
+        ec_v, _, nl_v, _ = builder.build(coord_t, atype_t, box_t, rcut, sel)
+
+    assert ec_v.shape[1] == 2 * n_dimers + ghost_edges
+    # Every atom has exactly one periodic neighbor at distance 1.6 A.
+    dists = _per_atom_neighbor_dists(ec_v[0].numpy(), nl_v[0].numpy(), coord_np[0])
+    assert all(d == [1.6] for d in dists)

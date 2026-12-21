@@ -200,7 +200,9 @@ class VesinNeighborList(NeighborList):
 # Minimum number of periodic ghost edges required before paying the fixed
 # overhead of deduplication (bit-packing + torch.unique + index remap).
 # Sparse / low-reuse systems below this threshold (e.g. a few dozen ghosts)
-# see negligible downstream savings on CPU and keep the direct per-edge path.
+# keep the direct per-edge path on all devices; on CPU we additionally require
+# ``nghost > nloc`` so large zero-reuse systems (e.g. isolated dimers with one
+# shifted edge per atom) avoid sort overhead while bounding ``nall <= 2 * nloc``.
 _MIN_GHOSTS_FOR_DEDUP = 256
 
 
@@ -314,7 +316,7 @@ def _build_single(
     ghost_s = ss[out_mask]
     nghost = int(ghost_j.shape[0])
 
-    if nghost < _MIN_GHOSTS_FOR_DEDUP:
+    if nghost < _MIN_GHOSTS_FOR_DEDUP or (device.type == "cpu" and nghost <= nloc):
         max_nn = int(counts.max()) if counts.numel() > 0 else 0
         out_idx = ghost_j
         out_shifts = ghost_s.to(positions.dtype)
