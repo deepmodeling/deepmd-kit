@@ -216,6 +216,25 @@ def test_trace_replaces_previous_trace(profile_outputs):
         assert json.load(stream) == {"traceEvents": []}
 
 
+@pytest.mark.parametrize("source", ["init_model", "restart_model", "finetune_model"])
+def test_trace_protects_external_checkpoint(tmp_path, monkeypatch, source):
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    _write_directory(data)
+    config = _config(data, mode="directory", multitask=False)
+    config["training"].update(numb_steps=3, save_freq=3)
+    get_trainer(config).run()
+    seed = tmp_path / "seed.pt"
+    saved = Path("model.ckpt.pt").read_bytes()
+    seed.write_bytes(saved)
+    config["training"].update(
+        numb_steps=4, save_ckpt="new.ckpt", profiling=True, profiling_file="./seed.pt"
+    )
+    with pytest.raises(ValueError, match="profiling_file conflicts"):
+        get_trainer(config, **{source: str(seed)})
+    assert seed.read_bytes() == saved
+
+
 def test_profile_restart_preserves_trace_without_steps(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     data = tmp_path / "data"

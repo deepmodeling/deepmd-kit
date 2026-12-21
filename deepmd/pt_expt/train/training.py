@@ -2739,7 +2739,7 @@ class Trainer(AbstractTrainer):
             validation_data=self.validation_data if not self.multi_task else None,
         )
 
-        self._validate_trace_destination()
+        self._validate_trace_destination(init_model, restart_model, finetune_model)
 
         if is_node_main_process(self.rank):
             log_parameter_counts(
@@ -2753,13 +2753,13 @@ class Trainer(AbstractTrainer):
             data_progress, reset=training_params.get("reset_data_progress", False)
         )
 
-    def _validate_trace_destination(self) -> None:
+    def _validate_trace_destination(self, *sources: str | None) -> None:
         """Keep profiler traces separate from training outputs."""
         target = self.trace_output.destination
         if target is None:
             return
         path = target.resolve()
-        outputs = [Path(self.disp_file)]
+        outputs = [Path(self.disp_file), *(Path(p) for p in sources if p)]
         for store in (self.ckpt_store, self.ema_ckpt_store):
             outputs.append(Path(f"{store.prefix}{store.suffix}"))
             if store.pointer_file is not None:
