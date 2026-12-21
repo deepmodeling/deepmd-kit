@@ -279,6 +279,10 @@ def build_neighbor_graph_for_method(
     n_node: torch.Tensor | None = None,
 ) -> "NeighborGraph":
     """Build a carry-all graph with one concrete pt_expt backend."""
+    if n_node is not None and method in ("dense", "cell"):
+        raise ValueError(
+            f"{method} requires rectangular inputs. Use build_ragged_neighbor_graph for packed inputs."
+        )
     if method == "dense":
         from deepmd.dpmodel.utils.neighbor_graph import (
             build_neighbor_graph,

@@ -92,10 +92,18 @@ def test_vesin_outputs_on_input_device():
     assert ng.edge_vec.device.type == coord.device.type
 
 
-def test_vesin_empty_system():
+@pytest.mark.parametrize("packed", [False, True])
+def test_vesin_empty_system(packed):
     coord = torch.zeros((1, 0, 3), dtype=torch.float64)
     atype = torch.zeros((0,), dtype=torch.int64)
-    ng = vesin_builder.build_neighbor_graph_vesin(coord, atype, None, 2.0)
+    ng = vesin_builder.build_neighbor_graph_vesin(
+        coord.reshape(0, 3) if packed else coord,
+        atype,
+        None,
+        2.0,
+        n_node=torch.tensor([0, 0]) if packed else None,
+        pair_excl=PairExcludeMask(2, [(0, 1)]),
+    )
     assert bool(ng.edge_mask.any()) is False  # only min_edges guard edges
 
 

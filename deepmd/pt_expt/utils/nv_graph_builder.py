@@ -116,6 +116,7 @@ def nv_matrix_to_ijs(
     shift = shifts.reshape(-1, 3).index_select(0, edge_idx).to(torch.int64)
     if node_index is not None:
         # Restore indices on the input axis before computing local indices.
+        node_index = node_index.to(torch.int64)
         dst = node_index.index_select(0, dst)
         src = node_index.index_select(0, src)
     if isinstance(nloc, torch.Tensor):
@@ -324,6 +325,7 @@ def build_neighbor_graph_nv(
     )
 
     device = coord.device
+    atype = torch.as_tensor(atype, device=device)
     if n_node is None:
         nf, nloc = atype.shape[:2]
         coord = coord.reshape(nf, nloc, 3)
@@ -339,7 +341,7 @@ def build_neighbor_graph_nv(
             raise ValueError("packed coord and atype must match n_node")
         counts = n_node.to(device=device, dtype=torch.int64)
         nloc = counts
-    atype_flat = torch.as_tensor(atype, device=device).reshape(-1)
+    atype_flat = atype.reshape(-1)
     node_index = torch.nonzero(atype_flat >= 0, as_tuple=False).flatten()
     if node_index.numel() == 0:
         empty_i = torch.zeros((0,), dtype=torch.int64, device=device)

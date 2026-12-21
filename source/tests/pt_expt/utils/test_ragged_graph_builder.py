@@ -112,3 +112,36 @@ def test_packed_frames(periodic: bool, device: str, method: str) -> None:
         expected = torch.zeros_like(box)
         expected[2, 0, 0] = 1.6
         torch.testing.assert_close(box.grad, expected)
+
+
+@pytest.mark.parametrize("method", ["dense", "cell"])
+def test_rectangular_dispatch_rejects_counts(method):
+    with pytest.raises(ValueError, match="rectangular"):
+        graph_builder.build_neighbor_graph_for_method(
+            method,
+            torch.zeros((2, 3)),
+            torch.zeros(2, dtype=torch.long),
+            None,
+            1.0,
+            None,
+            n_node=torch.tensor([2]),
+        )
+
+
+def test_nv_packed_numpy_types():
+    import numpy as np
+
+    from deepmd.pt_expt.utils.nv_graph_builder import (
+        build_neighbor_graph_nv,
+    )
+
+    if not is_nv_available():
+        pytest.skip("NV requires nvalchemiops")
+    graph = build_neighbor_graph_nv(
+        torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64),
+        np.array([0, 1]),
+        None,
+        1.5,
+        n_node=torch.tensor([2]),
+    )
+    assert graph.edge_mask.sum() == 2
