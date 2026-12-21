@@ -597,13 +597,14 @@ inline void buildGraphCSRWithTensorOps(GraphTensorPack& pack,
     pack.destination_order = torch::arange(index.size(1), real_index.options());
   } else {
     const auto real_destination_order =
-        torch::argsort(real_destination, 0, false);
+        torch::argsort(real_destination, /*stable=*/true, 0, false);
     pack.destination_order =
         torch::cat(
             {real_index.index_select(0, real_destination_order), padding_index})
             .contiguous();
   }
-  const auto real_source_order = torch::argsort(real_source, 0, false);
+  const auto real_source_order =
+      torch::argsort(real_source, /*stable=*/true, 0, false);
   pack.source_order =
       torch::cat({real_index.index_select(0, real_source_order), padding_index})
           .contiguous();

@@ -139,23 +139,39 @@ TEST(TestNeighborListData, RoundTripWithEmptyRows) {
 }
 
 #ifdef BUILD_PYTORCH
-TEST(TestNeighborListData, CanonicalizeKeepsEdgesAligned) {
+static void checkCanonicalEdges(torch::Device device) {
+  const auto options = torch::TensorOptions().device(device);
   GraphTensorPack graph;
-  graph.edge_index = torch::tensor({{0, 1, 1, 0}, {1, 0, 0, 1}}, torch::kInt64);
-  graph.edge_mask = torch::tensor({true, false, true, true}, torch::kBool);
+  graph.edge_index =
+      torch::tensor({{0, 1, 1, 0}, {1, 0, 0, 1}}, options.dtype(torch::kInt64));
+  graph.edge_mask =
+      torch::tensor({true, false, true, true}, options.dtype(torch::kBool));
   graph.edge_vec =
-      torch::tensor({{1., 0., 0.}, {2., 0., 0.}, {3., 0., 0.}, {4., 0., 0.}},
-                    torch::kFloat64);
+      torch::arange(12, options.dtype(torch::kFloat64)).reshape({4, 3});
+  const auto order = torch::tensor({2, 0, 3, 1}, options.dtype(torch::kInt64));
+  const auto endpoints = graph.edge_index.index_select(1, order);
+  const auto vectors = graph.edge_vec.index_select(0, order);
+  const auto mask = graph.edge_mask.index_select(0, order);
   canonicalizeGraphPayload(graph, 2);
   EXPECT_TRUE(graph.destination_sorted());
-  EXPECT_TRUE(torch::equal(graph.edge_index.select(0, 1),
-                           torch::tensor({0, 1, 1, 0}, torch::kInt64)));
-  EXPECT_TRUE(torch::equal(graph.destination_row_ptr,
-                           torch::tensor({0, 1, 3}, torch::kInt64)));
-  EXPECT_TRUE(torch::equal(graph.edge_vec.select(1, 0),
-                           torch::tensor({3., 1., 4., 2.}, torch::kFloat64)));
-  EXPECT_TRUE(torch::equal(graph.source_order,
-                           torch::tensor({1, 2, 0, 3}, torch::kInt64)));
+  EXPECT_TRUE(torch::equal(graph.edge_index, endpoints));
+  EXPECT_TRUE(torch::equal(graph.edge_vec, vectors));
+  EXPECT_TRUE(torch::equal(graph.edge_mask, mask));
+  EXPECT_TRUE(
+      torch::equal(graph.destination_row_ptr,
+                   torch::tensor({0, 1, 3}, options.dtype(torch::kInt64))));
+  EXPECT_TRUE(
+      torch::equal(graph.source_row_ptr,
+                   torch::tensor({0, 2, 3}, options.dtype(torch::kInt64))));
+  EXPECT_TRUE(
+      torch::equal(graph.source_order,
+                   torch::tensor({1, 2, 0, 3}, options.dtype(torch::kInt64))));
+  EXPECT_TRUE(torch::equal(graph.destination_order,
+                           torch::arange(4, options.dtype(torch::kInt64))));
+}
+
+TEST(TestNeighborListData, CanonicalizeKeepsEdgesAligned) {
+  checkCanonicalEdges(torch::kCPU);
 }
 
 TEST(TestNeighborListData, CompactCanonicalGraphDropsMaskedGuards) {
@@ -294,25 +310,7 @@ TEST(TestEdgeTensorPack, CanonicalizeGraphPayloadPreservesCudaDevice) {
   if (!torch::cuda::is_available()) {
     GTEST_SKIP() << "CUDA is unavailable";
   }
-  const auto options = torch::TensorOptions().device(torch::kCUDA);
-  GraphTensorPack graph;
-  graph.edge_index =
-      torch::tensor({{2, 1, 0, 0}, {1, 0, 0, 0}}, options.dtype(torch::kInt64));
-  graph.edge_vec =
-      torch::arange(12, options.dtype(torch::kFloat64)).reshape({4, 3});
-  graph.edge_mask =
-      torch::tensor({true, true, true, false}, options.dtype(torch::kBool));
-
-  canonicalizeGraphPayload(graph, 3);
-
-  EXPECT_TRUE(graph.destination_order.device().is_cuda());
-  EXPECT_TRUE(graph.destination_row_ptr.device().is_cuda());
-  EXPECT_TRUE(graph.source_order.device().is_cuda());
-  EXPECT_TRUE(graph.source_row_ptr.device().is_cuda());
-  EXPECT_TRUE(
-      torch::equal(graph.edge_index.select(0, 0).cpu(),
-                   torch::tensor({1, 0, 2, 0},
-                                 torch::TensorOptions().dtype(torch::kInt64))));
+  checkCanonicalEdges(torch::Device(torch::kCUDA, 0));
 }
 
 #endif
