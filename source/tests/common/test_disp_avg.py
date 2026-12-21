@@ -18,6 +18,7 @@ from unittest.mock import (
     patch,
 )
 
+import numpy as np
 import pytest
 
 from deepmd.utils.argcheck import (
@@ -397,6 +398,20 @@ def test_adamuon_restore_preserves_small_buffer(dtype):
     torch.testing.assert_close(
         restored.state[param]["v_buffer"], expected, rtol=0, atol=0
     )
+
+
+def test_host_label_flag_preserves_tensor():
+    from deepmd.dpmodel.train import (
+        TrainingMetricAccumulator,
+    )
+
+    metrics = TrainingMetricAccumulator({"task": ["rmse_e"]})
+    for flag, value in [(1, 2.0), (0, float("nan"))]:
+        metrics.add(
+            "task", {"rmse_e": torch.tensor(value)}, {"rmse_e": np.float32(flag)}
+        )
+    assert isinstance(metrics._totals["task"]["rmse_e"], torch.Tensor)
+    assert metrics.average("task")["rmse_e"] == 2.0
 
 
 def _distributed_window(rank, rendezvous, backend):

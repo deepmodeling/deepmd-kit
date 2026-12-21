@@ -12,6 +12,7 @@ from typing import (
 )
 
 import array_api_compat
+import numpy as np
 
 _LABELS = {
     "e": "energy",
@@ -114,9 +115,15 @@ class TrainingMetricAccumulator:
                 )
                 value = xp.sum(xp.where(mask, value, 0.0))
                 valid = xp.sum(xp.astype(mask, xp.int32))
+            elif isinstance(valid, (np.generic, np.ndarray)):
+                if not np.any(valid):
+                    continue
+                valid = 1
             elif hasattr(valid, "ndim"):
-                xp = array_api_compat.array_namespace(valid)
-                valid = xp.any(valid != 0)
+                xp = array_api_compat.array_namespace(value)
+                valid = xp.any(
+                    xp.asarray(valid, device=array_api_compat.device(value)) != 0
+                )
                 value = xp.where(valid, value, 0.0)
             elif not valid:
                 continue
