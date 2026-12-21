@@ -456,9 +456,9 @@ a single-task model is one task. Consider MoE when you train
 - data that cover many elements, or molecules in several charge and spin
   states.
 
-MoE is used in training. Before deployment you merge the model, which gives an
-ordinary DPA4.5 model. Training takes longer with MoE, and it needs the
-PyTorch Exportable backend.
+MoE training uses the PyTorch Exportable backend. Before deployment, merge
+the experts for your task and charge/spin state. The merged model evaluates
+the resulting weights directly, without a router.
 
 To enable MoE, add an empty `moe` section to the descriptor, to the fitting
 network, or to both, of a DPA4.5 preset:
@@ -501,17 +501,22 @@ for a complete input.
 After training, merge the model and freeze the merged checkpoint:
 
 ```bash
-dp --pt-expt moe-merge model.ckpt.pt -o merged.pt
+dp --pt-expt moe-merge model.ckpt.pt --elements all -o merged.pt
 dp --pt-expt freeze -c merged.pt -o frozen_model.pt2
 ```
 
 `moe-merge` takes the following options:
 
-| Option               | Use                                                                                                                                                                                                                                                                                 |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--elements H C N O` | Keep the element weights of the listed elements; `--elements all` keeps those of every element. The other elements use the shared weights. Use it for an application whose systems contain only the listed elements: there the merged model gives the results of the trained model. |
-| `--task NAME`        | Select the branch to merge (aliases: `--head`, `--model-branch`). Required for a multi-task checkpoint.                                                                                                                                                                             |
-| `--charge-spin 0 1`  | Merge for this charge and spin multiplicity, which also become the default of the merged model. Without it, the model is merged for the default state of the trained model. It applies to a model with `moe` in the descriptor.                                                     |
+| Option              | Use                                                                                             |
+| ------------------- | ----------------------------------------------------------------------------------------------- |
+| `--elements all`    | Keep all element weights. Use `--elements H C N O` for systems of just those elements.          |
+| `--task NAME`       | Select the branch of a multi-task checkpoint. Aliases are `--head` and `--model-branch`.        |
+| `--charge-spin 0 1` | Set the charge and spin multiplicity for a state-dependent router. Defaults to the model state. |
+
+When the descriptor or fitting uses element-specific weights, specify
+`--elements`. Omitting it would discard the differences between elements.
+If both components are independent of element routing and have no element
+increments, omit `--elements` to fold the experts into the shared weights.
 
 A merged model matches the trained model in the charge and spin state it was
 merged for; merge once for every state you need. The state becomes the
@@ -521,11 +526,6 @@ condition it was referenced to when the model was built. Continue training
 from the merged model as from any model; a fine-tuning task that defines its
 own reference takes the one of its own input.
 
-Without `--elements`, the merged model has no MoE and serves every element of
-the type map. It runs at the speed of a model trained without MoE and is the
-usual starting point for fine-tuning on your own data. A model that keeps
-element weights is slightly slower.
-
 A merged checkpoint holds the weights of the model. Freeze it, or start a
 training from it with `--init-model` or `--finetune`. A model merged with
 `--elements` keeps a `moe` section, which the input of that training repeats,
@@ -533,17 +533,6 @@ for example `"moe": {"n_experts": 0, "element": ["H", "C", "N", "O"]}`;
 `--finetune` with `--use-pretrain-script` takes it from the checkpoint. See
 [fine-tuning](../train/finetuning.md#new-tasks-of-an-moe-model) for adding
 tasks to an MoE model.
-
-### Merge-aware training (MAT)
-
-The merge without `--elements` relies on merge-aware training (MAT): during
-training, a share of the frames is computed the way that merged model computes
-them, so that it is accurate when it is deployed.
-
-MAT is on by default and needs no setting. The option `mat_prob` of the `moe`
-section is the share of these frames, `0.37` by default. Set it to `0` only
-for a model that will always keep its element weights: without MAT,
-`moe-merge` refuses to merge without `--elements`.
 
 ## Export and inference
 

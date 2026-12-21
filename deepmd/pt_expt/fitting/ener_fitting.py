@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
-    Any,
-)
 
 import torch
 
@@ -41,7 +38,6 @@ class EnergyFittingNet(SharesInvarParams, ExpertFittingParameters, EnergyFitting
         aparam: torch.Tensor | None = None,
         vacuum_descriptor: torch.Tensor | None = None,
         return_middle_output: bool = False,
-        condition: Any = None,
     ) -> dict[str, torch.Tensor]:
         """Graph-native fitting forward, fused when the backend supports it.
 
@@ -84,5 +80,4 @@ class EnergyFittingNet(SharesInvarParams, ExpertFittingParameters, EnergyFitting
             aparam=aparam,
             vacuum_descriptor=vacuum_descriptor,
             return_middle_output=return_middle_output,
-            condition=condition,
         )

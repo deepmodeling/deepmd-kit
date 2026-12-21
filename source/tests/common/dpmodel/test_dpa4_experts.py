@@ -2,7 +2,6 @@
 """Mixture of experts (MoE) of the dpmodel DPA4 descriptor and of the fitting networks."""
 
 import copy
-import dataclasses
 import json
 
 import numpy as np
@@ -14,9 +13,6 @@ from dargs.dargs import (
 
 from deepmd.dpmodel import (
     NativeOP,
-)
-from deepmd.dpmodel.atomic_model.dp_atomic_model import (
-    DPAtomicModel,
 )
 from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
     ChannelLinear,
@@ -210,6 +206,13 @@ def energy(model, coord=COORD, atype=ATYPE, box=BOX, key="energy_redu", **kwargs
     return out[key]
 
 
+def has_elements(model):
+    return any(
+        component.moe is not None and component.moe["element"] is not False
+        for component in components(model)
+    )
+
+
 def merged_copy(model, **scenario):
     merged = copy.deepcopy(model)
     merge_experts(merged, ExpertScenario(**scenario))
@@ -223,8 +226,6 @@ def merged_copy(model, **scenario):
         ({"top_k": 9}, True),
         ({"unknown": 4}, True),
         ({"n_experts": -1}, True),
-        ({"mat_prob": 1.0}, True),
-        ({"mat_prob": -0.1}, True),
         ({"element": ["H", "H"]}, True),
         ({"router": {"dim": 0}}, True),
         ({"router": {"layers": 0}}, True),
@@ -262,6 +263,7 @@ def test_invalid_moe_configuration_raises(moe, charge_spin) -> None:
             ArgumentKeyError,
             "dropout",
         ),
+        ("descriptor", {"moe": {"mat_prob": 0.37}}, ArgumentKeyError, "mat_prob"),
         ("fitting_net", {"moe": {"element": False}}, ValueError, "needs `element`"),
         (
             "fitting_net",
@@ -314,7 +316,6 @@ def test_moe_defaults() -> None:
     assert normalize_moe({}) == {
         "n_experts": 8,
         "element": True,
-        "mat_prob": 0.37,
         "router": {"dim": 64, "layers": 1},
     }
     # An empty list of elements gives no element weights of its own.
@@ -564,11 +565,7 @@ class TestExpertModel:
     def test_merge_keeping_the_elements_is_exact(self, variant) -> None:
         model = build_model(variant, jitter=True, vacuum_ref=True)
         randomize_experts(model, 6)
-        has_elements = any(
-            component.moe is not None and component.moe["element"] is not False
-            for component in components(model)
-        )
-        if not has_elements:
+        if not has_elements(model):
             with pytest.raises(ValueError, match="no weights of elements"):
                 merged_copy(model, elements=ALL_ELEMENTS)
             return
@@ -582,9 +579,13 @@ class TestExpertModel:
             energy(merged, key="energy"), energy(model, key="energy"), atol=1e-12
         )
 
-    def test_plain_merge_is_the_model_without_element_weights(self, variant) -> None:
+    def test_plain_merge_requires_element_independent_weights(self, variant) -> None:
         model = build_model(variant, jitter=True, vacuum_ref=True)
         randomize_experts(model, 8)
+        if has_elements(model):
+            with pytest.raises(ValueError, match="--elements all"):
+                merged_copy(model)
+            return
         merged = merged_copy(model)
         # The merged model has the structure of the model without `moe`.
         plain = build_model(vacuum_ref=True)
@@ -595,8 +596,7 @@ class TestExpertModel:
             record = merged_part.serialize()
             reference = plain_part.serialize()
             assert set(record) == set(reference)
-        # It is the model on frames that use no element-specific weight.
-        expected = energy(without_element_weights(model), key="energy")
+        expected = energy(model, key="energy")
         np.testing.assert_allclose(energy(merged, key="energy"), expected, atol=1e-12)
 
     def test_reference_removes_the_moe_weights_of_isolated_atoms(self, variant) -> None:
@@ -613,12 +613,10 @@ class TestExpertModel:
 
         expected = isolated(model)
         randomize_experts(model, 10)
-        has_elements = any(
-            component.moe is not None and component.moe["element"] is not False
-            for component in components(model)
+        merged = merged_copy(
+            model, elements=ALL_ELEMENTS if has_elements(model) else ()
         )
-        merged = merged_copy(model, elements=ALL_ELEMENTS if has_elements else ())
-        for evaluated in (model, without_element_weights(model), merged):
+        for evaluated in (model, merged):
             np.testing.assert_allclose(isolated(evaluated), expected, atol=1e-10)
         # Without the reference the MoE weights move these energies.
         plain = build_model(variant, jitter=True)
@@ -634,47 +632,16 @@ class TestExpertModel:
             with pytest.raises(ValueError, match="no router"):
                 merged_copy(model, charge_spin=[1.0, 2.0])
             return
-        merged = merged_copy(model, charge_spin=[1.0, 2.0])
+        merged = merged_copy(
+            model,
+            charge_spin=[1.0, 2.0],
+            elements=ALL_ELEMENTS if has_elements(model) else (),
+        )
         assert merged.atomic_model.descriptor.get_default_chg_spin() == [1.0, 2.0]
         state = np.array([[1.0, 2.0]] * 2)
-        reference = energy(without_element_weights(model), charge_spin=state)
+        reference = energy(model, charge_spin=state)
         for kwargs in ({}, {"charge_spin": state}):
             np.testing.assert_allclose(energy(merged, **kwargs), reference, atol=1e-12)
-
-
-def with_mat_draws(model, draws=None):
-    """
-    The model in a training forward whose frames take the given MAT samples.
-
-    Every component trains the frames whose sample is below 0.5 merge-aware,
-    without its element-specific weights; without ``draws`` it does so in
-    every frame.
-    """
-
-    class Drawn(type(model.atomic_model)):
-        training = True
-
-        def expert_condition(self, graph, atype, charge_spin, training):
-            condition = DPAtomicModel.expert_condition(
-                self, graph, atype, charge_spin, training=False
-            )
-            nf = graph.n_node.shape[0]
-            return dataclasses.replace(
-                condition,
-                mat_draw=np.zeros(nf) if draws is None else np.asarray(draws),
-            )
-
-    drawn = copy.deepcopy(model)
-    drawn.atomic_model.__class__ = Drawn
-    for component in components(drawn):
-        if component.moe is not None:
-            component.moe = {**component.moe, "mat_prob": 0.5}
-    return drawn
-
-
-def without_element_weights(model):
-    """The model on frames that every component evaluates without element weights."""
-    return with_mat_draws(model)
 
 
 class TestConditions:
@@ -709,23 +676,16 @@ class TestConditions:
         model = build_model(variant, jitter=True, vacuum_ref=True)
         randomize_experts(model, 12)
         state = np.array([[0.0, 1.0], [1.0, 2.0]])
-        draws = [0.1, 0.9]
-        batch = energy(with_mat_draws(model, draws), charge_spin=state)
+        batch = energy(model, charge_spin=state)
         for frame in range(2):
             single = energy(
-                with_mat_draws(model, draws[frame : frame + 1]),
+                model,
                 COORD[frame : frame + 1],
                 ATYPE[frame : frame + 1],
                 BOX[frame : frame + 1],
                 charge_spin=state[frame : frame + 1],
             )
             np.testing.assert_allclose(batch[frame], single[0], atol=1e-12)
-        # The first frame runs without its element weights, the second with them.
-        dropped = energy(without_element_weights(model), charge_spin=state)
-        kept = energy(model, charge_spin=state)
-        np.testing.assert_allclose(batch[0], dropped[0], atol=1e-12)
-        np.testing.assert_allclose(batch[1], kept[1], atol=1e-12)
-        assert np.abs(dropped - kept).min() > 1e-6
 
     def test_kept_elements_compute_the_model_on_their_atoms(self) -> None:
         model = build_model("full", jitter=True)
@@ -741,7 +701,9 @@ class TestConditions:
         # Carbon uses the weights shared by the elements.
         assert np.abs(energy(merged) - energy(model)).max() > 1e-6
         np.testing.assert_allclose(
-            energy(merged_copy(merged)), energy(merged_copy(model)), atol=1e-12
+            energy(merged_copy(merged, elements=ALL_ELEMENTS)),
+            energy(merged),
+            atol=1e-12,
         )
 
     def test_merged_model_folds_its_vacuum_reference(self) -> None:
@@ -773,16 +735,16 @@ class TestConditions:
         assert model.atomic_model.has_expert_router()
         np.testing.assert_array_equal(energy(model), reference)
 
-        untrained = build_model(descriptor={"moe": {"n_experts": 0, "mat_prob": 0.0}})
-        with pytest.raises(ValueError, match="mat_prob"):
-            merged_copy(untrained)
+        element_only = build_model(descriptor={"moe": {"n_experts": 0}})
+        with pytest.raises(ValueError, match="--elements all"):
+            merged_copy(element_only)
         # Keeping a part of the elements serves systems of these elements.
         with caplog.at_level("WARNING"):
-            merged_copy(untrained, elements=("H",))
+            merged_copy(element_only, elements=("H",))
         assert "serves systems of ['H'] only" in caplog.text
         caplog.clear()
         with caplog.at_level("WARNING"):
-            merged_copy(untrained, elements=ALL_ELEMENTS)
+            merged_copy(element_only, elements=ALL_ELEMENTS)
         assert not caplog.text
         with pytest.raises(ValueError, match="no MoE"):
             merged_copy(build_model())
@@ -879,18 +841,8 @@ def test_energy_fitting_network_has_moe(resnet_dt, moe) -> None:
         output(hydrogen, only_hydrogen), output(fitting, only_hydrogen), atol=1e-12
     )
     assert np.abs(output(hydrogen) - reference).max() > 1e-6
-    # No element kept: the record of the fitting built without MoE,
-    # which computes what the kept-hydrogen fitting computes for other atoms.
-    dropped = fitting.merge_experts(ExpertScenario())
-    assert not dropped.has_experts()
-    record, expected = dropped.serialize(), plain.serialize()
-    assert record["nets"]["network_type"] == expected["nets"]["network_type"]
-    assert set(record["@variables"]) == set(expected["@variables"])
-    np.testing.assert_allclose(
-        output(dropped, np.full_like(atype, 1)),
-        output(hydrogen, np.full_like(atype, 1)),
-        atol=1e-12,
-    )
+    with pytest.raises(ValueError, match="--elements all"):
+        fitting.merge_experts(ExpertScenario())
 
     with pytest.raises(ValueError, match="mixed_types"):
         EnergyFittingNet(**{**options, "mixed_types": False}, moe={})

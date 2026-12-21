@@ -344,10 +344,12 @@ order.
 
 ### Adding MoE to a model trained without it
 
-A model trained without MoE, or a model merged from an MoE model, has no
-weights of a task or of an element. Writing a `moe` section in the input of a
-fine-tuning or an initialization adds them, and every one of them starts at
-zero, so the training begins at the model it started from:
+A model trained without MoE has no task or element increments. A checkpoint
+merged with `--elements` retains its element increments. When you initialize
+or fine-tune a model, include the retained elements in their original order.
+New increments start at zero, preserving the initial predictions.
+
+For example, to add MoE to a model trained without it:
 
 ```json
 {

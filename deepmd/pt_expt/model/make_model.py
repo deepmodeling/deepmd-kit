@@ -665,13 +665,7 @@ def make_model(
             return self.min_nbor_dist
 
         def change_out_bias(self, *args: Any, **kwargs: Any) -> None:
-            """Change the output bias from the statistics of the evaluated model.
-
-            A training forward may differ from the model it trains: merge-aware
-            training evaluates a share of the frames without the element
-            weights of an MoE model. The statistics are those of the model in
-            evaluation mode, whatever the mode it is called in.
-            """
+            """Fit output statistics in evaluation mode."""
             training = self.training
             self.eval()
             try:

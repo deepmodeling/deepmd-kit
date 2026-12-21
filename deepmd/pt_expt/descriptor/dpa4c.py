@@ -206,7 +206,6 @@ class DescrptDPA4C(DescrptDPA4CDP):
         comm_dict: dict | None = None,
         spin: torch.Tensor | None = None,
         charge_spin: torch.Tensor | None = None,
-        condition: Any = None,
     ) -> tuple[torch.Tensor, None]:
         """Evaluate the graph descriptor with compressed CUDA dispatch.
 
@@ -229,8 +228,6 @@ class DescrptDPA4C(DescrptDPA4CDP):
             branch does not read it: its frozen tables already carry the
             charge state that compression baked in, which is why a compressed
             descriptor reports a zero runtime condition width.
-        condition
-            Per-frame draws for merge-aware training.
 
         Returns
         -------
@@ -273,7 +270,6 @@ class DescrptDPA4C(DescrptDPA4CDP):
             comm_dict=comm_dict,
             spin=spin,
             charge_spin=charge_spin,
-            condition=condition,
         )
 
     def require_charge_spin(
@@ -752,7 +748,7 @@ class DescrptDPA4C(DescrptDPA4CDP):
             "pair_neighbor",
         }:
             raise ValueError(
-                "DPA4C compression requires a plain merge for radial, moment or invariant experts"
+                "DPA4C compression does not support radial, moment or invariant experts"
             )
         if self.compress:
             raise ValueError("Compression is already enabled.")

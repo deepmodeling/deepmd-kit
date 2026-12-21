@@ -699,14 +699,6 @@ def moe_argument(doc: str, *, selection: str | None = None) -> Argument:
         "Give every element a routing slot with `true`, none with `false`, "
         "or select elements by symbol. Other elements use the shared slot."
     )
-    doc_mat_prob = (
-        "Probability of merge-aware training (MAT): the fraction of the "
-        "training frames that are computed as the model merged without "
-        "`--elements` computes them, with the weights shared by all elements. "
-        "MAT makes that merged model accurate for every element. With `0`, "
-        "`dp --pt-expt moe-merge` cannot merge the model without the weights of "
-        "its elements."
-    )
     doc_router = "Shape of the router."
     doc_router_dim = "Width of the router."
     doc_router_layers = "Depth of the router: the number of its activation layers."
@@ -748,13 +740,6 @@ def moe_argument(doc: str, *, selection: str | None = None) -> Argument:
                 doc="Learn per-element weight and bias increments (default true). Set false to condition only the router on element identity.",
             ),
             Argument(
-                "mat_prob",
-                float,
-                optional=True,
-                default=0.37,
-                doc=doc_mat_prob,
-            ),
-            Argument(
                 "router",
                 dict,
                 [
@@ -786,8 +771,7 @@ doc_fitting_moe = (
     "so a positive `n_experts` requires `element`. Requires a mixed-type "
     "descriptor, with which all elements share one fitting network, and "
     "excludes `dim_case_embd`. Before freezing, `dp --pt-expt moe-merge` merges "
-    "the experts into a fitting network without MoE, or into one that keeps "
-    "the weights of chosen elements."
+    "the experts into fixed weights. Use `--elements all` to keep element weights."
 )
 
 
@@ -1140,8 +1124,8 @@ def descrpt_se_zm_args() -> list[Argument]:
         "(with `add_chg_spin_ebd`). Every branch of a multi-task model is a "
         "task, and a single-task model is one task. An empty section `{}` uses "
         "all of them with the defaults. Before freezing, `dp --pt-expt "
-        "moe-merge` merges the experts into a model without MoE, or into one "
-        "that keeps the weights of chosen elements."
+        "moe-merge` folds the experts into fixed weights. Use `--elements all` "
+        "to keep element weights."
     )
 
     doc_exclude_types = (

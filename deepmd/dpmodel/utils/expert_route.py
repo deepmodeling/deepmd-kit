@@ -19,9 +19,7 @@ the model.
 
 Merging the task increment and the experts at the coefficients of one
 scenario into :math:`W` gives a model without a router, with or without the
-element increments. Merge-aware training (MAT) trains the model for the merge
-without them: a training frame is evaluated with a probability as that merged
-model evaluates it, with no weight specific to an element.
+element increments.
 
 The weight of a row is therefore one of a few: all rows of one element in the
 frames of one charge/spin state share it. Rows that share their weight form a
@@ -133,11 +131,6 @@ def normalize_moe(
           A list of symbols selects a subset. Other types use slot zero.
         - ``element_delta`` (true): also learn a weight and bias increment
           per element slot. False keeps only the router embedding.
-        - ``mat_prob`` (0.37): probability of merge-aware training (MAT),
-          with which a training frame is evaluated as the model merged
-          without elements evaluates it, with no weight specific to an
-          element. MAT trains the weights shared by the elements as a model
-          of their own, which that merge yields.
         - ``router``: shape of the router, with ``dim`` (64) the width of the
           condition embedding and ``layers`` (1) the number of silu
           activations before the output heads: the first acts on the
@@ -164,9 +157,12 @@ def normalize_moe(
     if moe is None:
         return None
     flags = ("task", "element_delta")
-    options = {"n_experts", "element", "mat_prob", "router", "rank", "top_k", *flags}
+    options = {"n_experts", "element", "router", "rank", "top_k", *flags}
     if selection:
         options.add(selection)
+    # Older checkpoints store this training-only option in their model config.
+    moe = dict(moe)
+    moe.pop("mat_prob", None)
     unknown = sorted(set(moe) - options)
     if unknown:
         raise ValueError(f"unknown `moe` options: {unknown}")
@@ -197,9 +193,6 @@ def normalize_moe(
         raise ValueError(
             f"`element` is true, false or a list of element symbols; got {element!r}"
         )
-    mat_prob = float(moe.get("mat_prob", 0.37))
-    if not 0.0 <= mat_prob < 1.0:
-        raise ValueError(f"`mat_prob` is in [0, 1); got {mat_prob}")
     if element and not n_experts and not moe.get("element_delta", True):
         raise ValueError("moe.element_delta=false needs a router for element slots")
     if not element and not moe.get("task", True):
@@ -224,7 +217,6 @@ def normalize_moe(
         **moe,
         "n_experts": n_experts,
         "element": element,
-        "mat_prob": mat_prob,
         "router": {"dim": dim, "layers": layers},
     }
 
@@ -248,8 +240,7 @@ def reject_moe(options: dict[str, Any], component: str) -> None:
     if options.get("moe") is not None:
         raise NotImplementedError(
             f"MoE of the {component} (`moe`) is implemented by the PyTorch "
-            "Exportable backend; train with `dp --pt-expt`, or merge the model "
-            "into a plain model with `dp --pt-expt moe-merge` first"
+            "Exportable backend. Use `dp --pt-expt` for models with MoE."
         )
 
 
@@ -338,34 +329,13 @@ class ExpertCondition:
         Charge and spin multiplicity of the frames with shape (nf, 2), the
         default state of the model where none is given; None for a model
         that takes no charge/spin condition or has no default.
-    mat_draw : Array or None
-        One uniform sample in [0, 1) per frame with shape (nf,), drawn by a
-        training forward for the merge-aware training (MAT). A component
-        with the MAT probability ``p`` evaluates the frames whose sample is
-        below ``p`` without its element-specific weights, so components of
-        equal ``p`` train the same frames merge-aware. None uses the
-        element-specific weights in every frame.
     """
 
     node_frame: Array
     charge_spin: Array | None = None
-    mat_draw: Array | None = None
-
-    def element_keep(self, mat_prob: float) -> Array | None:
-        """Whether every node uses element-specific weights, with shape (N,).
-
-        None when every node does.
-        """
-        if self.mat_draw is None or not mat_prob:
-            return None
-        xp = array_api_compat.array_namespace(self.mat_draw)
-        keep = xp.astype(self.mat_draw >= mat_prob, xp.int64)
-        return xp.take(keep, self.node_frame, axis=0)
 
 
-def node_slots(
-    node_type: Array, element_slot: list[int] | None, keep: Array | None = None
-) -> Array | None:
+def node_slots(node_type: Array, element_slot: list[int] | None) -> Array | None:
     """
     Element slot of every node.
 
@@ -375,8 +345,6 @@ def node_slots(
         Node types with shape (N,).
     element_slot : list[int] or None
         Element slot of every atom type (see :func:`element_slots`).
-    keep : Array, optional
-        Whether every node uses element-specific weights, with shape (N,).
 
     Returns
     -------
@@ -386,7 +354,7 @@ def node_slots(
     if element_slot is None:
         return None
     xp = array_api_compat.array_namespace(node_type)
-    slot = xp.take(
+    return xp.take(
         xp.asarray(
             element_slot,
             dtype=node_type.dtype,
@@ -395,7 +363,6 @@ def node_slots(
         xp.maximum(node_type, xp.zeros_like(node_type)),
         axis=0,
     )
-    return slot if keep is None else slot * xp.astype(keep, slot.dtype)
 
 
 def frame_states(charge_spin: Array) -> tuple[Array, Array]:
@@ -451,11 +418,8 @@ class ExpertScenario:
         Charge and spin multiplicity of the frames of the scenario; None takes
         the default state of the model.
     elements : tuple[str, ...] or str
-        Elements that keep an increment of their own in the merged model, or
-        :data:`ALL_ELEMENTS` for every element with one. The other elements
-        use the weights shared by the elements, so the merged model computes
-        what the model computes on systems of the kept elements; without
-        any, the merged model has no MoE.
+        Elements in the target systems or :data:`ALL_ELEMENTS` to keep all
+        element weights. Omit only when no element increments are needed.
     """
 
     charge_spin: list[float] | None = None
@@ -490,17 +454,7 @@ def merged_elements(
     ValueError
         If the elements of the component are not known by name, the scenario
         names an element that has no increment in a component with element
-        increments, or it drops every increment of a component whose shared
-        weights were never trained without them.
-
-    Notes
-    -----
-    A component trained without merge-aware training (``mat_prob`` 0) never
-    ran its shared weights without an element increment. A scenario that
-    keeps a part of
-    its elements is merged with a warning: the merged component serves
-    systems of the kept elements, and the atoms of the other elements take
-    shared weights that were not trained for them.
+        increments, or no element would be kept for an element-routed map.
     """
     if moe["element"] is False:
         return [], []
@@ -516,20 +470,15 @@ def merged_elements(
                 f"{missing} have no weights of their own to keep; the elements "
                 f"with weights of their own are {owned}"
             )
-        if not scenario.elements and not moe["mat_prob"]:
+        if not scenario.elements:
             raise ValueError(
-                "the model was trained without merge-aware training (`mat_prob` "
-                "0), so the weights shared by the elements never ran without "
-                "the weights of the elements; keep the elements of the scenario "
-                "in the merged model"
+                "This model uses element-specific weights. Use `--elements all` "
+                "or list the elements present in the target systems."
             )
         kept = [name for name in owned if name in scenario.elements]
-        if len(kept) < len(owned) and not moe["mat_prob"]:
+        if len(kept) < len(owned):
             log.warning(
-                "The model was trained without merge-aware training (`mat_prob` "
-                "0), so the weights shared by the elements never ran without "
-                "the weights of an element: the merged model serves systems of "
-                "%s only.",
+                "The merged component serves systems of %s only.",
                 kept,
             )
     return kept, [owned.index(name) + 1 for name in kept]
@@ -1098,7 +1047,7 @@ class ExpertComponent:
     option with :meth:`_init_moe`, names its units in :meth:`_expert_units`,
     and builds the task and the router with :meth:`_init_task_and_router`. A
     component whose router reads the charge/spin state of the frames defines
-    :meth:`_router_reads_state`, :meth:`_state_embedding` and
+    :meth:`expert_router_reads_state`, :meth:`_state_embedding` and
     :meth:`_scenario_charge_spin`.
     """
 
@@ -1299,7 +1248,7 @@ class ExpertComponent:
 
     # === Charge/spin state of the frames ===
 
-    def _router_reads_state(self) -> bool:
+    def expert_router_reads_state(self) -> bool:
         """Whether the router reads the charge/spin state of the frames."""
         return False
 
@@ -1335,7 +1284,7 @@ class ExpertComponent:
     def _expert_route(
         self,
         node_type: Array,
-        condition: ExpertCondition | None,
+        condition: ExpertCondition | None = None,
         n_rows: int | None = None,
     ) -> ExpertRoute | None:
         """
@@ -1345,9 +1294,7 @@ class ExpertComponent:
         increment of the element slot of its type and the experts at the
         coefficients the router gives its element and, for a router that
         reads it, the charge/spin state of its frame. Rows of one element
-        slot in frames of one state therefore share their weights. A frame
-        that merge-aware training (MAT) selects uses nothing specific to the
-        element: its rows take slot 0, in the maps and in the router.
+        slot in frames of one state therefore share their weights.
 
         Parameters
         ----------
@@ -1373,7 +1320,7 @@ class ExpertComponent:
         """
         if self.moe is None:
             return None
-        reads_state = self._router_reads_state()
+        reads_state = self.expert_router_reads_state()
         if reads_state and condition is None:
             raise ValueError(
                 "the router of this component reads the conditions of the "
@@ -1387,14 +1334,7 @@ class ExpertComponent:
             n_rows = node_type.shape[0]
 
         # === Step 1. Rows that share their weights ===
-        keep = (
-            None if condition is None else condition.element_keep(self.moe["mat_prob"])
-        )
-        slot = node_slots(
-            node_type[:n_rows],
-            self.element_slot,
-            None if keep is None else keep[:n_rows],
-        )
+        slot = node_slots(node_type[:n_rows], self.element_slot)
         state = state_frame = None
         n_states = 1
         if reads_state:
@@ -1461,13 +1401,8 @@ class ExpertComponent:
 
         The increments of the task and the experts at the coefficients of
         the scenario are added to the shared weights, and the router and the
-        task embedding are dropped. Without kept elements the result is the
-        plain component, which every atom evaluates with the weights shared
-        by the elements. An element kept by the scenario retains an
-        increment, with which its atoms use the weights they have in this
-        component, so the result computes what this component computes on
-        systems of the kept elements; it then has the expert configuration
-        ``{"n_experts": 0, "element": [...]}``.
+        task embedding are dropped. Element-dependent maps keep the
+        differences for the requested elements as fixed increments.
 
         Parameters
         ----------
@@ -1484,8 +1419,8 @@ class ExpertComponent:
         ------
         ValueError
             If the charge/spin state of the scenario cannot be merged (see
-            :meth:`_scenario_charge_spin`), or its elements cannot be kept or
-            dropped (see :func:`merged_elements`).
+            :meth:`_scenario_charge_spin`), or the requested elements are invalid
+            (see :func:`merged_elements`).
         """
         if self.moe is None:
             return self

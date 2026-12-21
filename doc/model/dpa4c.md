@@ -286,20 +286,17 @@ router can learn. The implementation mixes weights densely.
 
 ```bash
 dp --pt-expt moe-merge model.pt --elements all -o retained.pt
-dp --pt-expt moe-merge model.pt -o plain.pt
 ```
 
-The first command folds the router into per-element weights and preserves
-the full prediction up to rounding. Even when `element_delta` is false in
-training, this export materializes the per-element matrices and can increase
-checkpoint size. The second command exports the shared branch
-trained by merge-aware training (`mat_prob`, default 0.37). Use the same
-probability for descriptor and fitting so they select the same frames.
-On these frames the descriptor bypasses the extra projections except
-`type`, and the fitting uses its shared slot. The plain merge folds `type`
-directly into the embedding table. A type-only descriptor needs no MAT.
-A plain merge can change predictions for the other sites. Compression
-requires a plain merge for `radial`, `moment` and `invariant`.
+The merge evaluates the router once and stores the resulting element weights.
+It preserves predictions up to rounding. With `element_delta: false`, the
+materialized matrices can make the merged checkpoint larger. To keep only the
+elements in a particular system, use a list such as `--elements Si O`.
+
+If only the `type` projection uses experts and the fitting has none, omit
+`--elements` to fold the weights directly into the ordinary embedding table.
+Other sites require `--elements`. Descriptor compression supports `type` and
+`pair` projections only.
 
 ## Training
 

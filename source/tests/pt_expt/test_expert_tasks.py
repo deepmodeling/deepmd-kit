@@ -45,7 +45,7 @@ from .compile_utils import (
 
 _PT_DATA = str(Path(__file__).parent.parent / "pt" / "water" / "data" / "data_0")
 # Every frame uses the weights of its elements, so that two steps train them.
-_MOE = {"n_experts": 2, "mat_prob": 0.0}
+_MOE = {"n_experts": 2}
 _DESCRIPTOR = {
     "sel": 40,
     "seed": 1,

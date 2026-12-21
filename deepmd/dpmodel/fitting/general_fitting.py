@@ -34,7 +34,6 @@ from deepmd.dpmodel.utils import (
 )
 from deepmd.dpmodel.utils.expert_route import (
     ExpertComponent,
-    ExpertCondition,
     UnitRoute,
     element_slots,
 )
@@ -352,7 +351,6 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         xx_zeros: Array | None,
         xx_vac: Array | None,
         atype: Array,
-        condition: ExpertCondition | None,
         return_middle: bool,
     ) -> tuple[Array | None, Array]:
         """
@@ -373,8 +371,6 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             (ntypes, in_dim) per type or (nf, nloc, in_dim) per atom, or None.
         atype
             Atom types with shape (nf, nloc).
-        condition
-            Conditions of the frames of the atoms, or None.
         return_middle
             Whether the activation before the output layer is returned.
 
@@ -389,7 +385,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         xp = array_api_compat.array_namespace(xx, atype)
         nf, nloc, _ = xx.shape
         atype_flat = xp.reshape(atype, (nf * nloc,))
-        (route,) = self._unit_routes(self._expert_route(atype_flat, condition))
+        (route,) = self._unit_routes(self._expert_route(atype_flat))
 
         def flat(inputs: Array) -> Array:
             return xp.reshape(inputs, (nf * nloc, inputs.shape[-1]))
@@ -1070,7 +1066,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             None,
         )
         if self.moe is not None:
-            (route,) = self._unit_routes(self._expert_route(atype, None))
+            (route,) = self._unit_routes(self._expert_route(atype))
             out = self._run_expert_net(xx_vac, route)[1]
         elif self.mixed_types:
             out = self.nets[()](xx_vac)
@@ -1168,7 +1164,6 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         aparam: Array | None = None,
         vacuum_descriptor: Array | None = None,
         return_middle_output: bool = False,
-        condition: ExpertCondition | None = None,
     ) -> dict[str, Array]:
         """Calculate the fitting.
 
@@ -1201,9 +1196,6 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             layer, or the fitting input for a fitting without hidden layers.
             The key is declared by the output definition only when
             :meth:`set_return_middle_output` requests it for every call.
-        condition
-            Conditions of the frames of the atoms, by which an MoE fitting
-            finds the frames of the merge-aware training (MAT).
 
         """
         xp = array_api_compat.array_namespace(descriptor, atype)
@@ -1287,7 +1279,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                     )
         elif self.moe is not None:
             middle_outs, outs = self._call_experts(
-                xx, xx_zeros, xx_vac, atype, condition, return_middle_output
+                xx, xx_zeros, xx_vac, atype, return_middle_output
             )
         else:
             middle_outs = self.nets[()].call_until_last(xx)
@@ -1330,7 +1322,6 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         aparam: Array | None = None,
         vacuum_descriptor: Array | None = None,
         return_middle_output: bool = False,
-        condition: ExpertCondition | None = None,
     ) -> dict[str, Array]:
         """Graph-native (flat node axis) fitting forward.
 
@@ -1364,9 +1355,6 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             whether this call also returns the input of the output layer under
             the ``middle_output`` key: the activation after the last hidden
             layer, or the fitting input for a fitting without hidden layers.
-        condition
-            conditions of the frames of the nodes, by which an MoE fitting
-            finds the frames of the merge-aware training (MAT).
 
         Returns
         -------
@@ -1400,8 +1388,6 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             else {"vacuum_descriptor": vacuum_descriptor}
         )
         middle_kwargs = {"return_middle_output": True} if return_middle_output else {}
-        if condition is not None:
-            middle_kwargs["condition"] = condition
         ret = self.__call__(
             d1,
             a1,

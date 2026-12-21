@@ -663,7 +663,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         Mixture of experts (MoE) of the feed-forward networks of the
         interaction blocks and of the read-out (see
         :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`), as
-        ``{"n_experts": K, "element": ..., "mat_prob": p, "router":
+        ``{"n_experts": K, "element": ..., "router":
         {...}}`` with the defaults of
         :func:`~deepmd.dpmodel.utils.expert_route.normalize_moe`. Every map of
         these networks computes the atom ``i`` with the weight
@@ -2622,7 +2622,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         """Number of units that are FFN subblocks of the blocks."""
         return len(self.blocks) * self.ffn_blocks
 
-    def _router_reads_state(self) -> bool:
+    def expert_router_reads_state(self) -> bool:
         """Whether the router reads the charge/spin state of the frames."""
         return self.expert_router is not None and self.add_chg_spin_ebd
 
@@ -2649,7 +2649,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             If the scenario gives a state that no router reads, or lacks one
             without a default.
         """
-        if not self._router_reads_state():
+        if not self.expert_router_reads_state():
             if scenario.charge_spin is not None:
                 raise ValueError(
                     "no router of the descriptor reads the charge and spin "

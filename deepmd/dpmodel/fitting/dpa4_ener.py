@@ -30,6 +30,7 @@ from deepmd.dpmodel.common import (
     to_numpy_array,
 )
 from deepmd.dpmodel.utils.expert_linear import (
+    MAP_EXPERT_ATTRS,
     ExpertContainer,
     ExpertWeights,
     linear_with_experts,
@@ -427,8 +428,10 @@ class GLUFittingNet(ExpertContainer, NativeOP):
             if layer.b is not None:
                 layer["bias"] = variables[f"{prefix}.bias"]
             if isinstance(layer, ExpertWeights):
-                for name in layer._expert_variables():
-                    setattr(layer, name, variables[f"{prefix}.{name}"])
+                # A fresh layer does not yet have the low-rank input factor.
+                for name in MAP_EXPERT_ATTRS:
+                    if f"{prefix}.{name}" in variables:
+                        setattr(layer, name, variables[f"{prefix}.{name}"])
         if obj.case_film is not None:
             obj.case_film.set_variables(
                 {
@@ -712,7 +715,6 @@ class SeZMEnergyFittingNet(InvarFitting):
         aparam: Array | None = None,
         vacuum_descriptor: Array | None = None,
         return_middle_output: bool = False,
-        condition: Any = None,
     ) -> dict[str, Array]:
         if not self.case_film_embd:
             return super()._call_common(
@@ -725,7 +727,6 @@ class SeZMEnergyFittingNet(InvarFitting):
                 aparam,
                 vacuum_descriptor=vacuum_descriptor,
                 return_middle_output=return_middle_output,
-                condition=condition,
             )
         return self._call_case_film(
             descriptor,

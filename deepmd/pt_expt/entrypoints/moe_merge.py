@@ -1,14 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Merge the experts of an MoE pt_expt checkpoint for one scenario.
 
-The merged checkpoint holds a model of the same structure and type map whose
-shared weights carry the task of the model and the experts at the
-coefficients of the scenario. Without kept elements it is the plain model;
-with them the named elements keep weights of their own. The checkpoint holds
-the weights of the merged model, which freezes like any other model and
-starts a training or a fine-tuning. What the merge changes is stated by
-the descriptor and the fitting themselves (``merge_experts``,
-``expert_options``), so every MoE component merges the same way.
+The merge folds the task and router contributions into shared and
+element-specific weights. The resulting checkpoint can be frozen or
+used to initialize another training run.
 """
 
 from __future__ import (
@@ -42,9 +37,8 @@ def moe_merge(
     output
         Path of the merged checkpoint.
     elements
-        Elements that keep weights of their own in the merged model, or
-        ``["all"]`` for every element with them; None or empty merges into the
-        plain model.
+        Elements in the target systems, or ``["all"]`` for all element weights.
+        Omit only if the weights fit into the ordinary model.
     charge_spin
         Frame charge and spin multiplicity; None takes the model default.
     head

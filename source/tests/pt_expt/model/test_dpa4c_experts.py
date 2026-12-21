@@ -37,13 +37,12 @@ from deepmd.utils.argcheck import (
 )
 
 
-def model_params(modules, layers=(), *, rank=2, mat_prob=0.0, element_delta=True):
+def model_params(modules, layers=(), *, rank=2, element_delta=True):
     options = {
         "n_experts": 4,
         "top_k": 2,
         "task": False,
         "element_delta": element_delta,
-        "mat_prob": mat_prob,
     }
     if rank is not None:
         options["rank"] = rank
@@ -109,10 +108,8 @@ SITES = ["type", "pair", "radial", "moment", "invariant"]
         (2, [], [1, 3], False),
     ],
 )
-def test_multisite(tmp_path, rank, modules, layers, element_delta, monkeypatch):
-    params = model_params(
-        modules, layers, rank=rank, mat_prob=0.37, element_delta=element_delta
-    )
+def test_multisite(tmp_path, rank, modules, layers, element_delta):
+    params = model_params(modules, layers, rank=rank, element_delta=element_delta)
     model = get_model(copy.deepcopy(params)).to(DEVICE).eval()
     coord, atype, box = inputs()
     desc, fit = model.get_descriptor(), model.get_fitting_net()
@@ -162,14 +159,10 @@ def test_multisite(tmp_path, rank, modules, layers, element_delta, monkeypatch):
         transform.T @ reference["virial"].reshape(-1, 3, 3) @ transform,
     )
 
-    # One draw selects the plain and expert branches of a mixed batch, including
-    # isolated references. Test parameter derivatives without an optimizer step.
-    monkeypatch.setattr(
-        "deepmd.dpmodel.atomic_model.dp_atomic_model.xp_uniform",
-        lambda ref, n: ref.new_tensor([0.1, 0.9]),
-    )
-    mixed = model.train()(coord, atype, box)
-    (mixed["energy"].sum() + mixed["force"].square().sum()).backward()
+    trained = model.train()(coord, atype, box)
+    for key in keys:
+        torch.testing.assert_close(trained[key], reference[key])
+    (trained["energy"].sum() + trained["force"].square().sum()).backward()
     for layer in maps:
         for parameter in (layer.expert_weight, layer.expert_down):
             if parameter is not None:
@@ -183,37 +176,23 @@ def test_multisite(tmp_path, rank, modules, layers, element_delta, monkeypatch):
         {"model": ModelWrapper(model.eval(), model_params=params).state_dict()},
         checkpoint,
     )
-    for keep_all in (True, False):
-        path = tmp_path / ("retained.pt" if keep_all else "plain.pt")
-        flags = ["--elements", "all"] if keep_all else []
-        main(["moe-merge", str(checkpoint), "-o", str(path), *flags])
-        state = torch.load(path, map_location="cpu", weights_only=True)["model"]
+    path = tmp_path / "retained.pt"
+    main(["moe-merge", str(checkpoint), "-o", str(path), "--elements", "all"])
+    state = torch.load(path, map_location="cpu", weights_only=True)["model"]
+    assert all(
+        ".expert_router." not in key and ".expert_down" not in key for key in state
+    )
+    merged, _ = load_checkpoint_model(state)
+    merged = merged.to(DEVICE).eval()
+    for component in (merged.get_descriptor(), merged.get_fitting_net()):
         assert all(
-            ".expert_router." not in key and ".expert_down" not in key for key in state
+            layer.element_weight is not None for layer in component._expert_maps()
         )
-        merged, cfg = load_checkpoint_model(state)
-        merged = merged.to(DEVICE).eval()
-        if not keep_all:
-            assert "moe" not in cfg["descriptor"]
-            assert "moe" not in cfg["fitting_net"]
-        else:
-            for component in (merged.get_descriptor(), merged.get_fitting_net()):
-                assert all(
-                    layer.element_weight is not None
-                    for layer in component._expert_maps()
-                )
-            if layers:
-                assert not fitting_eligible(merged.get_fitting_net())
-        output = merged(coord, atype, box)
-        for key in keys:
-            if keep_all:
-                torch.testing.assert_close(
-                    output[key], reference[key], rtol=1e-10, atol=1e-10
-                )
-            row = int(keep_all)
-            torch.testing.assert_close(
-                mixed[key][row], output[key][row], rtol=1e-10, atol=1e-10
-            )
+    if layers:
+        assert not fitting_eligible(merged.get_fitting_net())
+    output = merged(coord, atype, box)
+    for key in keys:
+        torch.testing.assert_close(output[key], reference[key], rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize(
@@ -231,22 +210,22 @@ def test_invalid_modules(moe):
         DescrptDPA4C(3.0, 3, channels=8, moe=moe)
 
 
-def test_merge_requires_a_trained_plain_branch():
+def test_merge_requires_elements():
     model = get_model(model_params(["radial"], [2]))
     for component in (model.get_descriptor(), model.get_fitting_net()):
-        with pytest.raises(ValueError, match="mat_prob"):
+        with pytest.raises(ValueError, match="--elements all"):
             component.merge_experts(ExpertScenario())
     with pytest.raises(ValueError, match="layers"):
         get_model(model_params([], [4]))
 
 
-def test_type_only_fold_without_mat():
+def test_type_only_fold_into_embedding():
     desc = DescrptDPA4C(
         3.0,
         3,
         channels=8,
         type_map=["H", "C", "O"],
-        moe={"modules": ["type"], "mat_prob": 0.0, "rank": 2, "element_delta": False},
+        moe={"modules": ["type"], "rank": 2, "element_delta": False},
     )
     (layer,) = desc._expert_maps()
     layer.expert_weight.fill(0.1)

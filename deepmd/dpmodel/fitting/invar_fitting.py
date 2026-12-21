@@ -247,7 +247,6 @@ class InvarFitting(GeneralFitting):
         aparam: Array | None = None,
         vacuum_descriptor: Array | None = None,
         return_middle_output: bool = False,
-        condition: Any = None,
     ) -> dict[str, Array]:
         """Calculate the fitting.
 
@@ -277,10 +276,6 @@ class InvarFitting(GeneralFitting):
             Whether this call also returns the input of the output layer, the
             activation after the last hidden layer, under the
             ``middle_output`` key.
-        condition
-            Conditions of the frames of the atoms (see
-            :class:`~deepmd.dpmodel.utils.expert_route.ExpertCondition`),
-            which an MoE fitting reads.
 
         """
         return self._call_common(
@@ -293,5 +288,4 @@ class InvarFitting(GeneralFitting):
             aparam,
             vacuum_descriptor=vacuum_descriptor,
             return_middle_output=return_middle_output,
-            condition=condition,
         )

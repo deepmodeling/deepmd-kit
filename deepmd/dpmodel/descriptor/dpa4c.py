@@ -115,7 +115,6 @@ if TYPE_CHECKING:
         Array,
     )
     from deepmd.dpmodel.utils.expert_route import (
-        ExpertCondition,
         ExpertRoute,
         ExpertScenario,
     )
@@ -627,26 +626,19 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
     def _expert_units(self) -> list[ExpertFittingNet]:
         return self.expert_projections
 
-    def _project(
-        self, name: str, x: Array, route: ExpertRoute, keep: Array | None = None
-    ) -> Array:
+    def _project(self, name: str, x: Array, route: ExpertRoute) -> Array:
         """Apply a single routed linear projection in the shared row layout."""
         i = self.projection_index[name]
         unit = self.expert_projections[i]
         rows = route.unit(i, unit.expert_maps(), i)
-        delta = rows.leave(unit.call_last(rows.enter(x), rows))
-        if keep is None:
-            return delta
-        # There is no corresponding layer in the plain descriptor.
-        xp = array_api_compat.array_namespace(delta)
-        return delta * xp.astype(keep[:, None], delta.dtype)
+        return rows.leave(unit.call_last(rows.enter(x), rows))
 
     def _edge_projection(
         self, name: str, x: Array, center: Array, neighbor: Array
     ) -> Array:
         """Ordered, additive endpoint maps use linear storage in the type count."""
-        left = self._project(name, x, self._expert_route(center, None))
-        right = self._project(name + "_neighbor", x, self._expert_route(neighbor, None))
+        left = self._project(name, x, self._expert_route(center))
+        right = self._project(name + "_neighbor", x, self._expert_route(neighbor))
         return left + right
 
     def effective_type_embedding(self) -> Array:
@@ -658,16 +650,11 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         types = xp.arange(
             self.ntypes, device=array_api_compat.device(table), dtype=xp.int64
         )
-        delta = self._project("type", table[:-1], self._expert_route(types, None))
+        delta = self._project("type", table[:-1], self._expert_route(types))
         return xp.concat((table[:-1] + delta, table[-1:]), axis=0)
 
-    def effective_pair_latent(
-        self,
-        table: Array,
-        *,
-        include_plain: bool = False,
-    ) -> tuple[Array, Array]:
-        """Build the finite pair table, also keeping the shared rows during MAT."""
+    def effective_pair_latent(self, table: Array) -> tuple[Array, Array]:
+        """Apply both endpoint maps to the ordered pair table."""
         pre, shift = self.pair_film.pair_latent(table)
         if "pair" not in self.projection_index:
             return pre, shift
@@ -677,43 +664,30 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         )
         size = self.ntypes + 1
         updated = pre + self._edge_projection("pair", pre, pair // size, pair % size)
-        if not include_plain:
-            return updated, shift
-        return xp.concat((pre, updated), axis=0), xp.concat((shift, shift), axis=0)
+        return updated, shift
 
     def merge_experts(self, scenario: ExpertScenario) -> DescrptDPA4C:
         """Keep the common element merge. A plain model can also bake the type table."""
         if scenario.charge_spin is not None and self.moe is not None:
             raise ValueError("DPA4C routing does not read charge or spin")
-        if self.moe is None or scenario.elements or "type" not in self.projection_index:
+        if scenario.elements or self.projection_index.keys() != {"type"}:
             return super().merge_experts(scenario)
-        # A type-only table needs no MAT. All other projections need its
-        # shared branch just as when merging a descriptor without this table.
-        if len(self.expert_projections) > 1:
-            merged = super().merge_experts(scenario)
-        else:
-            data = self.serialize()
-            data.pop("moe")
-            data.pop("expert_projections")
-            data["@version"] = 5
-            merged = type(self).deserialize(data)
+        # The ordinary type table already has one row per element.
+        data = self.serialize()
+        data.pop("moe")
+        data.pop("expert_projections")
+        data["@version"] = 5
+        merged = type(self).deserialize(data)
         merged.type_embedding.adam_type_embedding = to_numpy_array(
             self.effective_type_embedding()
         ).copy()
         return merged
 
-    def _finish_merge(self, charge_spin: list[float] | None) -> None:
-        if self.moe is None:
-            self.expert_projections = []
-            self.projection_index = {}
-
-    def _update_moments(
-        self, moments: Array, route: ExpertRoute, keep: Array | None
-    ) -> Array:
+    def _update_moments(self, moments: Array, route: ExpertRoute) -> Array:
         """Use invariant scalars to gate all directions of a channel equally."""
         xp = array_api_compat.array_namespace(moments)
         scalar = moments[:, : self.channels]
-        delta = self._project("moment", scalar, route, keep)
+        delta = self._project("moment", scalar, route)
         parts = [scalar + delta[:, : self.channels]]
         offset = self.channels
         for degree, width in enumerate(self.degree_channels[1:], start=1):
@@ -739,7 +713,6 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         comm_dict: dict | None = None,
         spin: Array | None = None,
         charge_spin: Array | None = None,
-        condition: ExpertCondition | None = None,
     ) -> tuple[Array, None]:
         """Evaluate DPA4C on a flat neighbor graph.
 
@@ -772,8 +745,6 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
             ``(nf, 2)``, or a single pair broadcast over the frames. Read
             only when the descriptor is configured with ``add_chg_spin_ebd``,
             which then falls back to ``default_chg_spin`` if this is absent.
-        condition
-            Per-frame draws for merge-aware training.
 
         Returns
         -------
@@ -811,9 +782,6 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
                 charge_spin, graph.n_node.shape[0], graph.edge_vec
             ),
             comm_dict=comm_dict,
-            keep=None
-            if condition is None or self.moe is None
-            else condition.element_keep(self.moe["mat_prob"]),
         )
 
         # === Step 3. Restore the graph input dtype ===
@@ -989,7 +957,6 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         spin: Array | None = None,
         charge_spin: Array | None = None,
         comm_dict: dict | None = None,
-        keep: Array | None = None,
     ) -> tuple[Array, Array]:
         """Evaluate the graph-native descriptor equations.
 
@@ -1016,8 +983,6 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
             Without communication, every source node must carry its complete
             neighborhood. ``n_local`` specifies energy ownership, not whether
             a node has a complete neighborhood.
-        keep
-            Per-node MAT mask, or None to use all selected expert modules.
 
         Returns
         -------
@@ -1072,10 +1037,7 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
             atype,
             type_shift,
         )
-        edge_keep = None if keep is None else self.gather_rows(keep, dst, xp)
-        pair_latent = self.effective_pair_latent(
-            type_embedding, include_plain=edge_keep is not None
-        )
+        pair_latent = self.effective_pair_latent(type_embedding)
 
         # === Step 3. Condition the per-node spin ===
         # The mask and the reference magnitude are applied once, so every
@@ -1094,7 +1056,6 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
             pair_latent,
             edge_hidden_bias,
             conditioned_spin,
-            edge_keep,
         )
 
         # === Step 5. Reduce the degree-wise moments ===
@@ -1127,17 +1088,15 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         # === Step 7. Build calibrated invariant features ===
         route = None
         if "moment" in self.projection_index:
-            route = self._expert_route(atype, None)
-            moments = self._update_moments(moments, route, keep)
+            route = self._expert_route(atype)
+            moments = self._update_moments(moments, route)
         descriptor = self.build_invariant_descriptor(
             moments, center_type_embedding, divisors
         )
         if "invariant" in self.projection_index:
             if route is None:
-                route = self._expert_route(atype, None)
-            descriptor = descriptor + self._project(
-                "invariant", descriptor, route, keep
-            )
+                route = self._expert_route(atype)
+            descriptor = descriptor + self._project("invariant", descriptor, route)
         return descriptor, envelope[:, None]
 
     def run_further_blocks(
@@ -1313,7 +1272,6 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         pair_latent: tuple[Array, Array],
         edge_hidden_bias: Array | None = None,
         conditioned_spin: Array | None = None,
-        edge_keep: Array | None = None,
     ) -> tuple[Array, Array, Array, Array | None]:
         r"""Build the enveloped edge amplitudes, harmonics, and spin payload.
 
@@ -1349,8 +1307,6 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
         conditioned_spin
             Conditioned per-node spin with shape ``(N, 3)``, or
             ``None`` for a spin-free descriptor.
-        edge_keep
-            Per-edge MAT mask inherited from the center atom.
 
         Returns
         -------
@@ -1421,12 +1377,7 @@ class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
                 xp.concat((center_type, pad), axis=0),
                 xp.concat((neighbor_type, pad), axis=0),
             )[:-1]
-            if edge_keep is not None:
-                delta = delta * xp.astype(edge_keep[:, None], delta.dtype)
             radial = radial + delta
-        if "pair" in self.projection_index and edge_keep is not None:
-            # Select a table per frame before gathering the edge features.
-            pair_index = pair_index + edge_keep * (self.ntypes + 1) ** 2
         scale, shift, mixing, spin_scale, spin_shift = self.build_pair_conditioning(
             pair_latent,
             pair_index,
