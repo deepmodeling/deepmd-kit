@@ -21,6 +21,7 @@ from deepmd.utils.spin import (
 log = logging.getLogger(__name__)
 
 _IGNORED_DESCRIPTOR_KEYS = frozenset({"trainable", "moe"})
+_RUNTIME_DESCRIPTOR_KEYS = frozenset({"seed", "use_amp"})
 _MISSING = object()
 _MAX_DESCRIPTOR_CONFIG_DIFFS = 20
 _MAX_CONFIG_VALUE_LENGTH = 200
@@ -95,12 +96,14 @@ def _iter_descriptor_config_differences(
     input_config: Any,
     pretrained_config: Any,
     prefix: str = "",
+    *,
+    ignored_keys: frozenset[str],
 ) -> list[tuple[str, Any, Any]]:
     differences: list[tuple[str, Any, Any]] = []
     if isinstance(input_config, Mapping) and isinstance(pretrained_config, Mapping):
         keys = sorted(set(input_config) | set(pretrained_config))
         for key in keys:
-            if key in _IGNORED_DESCRIPTOR_KEYS:
+            if key in ignored_keys:
                 continue
             key_path = f"{prefix}.{key}" if prefix else str(key)
             if key not in input_config:
@@ -110,9 +113,31 @@ def _iter_descriptor_config_differences(
             else:
                 differences.extend(
                     _iter_descriptor_config_differences(
-                        input_config[key], pretrained_config[key], key_path
+                        input_config[key],
+                        pretrained_config[key],
+                        key_path,
+                        ignored_keys=ignored_keys,
                     )
                 )
+        return differences
+    if (
+        isinstance(input_config, list)
+        and isinstance(pretrained_config, list)
+        and len(input_config) == len(pretrained_config)
+        and all(isinstance(value, Mapping) for value in input_config)
+        and all(isinstance(value, Mapping) for value in pretrained_config)
+    ):
+        for index, (input_item, pretrained_item) in enumerate(
+            zip(input_config, pretrained_config, strict=True)
+        ):
+            differences.extend(
+                _iter_descriptor_config_differences(
+                    input_item,
+                    pretrained_item,
+                    f"{prefix}[{index}]",
+                    ignored_keys=ignored_keys,
+                )
+            )
         return differences
     if input_config != pretrained_config:
         return [(prefix, input_config, pretrained_config)]
@@ -122,6 +147,8 @@ def _iter_descriptor_config_differences(
 def _descriptor_config_differences(
     input_descriptor: Mapping[str, Any],
     pretrained_descriptor: Mapping[str, Any],
+    *,
+    ignored_keys: frozenset[str] = _IGNORED_DESCRIPTOR_KEYS,
 ) -> list[tuple[str, Any, Any]]:
     """Return meaningful descriptor differences, ignoring implicit defaults."""
     input_descriptor_cmp: Mapping[str, Any] = input_descriptor
@@ -139,7 +166,7 @@ def _descriptor_config_differences(
         input_descriptor_cmp = input_descriptor
         pretrained_descriptor_cmp = pretrained_descriptor
     return _iter_descriptor_config_differences(
-        input_descriptor_cmp, pretrained_descriptor_cmp
+        input_descriptor_cmp, pretrained_descriptor_cmp, ignored_keys=ignored_keys
     )
 
 
@@ -196,9 +223,11 @@ def warn_configuration_mismatch_during_finetune(
     pretrained_descriptor: Mapping[str, Any],
     model_branch: str = "Default",
 ) -> None:
-    """Warn when fine-tuning loads only compatible descriptor parameters."""
+    """Warn about descriptor changes that may affect pretrained weight reuse."""
     differences = _descriptor_config_differences(
-        input_descriptor, pretrained_descriptor
+        input_descriptor,
+        pretrained_descriptor,
+        ignored_keys=_IGNORED_DESCRIPTOR_KEYS | _RUNTIME_DESCRIPTOR_KEYS,
     )
     if not differences:
         return
