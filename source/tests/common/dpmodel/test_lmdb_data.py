@@ -3528,7 +3528,19 @@ class TestMergeDestination:
         assert link.is_symlink()
         assert LmdbDataReader(str(target), ["O", "H"]).nframes == 2
 
-    def test_merge_retry_after_map_full(self, tmp_path):
+    def test_reject_file_before_copy(self, tmp_path, lmdb_dir, monkeypatch):
+        dst = tmp_path / "output"
+        dst.write_bytes(b"keep")
+        monkeypatch.setattr(
+            "deepmd.dpmodel.utils.lmdb_data._copy_lmdb_source",
+            lambda *args, **kwargs: pytest.fail("unexpected source copy"),
+        )
+        with pytest.raises(ValueError, match="non-directory"):
+            merge_lmdb([lmdb_dir], str(dst))
+        assert dst.read_bytes() == b"keep"
+
+    @pytest.mark.parametrize("failure", ["map_full", "publish"])
+    def test_merge_retry_after_failure(self, tmp_path, monkeypatch, failure):
         src = _create_lmdb(str(tmp_path / "source"), nframes=1, natoms=30000)
         dst = _create_lmdb(str(tmp_path / "destination"), nframes=2)
 
@@ -3537,8 +3549,22 @@ class TestMergeDestination:
                 return dict(txn.cursor())
 
         original = records()
-        with pytest.raises(lmdb.MapFullError):
-            merge_lmdb([src], dst, map_size=32768)
+        if failure == "map_full":
+            with pytest.raises(lmdb.MapFullError):
+                merge_lmdb([src], dst, map_size=32768)
+        else:
+            rename = Path.rename
+
+            def publish(path, target):
+                if path.name == "merged" and target == Path(dst):
+                    assert not target.exists()
+                    raise OSError("publish failed")
+                return rename(path, target)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "rename", publish)
+                with pytest.raises(OSError, match="publish failed"):
+                    merge_lmdb([src], dst, map_size=8 << 20)
         assert records() == original
         merge_lmdb([src], dst, map_size=8 << 20)
         assert LmdbDataReader(dst, ["O", "H"]).nframes == 1

@@ -5026,8 +5026,8 @@ def _copy_lmdb_source(
         _close_lmdb(src_path)
 
 
-def _validate_merge_destination(destination: Path) -> None:
-    """Check every record before replacing an existing LMDB."""
+def _validate_merge_destination(destination: Path, *, check_records: bool) -> None:
+    """Check the destination path and optionally validate its records."""
     if not destination.is_dir():
         raise ValueError(f"Refusing to replace a non-directory: {destination}")
     if not any(destination.iterdir()):
@@ -5045,6 +5045,8 @@ def _validate_merge_destination(destination: Path) -> None:
         raise ValueError(f"Refusing to replace a non-LMDB directory: {dst_path}")
     if str(destination) in _ENV_CACHE:
         raise ValueError(f"Cannot replace an open LMDB: {dst_path}")
+    if not check_records:
+        return
     with (
         lmdb.open(dst_path, readonly=True, lock=False, readahead=True) as env,
         env.begin() as txn,
@@ -5176,6 +5178,8 @@ def merge_lmdb(
 
     merged_type_map = _validate_merge_type_maps(source_metadata)
 
+    if destination.exists():
+        _validate_merge_destination(destination, check_records=False)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         staged = Path(tmp) / "merged"
         dst_env = lmdb.open(str(staged), map_size=map_size)
@@ -5229,7 +5233,7 @@ def merge_lmdb(
             dst_env.close()
 
         if destination.exists():
-            _validate_merge_destination(destination)
+            _validate_merge_destination(destination, check_records=True)
             backup = Path(tempfile.mkdtemp(dir=destination.parent))
             original = backup / "original"
             try:
