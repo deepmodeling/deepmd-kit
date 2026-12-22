@@ -56,7 +56,8 @@ def _generic_graph(physical_edge_count: int) -> NeighborGraph:
     )
 
 
-def test_reordering_invalidates_csr() -> None:
+@pytest.mark.parametrize("in_place", [False, True])
+def test_reordering_invalidates_csr(in_place: bool) -> None:
     compact = canonical_graph_from_pairs(
         torch.tensor([0, 1]),
         torch.tensor([1, 0]),
@@ -65,9 +66,14 @@ def test_reordering_invalidates_csr() -> None:
         2,
     )
     graph = neighbor_graph_from_canonical(compact, 2)
-    reordered = replace(
-        graph, edge_index=graph.edge_index.flip(1), edge_vec=graph.edge_vec.flip(0)
-    )
+    if in_place:
+        reordered = replace(graph)
+        reordered.edge_index = graph.edge_index.flip(1)
+        reordered.edge_vec = graph.edge_vec.flip(0)
+    else:
+        reordered = replace(
+            graph, edge_index=graph.edge_index.flip(1), edge_vec=graph.edge_vec.flip(0)
+        )
     assert not reordered.destination_sorted
     assert reordered.destination_row_ptr is None
     with pytest.raises(ValueError, match="destination-major"):

@@ -80,24 +80,35 @@ class NeighborGraph:
                 self._csr = None
 
     @property
+    def _current_csr(self) -> _CSR | None:
+        if self._csr is not None and self._csr.edge_index is self.edge_index:
+            return self._csr
+        return None
+
+    @property
     def destination_order(self) -> Array | None:
-        return self._csr.destination_order if self._csr is not None else None
+        csr = self._current_csr
+        return csr.destination_order if csr is not None else None
 
     @property
     def destination_row_ptr(self) -> Array | None:
-        return self._csr.destination_row_ptr if self._csr is not None else None
+        csr = self._current_csr
+        return csr.destination_row_ptr if csr is not None else None
 
     @property
     def source_order(self) -> Array | None:
-        return self._csr.source_order if self._csr is not None else None
+        csr = self._current_csr
+        return csr.source_order if csr is not None else None
 
     @property
     def source_row_ptr(self) -> Array | None:
-        return self._csr.source_row_ptr if self._csr is not None else None
+        csr = self._current_csr
+        return csr.source_row_ptr if csr is not None else None
 
     @property
     def destination_sorted(self) -> bool:
-        return self._csr is not None and self._csr.destination_sorted
+        csr = self._current_csr
+        return csr is not None and csr.destination_sorted
 
 
 @dataclass
@@ -317,7 +328,7 @@ def append_isolated_frames(
                 xp.ones((count,), dtype=graph.n_local.dtype, device=device),
             ]
         )
-    if graph._csr is not None:
+    if graph._current_csr is not None:
         rows = {}
         for name in ("destination_row_ptr", "source_row_ptr"):
             row_ptr = getattr(graph, name)
