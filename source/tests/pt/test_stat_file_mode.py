@@ -649,6 +649,50 @@ def test_intensive_delta_bias_excludes_masked_atoms(full_scan) -> None:
     torch.testing.assert_close(model.get_out_bias(), before)
 
 
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_residual_fit_with_excluded_frame(distinguish):
+    sample = _energy_stat_sample()[0]
+    frames = []
+    for index, residual in enumerate([2.0, 10.0, 100.0]):
+        frames.append(
+            dict(
+                sample,
+                coord=sample["coord"][:1],
+                atype=torch.full_like(sample["atype"][:1], index),
+                natoms=sample["natoms"].new_tensor(
+                    [[2, 2, *[2 * int(i == index) for i in range(3)]]]
+                ),
+                energy=sample["energy"].new_tensor([[residual + 2.0]]),
+            )
+        )
+    loader = torch.utils.data.DataLoader(
+        frames, batch_size=None, collate_fn=lambda item: item
+    )
+    sampled = Mock(return_value=frames)
+    sampled.redu_stat_scanner = ReduStatScanner(
+        lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
+            [loader], ntypes, keys, intensive, **kwargs
+        )
+    )
+
+    def forward(coord, atype, box, **kwargs):
+        return {"energy": torch.ones_like(coord[..., :1])}
+
+    for data in (frames, sampled):
+        bias, _ = compute_output_stats(
+            data,
+            3,
+            ["energy"],
+            model_forward=forward,
+            atom_exclude_types=[2],
+            stats_distinguish_types=distinguish,
+        )
+        np.testing.assert_allclose(
+            bias["energy"].cpu().numpy().ravel()[:2],
+            [1.0, 5.0] if distinguish else [3.0, 3.0],
+        )
+
+
 def test_full_intensive_scan_masks_before_normalization(monkeypatch):
     from deepmd.pt.utils import (
         stat,
