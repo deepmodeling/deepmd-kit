@@ -294,8 +294,18 @@ def test_restart_starts_a_fresh_metric_window(
 
 
 @pytest.mark.parametrize("completed", [0, 1])
-@pytest.mark.parametrize("optimizer", ["Adam", "HybridMuon", "AdaMuon"])
-def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed, optimizer):
+@pytest.mark.parametrize(
+    ("optimizer", "matrix_only"),
+    [
+        ("Adam", False),
+        ("HybridMuon", False),
+        ("AdaMuon", False),
+        ("AdaMuon", True),
+    ],
+)
+def test_pt_legacy_zero_lr_restart(
+    tmp_path, monkeypatch, completed, optimizer, matrix_only
+):
     from deepmd.pt.entrypoints.main import (
         get_trainer,
     )
@@ -305,9 +315,18 @@ def test_pt_legacy_zero_lr_restart(tmp_path, monkeypatch, completed, optimizer):
         multi_task=False, validation=False, disp_avg=True, optimizer=optimizer
     )
     config["training"].update(numb_steps=completed, save_freq=1)
-    get_trainer(deepcopy(config)).run()
+    trainer = get_trainer(deepcopy(config))
+    if matrix_only:
+        for param in trainer.wrapper.parameters():
+            if param.ndim < 2:
+                param.requires_grad_(False)
+    trainer.run()
     checkpoint = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
     info = checkpoint["model"]["_extra_state"]["train_infos"]
+    if matrix_only:
+        states = checkpoint["optimizer"]["state"].values()
+        assert bool(states) == bool(completed)
+        assert all("v_buffer" in state and "step" not in state for state in states)
     saved_steps = info.pop("completed_steps")
     assert saved_steps == completed
     info["lr"] = 0.0

@@ -192,9 +192,10 @@ log = logging.getLogger(__name__)
 
 
 def _optimizer_has_updates(optimizer: dict[str, Any]) -> bool:
-    """Detect Adam and HybridMuon updates without counting preallocated LKF state."""
+    """Detect optimizer updates without counting preallocated LKF state."""
     return any(
         state.get("step", 0) > 0
+        or ("momentum_buffer" in state and "v_buffer" in state)
         or state.get("beta1_pow", 1.0) < 1.0
         or state.get("bias_correction1", 0.0) > 0.0
         for state in optimizer.get("state", {}).values()
