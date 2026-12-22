@@ -21,6 +21,13 @@ inline bool tabulate_checked_product(const int64_t lhs,
   return true;
 }
 
+// Native tabulation kernels accept 32-bit int dimensions (nloc, nnei,
+// last_layer_size). Validate non-negative int64 tensor sizes before narrowing
+// them so oversized CPU dimensions cannot wrap modulo 2^32.
+inline bool tabulate_fits_native_int(const int64_t value) {
+  return value >= 0 && value <= std::numeric_limits<int>::max();
+}
+
 // Validate the five table metadata values consumed by the native tabulation
 // kernels and compute the minimum row count required so every row index
 // reachable by locate_xx / locate_xx_se_t stays in bounds.
@@ -174,6 +181,10 @@ inline bool tabulate_required_table_elements(const int64_t required_rows,
   constexpr int64_t coefficients_per_feature = 6;
   if (required_rows <= 0 || last_layer_size <= 0) {
     error = "table dimensions must be positive";
+    return false;
+  }
+  if (!tabulate_fits_native_int(last_layer_size)) {
+    error = "last_layer_size exceeds the supported 32-bit integer range";
     return false;
   }
   int64_t feature_elements = 0;

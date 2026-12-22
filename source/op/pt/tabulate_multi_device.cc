@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -78,15 +79,6 @@ void CheckTabulateTensorShape(const torch::Tensor& tensor,
   CheckTabulateDataTensor(tensor, table_tensor, name);
 }
 
-// The native SE-A kernels assume that every non-empty local-atom dimension
-// has at least one neighbor. Reject the degenerate shape before calculating
-// raw buffer offsets in either public or autograd-internal entry points.
-void CheckTabulateSeANeighborCount(const torch::Tensor& em_tensor) {
-  TORCH_CHECK(em_tensor.dim() == 3, "em must be rank 3");
-  TORCH_CHECK(em_tensor.size(0) == 0 || em_tensor.size(1) > 0,
-              "em must contain at least one neighbor when nloc is positive");
-}
-
 template <typename FPTYPE>
 void CheckTabulateTable(const torch::Tensor& table_tensor,
                         const torch::Tensor& table_info_tensor,
@@ -100,6 +92,8 @@ void CheckTabulateTable(const torch::Tensor& table_tensor,
               "table must be on a CPU or CUDA/ROCm device");
   TORCH_CHECK(table_tensor.is_contiguous(), "table must be contiguous");
   TORCH_CHECK(last_layer_size > 0, "last_layer_size must be positive");
+  TORCH_CHECK(deepmd::tabulate_fits_native_int(last_layer_size),
+              "last_layer_size exceeds the supported 32-bit integer range");
   TORCH_CHECK(table_info_tensor.device().is_cpu(),
               "table_info must be on the CPU");
   TORCH_CHECK(table_info_tensor.scalar_type() == table_tensor.scalar_type(),
@@ -137,7 +131,12 @@ void CheckTabulateSeAInputs(const torch::Tensor& table_tensor,
   // SE-Attention also supports the higher-order bases introduced upstream.
   TORCH_CHECK(deepmd::is_supported_se_a_basis_dimension(em_tensor.size(2)),
               "The environment basis dimension must be 4, 9, 16, or 25");
-  CheckTabulateSeANeighborCount(em_tensor);
+  // An empty neighbor axis (nnei == 0) is a valid empty reduction (for example
+  // in compressed models with a zero sel entry) and is handled by the shared
+  // native SE-A CPU/GPU kernels by returning zeros.
+  TORCH_CHECK(deepmd::tabulate_fits_native_int(em_tensor.size(0)) &&
+                  deepmd::tabulate_fits_native_int(em_tensor.size(1)),
+              "em dimensions exceed the supported 32-bit integer range");
   const int64_t neighbor_count = em_tensor.numel() / em_tensor.size(2);
   TORCH_CHECK(em_x_tensor.dim() == 2 && em_x_tensor.numel() == neighbor_count,
               "em_x must be rank 2 and contain nloc * nnei values");
@@ -165,6 +164,10 @@ void CheckTabulateSeTInputs(const torch::Tensor& table_tensor,
   CheckTabulateTable<FPTYPE>(table_tensor, table_info_tensor, last_layer_size,
                              true);
   TORCH_CHECK(em_tensor.dim() == 3, "em must be rank 3");
+  TORCH_CHECK(deepmd::tabulate_fits_native_int(em_tensor.size(0)) &&
+                  deepmd::tabulate_fits_native_int(em_tensor.size(1)) &&
+                  deepmd::tabulate_fits_native_int(em_tensor.size(2)),
+              "em dimensions exceed the supported 32-bit integer range");
   TORCH_CHECK(
       em_x_tensor.dim() == 2 && em_x_tensor.numel() == em_tensor.numel(),
       "em_x must be rank 2 and contain the same number of values as em");
@@ -180,6 +183,9 @@ void CheckTabulateSeRInputs(const torch::Tensor& table_tensor,
   CheckTabulateTable<FPTYPE>(table_tensor, table_info_tensor, last_layer_size,
                              false);
   TORCH_CHECK(em_tensor.dim() == 2, "em must be rank 2");
+  TORCH_CHECK(deepmd::tabulate_fits_native_int(em_tensor.size(0)) &&
+                  deepmd::tabulate_fits_native_int(em_tensor.size(1)),
+              "em dimensions exceed the supported 32-bit integer range");
   CheckTabulateDataTensor(em_tensor, table_tensor, "em");
 }
 
@@ -244,7 +250,6 @@ void TabulateFusionSeAForward(const torch::Tensor& table_tensor,
   if (two_embed_tensor.defined() && two_embed_tensor.dim() != 2) {
     throw std::invalid_argument("Dim of input should be 2");
   }
-  CheckTabulateSeANeighborCount(em_tensor);
   // get the device
   std::string device;
   GetTensorDevice(table_tensor, device);

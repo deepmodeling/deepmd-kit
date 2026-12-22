@@ -1,5 +1,6 @@
 
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <limits>
 #include <type_traits>
 
 #include "custom_op.h"
@@ -190,6 +191,10 @@ deepmd::tf_compat::Status ValidateTabulateTable(const Tensor& table_tensor,
     return deepmd::tf_compat::InvalidArgument(
         "last_layer_size must be positive");
   }
+  if (!deepmd::tabulate_fits_native_int(last_layer_size)) {
+    return deepmd::tf_compat::InvalidArgument(
+        "last_layer_size exceeds the supported 32-bit integer range");
+  }
   if (table_info_tensor.NumElements() < 5) {
     return deepmd::tf_compat::InvalidArgument(
         "table_info must contain at least 5 values");
@@ -231,9 +236,13 @@ deepmd::tf_compat::Status ValidateTabulateSeAInputs(
     return deepmd::tf_compat::InvalidArgument(
         "em must have shape [nloc, nnei, 4]");
   }
-  if (em_tensor.dim_size(0) > 0 && em_tensor.dim_size(1) == 0) {
+  // An empty neighbor axis (nnei == 0) is a valid empty reduction (for example
+  // in compressed models with a zero sel entry) and is handled by the shared
+  // native SE-A CPU/GPU kernels by returning zeros.
+  if (!deepmd::tabulate_fits_native_int(em_tensor.dim_size(0)) ||
+      !deepmd::tabulate_fits_native_int(em_tensor.dim_size(1))) {
     return deepmd::tf_compat::InvalidArgument(
-        "em must contain at least one neighbor when nloc is positive");
+        "em dimensions exceed the supported 32-bit integer range");
   }
   const int64_t neighbor_count = em_tensor.NumElements() / 4;
   if (em_x_tensor.dims() != 2 || em_x_tensor.NumElements() != neighbor_count) {
@@ -272,6 +281,12 @@ deepmd::tf_compat::Status ValidateTabulateSeTInputs(
   if (em_tensor.dims() != 3) {
     return deepmd::tf_compat::InvalidArgument("em must be rank 3");
   }
+  if (!deepmd::tabulate_fits_native_int(em_tensor.dim_size(0)) ||
+      !deepmd::tabulate_fits_native_int(em_tensor.dim_size(1)) ||
+      !deepmd::tabulate_fits_native_int(em_tensor.dim_size(2))) {
+    return deepmd::tf_compat::InvalidArgument(
+        "em dimensions exceed the supported 32-bit integer range");
+  }
   if (em_x_tensor.dims() != 2 ||
       em_x_tensor.NumElements() != em_tensor.NumElements()) {
     return deepmd::tf_compat::InvalidArgument(
@@ -293,6 +308,11 @@ deepmd::tf_compat::Status ValidateTabulateSeRInputs(
   }
   if (em_tensor.dims() != 2) {
     return deepmd::tf_compat::InvalidArgument("em must be rank 2");
+  }
+  if (!deepmd::tabulate_fits_native_int(em_tensor.dim_size(0)) ||
+      !deepmd::tabulate_fits_native_int(em_tensor.dim_size(1))) {
+    return deepmd::tf_compat::InvalidArgument(
+        "em dimensions exceed the supported 32-bit integer range");
   }
   return deepmd::tf_compat::Status();
 }
@@ -355,8 +375,8 @@ class TabulateFusionSeAOp : public OpKernel {
     const FPTYPE* em_x = em_x_tensor.flat<FPTYPE>().data();
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
     const FPTYPE* two_embed = nullptr;
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei = em_tensor.shape().dim_size(1);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei = static_cast<int>(em_tensor.shape().dim_size(1));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -415,7 +435,7 @@ class TabulateFusionSeAGradOp : public OpKernel {
     // set size of the sample
     OP_REQUIRES(context, (dy_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of table should be 3"));
-    const int last_layer_size = descriptor_tensor.shape().dim_size(2);
+    const int last_layer_size = static_cast<int>(validated_last_layer_size);
     int context_output_index = 0;
     Tensor* dy_dem_x_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -439,8 +459,8 @@ class TabulateFusionSeAGradOp : public OpKernel {
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
     const FPTYPE* two_embed = nullptr;
     const FPTYPE* dy = dy_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei = em_tensor.shape().dim_size(1);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei = static_cast<int>(em_tensor.shape().dim_size(1));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -503,7 +523,7 @@ class TabulateFusionSeAGradGradOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (dz_dy_dem_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 3"));
-    const int last_layer_size = descriptor_tensor.shape().dim_size(2);
+    const int last_layer_size = static_cast<int>(validated_last_layer_size);
     int context_output_index = 0;
     Tensor* dz_dy_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -521,8 +541,8 @@ class TabulateFusionSeAGradGradOp : public OpKernel {
     const FPTYPE* dz_dy_dem_x = dz_dy_dem_x_tensor.flat<FPTYPE>().data();
     const FPTYPE* dz_dy_dem = dz_dy_dem_tensor.flat<FPTYPE>().data();
     const FPTYPE* dz_dy_dtwo = nullptr;
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei = em_tensor.shape().dim_size(1);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei = static_cast<int>(em_tensor.shape().dim_size(1));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -595,8 +615,8 @@ class TabulateFusionSeAttenOp : public OpKernel {
     const FPTYPE* em_x = em_x_tensor.flat<FPTYPE>().data();
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
     const FPTYPE* two_embed = two_embed_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei = em_tensor.shape().dim_size(1);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei = static_cast<int>(em_tensor.shape().dim_size(1));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -662,7 +682,7 @@ class TabulateFusionSeAttenGradOp : public OpKernel {
     // set size of the sample
     OP_REQUIRES(context, (dy_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of table should be 3"));
-    const int last_layer_size = descriptor_tensor.shape().dim_size(2);
+    const int last_layer_size = static_cast<int>(validated_last_layer_size);
     int context_output_index = 0;
     Tensor* dy_dem_x_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -690,8 +710,8 @@ class TabulateFusionSeAttenGradOp : public OpKernel {
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
     const FPTYPE* two_embed = two_embed_tensor.flat<FPTYPE>().data();
     const FPTYPE* dy = dy_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei = em_tensor.shape().dim_size(1);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei = static_cast<int>(em_tensor.shape().dim_size(1));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -766,7 +786,7 @@ class TabulateFusionSeAttenGradGradOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (dz_dy_dem_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 3"));
-    const int last_layer_size = descriptor_tensor.shape().dim_size(2);
+    const int last_layer_size = static_cast<int>(validated_last_layer_size);
     int context_output_index = 0;
     Tensor* dz_dy_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -784,8 +804,8 @@ class TabulateFusionSeAttenGradGradOp : public OpKernel {
     const FPTYPE* dz_dy_dem_x = dz_dy_dem_x_tensor.flat<FPTYPE>().data();
     const FPTYPE* dz_dy_dem = dz_dy_dem_tensor.flat<FPTYPE>().data();
     const FPTYPE* dz_dy_dtwo = dz_dy_dtwo_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei = em_tensor.shape().dim_size(1);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei = static_cast<int>(em_tensor.shape().dim_size(1));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -854,9 +874,9 @@ class TabulateFusionSeTOp : public OpKernel {
     const FPTYPE* table_info = table_info_tensor.flat<FPTYPE>().data();
     const FPTYPE* em_x = em_x_tensor.flat<FPTYPE>().data();
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei_i = em_tensor.shape().dim_size(1);
-    const int nnei_j = em_tensor.shape().dim_size(2);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei_i = static_cast<int>(em_tensor.shape().dim_size(1));
+    const int nnei_j = static_cast<int>(em_tensor.shape().dim_size(2));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -914,7 +934,7 @@ class TabulateFusionSeTGradOp : public OpKernel {
     OP_REQUIRES(
         context, (dy_tensor.shape().dims() == 2),
         deepmd::tf_compat::InvalidArgument("Dim of dy_tensor should be 2"));
-    const int last_layer_size = descriptor_tensor.shape().dim_size(1);
+    const int last_layer_size = static_cast<int>(validated_last_layer_size);
     int context_output_index = 0;
     Tensor* dy_dem_x_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -935,9 +955,9 @@ class TabulateFusionSeTGradOp : public OpKernel {
     const FPTYPE* em_x = em_x_tensor.flat<FPTYPE>().data();
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
     const FPTYPE* dy = dy_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei_i = em_tensor.shape().dim_size(1);
-    const int nnei_j = em_tensor.shape().dim_size(2);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei_i = static_cast<int>(em_tensor.shape().dim_size(1));
+    const int nnei_j = static_cast<int>(em_tensor.shape().dim_size(2));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -997,7 +1017,7 @@ class TabulateFusionSeTGradGradOp : public OpKernel {
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (dz_dy_dem_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 3"));
-    const int last_layer_size = descriptor_tensor.shape().dim_size(1);
+    const int last_layer_size = static_cast<int>(validated_last_layer_size);
     int context_output_index = 0;
     Tensor* dz_dy_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -1013,9 +1033,9 @@ class TabulateFusionSeTGradGradOp : public OpKernel {
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
     const FPTYPE* dz_dy_dem_x = dz_dy_dem_x_tensor.flat<FPTYPE>().data();
     const FPTYPE* dz_dy_dem = dz_dy_dem_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei_i = em_tensor.shape().dim_size(1);
-    const int nnei_j = em_tensor.shape().dim_size(2);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei_i = static_cast<int>(em_tensor.shape().dim_size(1));
+    const int nnei_j = static_cast<int>(em_tensor.shape().dim_size(2));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -1077,8 +1097,8 @@ class TabulateFusionSeROp : public OpKernel {
     const FPTYPE* table = table_tensor.flat<FPTYPE>().data();
     const FPTYPE* table_info = table_info_tensor.flat<FPTYPE>().data();
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei = em_tensor.shape().dim_size(1);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei = static_cast<int>(em_tensor.shape().dim_size(1));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -1136,7 +1156,7 @@ class TabulateFusionSeRGradOp : public OpKernel {
     // set size of the sample
     OP_REQUIRES(context, (dy_tensor.shape().dims() == 3),
                 deepmd::tf_compat::InvalidArgument("Dim of table should be 3"));
-    const int last_layer_size = descriptor_tensor.shape().dim_size(2);
+    const int last_layer_size = static_cast<int>(validated_last_layer_size);
     int context_output_index = 0;
     Tensor* dy_dem_tensor = NULL;
     OP_REQUIRES_OK(context,
@@ -1151,8 +1171,8 @@ class TabulateFusionSeRGradOp : public OpKernel {
     const FPTYPE* table_info = table_info_tensor.flat<FPTYPE>().data();
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
     const FPTYPE* dy = dy_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei = em_tensor.shape().dim_size(1);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei = static_cast<int>(em_tensor.shape().dim_size(1));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -1205,7 +1225,7 @@ class TabulateFusionSeRGradGradOp : public OpKernel {
     // set size of the sample
     OP_REQUIRES(context, (dz_dy_dem_tensor.shape().dims() == 2),
                 deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
-    const int last_layer_size = descriptor_tensor.shape().dim_size(2);
+    const int last_layer_size = static_cast<int>(validated_last_layer_size);
     int context_output_index = 0;
     Tensor* dz_dy_tensor = NULL;
     OP_REQUIRES_OK(context, context->allocate_output(context_output_index++,
@@ -1219,8 +1239,8 @@ class TabulateFusionSeRGradGradOp : public OpKernel {
     const FPTYPE* table_info = table_info_tensor.flat<FPTYPE>().data();
     const FPTYPE* em = em_tensor.flat<FPTYPE>().data();
     const FPTYPE* dz_dy_dem = dz_dy_dem_tensor.flat<FPTYPE>().data();
-    const int nloc = em_tensor.shape().dim_size(0);
-    const int nnei = em_tensor.shape().dim_size(1);
+    const int nloc = static_cast<int>(em_tensor.shape().dim_size(0));
+    const int nnei = static_cast<int>(em_tensor.shape().dim_size(1));
 
     if (device == "GPU") {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM

@@ -70,12 +70,21 @@ def _required_table_rows(
 def _region_alignment_tol(
     start: np.floating,
     end: np.floating,
+    stride: np.floating,
     dtype: np.dtype,
 ) -> float:
-    """Return floating-point tolerance for matching a region's upper boundary."""
-    return (
-        4.0 * float(np.finfo(dtype).eps) * max(1.0, abs(float(start)), abs(float(end)))
-    )
+    """Return floating-point tolerance for matching a region's upper boundary.
+
+    Scale rounding slack with the region width rather than the coordinate
+    origin so shifted intervals (for example ``[10000, 10001]`` in ``float32``)
+    cannot inflate the tolerance past a stride, and cap it at a small fraction
+    of ``stride`` so genuinely misaligned grids are rejected even on very wide
+    regions.
+    """
+    width = max(0.0, float(end) - float(start))
+    stride_f = abs(float(stride))
+    eps = float(np.finfo(dtype).eps)
+    return min(4.0 * eps * max(width, stride_f), 1e-2 * stride_f)
 
 
 def _is_region_aligned(
@@ -105,9 +114,12 @@ def _is_region_aligned(
     count = int(ratio)
     if count <= 0:
         return False
-    region_end = fp(start + fp(count) * stride)
-    return abs(float(end) - float(region_end)) <= _region_alignment_tol(
-        start, end, dtype
+    # Compare against the region width directly rather than rounding
+    # ``start + count * stride`` in ``dtype`` so large coordinate offsets do not
+    # mask sub-ULP-of-origin residuals (e.g. [2500, 2501] with stride 0.0009).
+    width = float(end) - float(start)
+    return abs(width - count * float(stride)) <= _region_alignment_tol(
+        start, end, stride, dtype
     )
 
 
@@ -157,9 +169,10 @@ def _resolve_aligned_stride(
         count = int(fp((end - start) / stride_down))
         # Verify the region width is genuinely divisible by the requested stride
         # before accepting the 1-ULP downward step.
-        if abs(
-            float(end) - (float(start) + count * float(stride))
-        ) > _region_alignment_tol(start, end, dtype):
+        width = float(end) - float(start)
+        if abs(width - count * float(stride)) > _region_alignment_tol(
+            start, end, stride_fp, dtype
+        ):
             return float(stride)
     log.info(
         "Adjusted tabulation stride %.17g -> %.17g (-1 ULP in %s) so native "
@@ -191,15 +204,16 @@ def _validate_region_alignment(
     """
     if end <= start:
         return
-    fp = dtype.type
-    region_end = fp(start + fp(count) * stride)
-    tol = _region_alignment_tol(start, end, dtype)
-    if count <= 0 or abs(float(end) - float(region_end)) > tol:
+    width = float(end) - float(start)
+    covered = count * float(stride)
+    tol = _region_alignment_tol(start, end, stride, dtype)
+    if count <= 0 or abs(width - covered) > tol:
+        region_end = float(start) + covered
         raise ValueError(
             f"Unsupported tabulation grid for {region_name} region "
             f"[{float(start)}, {float(end)}] with stride {float(stride)} in "
             f"{dtype.name}: native locator truncates to {count} intervals "
-            f"ending at {float(region_end)} instead of {float(end)}. "
+            f"ending at {region_end} instead of {float(end)}. "
             "Choose a stride that evenly divides the region width in "
             f"{dtype.name} precision."
         )

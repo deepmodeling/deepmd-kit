@@ -13,6 +13,7 @@ from deepmd.tf.env import (
 )
 from deepmd.utils.tabulate import (
     BaseTabulate,
+    _build_tabulate_grid,
 )
 
 
@@ -129,33 +130,214 @@ class TestTabulateShapeValidation(unittest.TestCase):
         ):
             sess.run(descriptor)
 
-    def test_rejects_zero_neighbors_for_nonempty_atoms(self) -> None:
-        empty_em_x = tf.zeros((1, 0), dtype=tf.float64)
-        empty_em = tf.zeros((1, 0, 4), dtype=tf.float64)
-        descriptor = op_module.tabulate_fusion_se_a(
+    def test_zero_neighbors_for_nonempty_atoms_returns_zeros(self) -> None:
+        nloc = 2
+        last_layer_size = 2
+        empty_em_x = tf.zeros((nloc, 0), dtype=tf.float64)
+        empty_em = tf.zeros((nloc, 0, 4), dtype=tf.float64)
+        empty_two_embed = tf.zeros((nloc, 0), dtype=tf.float64)
+        ones_desc = tf.ones((nloc, 4, last_layer_size), dtype=tf.float64)
+        empty_dz_em_x = tf.zeros((nloc, 0), dtype=tf.float64)
+        empty_dz_em = tf.zeros((nloc, 0, 4), dtype=tf.float64)
+        empty_dz_two = tf.zeros((nloc, 0), dtype=tf.float64)
+
+        se_a_fwd = op_module.tabulate_fusion_se_a(
             self.table,
             self.table_info,
             empty_em_x,
             empty_em,
-            last_layer_size=2,
+            last_layer_size=last_layer_size,
         )
-        gradients = op_module.tabulate_fusion_se_a_grad(
+        se_a_grad = op_module.tabulate_fusion_se_a_grad(
             self.table,
             self.table_info,
             empty_em_x,
             empty_em,
-            tf.zeros((1, 4, 2), dtype=tf.float64),
-            tf.zeros((1, 4, 2), dtype=tf.float64),
+            ones_desc,
+            ones_desc,
         )
-        for operation in (descriptor, gradients):
-            with (
-                self.subTest(operation=operation),
-                self.assertRaisesRegex(
-                    tf.errors.InvalidArgumentError, "at least one neighbor"
-                ),
-                tf.Session() as sess,
+        se_a_grad_grad = op_module.tabulate_fusion_se_a_grad_grad(
+            self.table,
+            self.table_info,
+            empty_em_x,
+            empty_em,
+            empty_dz_em_x,
+            empty_dz_em,
+            ones_desc,
+            is_sorted=True,
+        )
+
+        with tf.Session() as sess:
+            out_a = sess.run(se_a_fwd)
+            self.assertEqual(out_a.shape, (nloc, 4, last_layer_size))
+            np.testing.assert_array_equal(out_a, 0.0)
+
+            dy_dem_x, dy_dem = sess.run(se_a_grad)
+            self.assertEqual(dy_dem_x.shape, (nloc, 0))
+            self.assertEqual(dy_dem.shape, (nloc, 0, 4))
+
+            dz_dy_a = sess.run(se_a_grad_grad)
+            self.assertEqual(dz_dy_a.shape, (nloc, 4, last_layer_size))
+            np.testing.assert_array_equal(dz_dy_a, 0.0)
+
+            for is_sorted in (True, False):
+                with self.subTest(op="se_atten", is_sorted=is_sorted):
+                    atten_fwd = op_module.tabulate_fusion_se_atten(
+                        self.table,
+                        self.table_info,
+                        empty_em_x,
+                        empty_em,
+                        empty_two_embed,
+                        last_layer_size=last_layer_size,
+                        is_sorted=is_sorted,
+                    )
+                    atten_grad = op_module.tabulate_fusion_se_atten_grad(
+                        self.table,
+                        self.table_info,
+                        empty_em_x,
+                        empty_em,
+                        empty_two_embed,
+                        ones_desc,
+                        ones_desc,
+                        is_sorted=is_sorted,
+                    )
+                    atten_grad_grad = op_module.tabulate_fusion_se_atten_grad_grad(
+                        self.table,
+                        self.table_info,
+                        empty_em_x,
+                        empty_em,
+                        empty_two_embed,
+                        empty_dz_em_x,
+                        empty_dz_em,
+                        empty_dz_two,
+                        ones_desc,
+                        is_sorted=is_sorted,
+                    )
+                    out_atten = sess.run(atten_fwd)
+                    self.assertEqual(out_atten.shape, (nloc, 4, last_layer_size))
+                    np.testing.assert_array_equal(out_atten, 0.0)
+
+                    g_em_x, g_em, g_two = sess.run(atten_grad)
+                    self.assertEqual(g_em_x.shape, (nloc, 0))
+                    self.assertEqual(g_em.shape, (nloc, 0, 4))
+                    self.assertEqual(g_two.shape, (nloc, 0))
+
+                    dz_dy_atten = sess.run(atten_grad_grad)
+                    self.assertEqual(dz_dy_atten.shape, (nloc, 4, last_layer_size))
+                    np.testing.assert_array_equal(dz_dy_atten, 0.0)
+
+    def test_rejects_dimensions_above_int_max(self) -> None:
+        """Reject int64 widths and em sizes above INT_MAX before narrowing to int."""
+        oversized = 2**31
+        # Zero-atom descriptors allocate zero bytes while carrying oversized
+        # int64 widths so CPU gradient wrappers hit the INT_MAX guard cleanly.
+        empty_em_x = tf.zeros((0, 1), dtype=tf.float64)
+        empty_em_a = tf.zeros((0, 1, 4), dtype=tf.float64)
+        empty_two = tf.zeros((0, oversized), dtype=tf.float64)
+        oversized_desc_a = tf.zeros((0, 4, oversized), dtype=tf.float64)
+
+        empty_em_t = tf.zeros((0, 1, 1), dtype=tf.float64)
+        oversized_desc_t = tf.zeros((0, oversized), dtype=tf.float64)
+
+        empty_em_r = tf.zeros((0, 1), dtype=tf.float64)
+        oversized_desc_r = tf.zeros((0, 1, oversized), dtype=tf.float64)
+
+        width_ops = {
+            "se_a_grad": op_module.tabulate_fusion_se_a_grad(
+                self.table,
+                self.table_info,
+                empty_em_x,
+                empty_em_a,
+                oversized_desc_a,
+                oversized_desc_a,
+            ),
+            "se_a_grad_grad": op_module.tabulate_fusion_se_a_grad_grad(
+                self.table,
+                self.table_info,
+                empty_em_x,
+                empty_em_a,
+                empty_em_x,
+                empty_em_a,
+                oversized_desc_a,
+                is_sorted=True,
+            ),
+            "se_atten_grad": op_module.tabulate_fusion_se_atten_grad(
+                self.table,
+                self.table_info,
+                empty_em_x,
+                empty_em_a,
+                empty_two,
+                oversized_desc_a,
+                oversized_desc_a,
+                is_sorted=True,
+            ),
+            "se_atten_grad_grad": op_module.tabulate_fusion_se_atten_grad_grad(
+                self.table,
+                self.table_info,
+                empty_em_x,
+                empty_em_a,
+                empty_two,
+                empty_em_x,
+                empty_em_a,
+                empty_two,
+                oversized_desc_a,
+                is_sorted=True,
+            ),
+            "se_t_grad": op_module.tabulate_fusion_se_t_grad(
+                self.table,
+                self.table_info,
+                empty_em_x,
+                empty_em_t,
+                oversized_desc_t,
+                oversized_desc_t,
+            ),
+            "se_t_grad_grad": op_module.tabulate_fusion_se_t_grad_grad(
+                self.table,
+                self.table_info,
+                empty_em_x,
+                empty_em_t,
+                empty_em_x,
+                empty_em_t,
+                oversized_desc_t,
+            ),
+            "se_r_grad": op_module.tabulate_fusion_se_r_grad(
+                self.table,
+                self.table_info,
+                empty_em_r,
+                oversized_desc_r,
+                oversized_desc_r,
+            ),
+            "se_r_grad_grad": op_module.tabulate_fusion_se_r_grad_grad(
+                self.table,
+                self.table_info,
+                empty_em_r,
+                empty_em_r,
+                oversized_desc_r,
+            ),
+        }
+        with tf.Session() as sess:
+            for name, op in width_ops.items():
+                with (
+                    self.subTest(op=name),
+                    self.assertRaisesRegex(
+                        tf.errors.InvalidArgumentError,
+                        "last_layer_size exceeds the supported 32-bit integer range",
+                    ),
+                ):
+                    sess.run(op)
+
+            oversized_em_op = op_module.tabulate_fusion_se_a(
+                self.table,
+                self.table_info,
+                tf.zeros((0, oversized), dtype=tf.float64),
+                tf.zeros((0, oversized, 4), dtype=tf.float64),
+                last_layer_size=2,
+            )
+            with self.assertRaisesRegex(
+                tf.errors.InvalidArgumentError,
+                "em dimensions exceed the supported 32-bit integer range",
             ):
-                sess.run(operation)
+                sess.run(oversized_em_op)
 
     def test_rejects_mismatched_gradient_shape(self) -> None:
         gradients = op_module.tabulate_fusion_se_a_grad(
@@ -431,6 +613,74 @@ class TestTabulateShapeValidation(unittest.TestCase):
                 stride0=0.009,
                 stride1=0.09,
             )
+
+    def test_producer_large_float32_bounds_alignment(self) -> None:
+        """Large float32 bounds must not inflate alignment tolerance past stride."""
+        # Raw float32(0.001) truncates [10000, 10001] to 999 intervals (~1-stride
+        # gap) and must be rejected if passed directly to _build_tabulate_grid.
+        with self.assertRaisesRegex(ValueError, "Unsupported tabulation grid"):
+            _build_tabulate_grid(
+                10000.0, 10001.0, 10005.0, 0.001, 0.01, False, np.float32
+            )
+
+        # Genuinely non-divisible grids at large bounds (including cases where
+        # float32(start + count * stride) rounds to end) must be rejected.
+        for lower, upper, stride0 in (
+            (10000.0, 10001.0, 0.009),
+            (10000.0, 10001.0, 0.001001),
+            (2500.0, 2501.0, 0.0009),
+            (0.0, 10000.0, 0.001),
+        ):
+            with (
+                self.subTest(lower=lower, upper=upper, stride0=stride0),
+                self.assertRaisesRegex(ValueError, "Unsupported tabulation grid"),
+            ):
+                tab = _TfDummyTabulate("A", lower, upper, np.float32)
+                tab.build(
+                    min_nbor_dist=0.5,
+                    extrapolate=2.0,
+                    stride0=stride0,
+                    stride1=10.0 * stride0,
+                )
+
+        # Divisible [10000, 10001] with stride0=0.001 in float32 must trigger
+        # the 1-ULP downward resolution (not falsely pass raw 0.001f) and map
+        # the fine/coarse boundary without row collision.
+        tab = _TfDummyTabulate("A", 10000.0, 10001.0, np.float32)
+        lowers, uppers = tab.build(
+            min_nbor_dist=0.5,
+            extrapolate=1.001,
+            stride0=0.001,
+            stride1=0.01,
+        )
+        self.assertLess(tab.stride0, float(np.float32(0.001)))
+        net = next(iter(tab.data))
+        max_bound = float(uppers[net] * 1.001)
+        probes = np.array(
+            [
+                10000.0,
+                10000.5,
+                np.nextafter(np.float32(10001.0), np.float32(10000.0)),
+                10001.0,
+            ],
+            dtype=np.float32,
+        )
+        expected, _, _ = _TfDummyTabulate.eval_embedding(probes)
+        em_np = np.zeros((len(probes), 1, 4), dtype=np.float32)
+        em_np[:, 0, 0] = 1.0
+        op = op_module.tabulate_fusion_se_a(
+            tf.constant(tab.data[net], dtype=tf.float32),
+            tf.constant(
+                [lowers[net], uppers[net], max_bound, tab.stride0, tab.stride1, -1.0],
+                dtype=tf.float32,
+            ),
+            tf.constant(probes.reshape(-1, 1), dtype=tf.float32),
+            tf.constant(em_np, dtype=tf.float32),
+            last_layer_size=2,
+        )[:, 0, :]
+        with tf.Session() as sess:
+            actual = sess.run(op)
+        np.testing.assert_allclose(actual, expected, atol=2e-3, rtol=1e-5)
 
     @staticmethod
     def _build_legacy_se_a_table(

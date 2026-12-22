@@ -36,6 +36,7 @@ from deepmd.pt.utils.utils import (
 )
 from deepmd.utils.tabulate import (
     BaseTabulate,
+    _build_tabulate_grid,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -200,6 +201,84 @@ def test_forward_rejects_mismatched_em_rank(op_name: str) -> None:
         _forward(op_name, tensors)
 
 
+@pytest.mark.parametrize("op_name", OP_NAMES)
+def test_cpu_rejects_last_layer_size_above_int_max(op_name: str) -> None:
+    """CPU forward, first-backward, and second-backward must reject widths > INT_MAX."""
+    oversized = 2**31
+    cpu_tensors = {
+        "table": torch.zeros((8, 12), dtype=torch.float64, device="cpu"),
+        "table_info": torch.tensor(
+            [0.0, 1.0, 2.0, 0.5, 0.5], dtype=torch.float64, device="cpu"
+        ),
+    }
+
+    def cpu_data(shape: tuple[int, ...]) -> torch.Tensor:
+        return torch.full(
+            shape, 0.3, dtype=torch.float64, device="cpu", requires_grad=True
+        )
+
+    if op_name == "se_r":
+        cpu_tensors["em"] = cpu_data((2, 2))
+        inputs: tuple[torch.Tensor, ...] = (cpu_tensors["em"],)
+    else:
+        se_a = op_name in ("se_a", "se_atten")
+        cpu_tensors["em_x"] = cpu_data((2, 2 if se_a else 4))
+        cpu_tensors["em"] = cpu_data((2, 2, 4 if se_a else 2))
+        inputs = (cpu_tensors["em_x"],)
+        if op_name != "se_t_tebd":
+            inputs += (cpu_tensors["em"],)
+        if op_name == "se_atten":
+            cpu_tensors["two_embed"] = cpu_data((4, 2))
+            inputs += (cpu_tensors["two_embed"],)
+
+    # Forward check on CPU with oversized last_layer_size (fails before allocation).
+    args: list[object] = [cpu_tensors["table"], cpu_tensors["table_info"]]
+    if op_name != "se_r":
+        args.append(cpu_tensors["em_x"])
+    args.append(cpu_tensors["em"])
+    if op_name == "se_atten":
+        args.append(cpu_tensors["two_embed"])
+    args.append(oversized)
+    if op_name == "se_atten":
+        args.append(False)
+    with pytest.raises(
+        RuntimeError, match="last_layer_size exceeds the supported 32-bit integer range"
+    ):
+        getattr(torch.ops.deepmd, f"tabulate_fusion_{op_name}")(*args)
+
+    # Backward & second-order backward checks via zero-atom oversized descriptor.
+    for derivative_order in (1, 2):
+        descriptor_ref: list[torch.Tensor] = []
+
+        def unpack(tensor: torch.Tensor) -> torch.Tensor:
+            if descriptor_ref and tensor.data_ptr() == descriptor_ref[0].data_ptr():
+                bad_shape = (0, *tensor.shape[1:-1], oversized)
+                return torch.empty(bad_shape, dtype=tensor.dtype, device=tensor.device)
+            return tensor
+
+        hooks = torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, unpack)
+        if derivative_order == 1:
+            with hooks:
+                desc = _forward(op_name, cpu_tensors)
+            descriptor_ref.append(desc)
+            with pytest.raises(
+                RuntimeError,
+                match="last_layer_size exceeds the supported 32-bit integer range",
+            ):
+                torch.autograd.grad(desc.sum(), inputs)
+        else:
+            desc = _forward(op_name, cpu_tensors)
+            descriptor_ref.append(desc)
+            dy = torch.ones_like(desc, requires_grad=True)
+            with hooks:
+                grads = torch.autograd.grad(desc, inputs, dy, create_graph=True)
+            with pytest.raises(
+                RuntimeError,
+                match="last_layer_size exceeds the supported 32-bit integer range",
+            ):
+                torch.autograd.grad(sum(g.sum() for g in grads), dy)
+
+
 class _DummyTabulate(BaseTabulate):
     """Minimal concrete BaseTabulate for testing producer grid alignment."""
 
@@ -344,6 +423,12 @@ def _eval_native_op_per_sample(
         ("T_TEBD", -21.0, 21.0, 5.0, 1.0, np.float64),
         # Symmetric fine region mismatch.
         ("T", -2.0, 2.0, 5.0, 0.09, np.float64),
+        # Large float32 bounds must not inflate tolerance past stride (or mask
+        # sub-ULP-of-origin residuals when start + count * stride rounds to end).
+        ("A", 10000.0, 10001.0, 2.0, 0.009, np.float32),
+        ("A", 10000.0, 10001.0, 2.0, 0.001001, np.float32),
+        ("A", 2500.0, 2501.0, 2.0, 0.0009, np.float32),
+        ("A", 0.0, 10000.0, 2.0, 0.001, np.float32),
     ],
 )
 def test_producer_rejects_misaligned_grids(
@@ -932,3 +1017,46 @@ def test_legacy_locator_unchanged_for_adequate_float32_step_001_table() -> None:
         legacy_table[999, 0::6], dtype=torch.float32, device=env.DEVICE
     )
     torch.testing.assert_close(actual[2], row_999_a0, atol=1e-6, rtol=1e-6)
+
+
+def test_producer_large_float32_bounds_resolves_divisible_stride_and_rejects_raw() -> (
+    None
+):
+    """At large float32 bounds, raw 0.001f must fail direct validation and step down in build."""
+    with pytest.raises(ValueError, match="Unsupported tabulation grid"):
+        _build_tabulate_grid(10000.0, 10001.0, 10005.0, 0.001, 0.01, False, np.float32)
+
+    tab = _DummyTabulate("A", 10000.0, 10001.0, np.float32, last_layer_size=2)
+    lowers, uppers = tab.build(
+        min_nbor_dist=0.5,
+        extrapolate=1.001,
+        stride0=0.001,
+        stride1=0.01,
+    )
+    assert tab.stride0 < float(np.float32(0.001))
+    net = next(iter(tab.data))
+    max_bound = float(uppers[net] * 1.001)
+    table = torch.as_tensor(tab.data[net], dtype=torch.float32, device=env.DEVICE)
+    table_info = torch.tensor(
+        [lowers[net], uppers[net], max_bound, tab.stride0, tab.stride1, -1.0],
+        dtype=torch.float32,
+        device="cpu",
+    )
+    probes = np.array(
+        [
+            10000.0,
+            10000.5,
+            np.nextafter(np.float32(10001.0), np.float32(10000.0)),
+            10001.0,
+        ],
+        dtype=np.float32,
+    )
+    actual = _eval_native_op_per_sample(
+        "se_a", table, table_info, probes, torch.float32
+    )
+    expected = torch.tensor(
+        _expected_extrapolated_values(probes, 10000.0, max_bound),
+        dtype=torch.float32,
+        device=env.DEVICE,
+    )
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-5)

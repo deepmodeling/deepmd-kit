@@ -1680,42 +1680,73 @@ class TestTabulateFusionSeAttenOp(unittest.TestCase):
                     self.is_sorted,
                 )
 
-    def test_rejects_zero_neighbors_for_nonempty_atoms(self) -> None:
-        empty_em_x = torch.empty(
-            (1, 0), dtype=self.table_tensor.dtype, device=env.DEVICE
+    def test_zero_neighbors_for_nonempty_atoms_returns_zeros(self) -> None:
+        nloc = 2
+        dtype = self.table_tensor.dtype
+        empty_em_x = torch.zeros(
+            (nloc, 0), dtype=dtype, device=env.DEVICE, requires_grad=True
         )
-        empty_em = torch.empty(
-            (1, 0, 4), dtype=self.table_tensor.dtype, device=env.DEVICE
+        empty_em = torch.zeros(
+            (nloc, 0, 4), dtype=dtype, device=env.DEVICE, requires_grad=True
         )
-        empty_two_embed = torch.empty(
-            (1, 0), dtype=self.table_tensor.dtype, device=env.DEVICE
+        empty_two_embed = torch.zeros(
+            (nloc, 0), dtype=dtype, device=env.DEVICE, requires_grad=True
         )
-        operations = (
-            lambda: torch.ops.deepmd.tabulate_fusion_se_a(
-                self.table_tensor,
-                self.table_info_tensor,
-                empty_em_x,
-                empty_em,
-                self.last_layer_size,
-            ),
-            lambda: torch.ops.deepmd.tabulate_fusion_se_atten(
-                self.table_tensor,
-                self.table_info_tensor,
-                empty_em_x,
-                empty_em,
-                empty_two_embed,
-                self.last_layer_size,
-                self.is_sorted,
-            ),
+        expected_zeros = torch.zeros(
+            (nloc, 4, self.last_layer_size), dtype=dtype, device=env.DEVICE
         )
-        for operation in operations:
-            with (
-                self.subTest(operation=operation),
-                self.assertRaisesRegex(RuntimeError, "at least one neighbor"),
-            ):
-                operation()
 
-    def test_backward_rejects_zero_neighbor_saved_tensors(self) -> None:
+        # SE-A forward, first-order grad, and second-order grad_grad with nnei == 0.
+        desc_a = torch.ops.deepmd.tabulate_fusion_se_a(
+            self.table_tensor,
+            self.table_info_tensor,
+            empty_em_x,
+            empty_em,
+            self.last_layer_size,
+        )[0]
+        torch.testing.assert_close(desc_a, expected_zeros, atol=0.0, rtol=0.0)
+        dy_a = torch.ones_like(desc_a, requires_grad=True)
+        g_em_x, g_em = torch.autograd.grad(
+            desc_a, (empty_em_x, empty_em), dy_a, create_graph=True
+        )
+        self.assertEqual(tuple(g_em_x.shape), (nloc, 0))
+        self.assertEqual(tuple(g_em.shape), (nloc, 0, 4))
+        (dz_dy_a,) = torch.autograd.grad(g_em_x.sum() + g_em.sum(), dy_a)
+        torch.testing.assert_close(dz_dy_a, expected_zeros, atol=0.0, rtol=0.0)
+
+        # SE-Atten forward, first-order grad, and second-order grad_grad with nnei == 0.
+        for is_sorted in (True, False):
+            with self.subTest(op="se_atten", is_sorted=is_sorted):
+                desc_atten = torch.ops.deepmd.tabulate_fusion_se_atten(
+                    self.table_tensor,
+                    self.table_info_tensor,
+                    empty_em_x,
+                    empty_em,
+                    empty_two_embed,
+                    self.last_layer_size,
+                    is_sorted,
+                )[0]
+                torch.testing.assert_close(
+                    desc_atten, expected_zeros, atol=0.0, rtol=0.0
+                )
+                dy_atten = torch.ones_like(desc_atten, requires_grad=True)
+                g_em_x, g_em, g_two = torch.autograd.grad(
+                    desc_atten,
+                    (empty_em_x, empty_em, empty_two_embed),
+                    dy_atten,
+                    create_graph=True,
+                )
+                self.assertEqual(tuple(g_em_x.shape), (nloc, 0))
+                self.assertEqual(tuple(g_em.shape), (nloc, 0, 4))
+                self.assertEqual(tuple(g_two.shape), (nloc, 0))
+                (dz_dy_atten,) = torch.autograd.grad(
+                    g_em_x.sum() + g_em.sum() + g_two.sum(), dy_atten
+                )
+                torch.testing.assert_close(
+                    dz_dy_atten, expected_zeros, atol=0.0, rtol=0.0
+                )
+
+    def test_backward_rejects_mismatched_zero_neighbor_saved_tensors(self) -> None:
         em_x_pointer = self.em_x_tensor.data_ptr()
         em_pointer = self.em_tensor.data_ptr()
 
@@ -1744,7 +1775,7 @@ class TestTabulateFusionSeAttenOp(unittest.TestCase):
                 self.last_layer_size,
                 self.is_sorted,
             )[0]
-            with self.assertRaisesRegex(RuntimeError, "at least one neighbor"):
+            with self.assertRaisesRegex(RuntimeError, "two_embed must contain"):
                 descriptor.sum().backward()
 
     def test_accepts_flattened_em_x_layout(self) -> None:
