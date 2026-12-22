@@ -165,3 +165,32 @@ def test_nv_pair_exclusion_matches_dense(csr_mode: str, exclude_pairs: bool) -> 
     assert _edge_multiset(actual) == _edge_multiset(expected)
     if csr_mode != "none":
         assert_csr_consistent(actual)
+
+
+@pytest.mark.parametrize("sizes", [(8, 7), (75000, 0, 1)])
+def test_packed_periodic_gradients(sizes):
+    counts = torch.tensor(sizes, device="cuda")
+    coord = (
+        torch.linspace(-3.1, 4.7, sum(sizes) * 3, device="cuda", dtype=torch.float64)
+        .reshape(-1, 3)
+        .requires_grad_()
+    )
+    cell = (
+        torch.tensor(
+            [[2.0, 0.0, 0.0], [0.1, 2.3, 0.0], [0.0, 0.3, 1.9]],
+            device="cuda",
+            dtype=coord.dtype,
+        )
+        .repeat(len(sizes), 1, 1)
+        .requires_grad_()
+    )
+    frame = torch.arange(len(sizes), device="cuda").repeat_interleave(counts)
+    fractional = torch.bmm(coord[:, None], torch.linalg.inv(cell)[frame])
+    expected = torch.bmm(fractional.remainder(1.0), cell[frame]).squeeze(1)
+    actual = nv_builder._normalize_packed_coord(coord, cell, counts, frame)
+    torch.testing.assert_close(actual, expected)
+
+    def gradients(value):
+        return torch.autograd.grad(value.square().sum(), (coord, cell))
+
+    torch.testing.assert_close(gradients(actual), gradients(expected))

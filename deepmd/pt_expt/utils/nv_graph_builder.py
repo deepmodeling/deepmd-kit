@@ -51,6 +51,26 @@ from deepmd.pt.utils.region import (
 )
 
 
+def _normalize_packed_coord(
+    coord: torch.Tensor, cell: torch.Tensor, n_node: torch.Tensor, frame: torch.Tensor
+) -> torch.Tensor:
+    """Wrap packed coordinates with the periodic cell of each frame."""
+    inverse, _ = torch.linalg.inv_ex(cell)
+    # Small frames favor a single batched operation. For large frames the
+    # cost of gathering two 3x3 matrices per atom dominates kernel launches.
+    if coord.shape[0] < 24576 * n_node.numel():
+        fractional = torch.bmm(coord[:, None, :], inverse[frame])
+        return torch.bmm(fractional.remainder(1.0), cell[frame]).squeeze(1)
+
+    frames = coord.split(n_node.tolist())
+    return torch.cat(
+        [
+            (xyz @ inv).remainder(1.0) @ box
+            for xyz, inv, box in zip(frames, inverse, cell, strict=True)
+        ]
+    )
+
+
 def _grow_search_capacity(capacity: int) -> int:
     """Increase Toolkit-Ops capacity by 1.25x, rounded up (mirror nv_nlist)."""
     return (capacity * 5 + 3) // 4
@@ -194,9 +214,7 @@ def nv_search_matrix(
             if frame is None:
                 coord = normalize_coord(coord, cell)
             else:
-                inverse, _ = torch.linalg.inv_ex(cell)
-                fractional = torch.bmm(coord[:, None, :], inverse[frame])
-                coord = torch.bmm(fractional.remainder(1.0), cell[frame]).squeeze(1)
+                coord = _normalize_packed_coord(coord, cell, n_node, frame)
             pbc = torch.ones((nf, 3), dtype=torch.bool, device=device)
         else:
             cell = None
