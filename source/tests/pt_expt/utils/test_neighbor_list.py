@@ -604,6 +604,42 @@ def test_default_fallback(name: str) -> None:
         )
 
 
+_PeriodicSystem = tuple[np.ndarray, np.ndarray, np.ndarray, float, list[int]]
+
+
+def _make_dense_periodic_system() -> _PeriodicSystem:
+    """128 random atoms in an 11 A box (~5,532 periodic ghost edges).
+
+    Sits between _MIN_GHOSTS_FOR_DEDUP_CPU (4,096) and _MIN_GHOSTS_FOR_DEDUP_GPU
+    (262,144), so the same typed fixture verifies default CPU deduplication,
+    forced CUDA deduplication, and default CUDA direct-path skipping.
+    """
+    rng = np.random.default_rng(42)
+    nloc, box_len = 128, 11.0
+    coord_np = rng.uniform(0.0, box_len, size=(1, nloc, 3)).astype(np.float64)
+    atype_np = (np.arange(nloc, dtype=np.int64) % 2)[None, :]
+    box_np = (np.eye(3) * box_len).reshape(1, 9).astype(np.float64)
+    return coord_np, atype_np, box_np, 6.0, [80, 80]
+
+
+def _assert_matches_default_neighbor_dists(
+    ec_v: torch.Tensor,
+    nl_v: torch.Tensor,
+    coord_np: np.ndarray,
+    atype_np: np.ndarray,
+    box_np: np.ndarray,
+    rcut: float,
+    sel: list[int],
+) -> None:
+    """Assert per-atom neighbor distances match DefaultNeighborList."""
+    ec_d, _, nl_d, _ = DefaultNeighborList().build(
+        coord_np, atype_np, box_np, rcut, sel
+    )
+    assert _per_atom_neighbor_dists(
+        ec_v[0].cpu().numpy(), nl_v[0].cpu().numpy(), coord_np[0]
+    ) == _per_atom_neighbor_dists(ec_d, nl_d[0], coord_np[0])
+
+
 @pytest.mark.parametrize(
     "device_type",
     [
@@ -627,15 +663,8 @@ def test_vesin_builder_deduplicates_periodic_ghosts(device_type: str) -> None:
 
     from deepmd.pt_expt.utils import vesin_neighbor_list as vnl
 
-    # 128 random atoms in an 11 A box -> ~5,532 periodic ghost edges (> CPU
-    # threshold 4,096 naturally, exercising the default CPU path unpatched).
-    rng = np.random.default_rng(42)
-    nloc = 128
-    box_len = 11.0
-    coord_np = rng.uniform(0.0, box_len, size=(1, nloc, 3)).astype(np.float64)
-    atype_np = rng.integers(0, 2, size=(1, nloc), dtype=np.int64)
-    box_np = (np.eye(3) * box_len).reshape(1, 9).astype(np.float64)
-    rcut, sel = 6.0, [80, 80]
+    coord_np, atype_np, box_np, rcut, sel = _make_dense_periodic_system()
+    nloc = coord_np.shape[1]
 
     device = torch.device(device_type)
     coord_t = torch.tensor(coord_np, dtype=torch.float64, device=device)
@@ -668,14 +697,19 @@ def test_vesin_builder_deduplicates_periodic_ghosts(device_type: str) -> None:
     nall = ec.shape[1]
     assert ea.shape == (1, nall)
     assert mp.shape == (1, nall)
+    assert torch.equal(ea[0], atype_t[0, mp[0]])
     assert nall == nloc + uniq_pairs.shape[0]
     assert nall < nloc + ghost_edges
 
-    # Every ghost coordinate must be distinct (unique (j, S) image)
+    # Every ghost coordinate must be distinct (unique (j, S) image) and the
+    # remapped neighbor list must reproduce DefaultNeighborList distances.
     ghost_coords = ec[0, nloc:]
     pdist = torch.cdist(ghost_coords, ghost_coords)
     pdist.fill_diagonal_(1.0)
     assert float(pdist.min()) > 1e-6
+    _assert_matches_default_neighbor_dists(
+        ec, nl, coord_np, atype_np, box_np, rcut, sel
+    )
 
 
 def test_vesin_deduplicate_ghosts_large_shift_fallback() -> None:
@@ -792,9 +826,7 @@ def test_vesin_builder_dedup_preserves_gradients_and_box_virial() -> None:
     )
 
 
-def _make_below_threshold_system(
-    case: str,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, list[int]]:
+def _make_below_threshold_system(case: str) -> _PeriodicSystem:
     """Build representative periodic fixtures below the per-device dedup threshold."""
     if case == "cpu_random_14A":
         # 48 atoms in a 14 A box -> 290 periodic ghost edges (nloc < nghost < CPU threshold).
@@ -816,14 +848,7 @@ def _make_below_threshold_system(
         box_np = np.diag([box_len, box_len * n_dimers, box_len]).reshape(1, 9)
         return coord_np, atype_np, box_np, 6.0, [20, 20]
     if case == "gpu_between_cpu_and_gpu_thresholds":
-        # 128 random atoms in an 11 A box -> ~5,532 periodic ghost edges:
-        # >= CPU threshold (4,096) so CPU deduplicates, but < GPU threshold (262,144).
-        rng = np.random.default_rng(42)
-        nloc, box_len = 128, 11.0
-        coord_np = rng.uniform(0.0, box_len, size=(1, nloc, 3)).astype(np.float64)
-        atype_np = (np.arange(nloc, dtype=np.int64) % 2)[None, :]
-        box_np = (np.eye(3) * box_len).reshape(1, 9).astype(np.float64)
-        return coord_np, atype_np, box_np, 6.0, [80, 80]
+        return _make_dense_periodic_system()
     raise ValueError(f"Unknown case: {case}")
 
 
@@ -880,9 +905,6 @@ def test_vesin_builder_skips_dedup_below_threshold(case: str, device_type: str) 
         ec_v, _, nl_v, _ = builder.build(coord_t, atype_t, box_t, rcut, sel)
 
     assert ec_v.shape[1] == nloc + ghost_edges
-    ec_d, _, nl_d, _ = DefaultNeighborList().build(
-        coord_np, atype_np, box_np, rcut, sel
+    _assert_matches_default_neighbor_dists(
+        ec_v, nl_v, coord_np, atype_np, box_np, rcut, sel
     )
-    assert _per_atom_neighbor_dists(
-        ec_v[0].cpu().numpy(), nl_v[0].cpu().numpy(), coord_np[0]
-    ) == _per_atom_neighbor_dists(ec_d, nl_d[0], coord_np[0])
