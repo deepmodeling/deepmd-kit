@@ -792,102 +792,160 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
                       local.spline == spline && local.amp == amp &&
                       local.bw == bw && local.tilted == tilted && same_cell;
     if (!same) {
+      // Midtown passes cell lengths, metric, and volume as host-side scalar
+      // kernel arguments, so capturing a CUDA graph while the cell is changing
+      // would replay stale box geometry on subsequent variable-cell (NPT)
+      // steps. Refuse capture on a cell change so GraphReplay falls back to
+      // eager execution (which then uses the GPU fast-update path below on
+      // every step), while keeping fixed-cell NVT/NVE graph capture intact
+      // whenever `same_cell` is true.
+      TORCH_CHECK(!call_capturing || same_cell,
+                  "midtown: variable-cell box changed during CUDA graph "
+                  "capture; falling back to eager evaluation");
+      // Exact variable-cell fast path: when only the cell (or kernel bands)
+      // changed while the grid dimensions (nx, ny, nz), spline, tilt mode and
+      // Form A/B selection are unchanged, recompute `f_gp` directly on the GPU
+      // using the cached cuFFT plans and (for Form A) cached <|W(k)|^2> symbol.
+      // Preserves exact 9-entry cell matching with zero host-side green rebuild
+      // and zero device synchronization.
+      const bool can_fast_update =
+          local.ready && !local.slab && !is_quads && local.nx == nx &&
+          local.ny == ny && local.nz == nz && local.spline == spline &&
+          local.tilted == tilted && local.form == want_form &&
+          amp.size() <= 32 && sog_gpu_replicated_ready(local.state) != 0;
       // Invalidate cache readiness before mutating any resident GPU table so a
       // failed setup or Form-A conversion never leaves stale cache keys active.
       local.ready = false;
-      if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
-        fprintf(stderr, "[midtown] rebuild grid %dx%dx%d tilted=%d bands=%zu\n",
-                nx, ny, nz, int(tilted), amp.size());
-      }
-      std::vector<double> ge, gf, gv;
-      // Refuse before the host-side green build: at a large box the replicated
-      // mesh costs several GiB per rank, and a bare `cudaMalloc: out of memory`
-      // arrives only after tens of GB of host tables and about a minute of
-      // single-threaded work.  `setup_replicated` allocates f_gp (8 B), f_rho_r
-      // (4 B) and f_rho_fx (8 B) per grid point; keep 10% headroom for the
-      // cuFFT work area.
-      {
-        // cudaMemGetInfo is not permitted while the caller's stream is being
-        // captured, and this backend may rebuild its plan inside a capture
-        // (the whole evaluation runs there).  Query the capture state first,
-        // which is allowed, and skip the refusal when it is unknown.
-        size_t free_b = 0, total_b = 0;
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        cudaStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &cap_status);
-        const bool capturing = cap_status != cudaStreamCaptureStatusNone;
-        if (!capturing) {
-          cudaMemGetInfo(&free_b, &total_b);
+      if (can_fast_update) {
+        if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
+          fprintf(stderr,
+                  "[midtown] rebuild grid %dx%dx%d (fast) tilted=%d form=%d "
+                  "bands=%zu\n",
+                  nx, ny, nz, int(tilted), want_form, amp.size());
         }
-        const double ng = static_cast<double>(nx) * ny * nz;
-        // f_gp (float2, 8 B) + f_rho_r (4) + f_rho_fx (8) per grid point.
-        // QuadS adds its half-spectrum buffer (4 B) and the ik force mode the
-        // three gradient meshes (12 B) plus their half-spectrum scratch (4 B);
-        // the old flat 20 counted neither, so a QuadS-ik mesh could pass this
-        // check and then fail inside the solve.
-        const double per_point =
-            20.0 + (is_quads ? 4.0 : 0.0) + (force_mode != 0 ? 16.0 : 0.0);
-        const double need = ng * per_point;
-        TORCH_CHECK(capturing || static_cast<double>(free_b) >= need * 1.10,
-                    "midtown: the replicated mesh needs ", need / 1073741824.0,
-                    " GiB of device memory for a ", nx, "x", ny, "x", nz,
-                    " grid, but only ",
-                    static_cast<double>(free_b) / 1073741824.0,
-                    " GiB is free. Use a coarser mesh (a larger `pme_spacing` "
-                    "or a less demanding `pme_accuracy`), a smaller box, or a "
-                    "distributed backend where the force mode allows one.");
-      }
-      if (tilted) {
-        sog_green::build_green_metric(nx, ny, nz, W, amp, bw, spline, ge, gf,
-                                      gv);
+        int upd_rc = 0;
+        if (tilted) {
+          upd_rc = sog_gpu_update_green_metric_f32(
+              local.state, W, static_cast<int>(amp.size()), amp.data(),
+              bw.data(), spline);
+        } else {
+          const char* nth_env = std::getenv("SOG_MIDTOWN_FORM_A_NTH");
+          const int nth = std::max(1, nth_env ? std::atoi(nth_env) : 8);
+          upd_rc = sog_gpu_update_green_ortho_f32(
+              local.state, lx, ly, lz, static_cast<int>(amp.size()), amp.data(),
+              bw.data(), spline, want_form, nth);
+        }
+        TORCH_CHECK(upd_rc == 0,
+                    "midtown: GPU green-table fast update failed rc=", upd_rc);
+        sog_gpu_set_metric(local.state, Ainv, volume, tilted ? 1 : 0);
+        local.amp = amp;
+        local.bw = bw;
+        for (int k = 0; k < 9; ++k) {
+          local.cell[k] = c[k];
+        }
+        local.ready = true;
       } else {
-        sog_green::build_green(nx, ny, nz, lx, ly, lz, amp, bw, spline, ge, gf,
-                               gv);
+        if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
+          fprintf(stderr,
+                  "[midtown] rebuild grid %dx%dx%d tilted=%d bands=%zu\n", nx,
+                  ny, nz, int(tilted), amp.size());
+        }
+        std::vector<double> ge, gf, gv;
+        // Refuse before the host-side green build: at a large box the
+        // replicated mesh costs several GiB per rank, and a bare `cudaMalloc:
+        // out of memory` arrives only after tens of GB of host tables and about
+        // a minute of single-threaded work.  `setup_replicated` allocates f_gp
+        // (8 B), f_rho_r (4 B) and f_rho_fx (8 B) per grid point; keep 10%
+        // headroom for the cuFFT work area.
+        {
+          // cudaMemGetInfo is not permitted while the caller's stream is being
+          // captured, and this backend may rebuild its plan inside a capture
+          // (the whole evaluation runs there).  Query the capture state first,
+          // which is allowed, and skip the refusal when it is unknown.
+          size_t free_b = 0, total_b = 0;
+          cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+          cudaStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &cap_status);
+          const bool capturing = cap_status != cudaStreamCaptureStatusNone;
+          if (!capturing) {
+            cudaMemGetInfo(&free_b, &total_b);
+          }
+          const double ng = static_cast<double>(nx) * ny * nz;
+          // f_gp (float2, 8 B) + f_rho_r (4) + f_rho_fx (8) per grid point.
+          // QuadS adds its half-spectrum buffer (4 B) and the ik force mode the
+          // three gradient meshes (12 B) plus their half-spectrum scratch (4
+          // B); the old flat 20 counted neither, so a QuadS-ik mesh could pass
+          // this check and then fail inside the solve.
+          const double per_point =
+              20.0 + (is_quads ? 4.0 : 0.0) + (force_mode != 0 ? 16.0 : 0.0);
+          const double need = ng * per_point;
+          TORCH_CHECK(capturing || static_cast<double>(free_b) >= need * 1.10,
+                      "midtown: the replicated mesh needs ",
+                      need / 1073741824.0, " GiB of device memory for a ", nx,
+                      "x", ny, "x", nz, " grid, but only ",
+                      static_cast<double>(free_b) / 1073741824.0,
+                      " GiB is free. Use a coarser mesh (a larger "
+                      "`pme_spacing` or a less demanding `pme_accuracy`), a "
+                      "smaller box, or a distributed backend where the force "
+                      "mode allows one.");
+        }
+        if (tilted) {
+          sog_green::build_green_metric(nx, ny, nz, W, amp, bw, spline, ge, gf,
+                                        gv);
+        } else {
+          sog_green::build_green(nx, ny, nz, lx, ly, lz, amp, bw, spline, ge,
+                                 gf, gv);
+        }
+        // The replicated solve reads only the single-precision meshes, so the
+        // fp64 set (56 B per grid point) would never be touched.
+        sog_gpu_setup_f32(local.state, nx, ny, nz, ge.data(), gf.data(),
+                          gv.data());
+        TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
+                    "midtown: GPU mesh/cuFFT plan setup failed for ", nx, "x",
+                    ny, "x", nz);
+        // Form A: replace the Form-B variance subtraction by the exact measured
+        // assignment-window symbol (see the Midtown paper).
+        //
+        // Default: ON at both CubeS2 orders, for every non-tilted mesh.  The
+        // variance-subtraction residual dominates the order-4 energy error
+        // (18-78x on the same grid) and is small but nonzero at order 6; exact
+        // inversion is the reference form and `SOG_MIDTOWN_FORM_A=0/1`
+        // overrides.
+        const char* fa_env = std::getenv("SOG_MIDTOWN_FORM_A");
+        const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
+        // QuadS is already the exact window inverse; converting it again with
+        // the CubeS2 symbol would apply the wrong deconvolution.
+        const bool form_a = !tilted && !is_quads &&
+                            (fa_env != nullptr ? std::atoi(fa_env) != 0 : true);
+        if (form_a) {
+          // nth must be >= 1: with 0 the theta loops never run, acc stays zero
+          // and w = 0 * inf is NaN, which the floor test then silently swallows
+          // while zeroing the whole reciprocal interaction.
+          const char* nth_env = std::getenv("SOG_MIDTOWN_FORM_A_NTH");
+          const int nth = std::max(1, nth_env ? std::atoi(nth_env) : 8);
+          const int fa_rc =
+              (amp.size() <= 32)
+                  ? sog_gpu_update_green_ortho_f32(
+                        local.state, lx, ly, lz, static_cast<int>(amp.size()),
+                        amp.data(), bw.data(), spline, /*use_form_a=*/1, nth)
+                  : sog_gpu_green_form_a(local.state, nord, nth, lx, ly, lz);
+          TORCH_CHECK(fa_rc == 0,
+                      "midtown: Form-A window symbol failed rc=", fa_rc);
+        }
+        local.form = want_form;
+        sog_gpu_set_metric(local.state, Ainv, volume, tilted ? 1 : 0);
+        local.nx = nx;
+        local.ny = ny;
+        local.nz = nz;
+        local.spline = spline;
+        local.amp = amp;
+        local.bw = bw;
+        local.tilted = tilted;
+        local.slab = false;
+        for (int k = 0; k < 9; ++k) {
+          local.cell[k] = c[k];
+        }
+        local.ready = true;
       }
-      // The replicated solve reads only the single-precision meshes, so the
-      // fp64 set (56 B per grid point) would never be touched.
-      sog_gpu_setup_f32(local.state, nx, ny, nz, ge.data(), gf.data(),
-                        gv.data());
-      TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
-                  "midtown: GPU mesh/cuFFT plan setup failed for ", nx, "x", ny,
-                  "x", nz);
-      // Form A: replace the Form-B variance subtraction by the exact measured
-      // assignment-window symbol (see the Midtown paper).
-      //
-      // Default: ON at both CubeS2 orders, for every non-tilted mesh.  The
-      // variance-subtraction residual dominates the order-4 energy error
-      // (18-78x on the same grid) and is small but nonzero at order 6; exact
-      // inversion is the reference form and `SOG_MIDTOWN_FORM_A=0/1` overrides.
-      const char* fa_env = std::getenv("SOG_MIDTOWN_FORM_A");
-      const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
-      // QuadS is already the exact window inverse; converting it again with
-      // the CubeS2 symbol would apply the wrong deconvolution.
-      const bool form_a = !tilted && !is_quads &&
-                          (fa_env != nullptr ? std::atoi(fa_env) != 0 : true);
-      if (form_a) {
-        // nth must be >= 1: with 0 the theta loops never run, acc stays zero
-        // and w = 0 * inf is NaN, which the floor test then silently swallows
-        // while zeroing the whole reciprocal interaction.
-        const char* nth_env = std::getenv("SOG_MIDTOWN_FORM_A_NTH");
-        const int nth = std::max(1, nth_env ? std::atoi(nth_env) : 8);
-        const int fa_rc =
-            sog_gpu_green_form_a(local.state, nord, nth, lx, ly, lz);
-        TORCH_CHECK(fa_rc == 0,
-                    "midtown: Form-A window symbol failed rc=", fa_rc);
-      }
-      local.form = want_form;
-      sog_gpu_set_metric(local.state, Ainv, volume, tilted ? 1 : 0);
-      local.nx = nx;
-      local.ny = ny;
-      local.nz = nz;
-      local.spline = spline;
-      local.amp = amp;
-      local.bw = bw;
-      local.tilted = tilted;
-      local.slab = false;
-      for (int k = 0; k < 9; ++k) {
-        local.cell[k] = c[k];
-      }
-      local.ready = true;
     }
 
     // A tilted cell runs on the unit cell in fractional coordinates.

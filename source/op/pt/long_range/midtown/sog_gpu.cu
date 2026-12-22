@@ -76,6 +76,13 @@ struct SogGpuState {
   cufftComplex *f_rho = nullptr, *f_pot = nullptr;
   float2* f_gp =
       nullptr;  // (green energy, green virial) packed, one load per mode
+  // Cached Form-A assignment-window symbol <|W(k)|^2> (compact half spectrum,
+  // nh * ny * nz doubles, already divided by nth^3).  Depends solely on
+  // (nx, ny, nz, nord, nth) -- never on cell lengths (lx, ly, lz) -- so
+  // variable-cell NPT steps with fixed grid dimensions reuse it directly.
+  double* f_form_a_w2 = nullptr;
+  int f_form_a_nx = 0, f_form_a_ny = 0, f_form_a_nz = 0;
+  int f_form_a_nord = 0, f_form_a_nth = 0;
   // Half-spectrum path: real charge and potential meshes, half spectrum.
   float *f_rho_r = nullptr, *f_pot_r = nullptr;
   unsigned long long* f_rho_fx = nullptr;  // fixed-point charge mesh (2^40)
@@ -5536,6 +5543,15 @@ static void free_grid_buffers(SogGpuState* s) {
     cudaFree(s->f_gp);
     s->f_gp = nullptr;
   }
+  if (s->f_form_a_w2) {
+    cudaFree(s->f_form_a_w2);
+    s->f_form_a_w2 = nullptr;
+  }
+  s->f_form_a_nx = 0;
+  s->f_form_a_ny = 0;
+  s->f_form_a_nz = 0;
+  s->f_form_a_nord = 0;
+  s->f_form_a_nth = 0;
   if (s->f_rho_r) {
     cudaFree(s->f_rho_r);
     s->f_rho_r = nullptr;
@@ -5931,23 +5947,53 @@ __global__ void k_gp_divide_form_a(int nh,
   gp[gi].y = (float)((double)gp[gi].y / f);
 }
 
-// Convert the green table in place from Form B to Form A.  `nord` is the
-// CubeS2 order (4 or 6); `nth` the number of sub-cell samples per axis.
-extern "C" int sog_gpu_green_form_a(
-    SogGpuState* s, int nord, int nth, double lx, double ly, double lz) {
+static constexpr int kSogMaxFastBands = 32;
+
+struct SogBandParams {
+  int n_bands;
+  double amp[kSogMaxFastBands];
+  double bw[kSogMaxFastBands];
+};
+
+struct SogMat9 {
+  double v[9];
+};
+
+__global__ void k_write_mat9(double* dst, SogMat9 src) {
+  const int i = threadIdx.x;
+  if (i < 9) {
+    dst[i] = src.v[i];
+  }
+}
+
+__global__ void k_scale_double(size_t n, double* arr, double scale) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    arr[i] *= scale;
+  }
+}
+
+// Compute and cache the Form-A assignment-window symbol <|W(k)|^2> (already
+// normalized by 1/nth^3) on the device inside `s->f_form_a_w2`.  Depends solely
+// on (nx, ny, nz, nord, nth), never on cell lengths (lx, ly, lz).
+static int ensure_form_a_window(SogGpuState* s, int nord, int nth) {
   if (s->f_gp == nullptr || s->f_plan_r2c == 0) {
     return -1;
   }
-  // f_rho_r / f_spec may be allocated lazily by the solve; this runs first.
+  const int nx = s->nx, ny = s->ny, nz = s->nz, nh = nx / 2 + 1;
+  if (s->f_form_a_w2 != nullptr && s->f_form_a_nx == nx &&
+      s->f_form_a_ny == ny && s->f_form_a_nz == nz &&
+      s->f_form_a_nord == nord && s->f_form_a_nth == nth) {
+    return 0;
+  }
   if (!s->f_rho_r) {
     CK(cudaMalloc(&s->f_rho_r, s->ngrid * sizeof(float)));
   }
-  const int nx = s->nx, ny = s->ny, nz = s->nz, nh = nx / 2 + 1;
-  // The measurement borrows the fixed-point charge mesh as its spectrum: the
-  // mesh is zero until the next spread and holds ng * 8 B, more than the half
-  // spectrum needs.  Allocating f_spec here used to leave a dead full-grid
-  // complex buffer (8 B per grid point, 2.4 GB at 668^3) alive for the rest of
-  // the run, and CubeS2 never needs f_spec anywhere else.
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  cufftSetStream(s->f_plan_r2c, stream);
+  // Borrow the fixed-point charge mesh as the spectrum scratch: it is zeroed at
+  // the start of the next spread and holds ng * 8 B, larger than the half
+  // spectrum.
   cufftComplex* spec = reinterpret_cast<cufftComplex*>(s->f_rho_fx);
   const size_t nspec = (size_t)nh * ny * nz;
   const size_t ng = s->ngrid;
@@ -5958,13 +6004,21 @@ extern "C" int sog_gpu_green_form_a(
   const sog_spline::CubeS2Node4* nodes =
       (nord == 6) ? sog_spline::kCubes2Nodes6 : sog_spline::kCubes2Nodes4;
 
+  if (s->f_form_a_w2 != nullptr) {
+    cudaFree(s->f_form_a_w2);
+    s->f_form_a_w2 = nullptr;
+  }
+  s->f_form_a_nx = s->f_form_a_ny = s->f_form_a_nz = 0;
+  s->f_form_a_nord = s->f_form_a_nth = 0;
+
   double* acc = nullptr;
   if (cudaMalloc(&acc, nspec * sizeof(double)) != cudaSuccess) {
     return -2;
   }
-  CK(cudaMemset(acc, 0, nspec * sizeof(double)));
+  CK(cudaMemsetAsync(acc, 0, nspec * sizeof(double), stream));
   std::vector<float> rho(ng);
   const int tb = 256;
+  const int gspec = (int)((nspec + tb - 1) / tb);
   for (int a = 0; a < nth; ++a) {
     for (int b = 0; b < nth; ++b) {
       for (int c = 0; c < nth; ++c) {
@@ -5987,8 +6041,9 @@ extern "C" int sog_gpu_green_form_a(
           rho[(size_t)ix +
               (size_t)nx * ((size_t)iy + (size_t)ny * (size_t)iz)] += (float)w;
         }
-        CK(cudaMemcpy(s->f_rho_r, rho.data(), ng * sizeof(float),
-                      cudaMemcpyHostToDevice));
+        CK(cudaMemcpyAsync(s->f_rho_r, rho.data(), ng * sizeof(float),
+                           cudaMemcpyHostToDevice, stream));
+        CK(cudaStreamSynchronize(stream));
         {
           const cufftResult cr = cufftExecR2C(s->f_plan_r2c, s->f_rho_r, spec);
           if (cr != CUFFT_SUCCESS) {
@@ -5996,7 +6051,7 @@ extern "C" int sog_gpu_green_form_a(
             return -1000 + (int)cr;
           }
         }
-        k_acc_spec_abs2<<<(int)((nspec + tb - 1) / tb), tb>>>(nspec, spec, acc);
+        k_acc_spec_abs2<<<gspec, tb, 0, stream>>>(nspec, spec, acc);
         {
           const cudaError_t ce = cudaGetLastError();
           if (ce != cudaSuccess) {
@@ -6008,18 +6063,260 @@ extern "C" int sog_gpu_green_form_a(
     }
   }
   const double inv_theta = 1.0 / ((double)nth * nth * nth);
+  k_scale_double<<<gspec, tb, 0, stream>>>(nspec, acc, inv_theta);
+  {
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+      cudaFree(acc);
+      return -2000 + (int)ce;
+    }
+  }
+  s->f_form_a_w2 = acc;
+  s->f_form_a_nx = nx;
+  s->f_form_a_ny = ny;
+  s->f_form_a_nz = nz;
+  s->f_form_a_nord = nord;
+  s->f_form_a_nth = nth;
+  return 0;
+}
+
+__global__ void k_fill_gp_ortho_f32(int nh,
+                                    int nx,
+                                    int ny,
+                                    int nz,
+                                    double k_sq_max,
+                                    double tx,
+                                    double ty,
+                                    double tz,
+                                    double sig_x2,
+                                    double sig_y2,
+                                    double sig_z2,
+                                    SogBandParams bands,
+                                    const double* form_a_w2,
+                                    double floor_rel,
+                                    float2* gp) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t ntot = (size_t)nh * ny * nz;
+  if (i >= ntot) {
+    return;
+  }
+  const int kh = (int)(i % nh);
+  const size_t r = i / (size_t)nh;
+  const int iy = (int)(r % ny);
+  const int iz = (int)(r / ny);
+  const size_t gi =
+      (size_t)kh + (size_t)nx * ((size_t)iy + (size_t)ny * (size_t)iz);
+
+  const int mx = kh - nx * (2 * kh / nx);
+  const int my = iy - ny * (2 * iy / ny);
+  const int mz = iz - nz * (2 * iz / nz);
+  const double kx = tx * mx;
+  const double ky = ty * my;
+  const double kz = tz * mz;
+  const double sqk = kx * kx + ky * ky + kz * kz;
+  if (!(sqk > 0.0 && sqk <= k_sq_max)) {
+    gp[gi] = make_float2(0.0f, 0.0f);
+    return;
+  }
+  double kfac = 0.0, kfacv = 0.0;
+  for (int m = 0; m < bands.n_bands; ++m) {
+    const double e = bands.amp[m] * exp(-0.5 * bands.bw[m] * sqk);
+    kfac += e;
+    kfacv += e * bands.bw[m];
+  }
+  if (form_a_w2 != nullptr) {
+    const double w = form_a_w2[i];
+    if (!(w > floor_rel)) {
+      gp[gi] = make_float2(0.0f, 0.0f);
+      return;
+    }
+    gp[gi] = make_float2((float)(kfac / w), (float)(kfacv / w));
+  } else {
+    const double dc =
+        exp(sig_x2 * kx * kx + sig_y2 * ky * ky + sig_z2 * kz * kz);
+    gp[gi] = make_float2((float)(kfac * dc), (float)(kfacv * dc));
+  }
+}
+
+__global__ void k_fill_gp_metric_f32(int nh,
+                                     int nx,
+                                     int ny,
+                                     int nz,
+                                     SogMat9 W,
+                                     double k_sq_max,
+                                     double c_fx,
+                                     double c_fy,
+                                     double c_fz,
+                                     SogBandParams bands,
+                                     float2* gp) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t ntot = (size_t)nh * ny * nz;
+  if (i >= ntot) {
+    return;
+  }
+  const int kh = (int)(i % nh);
+  const size_t r = i / (size_t)nh;
+  const int iy = (int)(r % ny);
+  const int iz = (int)(r / ny);
+  const size_t gi =
+      (size_t)kh + (size_t)nx * ((size_t)iy + (size_t)ny * (size_t)iz);
+
+  const bool x_nyq = ((nx % 2) == 0 && kh == nx / 2);
+  const bool y_nyq = ((ny % 2) == 0 && iy == ny / 2);
+  const bool z_nyq = ((nz % 2) == 0 && iz == nz / 2);
+  if (x_nyq || y_nyq || z_nyq) {
+    gp[gi] = make_float2(0.0f, 0.0f);
+    return;
+  }
+
+  const double mx = (double)(kh - nx * (2 * kh / nx));
+  const double my = (double)(iy - ny * (2 * iy / ny));
+  const double mz = (double)(iz - nz * (2 * iz / nz));
+  const double mm[3] = {mx, my, mz};
+  double k2 = 0.0;
+  for (int a = 0; a < 3; ++a) {
+    for (int b = 0; b < 3; ++b) {
+      k2 += mm[a] * W.v[3 * a + b] * mm[b];
+    }
+  }
+  k2 *= (2.0 * M_PI) * (2.0 * M_PI);
+  if (!(k2 > 0.0 && k2 <= k_sq_max)) {
+    gp[gi] = make_float2(0.0f, 0.0f);
+    return;
+  }
+
+  double kfac = 0.0, kfacv = 0.0;
+  for (int m = 0; m < bands.n_bands; ++m) {
+    const double e = bands.amp[m] * exp(-0.5 * bands.bw[m] * k2);
+    kfac += e;
+    kfacv += e * bands.bw[m];
+  }
+  const double fx = c_fx * mx;
+  const double fy = c_fy * my;
+  const double fz = c_fz * mz;
+  const double dc = exp(fx * fx + fy * fy + fz * fz);
+  gp[gi] = make_float2((float)(kfac * dc), (float)(kfacv * dc));
+}
+
+// Convert the green table in place from Form B to Form A.  `nord` is the
+// CubeS2 order (4 or 6); `nth` the number of sub-cell samples per axis.
+extern "C" int sog_gpu_green_form_a(
+    SogGpuState* s, int nord, int nth, double lx, double ly, double lz) {
+  const int rc = ensure_form_a_window(s, nord, nth);
+  if (rc != 0) {
+    return rc;
+  }
+  const int nx = s->nx, ny = s->ny, nz = s->nz, nh = nx / 2 + 1;
+  const size_t nspec = (size_t)nh * ny * nz;
+  const double xi =
+      (nord == 6) ? sog_spline::kCubes2Xi6 : sog_spline::kCubes2Xi4;
+  const int tb = 256;
   // <|W|^2> <= 1 (it is the mean of |W|^2 over a unit charge), so the floor is
   // inherently RELATIVE to the k=0 value.  An absolute floor lets the Nyquist
   // corner, where the window is ~1e-8, be amplified by 1e8 -- measured symptom:
   // the Form-A error GREW from 6e-3 to 1.1 as the grid refined.
   const char* fl = std::getenv("SOG_MIDTOWN_FORM_A_FLOOR");
   const double floor_rel = fl ? std::atof(fl) : 1.0e-4;
-  k_gp_divide_form_a<<<(int)((nspec + tb - 1) / tb), tb>>>(
-      nh, nx, ny, nz, s->f_gp, acc, inv_theta, floor_rel, xi, lx / nx, ly / ny,
-      lz / nz, 2.0 * M_PI / lx, 2.0 * M_PI / ly, 2.0 * M_PI / lz);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  k_gp_divide_form_a<<<(int)((nspec + tb - 1) / tb), tb, 0, stream>>>(
+      nh, nx, ny, nz, s->f_gp, s->f_form_a_w2, /*inv_theta=*/1.0, floor_rel, xi,
+      lx / nx, ly / ny, lz / nz, 2.0 * M_PI / lx, 2.0 * M_PI / ly,
+      2.0 * M_PI / lz);
   CK(cudaGetLastError());
-  cudaFree(acc);
   return 0;
+}
+
+extern "C" int sog_gpu_update_green_ortho_f32(SogGpuState* s,
+                                              double lx,
+                                              double ly,
+                                              double lz,
+                                              int n_bands,
+                                              const double* amp,
+                                              const double* bw,
+                                              int spline,
+                                              int use_form_a,
+                                              int nth) {
+  if (s == nullptr || s->slab_mode || s->f_gp == nullptr ||
+      n_bands <= 0 || n_bands > kSogMaxFastBands) {
+    return -1;
+  }
+  const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
+  if (use_form_a) {
+    const int rc = ensure_form_a_window(s, nord, nth);
+    if (rc != 0) {
+      return rc;
+    }
+  }
+  SogBandParams bp;
+  bp.n_bands = n_bands;
+  for (int m = 0; m < n_bands; ++m) {
+    bp.amp[m] = amp[m];
+    bp.bw[m] = bw[m];
+  }
+  const int nx = s->nx, ny = s->ny, nz = s->nz, nh = nx / 2 + 1;
+  const size_t nspec = (size_t)nh * ny * nz;
+  const double dx = lx / nx, dy = ly / ny, dz = lz / nz;
+  const double k_sq_max =
+      M_PI * M_PI * (1.0 / (dx * dx) + 1.0 / (dy * dy) + 1.0 / (dz * dz));
+  const double tx = 2.0 * M_PI / lx, ty = 2.0 * M_PI / ly,
+               tz = 2.0 * M_PI / lz;
+  const double xi =
+      (nord == 6) ? sog_spline::kCubes2Xi6 : sog_spline::kCubes2Xi4;
+  const double sig_x2 = (xi * dx) * (xi * dx);
+  const double sig_y2 = (xi * dy) * (xi * dy);
+  const double sig_z2 = (xi * dz) * (xi * dz);
+  const char* fl = std::getenv("SOG_MIDTOWN_FORM_A_FLOOR");
+  const double floor_rel = fl ? std::atof(fl) : 1.0e-4;
+  const int tb = 256;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  k_fill_gp_ortho_f32<<<(int)((nspec + tb - 1) / tb), tb, 0, stream>>>(
+      nh, nx, ny, nz, k_sq_max, tx, ty, tz, sig_x2, sig_y2, sig_z2, bp,
+      use_form_a ? s->f_form_a_w2 : nullptr, floor_rel, s->f_gp);
+  const cudaError_t ce = cudaGetLastError();
+  return ce == cudaSuccess ? 0 : (-2000 + (int)ce);
+}
+
+extern "C" int sog_gpu_update_green_metric_f32(SogGpuState* s,
+                                               const double W[9],
+                                               int n_bands,
+                                               const double* amp,
+                                               const double* bw,
+                                               int spline) {
+  if (s == nullptr || s->slab_mode || s->f_gp == nullptr ||
+      n_bands <= 0 || n_bands > kSogMaxFastBands) {
+    return -1;
+  }
+  SogBandParams bp;
+  bp.n_bands = n_bands;
+  for (int m = 0; m < n_bands; ++m) {
+    bp.amp[m] = amp[m];
+    bp.bw[m] = bw[m];
+  }
+  SogMat9 Wm;
+  for (int i = 0; i < 9; ++i) {
+    Wm.v[i] = W[i];
+  }
+  const int nx = s->nx, ny = s->ny, nz = s->nz, nh = nx / 2 + 1;
+  const size_t nspec = (size_t)nh * ny * nz;
+  const double xi = (spline == SOG_CUBES2_6) ? sog_spline::kCubes2Xi6
+                                             : sog_spline::kCubes2Xi4;
+  const double two_pi_sq = (2.0 * M_PI) * (2.0 * M_PI);
+  const double cm[3] = {0.5 * nx, 0.5 * ny, 0.5 * nz};
+  double k_sq_max = 0.0;
+  for (int a = 0; a < 3; ++a) {
+    for (int b = 0; b < 3; ++b) {
+      k_sq_max += two_pi_sq * cm[a] * W[3 * a + b] * cm[b];
+    }
+  }
+  const double c_fx = 2.0 * M_PI * xi / nx;
+  const double c_fy = 2.0 * M_PI * xi / ny;
+  const double c_fz = 2.0 * M_PI * xi / nz;
+  const int tb = 256;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  k_fill_gp_metric_f32<<<(int)((nspec + tb - 1) / tb), tb, 0, stream>>>(
+      nh, nx, ny, nz, Wm, k_sq_max, c_fx, c_fy, c_fz, bp, s->f_gp);
+  const cudaError_t ce = cudaGetLastError();
+  return ce == cudaSuccess ? 0 : (-2000 + (int)ce);
 }
 
 // Measure the CubeS2 assignment-window symbol <|W(k)|^2> on the full grid, into
@@ -7463,7 +7760,12 @@ extern "C" void sog_gpu_set_metric(SogGpuState* s,
     CK(cudaMalloc(&s->d_hinv, 9 * sizeof(double)));
   }
   if (on) {
-    CK(cudaMemcpy(s->d_hinv, hinv, 9 * sizeof(double), cudaMemcpyHostToDevice));
+    SogMat9 m;
+    for (int i = 0; i < 9; ++i) {
+      m.v[i] = hinv[i];
+    }
+    k_write_mat9<<<1, 9, 0, at::cuda::getCurrentCUDAStream()>>>(s->d_hinv, m);
+    CK(cudaGetLastError());
   }
   s->metric = on ? 1 : 0;
   s->volume = volume;

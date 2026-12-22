@@ -64,6 +64,29 @@ void sog_gpu_setup_f32(SogGpuState* s,
 int sog_gpu_green_form_a(
     SogGpuState* s, int nord, int nth, double lx, double ly, double lz);
 
+// Exact per-step variable-cell fast path: recompute the replicated packed
+// float2 green table `f_gp` directly on the device for an orthorhombic or
+// triclinic cell whose grid dimensions (nx, ny, nz) have not changed.
+// For CubeS2 Form A, the assignment-window symbol <|W(k)|^2> (which depends
+// solely on (nx, ny, nz, nord, nth)) is cached on the device inside
+// SogGpuState and reused across cell changes.  Returns 0 on success.
+int sog_gpu_update_green_ortho_f32(SogGpuState* s,
+                                   double lx,
+                                   double ly,
+                                   double lz,
+                                   int n_bands,
+                                   const double* amp,
+                                   const double* bw,
+                                   int spline,
+                                   int use_form_a,
+                                   int nth);
+int sog_gpu_update_green_metric_f32(SogGpuState* s,
+                                    const double W[9],
+                                    int n_bands,
+                                    const double* amp,
+                                    const double* bw,
+                                    int spline);
+
 // Measure the CubeS2 assignment-window symbol <|W(k)|^2> on the full grid into
 // a host buffer of the compact half spectrum (kh + nh*(iy + ny*iz), nh =
 // nx/2+1), for the z-slab Form-A conversion.  Self-contained (own full-grid
