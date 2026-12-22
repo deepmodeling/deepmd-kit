@@ -399,6 +399,24 @@ def test_composition_pooling_weights_frames(fold_model, sizes):
     np.testing.assert_allclose(targets, [3])
 
 
+def test_composition_pooling_half_precision(fold_model):
+    from types import (
+        SimpleNamespace,
+    )
+
+    from dpa_adapt.cv import (
+        _fold_reader,
+    )
+
+    system = SimpleNamespace(
+        data={"energies": np.full(128, -1024, dtype=np.float16)},
+        features=np.ones((128, 2)),
+    )
+    read = _fold_reader([system], ["A"], "energy", "composition", fold_model)
+    _, targets = read({"A"})
+    np.testing.assert_array_equal(targets, [-1024])
+
+
 @pytest.mark.parametrize("sizes", [(2, 4), (3, None)])
 def test_sidecar_matches_each_coordinate_set(tmp_path, fold_model, sizes):
     from types import (
@@ -429,7 +447,8 @@ def test_sidecar_matches_each_coordinate_set(tmp_path, fold_model, sizes):
 
 
 @pytest.mark.parametrize("key", ["energy", "energies"])
-def test_standard_energy_matches_each_set(tmp_path, key):
+@pytest.mark.parametrize("fmt", [None, "deepmd/npy", "deepmd/comp", "DEEPMD/NPY"])
+def test_standard_energy_matches_each_set(tmp_path, key, fmt):
     from shutil import (
         copytree,
     )
@@ -444,8 +463,8 @@ def test_standard_energy_matches_each_set(tmp_path, key):
     _write_system(str(tmp_path))
     first = tmp_path / "set.000"
     second = copytree(first, tmp_path / "set.001")
-    assert _load_labels(load_data(tmp_path), key).size == 6
+    assert _load_labels(load_data(tmp_path, fmt=fmt), key).size == 6
     for folder, size in [(first, 2), (second, 4)]:
         np.save(folder / "energy.npy", np.ones((size, 1)))
     with pytest.raises(DPADataError, match=r"energy\.npy"):
-        load_data(tmp_path)
+        load_data(tmp_path, fmt=fmt)

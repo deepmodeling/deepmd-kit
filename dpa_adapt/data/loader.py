@@ -115,6 +115,10 @@ def load_data(
     list[dpdata.System]
         One ``dpdata.System`` (or ``LabeledSystem``) per resolved input.
     """
+    load_fmt = fmt.lower() if fmt is not None else "deepmd/npy"
+    if load_fmt == "deepmd/comp":
+        load_fmt = "deepmd/npy"
+
     # 1. List → recurse and flatten
     if isinstance(data, list):
         result: list[dpdata.System] = []
@@ -131,7 +135,6 @@ def load_data(
             )
 
         # Fail-fast: deepmd/npy (the default) only works on directories.
-        load_fmt = fmt if fmt is not None else "deepmd/npy"
         if load_fmt == "deepmd/npy":
             non_dirs = [str(m) for m in matches if not m.is_dir()]
             if non_dirs:
@@ -154,8 +157,6 @@ def load_data(
     path = str(data)
     if not Path(path).exists():
         raise DPADataError(f"Path does not exist: {path!r}")
-
-    load_fmt = fmt if fmt is not None else "deepmd/npy"
 
     if load_fmt == "deepmd/npy":
         _find_label_npys(path, "energy")

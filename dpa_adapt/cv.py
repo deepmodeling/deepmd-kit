@@ -182,7 +182,7 @@ def _fold_reader(
             for index in indices:
                 x, y = read(systems[index])
                 features = features + x.sum(axis=0, keepdims=True)
-                target += y.sum()
+                target += y.sum(dtype=np.float64)
                 count += len(x)
             pooled[group] = (features / count, np.array([target / count]))
 
