@@ -37,7 +37,7 @@ from typing import (
     Any,
 )
 
-from deepmd.utils.finetune import (
+from deepmd.utils.type_map import (
     map_pair_exclude_types,
 )
 
