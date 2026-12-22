@@ -32,7 +32,6 @@ PairDPA4SpinKokkos<DeviceType>::PairDPA4SpinKokkos(LAMMPS* lmp)
       canonical_source_csr(false),
       canonical_halo(false),
       reverse_used_host(false) {
-  no_virial_fdotr_compute = 1;
   respa_enable = 0;
   kokkosable = 1;
   atomKK = (AtomKokkos*)atom;

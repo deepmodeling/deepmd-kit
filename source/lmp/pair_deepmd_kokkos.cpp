@@ -68,7 +68,6 @@ PairDeepMDKokkos<DeviceType>::PairDeepMDKokkos(LAMMPS* lmp)
       canonical_halo(false),
       device_path_ok(false),
       reverse_used_host(false) {
-  no_virial_fdotr_compute = 1;
   respa_enable = 0;
   kokkosable = 1;
   atomKK = (AtomKokkos*)atom;
