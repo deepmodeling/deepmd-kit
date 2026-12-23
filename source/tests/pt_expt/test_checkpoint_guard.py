@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Checkpoint preflights exercise real trainer writers without a training dataset."""
 
+import os
 from copy import (
     deepcopy,
 )
@@ -465,6 +466,10 @@ def test_checkpoint_publication_survives_interrupted_save(
 ):
     monkeypatch.chdir(tmp_path)
     trainer = _make_trainer("pt_expt", tmp_path)
+    if os.name != "nt":
+        target = tmp_path / "nested" / "output"
+        target.mkdir(parents=True)
+        Path("run").symlink_to(target, target_is_directory=True)
     prefix = Path("run/model.ckpt")
     if absolute:
         prefix = tmp_path / prefix

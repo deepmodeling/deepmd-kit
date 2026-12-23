@@ -50,7 +50,9 @@ def publish_checkpoint(store: CheckpointStore, path: Path) -> None:
             if os.name == "nt":
                 shutil.copyfile(path, staged)
             else:
-                staged.symlink_to(os.path.relpath(path, latest.parent))
+                staged.symlink_to(
+                    os.path.relpath(path.resolve(), latest.parent.resolve())
+                )
     if store.pointer_file is not None:
         with _staged_path(store.pointer_file) as staged:
             staged.write_text(str(path))
