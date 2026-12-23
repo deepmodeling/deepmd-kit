@@ -913,6 +913,7 @@ def get_data(
     modifier: Any | None,
     multi_task_mode: bool = False,
     *,
+    min_ntypes: int = 0,
     lmdb_factory: Callable[[str, int | str, str | None], Any] | None = None,
     seed: int | None = None,
 ) -> Any:
@@ -930,6 +931,8 @@ def get_data(
         The data modifier
     multi_task_mode
         If in multi task mode
+    min_ntypes
+        Minimum width of the type counts, including absent virtual types.
     lmdb_factory
         Optional backend adapter accepting an LMDB path, batch size, and
         internal auto-probability rule. Without it, only NPY/HDF5 sources
@@ -992,7 +995,7 @@ def get_data(
     ]
     if len({source.mixed_type for source in numpy_sources}) > 1:
         raise ValueError("All NumPy data systems must agree on mixed_type.")
-    ntypes = max(source.get_ntypes() for source in sources)
+    ntypes = max(min_ntypes, max(source.get_ntypes() for source in sources))
     for source in numpy_sources:
         source.sys_ntypes = ntypes
         source.natoms_vec = [

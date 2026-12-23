@@ -728,8 +728,11 @@ class EnerSpinLoss(Loss):
         l2_force_r_loss = tf.reduce_mean(
             tf.square(force_r_pred - force_r_label), name="l2_force_real_" + suffix
         )
-        l2_force_m_loss = tf.reduce_mean(
-            tf.square(force_m_pred - force_m_label), name="l2_force_mag_" + suffix
+        magnetic_error = tf.square(force_m_pred - force_m_label)
+        l2_force_m_loss = tf.math.divide_no_nan(
+            tf.reduce_sum(magnetic_error),
+            tf.cast(tf.size(magnetic_error), magnetic_error.dtype),
+            name="l2_force_mag_" + suffix,
         )
 
         virial_pred_reshape = tf.reshape(virial_pred, [-1])

@@ -206,3 +206,29 @@ class TestInitFrzModelR(unittest.TestCase):
         np.testing.assert_almost_equal(
             ckpt_rmse_ckpt["rmse_v"], ckpt_rmse_frz["rmse_v"], default_places
         )
+
+
+def test_spin_validation_without_magnetic_atoms(tmp_path, monkeypatch):
+    """Validation can omit every magnetic and virtual atom type."""
+    monkeypatch.chdir(tmp_path)
+    system = tests_path / "model_spin"
+    types = np.loadtxt(system / "type.raw", dtype=int)
+    keep = types == 1
+    validation = tmp_path / "validation"
+    data = validation / "set.000"
+    data.mkdir(parents=True)
+    np.savetxt(validation / "type.raw", types[keep], fmt="%d")
+    for key in ("box", "coord", "energy", "force"):
+        array = np.load(system / "set.000" / f"{key}.npy")[:1]
+        if key in ("coord", "force"):
+            array = array.reshape(1, -1, 3)[:, keep].reshape(1, -1)
+        np.save(data / f"{key}.npy", array)
+    config = j_loader(str(tests_path / "test_model_spin.json"))
+    training = config["training"]
+    training["training_data"]["systems"] = [str(system)]
+    training["validation_data"]["systems"] = [str(validation)]
+    training.update(numb_steps=1, disp_freq=1)
+    config["loss"]["type"] = "ener_spin"
+    (tmp_path / "input.json").write_text(json.dumps(config))
+    run_dp("dp --tf train input.json")
+    assert np.isfinite(np.loadtxt(tmp_path / "lcurve.out", ndmin=2)[:, 1:3]).all()
