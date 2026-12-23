@@ -2,6 +2,7 @@
 """Read environment variables to configure the build."""
 
 import os
+import warnings
 from functools import (
     lru_cache,
 )
@@ -119,6 +120,13 @@ def get_argument_from_env() -> tuple[str, list, list, dict, str, str]:
         tf_version = None
 
     if os.environ.get("DP_ENABLE_PYTORCH", "1") == "1":
+        if dp_variant == "cuda" and not os.environ.get("CUDA_HOME"):
+            warnings.warn(
+                "CUDA_HOME is unset. For jobs that compile CUDA code with PyTorch, "
+                "set CUDA_HOME to the CUDA toolkit directory before starting Python.",
+                UserWarning,
+                stacklevel=2,
+            )
         pt_install_dir, _ = find_pytorch()
         pt_version = get_pt_version(pt_install_dir)
         cmake_args.extend(
