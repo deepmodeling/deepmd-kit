@@ -461,15 +461,15 @@ cmake -DENABLE_PYTORCH=TRUE -DUSE_PT_PYTHON_LIBS=TRUE -DCMAKE_INSTALL_PREFIX=$de
 ```
 
 
-For a CUDA build with the PyTorch wheel and toolkit selected above, use:
+For a CUDA build with the PyTorch wheel and [LAMMPS plugin](install-lammps.md#install-lammps-plugin-mode), download the LAMMPS source first. Set `LAMMPS_SOURCE_ROOT` to the absolute path of the directory containing `src`. Use the same MPI implementation for both builds.
 
 ```sh
 cmake -DENABLE_PYTORCH=TRUE -DENABLE_TENSORFLOW=FALSE -DUSE_PT_PYTHON_LIBS=TRUE \
   -DUSE_CUDA_TOOLKIT=TRUE -DCUDAToolkit_ROOT="$CUDA_HOME" -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
-  -DCMAKE_INSTALL_PREFIX="$deepmd_root" ..
+  -DLAMMPS_SOURCE_ROOT="$LAMMPS_SOURCE_ROOT" -DCMAKE_INSTALL_PREFIX="$deepmd_root" ..
 ```
 
-After installing the C++ interface, [install LAMMPS in plugin mode](install-lammps.md#install-lammps-plugin-mode) with the same MPI implementation.
+After installing the C++ interface, build LAMMPS from the same source directory.
 :::
 
 :::{tab-item} JAX {{ jax_icon }}
