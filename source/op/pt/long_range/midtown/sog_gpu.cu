@@ -51,6 +51,21 @@ __device__ __forceinline__ void atomic_add_double(double* address, double val);
 }
 static thread_local cudaStream_t g_sog_stream = nullptr;
 
+// Device-resident per-step cell geometry populated from the live 9-double cell
+// (mapped pinned host memory during CUDA graph capture/replay), so every
+// kernel in the replicated Midtown solve reads the live box on every replay.
+struct SogCellGeom {
+  double lx, ly, lz;
+  double ilx, ily, ilz;
+  double kfx, kfy, kfz;
+  double volume;
+  double rho_scale;
+  double k_sq_max;
+  double Ainv[9];
+  double W[9];
+  int tilted;
+};
+
 // ── device state ──
 struct SogGpuState {
   int nx = 0, ny = 0, nz = 0;
@@ -120,6 +135,7 @@ struct SogGpuState {
   // fractional coordinates on a unit cell, the k vectors come from the metric,
   // and the volume replaces lx*ly*lz.
   double* d_hinv = nullptr;  // 9 doubles on the device
+  SogCellGeom* d_geom = nullptr;  // live device-resident cell geometry
   double volume = 0.0;
   int metric = 0;
   double* d_red =
@@ -1084,6 +1100,60 @@ __global__ void k_midtown_frac(int nlocal,
   o.t[2] = (float)(fz - o.i[2]);
 }
 
+__global__ void k_midtown_frac_geom(int nlocal,
+                                    const double* x,
+                                    int nx,
+                                    int ny,
+                                    int nz,
+                                    const SogCellGeom* g,
+                                    FracNode* out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= nlocal) {
+    return;
+  }
+  const double x0 = x[3 * i + 0];
+  const double x1 = x[3 * i + 1];
+  const double x2 = x[3 * i + 2];
+  double fx, fy, fz;
+  if (g->tilted) {
+    const double s0 = x0 * g->Ainv[0] + x1 * g->Ainv[3] + x2 * g->Ainv[6];
+    const double s1 = x0 * g->Ainv[1] + x1 * g->Ainv[4] + x2 * g->Ainv[7];
+    const double s2 = x0 * g->Ainv[2] + x1 * g->Ainv[5] + x2 * g->Ainv[8];
+    fx = periodic_frac_i(s0, 0.0, 1.0) * nx;
+    fy = periodic_frac_i(s1, 0.0, 1.0) * ny;
+    fz = periodic_frac_i(s2, 0.0, 1.0) * nz;
+  } else {
+    fx = periodic_frac_i(x0, 0.0, g->ilx) * nx;
+    fy = periodic_frac_i(x1, 0.0, g->ily) * ny;
+    fz = periodic_frac_i(x2, 0.0, g->ilz) * nz;
+  }
+  FracNode& o = out[i];
+  o.i[0] = (int)floor(fx);
+  o.i[1] = (int)floor(fy);
+  o.i[2] = (int)floor(fz);
+  o.t[0] = (float)(fx - o.i[0]);
+  o.t[1] = (float)(fy - o.i[1]);
+  o.t[2] = (float)(fz - o.i[2]);
+}
+
+__global__ void k_apply_tilted_force(int nlocal,
+                                     const SogCellGeom* g,
+                                     double* force) {
+  if (!g->tilted) {
+    return;
+  }
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= nlocal) {
+    return;
+  }
+  const double fs0 = force[3 * i + 0];
+  const double fs1 = force[3 * i + 1];
+  const double fs2 = force[3 * i + 2];
+  force[3 * i + 0] = fs0 * g->Ainv[0] + fs1 * g->Ainv[1] + fs2 * g->Ainv[2];
+  force[3 * i + 1] = fs0 * g->Ainv[3] + fs1 * g->Ainv[4] + fs2 * g->Ainv[5];
+  force[3 * i + 2] = fs0 * g->Ainv[6] + fs1 * g->Ainv[7] + fs2 * g->Ainv[8];
+}
+
 // Variant taking boxlo by value in kernel arguments, avoiding a per-step H2D
 // cudaMemcpyAsync from a pageable host stack array.
 __global__ void k_midtown_frac_v(int nlocal,
@@ -1208,7 +1278,9 @@ __global__ void __launch_bounds__(kSpreadWarps * 32)
                                    int nx,
                                    int ny,
                                    int nz,
-                                   unsigned long long* rho) {
+                                   unsigned long long* rho,
+                                   const SogCellGeom* geom = nullptr) {
+  const double eff_rho_scale = (geom != nullptr) ? geom->rho_scale : rho_scale;
   constexpr int PACK = kSpreadPack;
   const int NN = (ORD == 4) ? 32 : 88;
   __shared__ GpuNode sh_nodes[88];
@@ -1245,7 +1317,7 @@ __global__ void __launch_bounds__(kSpreadWarps * 32)
       sh_t[warp][lane][0] = o.t[0];
       sh_t[warp][lane][1] = o.t[1];
       sh_t[warp][lane][2] = o.t[2];
-      sh_qs[warp][lane] = (float)rho_scale * (float)q[i];
+      sh_qs[warp][lane] = (float)eff_rho_scale * (float)q[i];
       // The stencil reaches -2..+3 on every axis: an atom this far from the
       // boundary never wraps, so its scatter needs no per-node modulo.
       sh_intr[warp][lane] = (ix0 >= 2 && ix0 + 3 < nx && iy0 >= 2 &&
@@ -1359,7 +1431,9 @@ __global__ void __launch_bounds__(kSpreadWarps * 32)
                                  int nx,
                                  int ny,
                                  int nz,
-                                 unsigned long long* rho) {
+                                 unsigned long long* rho,
+                                 const SogCellGeom* geom = nullptr) {
+  const double eff_rho_scale = (geom != nullptr) ? geom->rho_scale : rho_scale;
   constexpr int NN = 32;
   __shared__ GpuNode sh_nodes[NN];
   __shared__ Cs2Tab4 sh_tab[kSpreadWarps];
@@ -1383,7 +1457,7 @@ __global__ void __launch_bounds__(kSpreadWarps * 32)
   if (w == 0.f) {
     return;
   }
-  const float qs = (float)rho_scale * (float)q[i];
+  const float qs = (float)eff_rho_scale * (float)q[i];
   const int gx = wrap_near(ix0 + nd.dx, nx), gy = wrap_near(iy0 + nd.dy, ny),
             gz = wrap_near(iz0 + nd.dz, nz);
   atomicAdd(
@@ -1412,7 +1486,8 @@ __global__ void k_gather_cubes2_warp_r(int nlocal,
                                        int want_pot,
                                        double* force,
                                        double* vpot,
-                                       double* red) {
+                                       double* red,
+                                       const SogCellGeom* geom = nullptr) {
   constexpr int NN = (ORD == 4) ? 32 : 88;
   constexpr int kRounds = (NN + 31) / 32;
   __shared__ GpuNode sh_nodes[88];
@@ -1482,9 +1557,12 @@ __global__ void k_gather_cubes2_warp_r(int nlocal,
     return;
   }
   const double qi = q[i];
-  const double fxs = -qscale * qi * dtx * nx * ilx,
-               fys = -qscale * qi * dty * ny * ily,
-               fzs = -qscale * qi * dtz * nz * ilz;
+  const double eff_ilx = (geom != nullptr) ? geom->ilx : ilx;
+  const double eff_ily = (geom != nullptr) ? geom->ily : ily;
+  const double eff_ilz = (geom != nullptr) ? geom->ilz : ilz;
+  const double fxs = -qscale * qi * dtx * nx * eff_ilx,
+               fys = -qscale * qi * dty * ny * eff_ily,
+               fzs = -qscale * qi * dtz * nz * eff_ilz;
   force[3 * i + 0] = fxs;
   force[3 * i + 1] = fys;
   force[3 * i + 2] = fzs;
@@ -1507,7 +1585,13 @@ __global__ void k_mul_ik(int nx,
                          double kfz,
                          const cufftComplex* spec,
                          cufftComplex* out,
-                         int axis) {
+                         int axis,
+                         const SogCellGeom* geom = nullptr) {
+  if (geom != nullptr) {
+    kfx = geom->kfx;
+    kfy = geom->kfy;
+    kfz = geom->kfz;
+  }
   const int nh = nx / 2 + 1;
   const size_t total = (size_t)nh * ny * nz;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1797,7 +1881,14 @@ __global__ void k_kspace_h(int nx,
                            cufftComplex* spec,
                            int want_pot,
                            double scaleinv,
-                           double* red) {
+                           double* red,
+                           const SogCellGeom* geom = nullptr) {
+  if (geom != nullptr) {
+    kfx = geom->kfx;
+    kfy = geom->kfy;
+    kfz = geom->kfz;
+    metric = geom->tilted;
+  }
   constexpr int MS = 3;
   const int nh = nx / 2 + 1;
   // Hermitian weight of each stored column of the half spectrum.  kh == 0 is
@@ -4000,7 +4091,8 @@ __global__ void __launch_bounds__(256) k_gather_cubes2_term(int nlocal,
                                                             const float* pot,
                                                             int want_pot,
                                                             double* force,
-                                                            double* vpot) {
+                                                            double* vpot,
+                                                            const SogCellGeom* geom = nullptr) {
   constexpr int NN = (ORD == 4) ? 32 : 88;
   __shared__ GpuNode sh_nodes[88];
   __shared__ long long sh_off[88];
@@ -4091,9 +4183,12 @@ __global__ void __launch_bounds__(256) k_gather_cubes2_term(int nlocal,
     return;
   }
   const double qi = q[i];
-  force[3 * i + 0] = -qscale * qi * dtx * nx * ilx;
-  force[3 * i + 1] = -qscale * qi * dty * ny * ily;
-  force[3 * i + 2] = -qscale * qi * dtz * nz * ilz;
+  const double eff_ilx = (geom != nullptr) ? geom->ilx : ilx;
+  const double eff_ily = (geom != nullptr) ? geom->ily : ily;
+  const double eff_ilz = (geom != nullptr) ? geom->ilz : ilz;
+  force[3 * i + 0] = -qscale * qi * dtx * nx * eff_ilx;
+  force[3 * i + 1] = -qscale * qi * dty * ny * eff_ily;
+  force[3 * i + 2] = -qscale * qi * dtz * nz * eff_ilz;
   vpot[i] = qscale * gp;
 }
 
@@ -4560,6 +4655,11 @@ extern "C" SogGpuState* sog_gpu_create() {
       state->term_ok = 1;
     }
   }
+  // Pre-allocate small persistent device buffers so CUDA graph capture never
+  // triggers lazy cudaMalloc for reduction, metric, or live cell geometry.
+  CK(cudaMalloc(&state->d_red, 20 * sizeof(double)));
+  CK(cudaMalloc(&state->d_hinv, 9 * sizeof(double)));
+  CK(cudaMalloc(&state->d_geom, sizeof(SogCellGeom)));
   return state;
 }
 static void free_grid_buffers(
@@ -4590,6 +4690,7 @@ extern "C" void sog_gpu_destroy(SogGpuState* s) {
   cudaFree(s->d_halo);
   cudaFree(s->d_frac);
   cudaFree(s->d_hinv);
+  cudaFree(s->d_geom);
   cudaEvent_t* evs[] = {&s->evt_spread_start, &s->evt_spread_stop,
                         &s->evt_fftfwd_start, &s->evt_fftfwd_stop,
                         &s->evt_kspace_start, &s->evt_kspace_stop,
@@ -6319,6 +6420,236 @@ extern "C" int sog_gpu_update_green_metric_f32(SogGpuState* s,
   return ce == cudaSuccess ? 0 : (-2000 + (int)ce);
 }
 
+__global__ void k_prepare_cell_geom(const double* cell9,
+                                    int nx,
+                                    int ny,
+                                    int nz,
+                                    SogCellGeom* g,
+                                    double* d_hinv) {
+  double c[9];
+#pragma unroll
+  for (int k = 0; k < 9; ++k) {
+    c[k] = cell9[k];
+  }
+  const bool tilted = fabs(c[1]) >= 1e-12 || fabs(c[2]) >= 1e-12 ||
+                      fabs(c[3]) >= 1e-12 || fabs(c[5]) >= 1e-12 ||
+                      fabs(c[6]) >= 1e-12 || fabs(c[7]) >= 1e-12;
+  const double ng = (double)((size_t)nx * ny * nz);
+  if (tilted) {
+    const double det = c[0] * (c[4] * c[8] - c[5] * c[7]) -
+                       c[1] * (c[3] * c[8] - c[5] * c[6]) +
+                       c[2] * (c[3] * c[7] - c[4] * c[6]);
+    const double vol = fabs(det);
+    const double id = 1.0 / det;
+    double Ainv[9];
+    Ainv[0] = (c[4] * c[8] - c[5] * c[7]) * id;
+    Ainv[1] = (c[2] * c[7] - c[1] * c[8]) * id;
+    Ainv[2] = (c[1] * c[5] - c[2] * c[4]) * id;
+    Ainv[3] = (c[5] * c[6] - c[3] * c[8]) * id;
+    Ainv[4] = (c[0] * c[8] - c[2] * c[6]) * id;
+    Ainv[5] = (c[2] * c[3] - c[0] * c[5]) * id;
+    Ainv[6] = (c[3] * c[7] - c[4] * c[6]) * id;
+    Ainv[7] = (c[1] * c[6] - c[0] * c[7]) * id;
+    Ainv[8] = (c[0] * c[4] - c[1] * c[3]) * id;
+    for (int k = 0; k < 9; ++k) {
+      g->Ainv[k] = Ainv[k];
+      if (d_hinv != nullptr) {
+        d_hinv[k] = Ainv[k];
+      }
+    }
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        double sum = 0.0;
+        for (int d = 0; d < 3; ++d) {
+          sum += Ainv[3 * d + a] * Ainv[3 * d + b];
+        }
+        g->W[3 * a + b] = sum;
+      }
+    }
+    const double two_pi_sq = (2.0 * M_PI) * (2.0 * M_PI);
+    const double cm[3] = {0.5 * nx, 0.5 * ny, 0.5 * nz};
+    double k_sq_max = 0.0;
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        k_sq_max += two_pi_sq * cm[a] * g->W[3 * a + b] * cm[b];
+      }
+    }
+    g->lx = 1.0;
+    g->ly = 1.0;
+    g->lz = 1.0;
+    g->ilx = 1.0;
+    g->ily = 1.0;
+    g->ilz = 1.0;
+    g->kfx = 2.0 * M_PI;
+    g->kfy = 2.0 * M_PI;
+    g->kfz = 2.0 * M_PI;
+    g->volume = vol;
+    g->rho_scale = ng / vol;
+    g->k_sq_max = k_sq_max;
+    g->tilted = 1;
+  } else {
+    const double lx = c[0], ly = c[4], lz = c[8];
+    const double vol = lx * ly * lz;
+    const double dx = lx / nx, dy = ly / ny, dz = lz / nz;
+    g->lx = lx;
+    g->ly = ly;
+    g->lz = lz;
+    g->ilx = 1.0 / lx;
+    g->ily = 1.0 / ly;
+    g->ilz = 1.0 / lz;
+    g->kfx = 2.0 * M_PI / lx;
+    g->kfy = 2.0 * M_PI / ly;
+    g->kfz = 2.0 * M_PI / lz;
+    g->volume = vol;
+    g->rho_scale = ng / vol;
+    g->k_sq_max =
+        M_PI * M_PI * (1.0 / (dx * dx) + 1.0 / (dy * dy) + 1.0 / (dz * dz));
+    g->tilted = 0;
+  }
+}
+
+__global__ void k_fill_gp_from_geom(int nh,
+                                    int nx,
+                                    int ny,
+                                    int nz,
+                                    const SogCellGeom* g,
+                                    double c_fx,
+                                    double c_fy,
+                                    double c_fz,
+                                    SogBandParams bands,
+                                    const double* form_a_w2,
+                                    double floor_rel,
+                                    float2* gp) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t ntot = (size_t)nh * ny * nz;
+  if (i >= ntot) {
+    return;
+  }
+  const int kh = (int)(i % nh);
+  const size_t r = i / (size_t)nh;
+  const int iy = (int)(r % ny);
+  const int iz = (int)(r / ny);
+  const size_t gi =
+      (size_t)kh + (size_t)nx * ((size_t)iy + (size_t)ny * (size_t)iz);
+
+  const int mx_i = kh - nx * (2 * kh / nx);
+  const int my_i = iy - ny * (2 * iy / ny);
+  const int mz_i = iz - nz * (2 * iz / nz);
+
+  if (g->tilted) {
+    const bool x_nyq = ((nx % 2) == 0 && kh == nx / 2);
+    const bool y_nyq = ((ny % 2) == 0 && iy == ny / 2);
+    const bool z_nyq = ((nz % 2) == 0 && iz == nz / 2);
+    if (x_nyq || y_nyq || z_nyq) {
+      gp[gi] = make_float2(0.0f, 0.0f);
+      return;
+    }
+    const double mm[3] = {(double)mx_i, (double)my_i, (double)mz_i};
+    double k2 = 0.0;
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        k2 += mm[a] * g->W[3 * a + b] * mm[b];
+      }
+    }
+    k2 *= (2.0 * M_PI) * (2.0 * M_PI);
+    if (!(k2 > 0.0 && k2 <= g->k_sq_max)) {
+      gp[gi] = make_float2(0.0f, 0.0f);
+      return;
+    }
+    double kfac = 0.0, kfacv = 0.0;
+    for (int m = 0; m < bands.n_bands; ++m) {
+      const double e = bands.amp[m] * exp(-0.5 * bands.bw[m] * k2);
+      kfac += e;
+      kfacv += e * bands.bw[m];
+    }
+    const double fx = c_fx * mm[0];
+    const double fy = c_fy * mm[1];
+    const double fz = c_fz * mm[2];
+    const double dc = exp(fx * fx + fy * fy + fz * fz);
+    gp[gi] = make_float2((float)(kfac * dc), (float)(kfacv * dc));
+    return;
+  }
+
+  const double kx = g->kfx * mx_i;
+  const double ky = g->kfy * my_i;
+  const double kz = g->kfz * mz_i;
+  const double sqk = kx * kx + ky * ky + kz * kz;
+  if (!(sqk > 0.0 && sqk <= g->k_sq_max)) {
+    gp[gi] = make_float2(0.0f, 0.0f);
+    return;
+  }
+  double kfac = 0.0, kfacv = 0.0;
+  for (int m = 0; m < bands.n_bands; ++m) {
+    const double e = bands.amp[m] * exp(-0.5 * bands.bw[m] * sqk);
+    kfac += e;
+    kfacv += e * bands.bw[m];
+  }
+  if (form_a_w2 != nullptr) {
+    const double w = form_a_w2[i];
+    if (!(w > floor_rel)) {
+      gp[gi] = make_float2(0.0f, 0.0f);
+      return;
+    }
+    gp[gi] = make_float2((float)(kfac / w), (float)(kfacv / w));
+  } else {
+    const double fx = c_fx * mx_i;
+    const double fy = c_fy * my_i;
+    const double fz = c_fz * mz_i;
+    const double dc = exp(fx * fx + fy * fy + fz * fz);
+    gp[gi] = make_float2((float)(kfac * dc), (float)(kfacv * dc));
+  }
+}
+
+extern "C" int sog_gpu_update_green_from_cell_f32(SogGpuState* s,
+                                                  const double* d_cell9,
+                                                  int n_bands,
+                                                  const double* amp,
+                                                  const double* bw,
+                                                  int spline,
+                                                  int use_form_a,
+                                                  int nth) {
+  if (s == nullptr || s->slab_mode || s->f_gp == nullptr ||
+      s->d_geom == nullptr || d_cell9 == nullptr || n_bands <= 0 ||
+      n_bands > kSogMaxFastBands) {
+    return -1;
+  }
+  const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
+  if (use_form_a) {
+    const int rc = ensure_form_a_window(s, nord, nth);
+    if (rc != 0) {
+      return rc;
+    }
+  }
+  SogBandParams bp;
+  bp.n_bands = n_bands;
+  for (int m = 0; m < n_bands; ++m) {
+    bp.amp[m] = amp[m];
+    bp.bw[m] = bw[m];
+  }
+  const int nx = s->nx, ny = s->ny, nz = s->nz, nh = nx / 2 + 1;
+  const size_t nspec = (size_t)nh * ny * nz;
+  const double xi =
+      (nord == 6) ? sog_spline::kCubes2Xi6 : sog_spline::kCubes2Xi4;
+  const double c_fx = 2.0 * M_PI * xi / nx;
+  const double c_fy = 2.0 * M_PI * xi / ny;
+  const double c_fz = 2.0 * M_PI * xi / nz;
+  const char* fl = std::getenv("SOG_MIDTOWN_FORM_A_FLOOR");
+  const double floor_rel = fl ? std::atof(fl) : 1.0e-4;
+  const int tb = 256;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  k_prepare_cell_geom<<<1, 1, 0, stream>>>(d_cell9, nx, ny, nz, s->d_geom,
+                                           s->d_hinv);
+  k_fill_gp_from_geom<<<(int)((nspec + tb - 1) / tb), tb, 0, stream>>>(
+      nh, nx, ny, nz, s->d_geom, c_fx, c_fy, c_fz, bp,
+      use_form_a ? s->f_form_a_w2 : nullptr, floor_rel, s->f_gp);
+  const cudaError_t ce = cudaGetLastError();
+  return ce == cudaSuccess ? 0 : (-2000 + (int)ce);
+}
+
+extern "C" const double* sog_gpu_geom_volume_ptr(const SogGpuState* s) {
+  return (s != nullptr && s->d_geom != nullptr) ? &s->d_geom->volume : nullptr;
+}
+
 // Measure the CubeS2 assignment-window symbol <|W(k)|^2> on the full grid, into
 // a host buffer of the compact half spectrum (kh + nh*(iy + ny*iz), nh =
 // nx/2+1). Same measurement as the replicated Form-A conversion (spread one
@@ -7613,6 +7944,135 @@ extern "C" void sog_gpu_compute_dev_defer(SogGpuState* s,
   sog_gpu_compute_core(s, nlocal, d_x, d_q, boxlo, lx, ly, lz, qscale, spline,
                        want_pot, d_force, d_vpot, self_coeff, qsqsum,
                        remove_self, force_mode, nullptr, 0);
+}
+
+extern "C" void sog_gpu_compute_dev_defer_geom(SogGpuState* s,
+                                               int nlocal,
+                                               const double* d_x,
+                                               const double* d_q,
+                                               double qscale,
+                                               int spline,
+                                               int want_pot,
+                                               double* d_force,
+                                               double* d_vpot,
+                                               int force_mode) {
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  g_sog_stream = stream;
+  cufftSetStream(s->f_plan_r2c, stream);
+  cufftSetStream(s->f_plan_c2r, stream);
+  s->last_fft_error = CUFFT_SUCCESS;
+
+  const char* term_env = std::getenv("SOG_TERM_GATHER");
+  const bool term_gather =
+      s->term_ok && (term_env == nullptr || std::atoi(term_env) != 0);
+  const bool term4 =
+      s->term_ok && (term_env != nullptr && std::atoi(term_env) >= 2);
+
+  const size_t ng = s->ngrid;
+  const double scaleinv = 1.0 / (double)ng;
+  CK(cudaMemsetAsync(s->d_red, 0, 20 * sizeof(double), stream));
+
+  const int tb = 256;
+  const int gg = (int)((ng + tb - 1) / tb);
+  const int ga = (nlocal + tb - 1) / tb;
+  const int gw = (nlocal + (tb / 32) - 1) / (tb / 32);
+  const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
+
+  static int multiprocessors = [] {
+    int device = 0;
+    cudaGetDevice(&device);
+    int count = 0;
+    cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device);
+    return count > 0 ? count : 32;
+  }();
+
+  FracNode* frac = ensure_frac(s, nlocal);
+  if (nlocal > 0) {
+    k_midtown_frac_geom<<<ga, tb, 0, stream>>>(nlocal, d_x, s->nx, s->ny, s->nz,
+                                               s->d_geom, frac);
+  }
+  k_zero_fx<<<gg, tb, 0, stream>>>(ng, s->f_rho_fx);
+  if (nord == 4) {
+    k_spread_cubes2_warp_fx_tab4<<<gw, tb, 0, stream>>>(
+        nlocal, frac, d_q, 0.0, s->nx, s->ny, s->nz, s->f_rho_fx, s->d_geom);
+  } else {
+    const int gwp = (nlocal + kSpreadWarps * kSpreadPack - 1) /
+                    (kSpreadWarps * kSpreadPack);
+    k_spread_cubes2_warp_fx_packed<6><<<gwp, tb, 0, stream>>>(
+        nlocal, frac, d_q, 0.0, s->nx, s->ny, s->nz, s->f_rho_fx, s->d_geom);
+  }
+  k_fx_to_float<<<gg, tb, 0, stream>>>(ng, s->f_rho_fx, s->f_rho_r,
+                                       1.0 / kFxScale);
+  cufftComplex* spec = reinterpret_cast<cufftComplex*>(s->f_rho_fx);
+  CK_FFT(s, cufftExecR2C(s->f_plan_r2c, s->f_rho_r, spec));
+  {
+    const int nh = s->nx / 2 + 1;
+    const int npw = (nh + 2) / 3;
+    const int gx = (npw * s->ny + 63) / 64;
+    int gz = (16 * multiprocessors + gx - 1) / gx;
+    if (gz < 1) {
+      gz = 1;
+    }
+    if (gz > s->nz) {
+      gz = s->nz;
+    }
+    k_kspace_h<<<dim3(gx, gz), 64, 0, stream>>>(
+        s->nx, s->ny, s->nz, 0.0, 0.0, 0.0, s->d_hinv, 0, s->f_gp, spec,
+        want_pot, scaleinv, s->d_red, s->d_geom);
+  }
+  if (force_mode == 1) {
+    ensure_ik_grads(s);
+    k_mul_ik<<<gg, tb, 0, stream>>>(s->nx, s->ny, s->nz, 0.0, 0.0, 0.0, spec,
+                                    s->f_grad_spec, 0, s->d_geom);
+    CK_FFT(s, cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradx_r));
+    k_mul_ik<<<gg, tb, 0, stream>>>(s->nx, s->ny, s->nz, 0.0, 0.0, 0.0, spec,
+                                    s->f_grad_spec, 1, s->d_geom);
+    CK_FFT(s, cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_grady_r));
+    k_mul_ik<<<gg, tb, 0, stream>>>(s->nx, s->ny, s->nz, 0.0, 0.0, 0.0, spec,
+                                    s->f_grad_spec, 2, s->d_geom);
+    CK_FFT(s, cufftExecC2R(s->f_plan_c2r, s->f_grad_spec, s->f_gradz_r));
+    CK_FFT(s, cufftExecC2R(s->f_plan_c2r, spec, s->f_rho_r));
+    if (nord == 4) {
+      k_gather_cubes2_warp_r_ik<4>
+          <<<gw, tb, 30 * sizeof(float) * (tb / 32), stream>>>(
+              nlocal, frac, d_q, qscale, s->nx, s->ny, s->nz, s->f_rho_r,
+              s->f_gradx_r, s->f_grady_r, s->f_gradz_r, want_pot, d_force,
+              d_vpot);
+    } else {
+      k_gather_cubes2_warp_r_ik<6>
+          <<<gw, tb, 60 * sizeof(float) * (tb / 32), stream>>>(
+              nlocal, frac, d_q, qscale, s->nx, s->ny, s->nz, s->f_rho_r,
+              s->f_gradx_r, s->f_grady_r, s->f_gradz_r, want_pot, d_force,
+              d_vpot);
+    }
+  } else {
+    CK_FFT(s, cufftExecC2R(s->f_plan_c2r, spec, s->f_rho_r));
+    if ((nord == 6 && term_gather) || (nord == 4 && term4)) {
+      if (nord == 4) {
+        k_gather_cubes2_term<4><<<gw, tb, 0, stream>>>(
+            nlocal, frac, d_q, qscale, 0.0, 0.0, 0.0, s->nx, s->ny, s->nz,
+            s->f_rho_r, want_pot, d_force, d_vpot, s->d_geom);
+      } else {
+        k_gather_cubes2_term<6><<<gw, tb, 0, stream>>>(
+            nlocal, frac, d_q, qscale, 0.0, 0.0, 0.0, s->nx, s->ny, s->nz,
+            s->f_rho_r, want_pot, d_force, d_vpot, s->d_geom);
+      }
+    } else {
+      if (nord == 4) {
+        k_gather_cubes2_warp_r<4><<<gw, tb, 0, stream>>>(
+            nlocal, frac, 0.0, 0.0, 0.0, d_q, qscale, s->nx, s->ny, s->nz,
+            s->f_rho_r, want_pot, d_force, d_vpot, s->d_red, s->d_geom);
+      } else {
+        k_gather_cubes2_warp_r<6><<<gw, tb, 0, stream>>>(
+            nlocal, frac, 0.0, 0.0, 0.0, d_q, qscale, s->nx, s->ny, s->nz,
+            s->f_rho_r, want_pot, d_force, d_vpot, s->d_red, s->d_geom);
+      }
+    }
+  }
+  if (nlocal > 0) {
+    k_apply_tilted_force<<<ga, tb, 0, stream>>>(nlocal, s->d_geom, d_force);
+  }
+  CK(cudaGetLastError());
 }
 
 extern "C" double* sog_gpu_red_device_ptr(SogGpuState* s) { return s->d_red; }

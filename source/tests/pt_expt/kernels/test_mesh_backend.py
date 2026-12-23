@@ -395,3 +395,77 @@ def test_midtown_cuda_graph_replay_and_cross_stream_eager(monkeypatch) -> None:
         torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5, msg=f"graph {name}")
     for name, ref, got in zip(names, ref_b, last_b, strict=True):
         torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5, msg=f"eager {name}")
+
+
+@pytest.mark.parametrize(
+    ("order", "force_mode", "form_a"),
+    [
+        (6, "ad", "1"),
+        (6, "ad", "0"),
+        (4, "ad", "1"),
+        (6, "ik", "1"),
+    ],
+)
+def test_midtown_pinned_box_cuda_graph_variable_cell(
+    monkeypatch, order: int, force_mode: str, form_a: str
+) -> None:
+    """Variable-cell CUDA-graph replays read the live pinned box bit-for-bit."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    monkeypatch.delenv("SOG_MIDTOWN_DIST", raising=False)
+    monkeypatch.setenv("SOG_MIDTOWN_FORM_A", form_a)
+
+    coord_base, charge, mask, n_node, total, _ = _system(atoms=128, length=18.0)
+    # All cells below map to the same 48x48x48 mesh at spacing=0.5.
+    box0 = torch.tensor(
+        [[23.5, 0.0, 0.0, 0.0, 23.5, 0.0, 0.0, 0.0, 23.5]], dtype=torch.float64
+    )
+    next_boxes = [
+        torch.tensor(
+            [[23.9, 0.0, 0.0, 0.0, 23.1, 0.0, 0.0, 0.0, 23.6]], dtype=torch.float64
+        ),
+        torch.tensor(
+            [[23.6, 0.0, 0.0, 0.9, 23.2, 0.0, -0.5, 0.7, 23.4]], dtype=torch.float64
+        ),
+    ]
+    box_pin = box0.clone().pin_memory()
+    coord = coord_base.clone()
+    common = {
+        "kernel": _kernel().to("cuda"),
+        "channel": 0,
+        "prefactor": COULOMB,
+        "order": order,
+        "spacing": 0.5,
+        "mesh_backend": "midtown",
+        "force_mode": force_mode,
+    }
+
+    # Step 0 eager warmup populates the cached cuFFT plans and Form-A window.
+    _ = latent_charge_sum(coord, charge, mask, n_node, total, box=box_pin, **common)
+    torch.cuda.synchronize()
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph):
+        out_graph = latent_charge_sum(
+            coord, charge, mask, n_node, total, box=box_pin, **common
+        )
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+
+    names = ("atom_energy", "charge_gradient", "force", "atom_virial", "virial")
+    for idx, box_new in enumerate(next_boxes):
+        box_pin.copy_(box_new)
+        coord.copy_(coord_base + 0.1 * (idx + 1))
+        graph.replay()
+        torch.cuda.synchronize()
+        got = [t.clone() for t in out_graph]
+
+        ref = latent_charge_sum(
+            coord, charge, mask, n_node, total, box=box_new.clone(), **common
+        )
+        torch.cuda.synchronize()
+        for name, r, g in zip(names, ref, got, strict=True):
+            torch.testing.assert_close(
+                g, r, rtol=1e-6, atol=1e-6, msg=f"case {idx} {name}"
+            )

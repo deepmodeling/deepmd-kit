@@ -87,6 +87,31 @@ int sog_gpu_update_green_metric_f32(SogGpuState* s,
                                     const double* bw,
                                     int spline);
 
+// Device-cell variable-cell path for 100% CUDA-graph-capturable NPT replay:
+// reads the live 9-double row-major cell directly from GPU-readable memory
+// (e.g. mapped pinned host memory from PinnedCell), updates device geometry
+// and `f_gp` on the stream, and runs the deferred-reduction CubeS2 solve
+// reading live cell lengths, metric A^{-1}, and volume on every graph replay.
+int sog_gpu_update_green_from_cell_f32(SogGpuState* s,
+                                       const double* d_cell9,
+                                       int n_bands,
+                                       const double* amp,
+                                       const double* bw,
+                                       int spline,
+                                       int use_form_a,
+                                       int nth);
+void sog_gpu_compute_dev_defer_geom(SogGpuState* s,
+                                    int nlocal,
+                                    const double* d_x,
+                                    const double* d_q,
+                                    double qscale,
+                                    int spline,
+                                    int want_pot,
+                                    double* d_force,
+                                    double* d_vpot,
+                                    int force_mode);
+const double* sog_gpu_geom_volume_ptr(const SogGpuState* s);
+
 // Measure the CubeS2 assignment-window symbol <|W(k)|^2> on the full grid into
 // a host buffer of the compact half spectrum (kh + nh*(iy + ny*iz), nh =
 // nx/2+1), for the z-slab Form-A conversion.  Self-contained (own full-grid

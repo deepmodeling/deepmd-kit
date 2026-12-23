@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -422,6 +423,7 @@ __global__ void k_midtown_finish2(int n,
                                   const double* coord,
                                   const double* red,
                                   double virial_scale,
+                                  const double* d_volume,
                                   float* grad,
                                   float* virial9) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -434,7 +436,8 @@ __global__ void k_midtown_finish2(int n,
   const double mean = channel >= 0 ? sums[0] / cnt : 0.0;
   grad[i] = static_cast<float>(phi - m * mean);
   // red[1..6] holds xx, yy, zz, xy, xz, yz of the k-space virial.
-  const double v = virial_scale;
+  const double v =
+      (d_volume != nullptr) ? (0.5 * (*d_volume) * prefactor) : virial_scale;
   const double W[9] = {red[1] * v, red[4] * v, red[5] * v,
                        red[4] * v, red[2] * v, red[6] * v,
                        red[5] * v, red[6] * v, red[3] * v};
@@ -624,7 +627,18 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     kernel_zero += a;
   }
   tm.mark("pack");
-  torch::Tensor cells = box.detach().to(at::kCPU).to(at::kDouble).contiguous();
+  const bool box_pinned = box.device().is_cpu() &&
+                          box.scalar_type() == at::kDouble &&
+                          box.is_contiguous() && box.is_pinned();
+  const double* box_dev_base = nullptr;
+  if (box_pinned) {
+    void* mapped = nullptr;
+    C10_CUDA_CHECK(cudaHostGetDevicePointer(
+        &mapped, const_cast<double*>(box.data_ptr<double>()), 0));
+    box_dev_base = static_cast<const double*>(mapped);
+  }
+  torch::Tensor cells =
+      box_pinned ? box : box.detach().to(at::kCPU).to(at::kDouble).contiguous();
   const double* cell = cells.data_ptr<double>();
   std::vector<int64_t> nf_host(frame_count);
   if (frame_count == 1 && call_capturing &&
@@ -791,17 +805,53 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
                       local.nx == nx && local.ny == ny && local.nz == nz &&
                       local.spline == spline && local.amp == amp &&
                       local.bw == bw && local.tilted == tilted && same_cell;
-    if (!same) {
-      // Midtown passes cell lengths, metric, and volume as host-side scalar
-      // kernel arguments, so capturing a CUDA graph while the cell is changing
-      // would replay stale box geometry on subsequent variable-cell (NPT)
-      // steps. Refuse capture on a cell change so GraphReplay falls back to
-      // eager execution (which then uses the GPU fast-update path below on
-      // every step), while keeping fixed-cell NVT/NVE graph capture intact
-      // whenever `same_cell` is true.
+    // Device-cell variable-cell path: when `box` lives in pinned host memory
+    // (PinnedCell in DeepPotPTExpt or pinned Python tensors), read the live
+    // cell directly on the GPU so CUDA graph capture & replay track variable-
+    // cell NPT steps with zero host intervention and zero stale-box replay.
+    const bool form_ready = (want_form == 0) || (local.form == 1);
+    const bool can_device_cell =
+        box_pinned && !local.slab && !is_quads && amp.size() <= 32 &&
+        local.ready && local.nx == nx && local.ny == ny && local.nz == nz &&
+        local.spline == spline && form_ready &&
+        sog_gpu_replicated_ready(local.state) != 0;
+    const bool use_device_cell =
+        can_device_cell && (call_capturing || !same);
+    if (use_device_cell) {
+      if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
+        fprintf(stderr,
+                "[midtown] rebuild grid %dx%dx%d (device-cell%s) tilted=%d "
+                "form=%d bands=%zu\n",
+                nx, ny, nz, call_capturing ? ",graph" : "", int(tilted),
+                want_form, amp.size());
+      }
+      const char* nth_env = std::getenv("SOG_MIDTOWN_FORM_A_NTH");
+      const int nth = std::max(1, nth_env ? std::atoi(nth_env) : 8);
+      const int upd_rc = sog_gpu_update_green_from_cell_f32(
+          local.state, box_dev_base + 9 * f, static_cast<int>(amp.size()),
+          amp.data(), bw.data(), spline, want_form, nth);
+      TORCH_CHECK(upd_rc == 0,
+                  "midtown: GPU device-cell green update failed rc=", upd_rc);
+      local.amp = amp;
+      local.bw = bw;
+      if (call_capturing) {
+        // Subsequent graph replays mutate `f_gp` and `d_geom` on the device
+        // without running host code; invalidate `local.cell` so any later
+        // eager call does not mistakenly assume `same_cell == true`.
+        local.cell[0] = std::numeric_limits<double>::quiet_NaN();
+      } else {
+        for (int k = 0; k < 9; ++k) {
+          local.cell[k] = c[k];
+        }
+        local.tilted = tilted;
+      }
+    } else if (!same) {
+      // Pageable `box` cannot be read live on replay: refuse CUDA graph capture
+      // on a cell change so GraphReplay falls back to eager execution, while
+      // keeping fixed-cell NVT/NVE graph capture intact when `same_cell` holds.
       TORCH_CHECK(!call_capturing || same_cell,
-                  "midtown: variable-cell box changed during CUDA graph "
-                  "capture; falling back to eager evaluation");
+                  "midtown: variable-cell CUDA graph capture requires box in "
+                  "pinned memory; falling back to eager evaluation");
       // Exact variable-cell fast path: when only the cell (or kernel bands)
       // changed while the grid dimensions (nx, ny, nz), spline, tilt mode and
       // Form A/B selection are unchanged, recompute `f_gp` directly on the GPU
@@ -948,42 +998,56 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
       }
     }
 
-    // A tilted cell runs on the unit cell in fractional coordinates.
-    torch::Tensor Ainv_mat;
-    torch::Tensor x = c_f;
-    if (tilted) {
-      Ainv_mat =
-          at::from_blob(Ainv, {3, 3}, at::kDouble).clone().to(coord.device());
-      // s = r A^{-1} (row vectors): s_d = sum_j r_j (A^{-1})_{j d}.
-      x = c_f.matmul(Ainv_mat);
-    }
-    const double ux = tilted ? 1.0 : lx;
-    const double uy = tilted ? 1.0 : ly;
-    const double uz = tilted ? 1.0 : lz;
-
     // ── the midtown solve, device to device ──
     auto d_vpot = torch::empty({count}, double_options);
     auto d_force = torch::empty({3 * count}, double_options);
-    const double boxlo[3] = {0.0, 0.0, 0.0};
-    sog_gpu_compute_dev_defer(
-        local.state, static_cast<int>(count), x.data_ptr<double>(), boxlo, ux,
-        uy, uz, q.data_ptr<double>(), prefactor, spline,
-        /*want_potential=*/1, d_force.data_ptr<double>(),
-        d_vpot.data_ptr<double>(), /*self_coeff=*/0.0, /*qsqsum=*/0.0,
-        /*remove_self=*/0, static_cast<int>(force_mode));
-    TORCH_CHECK(sog_gpu_last_fft_error(local.state) == 0,
-                "midtown replicated cuFFT execution failed with status ",
-                sog_gpu_last_fft_error(local.state));
+    torch::Tensor f3;
+    const double* d_volume_ptr = nullptr;
+    if (use_device_cell) {
+      sog_gpu_compute_dev_defer_geom(
+          local.state, static_cast<int>(count), c_f.data_ptr<double>(),
+          q.data_ptr<double>(), prefactor, spline, /*want_potential=*/1,
+          d_force.data_ptr<double>(), d_vpot.data_ptr<double>(),
+          static_cast<int>(force_mode));
+      TORCH_CHECK(sog_gpu_last_fft_error(local.state) == 0,
+                  "midtown replicated cuFFT execution failed with status ",
+                  sog_gpu_last_fft_error(local.state));
+      f3 = d_force.reshape({count, 3});
+      d_volume_ptr = sog_gpu_geom_volume_ptr(local.state);
+    } else {
+      // A tilted cell runs on the unit cell in fractional coordinates.
+      torch::Tensor Ainv_mat;
+      torch::Tensor x = c_f;
+      if (tilted) {
+        Ainv_mat =
+            at::from_blob(Ainv, {3, 3}, at::kDouble).clone().to(coord.device());
+        // s = r A^{-1} (row vectors): s_d = sum_j r_j (A^{-1})_{j d}.
+        x = c_f.matmul(Ainv_mat);
+      }
+      const double ux = tilted ? 1.0 : lx;
+      const double uy = tilted ? 1.0 : ly;
+      const double uz = tilted ? 1.0 : lz;
+      const double boxlo[3] = {0.0, 0.0, 0.0};
+      sog_gpu_compute_dev_defer(
+          local.state, static_cast<int>(count), x.data_ptr<double>(), boxlo, ux,
+          uy, uz, q.data_ptr<double>(), prefactor, spline,
+          /*want_potential=*/1, d_force.data_ptr<double>(),
+          d_vpot.data_ptr<double>(), /*self_coeff=*/0.0, /*qsqsum=*/0.0,
+          /*remove_self=*/0, static_cast<int>(force_mode));
+      TORCH_CHECK(sog_gpu_last_fft_error(local.state) == 0,
+                  "midtown replicated cuFFT execution failed with status ",
+                  sog_gpu_last_fft_error(local.state));
+      auto f_s = d_force.reshape({count, 3});
+      // A tilted cell gathers -dE/ds in fractional space; the physical force is
+      // F = F_s A^{-T}.
+      f3 = tilted ? f_s.matmul(Ainv_mat.transpose(0, 1)) : f_s;
+    }
     // The 20 reduction sums stay on the device: the finish kernels read them
     // in place, so no scalar and no copy crosses to the host.
     const double* red = sog_gpu_red_device_ptr(local.state);
 
     tm.mark("solve");
     // ── outputs, with the conventions of mesh_sum.cu, in two kernels ──
-    auto f_s = d_force.reshape({count, 3});
-    // A tilted cell gathers -dE/ds in fractional space; the physical force is
-    // F = F_s A^{-T}.
-    auto f3 = tilted ? f_s.matmul(Ainv_mat.transpose(0, 1)) : f_s;
     force.narrow(0, begin, count).copy_(f3);
 
     auto sums = at::zeros({10}, double_options);
@@ -1000,7 +1064,7 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         q.data_ptr<double>(), mask_f.data_ptr<bool>(), prefactor, kernel_zero,
         static_cast<int>(channel), sums.data_ptr<double>(),
         csums.data_ptr<double>(), f3.data_ptr<double>(), c_f.data_ptr<double>(),
-        red, 0.5 * volume * prefactor,
+        red, 0.5 * volume * prefactor, d_volume_ptr,
         charge_gradient.narrow(0, begin, count).data_ptr<float>(),
         atom_virial.narrow(0, begin, count).data_ptr<float>());
 
@@ -1266,7 +1330,7 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
         static_cast<int>(channel), sums.data_ptr<double>(),
         count_d.data_ptr<double>(), f_s.data_ptr<double>(),
         c_f.data_ptr<double>(), red.data_ptr<double>(),
-        0.5 * volume * prefactor,
+        0.5 * volume * prefactor, nullptr,
         charge_gradient.narrow(0, 0, count).data_ptr<float>(),
         atom_virial.narrow(0, 0, count).data_ptr<float>());
     atom_energy.narrow(0, 0, count).copy_(energy_f.reshape({count, 1}));
@@ -2023,7 +2087,7 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
         q.data_ptr<double>(), mask_f.data_ptr<bool>(), prefactor, kernel_zero,
         static_cast<int>(channel), sums.data_ptr<double>(),
         count_d.data_ptr<double>(), d_force.data_ptr<double>(),
-        c_f.data_ptr<double>(), red_ptr, 0.5 * volume * prefactor,
+        c_f.data_ptr<double>(), red_ptr, 0.5 * volume * prefactor, nullptr,
         charge_gradient.narrow(0, 0, count).data_ptr<float>(),
         atom_virial.narrow(0, 0, count).data_ptr<float>());
     // The frame virial is the sum of the per-node shares of this rank; the
