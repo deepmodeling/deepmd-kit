@@ -105,6 +105,11 @@ struct MidtownState {
   // Only the replicated path converts, so this must be part of every
   // cache key or a rebuild in another path silently changes the physics.
   int form = 0;
+  // Whether the measured Form-A <|W(k)|^2> symbol for the current replicated
+  // (nx, ny, nz, spline) grid is resident on the device; kept separate from
+  // `form` so switching Form A -> Form B -> Form A on the same grid never
+  // serves a stale Form-B green table.
+  bool has_form_a_win = false;
   // Cached decoded SOG kernel coefficients keyed by weak TensorImpl identity,
   // data pointer, element count and mutation version, avoiding a per-step D2H
   // readback when ``coefficient`` is a static CUDA buffer.
@@ -629,13 +634,18 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
   tm.mark("pack");
   const bool box_pinned = box.device().is_cpu() &&
                           box.scalar_type() == at::kDouble &&
-                          box.is_contiguous() && box.is_pinned();
+                          box.is_contiguous() && box.is_pinned() &&
+                          box.numel() > 0;
   const double* box_dev_base = nullptr;
   if (box_pinned) {
     void* mapped = nullptr;
-    C10_CUDA_CHECK(cudaHostGetDevicePointer(
-        &mapped, const_cast<double*>(box.data_ptr<double>()), 0));
-    box_dev_base = static_cast<const double*>(mapped);
+    if (cudaHostGetDevicePointer(
+            &mapped, const_cast<double*>(box.data_ptr<double>()), 0) ==
+        cudaSuccess) {
+      box_dev_base = static_cast<const double*>(mapped);
+    } else {
+      (void)cudaGetLastError();
+    }
   }
   torch::Tensor cells =
       box_pinned ? box : box.detach().to(at::kCPU).to(at::kDouble).contiguous();
@@ -809,11 +819,11 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     // (PinnedCell in DeepPotPTExpt or pinned Python tensors), read the live
     // cell directly on the GPU so CUDA graph capture & replay track variable-
     // cell NPT steps with zero host intervention and zero stale-box replay.
-    const bool form_ready = (want_form == 0) || (local.form == 1);
+    const bool form_ready = (want_form == 0) || local.has_form_a_win;
     const bool can_device_cell =
-        box_pinned && !local.slab && !is_quads && amp.size() <= 32 &&
-        local.ready && local.nx == nx && local.ny == ny && local.nz == nz &&
-        local.spline == spline && form_ready &&
+        box_dev_base != nullptr && !local.slab && !is_quads &&
+        amp.size() <= 32 && local.ready && local.nx == nx && local.ny == ny &&
+        local.nz == nz && local.spline == spline && form_ready &&
         sog_gpu_replicated_ready(local.state) != 0;
     const bool use_device_cell =
         can_device_cell && (call_capturing || !same);
@@ -844,6 +854,7 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
           local.cell[k] = c[k];
         }
         local.tilted = tilted;
+        local.form = want_form;
       }
     } else if (!same) {
       // Pageable `box` cannot be read live on replay: refuse CUDA graph capture
@@ -949,6 +960,7 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         // fp64 set (56 B per grid point) would never be touched.
         sog_gpu_setup_f32(local.state, nx, ny, nz, ge.data(), gf.data(),
                           gv.data());
+        local.has_form_a_win = false;
         TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
                     "midtown: GPU mesh/cuFFT plan setup failed for ", nx, "x",
                     ny, "x", nz);
@@ -980,6 +992,9 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
                   : sog_gpu_green_form_a(local.state, nord, nth, lx, ly, lz);
           TORCH_CHECK(fa_rc == 0,
                       "midtown: Form-A window symbol failed rc=", fa_rc);
+          if (amp.size() <= 32) {
+            local.has_form_a_win = true;
+          }
         }
         local.form = want_form;
         sog_gpu_set_metric(local.state, Ainv, volume, tilted ? 1 : 0);
@@ -1245,6 +1260,7 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
     sog_green::build_green(nx, ny, nz, lx, ly, lz, amp, bw, spline, ge, gf, gv);
     // Local spread runs sog_gpu_solve_f, i.e. the single-precision meshes.
     sog_gpu_setup_f32(local.state, nx, ny, nz, ge.data(), gf.data(), gv.data());
+    local.has_form_a_win = false;
     TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
                 "midtown local: GPU mesh/cuFFT plan setup failed for ", nx, "x",
                 ny, "x", nz);
@@ -1694,6 +1710,7 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
     TORCH_CHECK(sge.size() == gn, "midtown slab: green table size mismatch");
     sog_gpu_setup_slab(local.state, nx, ny, nz, YL, ZL, sge.data(), sgv.data(),
                        gn);
+    local.has_form_a_win = false;
     local.nx = nx;
     local.ny = ny;
     local.nz = nz;
