@@ -5035,6 +5035,64 @@ def _copy_lmdb_source(
         _close_lmdb(src_path)
 
 
+def _validate_merge_destination(destination: Path, *, check_records: bool) -> None:
+    """Check the destination path and optionally validate its records."""
+    if not destination.is_dir():
+        raise ValueError(f"Refusing to replace a non-directory: {destination}")
+    if not any(destination.iterdir()):
+        return
+    dst_path = str(destination)
+    if (
+        any(
+            entry.name not in {"data.mdb", "lock.mdb"}
+            or entry.is_symlink()
+            or not entry.is_file()
+            for entry in destination.iterdir()
+        )
+        or not (destination / "data.mdb").is_file()
+    ):
+        raise ValueError(f"Refusing to replace a non-LMDB directory: {dst_path}")
+    if str(destination) in _ENV_CACHE:
+        raise ValueError(f"Cannot replace an open LMDB: {dst_path}")
+    if not check_records:
+        return
+    with (
+        lmdb.open(dst_path, readonly=True, lock=False, readahead=True) as env,
+        env.begin() as txn,
+    ):
+        meta = _read_metadata(txn)
+        nframes, fmt, _ = _parse_metadata(meta)
+        if type(nframes) is not int or nframes < 0:
+            raise ValueError(f"Invalid LMDB frame count: {dst_path}")
+        nlocs = meta.get("frame_nlocs")
+        if txn.stat()["entries"] != nframes + 1 or (
+            nlocs is not None and len(nlocs) != nframes
+        ):
+            raise ValueError(f"Unexpected LMDB contents: {dst_path}")
+        for i in range(nframes):
+            key = format(i, fmt)
+            if not key.isdecimal() or int(key) != i:
+                raise ValueError(f"Invalid LMDB frame key: {key}")
+            payload = txn.get(key.encode())
+            if payload is None:
+                raise ValueError(f"Unexpected LMDB contents: {dst_path}")
+            try:
+                frame = msgpack.unpackb(payload, raw=False)
+                coord = _remap_keys(frame)["coord"] if isinstance(frame, dict) else None
+                array = (
+                    _decode_array(coord, copy=False)
+                    if _is_encoded_array(coord)
+                    else np.asarray(coord)
+                )
+                if array.dtype.kind not in "iuf" or not array.size:
+                    raise ValueError("Expected numeric coordinates")
+                if nlocs is not None and array.size != 3 * nlocs[i]:
+                    raise ValueError("Inconsistent atom count")
+                array.reshape(-1, 3)
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Invalid LMDB frame {i}: {dst_path}") from exc
+
+
 def merge_lmdb(
     src_paths: list[str],
     dst_path: str,
@@ -5069,11 +5127,23 @@ def merge_lmdb(
     import os
     import shutil
     import stat
+    import tempfile
 
     # Validate every source before replacing or creating the destination. A
     # type-map validation failure must not destroy an existing dataset or
     # leave a partial output.
-    destination = Path(dst_path).resolve()
+    if not src_paths:
+        raise ValueError("At least one source LMDB is required")
+
+    def is_link(info: os.stat_result) -> bool:
+        return stat.S_ISLNK(info.st_mode) or (
+            os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        )
+
+    target = Path(dst_path)
+    if os.path.lexists(target) and is_link(target.lstat()):
+        raise ValueError("LMDB destination must not be a link or overlap a source")
+    destination = target.resolve()
     destination_stat = destination.stat() if destination.exists() else None
     for source in map(Path, src_paths):
         path = source.resolve(strict=True)
@@ -5099,10 +5169,7 @@ def merge_lmdb(
                     f"LMDB source and destination overlap: {source} and {dst_path}"
                 )
             info = current.lstat()
-            if stat.S_ISLNK(info.st_mode) or (
-                os.name == "nt"
-                and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
-            ):
+            if is_link(info):
                 target = current.readlink()
                 current = (
                     Path(target.anchor) if target.is_absolute() else current.parent
@@ -5120,57 +5187,78 @@ def merge_lmdb(
 
     merged_type_map = _validate_merge_type_maps(source_metadata)
 
-    if os.path.exists(dst_path):
-        shutil.rmtree(dst_path)
-    dst_env = lmdb.open(dst_path, map_size=map_size)
-    frame_idx = 0
-    fmt = "012d"
-    frame_nlocs: list[int] = []
-    frame_system_ids: list[int] = []
-    first_system_info: dict | None = None
-    sys_id_offset = 0
-    try:
-        for (src_path, metadata), info, index in zip(
-            source_metadata, parsed, indexes, strict=True
-        ):
-            (
-                frame_idx,
-                source_system_info,
-                sys_id_offset,
-            ) = _copy_lmdb_source(
-                src_path,
-                metadata,
-                dst_env,
-                fmt,
-                frame_idx,
-                frame_nlocs,
-                frame_system_ids,
-                sys_id_offset,
-                info,
-                index,
-                merged,
-            )
-            if first_system_info is None:
-                first_system_info = source_system_info
+    if destination.exists():
+        _validate_merge_destination(destination, check_records=False)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        staged = Path(tmp) / "merged"
+        dst_env = lmdb.open(str(staged), map_size=map_size)
+        frame_idx = 0
+        fmt = "012d"
+        frame_nlocs: list[int] = []
+        frame_system_ids: list[int] = []
+        first_system_info: dict | None = None
+        sys_id_offset = 0
+        try:
+            for (src_path, metadata), info, index in zip(
+                source_metadata, parsed, indexes, strict=True
+            ):
+                (
+                    frame_idx,
+                    source_system_info,
+                    sys_id_offset,
+                ) = _copy_lmdb_source(
+                    src_path,
+                    metadata,
+                    dst_env,
+                    fmt,
+                    frame_idx,
+                    frame_nlocs,
+                    frame_system_ids,
+                    sys_id_offset,
+                    info,
+                    index,
+                    merged,
+                )
+                if first_system_info is None:
+                    first_system_info = source_system_info
 
-        merged_meta = {
-            "nframes": frame_idx,
-            "frame_idx_fmt": fmt,
-            "system_info": first_system_info or {},
-            "frame_nlocs": frame_nlocs,
-            "frame_system_ids": frame_system_ids,
-        }
-        if merged is not None:
-            merged_meta["label_availability"] = merged.to_metadata(frame_idx)
-        if merged_type_map is not None:
-            merged_meta["type_map"] = merged_type_map
-        with dst_env.begin(write=True) as transaction:
-            transaction.put(
-                b"__metadata__",
-                msgpack.packb(merged_meta, use_bin_type=True),
-            )
-    finally:
-        dst_env.close()
+            merged_meta = {
+                "nframes": frame_idx,
+                "frame_idx_fmt": fmt,
+                "system_info": first_system_info or {},
+                "frame_nlocs": frame_nlocs,
+                "frame_system_ids": frame_system_ids,
+            }
+            if merged is not None:
+                merged_meta["label_availability"] = merged.to_metadata(frame_idx)
+            if merged_type_map is not None:
+                merged_meta["type_map"] = merged_type_map
+            with dst_env.begin(write=True) as transaction:
+                transaction.put(
+                    b"__metadata__",
+                    msgpack.packb(merged_meta, use_bin_type=True),
+                )
+        finally:
+            dst_env.close()
+
+        if destination.exists():
+            _validate_merge_destination(destination, check_records=True)
+            backup = Path(tempfile.mkdtemp(dir=destination.parent))
+            original = backup / "original"
+            try:
+                destination.rename(original)
+            except OSError:
+                backup.rmdir()
+                raise
+            try:
+                staged.rename(destination)
+            except BaseException:
+                original.rename(destination)
+                backup.rmdir()
+                raise
+            shutil.rmtree(backup)
+        else:
+            staged.rename(destination)
 
     nloc_counts: dict[int, int] = {}
     for n in frame_nlocs:
