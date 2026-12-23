@@ -40,6 +40,10 @@ from deepmd.dpmodel.train.checkpoint import (
 )
 from deepmd.pt.train.training import Trainer as PTTrainer
 from deepmd.pt.train.wrapper import ModelWrapper as PTModelWrapper
+from deepmd.pt_expt.train.checkpoint import (
+    publish_checkpoint,
+    write_checkpoint,
+)
 from deepmd.pt_expt.train.ema import (
     EMA_CHECKPOINT_KEY,
     EMA_VALIDATION_STATE_KEY,
@@ -386,12 +390,25 @@ def _distributed_checkpoint_worker(rank, rendezvous, directory):
                         parameter.grad = torch.ones_like(parameter)
                     trainer.optimizer.step()
                     trainer.nonfinite_grad_guard.update(torch.tensor(1.0, device="cpu"))
-                    with patch.object(
-                        trainer,
-                        "_collect_checkpoint_states",
-                        wraps=trainer._collect_checkpoint_states,
-                    ) as collect:
+                    with (
+                        patch.object(
+                            trainer,
+                            "_collect_checkpoint_states",
+                            wraps=trainer._collect_checkpoint_states,
+                        ) as collect,
+                        patch(
+                            "deepmd.pt_expt.train.training.write_checkpoint",
+                            wraps=write_checkpoint,
+                        ) as write,
+                        patch(
+                            "deepmd.pt_expt.train.training.publish_checkpoint",
+                            wraps=publish_checkpoint,
+                        ) as publish,
+                    ):
                         save(2)
+                    if backend == "pt_expt" and rank != 0:
+                        write.assert_not_called()
+                        publish.assert_not_called()
                     expected_calls = 2 if boundary == "regular" else 1
                     if stage == 0 and rank != 0:
                         expected_calls = 0
@@ -440,3 +457,39 @@ def test_rank_local_failure_precedes_zero_checkpoint_collectives(tmp_path):
             if process.is_alive():
                 process.kill()
                 process.join(timeout=10)
+
+
+@pytest.mark.parametrize("absolute", [True, False])
+def test_checkpoint_publication_survives_interrupted_save(
+    tmp_path, monkeypatch, absolute
+):
+    monkeypatch.chdir(tmp_path)
+    trainer = _make_trainer("pt_expt", tmp_path)
+    prefix = Path("run/model.ckpt")
+    if absolute:
+        prefix = tmp_path / prefix
+    store = CheckpointStore(
+        prefix, save_dir=Path("models"), max_keep=1, pointer_file="checkpoint"
+    )
+    trainer.ckpt_store = store
+    trainer.save_checkpoint(1)
+    latest = Path("models/model.ckpt.pt")
+    explicit = store.path_for(1)
+    original = explicit.read_bytes()
+
+    def interrupt(state, path):
+        Path(path).write_bytes(b"partial")
+        raise OSError("interrupted")
+
+    with (
+        patch("torch.save", side_effect=interrupt),
+        pytest.raises(OSError, match="interrupted"),
+    ):
+        trainer.save_checkpoint(1)
+    for path in (latest, explicit, Path("run/model.ckpt.pt")):
+        assert path.read_bytes() == original
+        assert "optimizer" in torch.load(path, weights_only=True)
+    assert Path("checkpoint").read_text() == str(explicit)
+    trainer.save_checkpoint(2)
+    assert not explicit.exists()
+    assert latest.read_bytes() == store.path_for(2).read_bytes()

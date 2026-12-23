@@ -157,6 +157,10 @@ from deepmd.pt_expt.model.edge_transform_output import (
 from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
 )
+from deepmd.pt_expt.train.checkpoint import (
+    publish_checkpoint,
+    write_checkpoint,
+)
 from deepmd.pt_expt.train.element_rows import (
     ElementRowReduction,
 )
@@ -3409,15 +3413,13 @@ class Trainer(AbstractTrainer):
         ckpt_path = self.ckpt_store.path_for(step)
         self._save_checkpoint_to_path(ckpt_path, step=step, data_progress=data_progress)
         if self.rank == 0:
-            self.ckpt_store.publish(ckpt_path)
-            self.ckpt_store.prune(ckpt_path)
+            publish_checkpoint(self.ckpt_store, ckpt_path)
             log.info(f"Saved model to {ckpt_path}")
         if self.model_ema is not None:
             ema_path = self.ema_ckpt_store.path_for(step)
             self._save_checkpoint_to_path(ema_path, step=step, use_ema_weights=True)
             if self.rank == 0:
-                self.ema_ckpt_store.publish(ema_path)
-                self.ema_ckpt_store.prune(ema_path)
+                publish_checkpoint(self.ema_ckpt_store, ema_path)
 
     def _save_full_validation_checkpoint(
         self,
@@ -3523,8 +3525,7 @@ class Trainer(AbstractTrainer):
             state[DATA_PROGRESS_CHECKPOINT_KEY] = data_progress
         if include_ema_state and self.model_ema is not None:
             state[EMA_CHECKPOINT_KEY] = self.model_ema.state_dict()
-        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(state, ckpt_path)
+        write_checkpoint(state, ckpt_path)
 
     def _collect_checkpoint_states(
         self,

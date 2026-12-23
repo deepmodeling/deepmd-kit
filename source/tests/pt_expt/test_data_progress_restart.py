@@ -1535,3 +1535,18 @@ def test_tensorboard_closes_after_curve_error(tmp_path, monkeypatch, training_fa
         trainer.run()
     writer.close.assert_called_once()
     assert trainer.writer is None
+
+
+@pytest.mark.parametrize("name", ["model.ckpt.pt", "model.ckpt-3.pt"])
+def test_save_dir_restart(tmp_path, monkeypatch, name):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(numb_steps=3, save_freq=3, save_dir="models")
+    _record_training(get_trainer(deepcopy(config)))
+    config["training"]["numb_steps"] = 6
+    restarted = get_trainer(config, restart_model=str(Path("models") / name))
+    assert restarted.start_step == 3
+    _record_training(restarted)
+    assert Path("models/model.ckpt-6.pt").is_file()
