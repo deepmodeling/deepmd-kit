@@ -18,10 +18,22 @@ from deepmd.utils.spin import (
     parse_spin_scheme,
 )
 from deepmd.utils.type_map import (
-    get_index_between_two_maps as get_index_between_two_maps,
+    get_index_between_two_maps,
+    map_atom_exclude_types,
+    map_pair_exclude_types,
 )
-from deepmd.utils.type_map import map_atom_exclude_types as map_atom_exclude_types
-from deepmd.utils.type_map import map_pair_exclude_types as map_pair_exclude_types
+
+__all__ = [
+    "FinetuneRuleBuilder",
+    "FinetuneRuleItem",
+    "get_finetune_rule_single",
+    "get_finetune_rules_from_model_params",
+    "get_index_between_two_maps",
+    "map_atom_exclude_types",
+    "map_pair_exclude_types",
+    "warn_configuration_mismatch_during_finetune",
+    "warn_descriptor_config_differences",
+]
 
 log = logging.getLogger(__name__)
 
