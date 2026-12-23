@@ -171,10 +171,10 @@ def calc_model_devi_v(
             # if real virial is not given, the magnitude is calculated from mean value of four models
             # See DeepPotModelDevi::compute_relative_std_v
             # See also Eq. 72 in DeePMD-kit v2 paepr
-            magnitude = np.linalg.norm(np.mean(vs, axis=0), axis=-1)
+            magnitude = np.linalg.norm(np.mean(vs, axis=0), axis=-1, keepdims=True)
         else:
             # otherwise, the magnitude is calculated from the real virial
-            magnitude = np.linalg.norm(real_v, axis=-1)
+            magnitude = np.linalg.norm(real_v, axis=-1, keepdims=True)
         vs_devi /= magnitude + relative
     max_devi_v = np.max(vs_devi, axis=-1)
     min_devi_v = np.min(vs_devi, axis=-1)
