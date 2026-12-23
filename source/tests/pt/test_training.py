@@ -386,6 +386,16 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                     device=device,
                 )
                 atype = torch.tensor([[0, 1]], device=device)
+                model.zero_grad(set_to_none=True)
+                output = model(coord, atype)
+                loss = output["force"].sum()
+                if kind == "direct_force_ener":
+                    loss = loss + output["energy"].sum()
+                loss.backward()
+                for name, param in model.get_fitting_net().named_parameters():
+                    if param.requires_grad:
+                        self.assertIsNotNone(param.grad, name)
+
                 path = os.path.join(directory, "model.pth")
                 torch.jit.script(model).save(path)
                 result = torch.jit.load(path)(coord, atype)

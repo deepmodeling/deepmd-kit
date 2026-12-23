@@ -146,8 +146,9 @@ class EnergyFittingNetDirect(Fitting):
         )
         self.register_buffer("bias_atom_e", bias_atom_e)
 
+        n_networks = 1 if self.use_tebd else self.ntypes
         filter_layers_dipole = []
-        for type_i in range(self.ntypes):
+        for type_i in range(n_networks):
             one = ResidualDeep(
                 type_i,
                 dim_descrpt,
@@ -162,7 +163,7 @@ class EnergyFittingNetDirect(Fitting):
         self.return_energy = return_energy
         filter_layers = []
         if self.return_energy:
-            for type_i in range(self.ntypes):
+            for type_i in range(n_networks):
                 bias_type = 0.0 if self.use_tebd else bias_atom_e[type_i]
                 one = ResidualDeep(
                     type_i, dim_descrpt, neuron, bias_type, resnet_dt=resnet_dt
