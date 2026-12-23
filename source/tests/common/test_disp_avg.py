@@ -299,6 +299,7 @@ def test_restart_starts_a_fresh_metric_window(
     [
         ("Adam", False),
         ("HybridMuon", False),
+        ("HybridMuon", True),
         ("AdaMuon", False),
         ("AdaMuon", True),
     ],
@@ -318,7 +319,7 @@ def test_pt_legacy_zero_lr_restart(
     trainer = get_trainer(deepcopy(config))
     if matrix_only:
         for param in trainer.wrapper.parameters():
-            if param.ndim < 2:
+            if param.ndim != 2 or min(param.shape) < 2:
                 param.requires_grad_(False)
     trainer.run()
     checkpoint = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
@@ -326,7 +327,14 @@ def test_pt_legacy_zero_lr_restart(
     if matrix_only:
         states = checkpoint["optimizer"]["state"].values()
         assert bool(states) == bool(completed)
-        assert all("v_buffer" in state and "step" not in state for state in states)
+        for state in states:
+            assert "momentum_buffer" in state
+            assert ("v_buffer" in state) == (optimizer == "AdaMuon")
+            assert "step" not in state and "bias_correction1" not in state
+        assert all(
+            float(group.get("beta1_pow_device", 1.0)) == 1.0
+            for group in checkpoint["optimizer"]["param_groups"]
+        )
     saved_steps = info.pop("completed_steps")
     assert saved_steps == completed
     info["lr"] = 0.0
@@ -347,8 +355,9 @@ def test_pt_legacy_zero_lr_restart(
         )
         return
     if optimizer == "HybridMuon":
+        adam_steps = 3 - completed if matrix_only else 3
         assert any(
-            float(g.get("beta1_pow_device", 1.0)) == pytest.approx(0.9**3)
+            float(g.get("beta1_pow_device", 1.0)) == pytest.approx(0.9**adam_steps)
             for g in resumed.optimizer.param_groups
         )
         return
