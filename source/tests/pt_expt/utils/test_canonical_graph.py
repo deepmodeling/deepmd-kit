@@ -28,6 +28,10 @@ from deepmd.pt_expt.utils.canonical_graph import (
     validate_reciprocal_canonical_graph,
 )
 
+from .graph_fixtures import (
+    padded_storage,
+)
+
 
 def _generic_graph(physical_edge_count: int) -> NeighborGraph:
     storage_count = physical_edge_count + 2
@@ -80,6 +84,35 @@ def test_reordering_invalidates_csr(in_place: bool) -> None:
         canonical_graph_from_neighbor_graph(reordered)
     rebuilt = attach_edge_csr(reordered, 2, canonicalize=True)
     torch.testing.assert_close(rebuilt.edge_vec, graph.edge_vec)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_compact_replacement_preserves_source_order(device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    center = torch.tensor([0, 0, 1, 1, 2, 2], device=device)
+    source = torch.tensor([1, 2, 0, 2, 0, 1], device=device)
+    coord = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.9, 0.0, 0.0], [0.0, 2.1, 0.0]], device=device
+    )
+    graph = canonical_graph_from_pairs(
+        center,
+        source,
+        coord[source] - coord[center],
+        torch.tensor([3], device=device),
+        3,
+    )
+    assert (
+        replace(graph, edge_vec=graph.edge_vec.clone()).source_order
+        is graph.source_order
+    )
+    order = torch.tensor([1, 0, 2, 3, 4, 5], device=device)
+    with pytest.raises(TypeError, match="canonical_graph_from_pairs"):
+        replace(
+            graph,
+            source=source[order].to(graph.source.dtype),
+            edge_vec=graph.edge_vec[order],
+        )
 
 
 def test_compact_graph_requires_a_factory() -> None:
@@ -343,14 +376,7 @@ def test_neighbor_graph_view_spreads_guards_over_the_nodes(
     )
     reserved = compact.source.shape[0]
     storage = reserved + 5
-    compact = replace(
-        compact,
-        source=torch.cat((compact.source, compact.source.new_zeros(5))),
-        edge_vec=torch.cat((compact.edge_vec, compact.edge_vec.new_zeros(5, 3))),
-        source_order=torch.cat(
-            (compact.source_order, torch.arange(reserved, storage, device=device))
-        ),
-    )
+    compact = padded_storage(compact, 5)
     view = neighbor_graph_from_canonical(compact, 4)
     assert view.edge_index.shape == (2, storage)
     assert view.destination_sorted

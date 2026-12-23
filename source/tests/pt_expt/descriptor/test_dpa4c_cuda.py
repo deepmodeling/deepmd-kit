@@ -51,6 +51,9 @@ from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
     op_available,
 )
 
+from ..utils.graph_fixtures import (
+    padded_storage,
+)
 from .test_dpa4c_cpu import (
     _restrict_scalar_rank,
 )
@@ -1444,27 +1447,6 @@ def test_rows_shared_among_warps_match_the_reference(
         )
 
 
-def _padded_storage(graph: Any, slots: int) -> Any:
-    """Return ``graph`` with ``slots`` guard slots past its edge storage.
-
-    The guard slots hold zero bond vectors and the identity entries of the
-    source order, and belong to no row of either CSR, as the guard slots of a
-    storage that a candidate count sizes do.
-    """
-    storage = graph.source.shape[0]
-    order = torch.arange(
-        storage, storage + slots, dtype=torch.int64, device=graph.source.device
-    )
-    return dataclasses.replace(
-        graph,
-        source=torch.cat([graph.source, graph.source.new_zeros(slots)]),
-        edge_vec=torch.cat([graph.edge_vec, graph.edge_vec.new_zeros(slots, 3)]),
-        source_order=torch.cat(
-            [graph.source_order, order.to(graph.source_order.dtype)]
-        ),
-    )
-
-
 @_GPU
 @pytest.mark.parametrize("spin", [False, True])
 def test_bond_prefetch_leaves_every_output_unchanged(spin: bool) -> None:
@@ -1480,7 +1462,7 @@ def test_bond_prefetch_leaves_every_output_unchanged(spin: bool) -> None:
     waves of single 24-row blocks per multiprocessor, which takes the
     co-scheduled blocks. Each system evaluates on its own edge storage, whose
     bond vectors fit in L2, and on the same storage with guard slots that carry
-    it past the L2 size (`_padded_storage`), and every output of the two agrees
+    it past the L2 size (`padded_storage`), and every output of the two agrees
     bit for bit.
     """
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
@@ -1528,7 +1510,7 @@ def test_bond_prefetch_leaves_every_output_unchanged(spin: bool) -> None:
             dpa4c_canonical_compress_energy_force(
                 descriptor, fitting, edges, atype, fitting.bias_atom_e[:, 0], moments
             )
-            for edges in (graph, _padded_storage(graph, prefetch_slots - storage))
+            for edges in (graph, padded_storage(graph, prefetch_slots - storage))
         ]
         for index, (compact, padded) in enumerate(zip(*outputs, strict=True)):
             assert torch.equal(compact, padded), (node_count, index)
@@ -5307,7 +5289,7 @@ def test_further_block_scans_take_their_rows_from_the_graph(
             dpa4c_canonical_compress_energy_force(
                 descriptor, fitting, edges, atype, fitting.bias_atom_e[:, 0]
             )
-            for edges in (graph, _padded_storage(graph, 9 * storage))
+            for edges in (graph, padded_storage(graph, 9 * storage))
         ]
         for index, (compact, padded) in enumerate(zip(*outputs, strict=True)):
             assert torch.equal(compact, padded), (node_count, index)

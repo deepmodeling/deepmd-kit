@@ -81,9 +81,6 @@ def canonical_index_values(storage: torch.Tensor) -> torch.Tensor:
     return (storage.to(torch.int64) << shift).sum(-1)
 
 
-_COMPACT = object()
-
-
 @dataclass(frozen=True)
 class CanonicalGraph:
     """Store a cutoff-compacted destination-major graph without redundant fields.
@@ -127,17 +124,17 @@ class CanonicalGraph:
     destination_row_ptr: torch.Tensor
     source_row_ptr: torch.Tensor
     source_order: torch.Tensor
-    _origin: object = field(kw_only=True, repr=False, compare=False)
+    _origin: torch.Tensor = field(kw_only=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self._origin is not _COMPACT:
+        if self._origin is not self.source:
             raise TypeError(
                 "Use canonical_graph_from_neighbor_graph or canonical_graph_from_pairs"
             )
 
     @classmethod
     def _from_tensors(cls, **tensors: torch.Tensor) -> CanonicalGraph:
-        return cls(_origin=_COMPACT, **tensors)
+        return cls(_origin=tensors["source"], **tensors)
 
 
 @dataclass(frozen=True)
