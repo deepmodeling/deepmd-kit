@@ -206,10 +206,11 @@ class VesinNeighborList(NeighborList):
 #     ghosts and wins consistently above 4,096 across single- and
 #     multi-threaded runs.
 #   - CUDA / accelerators: torch.unique's radix sort and output-size host sync
-#     dominate small and medium boxes; build+backward breaks even around ~270k
-#     ghosts (~12k condensed atoms), with net latency and memory gains above.
+#     dominate full model evaluations through ~435k ghosts (~24k condensed
+#     atoms on high-bandwidth GPUs) and turn net faster past ~500k-635k ghosts
+#     (~35k-41k atoms), so keep the direct path below 524,288 ghost edges.
 _MIN_GHOSTS_FOR_DEDUP_CPU = 4096
-_MIN_GHOSTS_FOR_DEDUP_GPU = 262_144
+_MIN_GHOSTS_FOR_DEDUP_GPU = 524_288
 
 
 def _deduplicate_ghosts(

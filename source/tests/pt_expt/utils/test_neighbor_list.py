@@ -611,7 +611,7 @@ def _make_dense_periodic_system() -> _PeriodicSystem:
     """128 random atoms in an 11 A box (~5,532 periodic ghost edges).
 
     Sits between _MIN_GHOSTS_FOR_DEDUP_CPU (4,096) and _MIN_GHOSTS_FOR_DEDUP_GPU
-    (262,144), so the same typed fixture verifies default CPU deduplication,
+    (524,288), so the same typed fixture verifies default CPU deduplication,
     forced CUDA deduplication, and default CUDA direct-path skipping.
     """
     rng = np.random.default_rng(42)
@@ -685,7 +685,7 @@ def test_vesin_builder_deduplicates_periodic_ghosts(device_type: str) -> None:
     assert ghost_edges > uniq_pairs.shape[0]
 
     # On CPU this crosses the default threshold naturally; on CUDA lower the
-    # GPU threshold so the full CUDA dedup path is exercised without a 12k box.
+    # GPU threshold so the full CUDA dedup path is exercised on a compact box.
     ctx = (
         patch.object(vnl, "_MIN_GHOSTS_FOR_DEDUP_GPU", 1)
         if device_type != "cpu"
