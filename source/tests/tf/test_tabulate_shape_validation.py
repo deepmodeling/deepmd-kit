@@ -339,6 +339,160 @@ class TestTabulateShapeValidation(unittest.TestCase):
             ):
                 sess.run(oversized_em_op)
 
+    def test_rejects_flattened_index_range_above_int_max(self) -> None:
+        """Reject shapes whose dimensions fit int32 individually but overflow flattened int32 indexing."""
+        # required_rows = 200,000,001 (non-sym) / 400,000,001 (sym); with
+        # last_layer_size=2 and 6 coefficients per feature, the table element
+        # count exceeds INT_MAX even though every dimension fits int32.
+        huge_table_info = tf.constant(
+            [0.0, 200000000.0, 200000000.0, 1.0, 1.0], dtype=tf.float64
+        )
+        empty_em_x = tf.zeros((0, 1), dtype=tf.float64)
+        empty_em_a = tf.zeros((0, 1, 4), dtype=tf.float64)
+        empty_two = tf.zeros((0, 2), dtype=tf.float64)
+        empty_desc_a = tf.zeros((0, 4, 2), dtype=tf.float64)
+
+        empty_em_t = tf.zeros((0, 1, 1), dtype=tf.float64)
+        empty_desc_t = tf.zeros((0, 2), dtype=tf.float64)
+
+        empty_em_r = tf.zeros((0, 1), dtype=tf.float64)
+        empty_desc_r = tf.zeros((0, 1, 2), dtype=tf.float64)
+
+        table_overflow_ops = {
+            "se_a": op_module.tabulate_fusion_se_a(
+                self.table, huge_table_info, empty_em_x, empty_em_a, last_layer_size=2
+            ),
+            "se_a_grad": op_module.tabulate_fusion_se_a_grad(
+                self.table,
+                huge_table_info,
+                empty_em_x,
+                empty_em_a,
+                empty_desc_a,
+                empty_desc_a,
+            ),
+            "se_a_grad_grad": op_module.tabulate_fusion_se_a_grad_grad(
+                self.table,
+                huge_table_info,
+                empty_em_x,
+                empty_em_a,
+                empty_em_x,
+                empty_em_a,
+                empty_desc_a,
+                is_sorted=True,
+            ),
+            "se_atten": op_module.tabulate_fusion_se_atten(
+                self.table,
+                huge_table_info,
+                empty_em_x,
+                empty_em_a,
+                empty_two,
+                last_layer_size=2,
+                is_sorted=True,
+            ),
+            "se_atten_grad": op_module.tabulate_fusion_se_atten_grad(
+                self.table,
+                huge_table_info,
+                empty_em_x,
+                empty_em_a,
+                empty_two,
+                empty_desc_a,
+                empty_desc_a,
+                is_sorted=True,
+            ),
+            "se_atten_grad_grad": op_module.tabulate_fusion_se_atten_grad_grad(
+                self.table,
+                huge_table_info,
+                empty_em_x,
+                empty_em_a,
+                empty_two,
+                empty_em_x,
+                empty_em_a,
+                empty_two,
+                empty_desc_a,
+                is_sorted=True,
+            ),
+            "se_t": op_module.tabulate_fusion_se_t(
+                self.table, huge_table_info, empty_em_x, empty_em_t, last_layer_size=2
+            ),
+            "se_t_grad": op_module.tabulate_fusion_se_t_grad(
+                self.table,
+                huge_table_info,
+                empty_em_x,
+                empty_em_t,
+                empty_desc_t,
+                empty_desc_t,
+            ),
+            "se_t_grad_grad": op_module.tabulate_fusion_se_t_grad_grad(
+                self.table,
+                huge_table_info,
+                empty_em_x,
+                empty_em_t,
+                empty_em_x,
+                empty_em_t,
+                empty_desc_t,
+            ),
+            "se_r": op_module.tabulate_fusion_se_r(
+                self.table, huge_table_info, empty_em_r, last_layer_size=2
+            ),
+            "se_r_grad": op_module.tabulate_fusion_se_r_grad(
+                self.table, huge_table_info, empty_em_r, empty_desc_r, empty_desc_r
+            ),
+            "se_r_grad_grad": op_module.tabulate_fusion_se_r_grad_grad(
+                self.table, huge_table_info, empty_em_r, empty_em_r, empty_desc_r
+            ),
+        }
+
+        # Zero-neighbor inputs allocate 0 bytes while the output descriptor
+        # shape exceeds 2^31 - 1 elements (fails before allocating output).
+        wide_table = tf.zeros((8, 6 * 512), dtype=tf.float64)
+        wide_table_info = tf.constant([0.0, 1.0, 2.0, 0.5, 0.5], dtype=tf.float64)
+        descriptor_overflow_ops = {
+            "se_a": op_module.tabulate_fusion_se_a(
+                wide_table,
+                wide_table_info,
+                tf.zeros((1100000, 0), dtype=tf.float64),
+                tf.zeros((1100000, 0, 4), dtype=tf.float64),
+                last_layer_size=512,
+            ),
+            "se_atten": op_module.tabulate_fusion_se_atten(
+                wide_table,
+                wide_table_info,
+                tf.zeros((1100000, 0), dtype=tf.float64),
+                tf.zeros((1100000, 0, 4), dtype=tf.float64),
+                tf.zeros((1100000, 0), dtype=tf.float64),
+                last_layer_size=512,
+                is_sorted=True,
+            ),
+            "se_t": op_module.tabulate_fusion_se_t(
+                wide_table,
+                wide_table_info,
+                tf.zeros((4200000, 0), dtype=tf.float64),
+                tf.zeros((4200000, 0, 1), dtype=tf.float64),
+                last_layer_size=512,
+            ),
+        }
+
+        with tf.Session() as sess:
+            for name, op in table_overflow_ops.items():
+                with (
+                    self.subTest(table_op=name),
+                    self.assertRaisesRegex(
+                        tf.errors.InvalidArgumentError,
+                        "required table size exceeds the supported 32-bit integer range",
+                    ),
+                ):
+                    sess.run(op)
+
+            for name, op in descriptor_overflow_ops.items():
+                with (
+                    self.subTest(descriptor_op=name),
+                    self.assertRaisesRegex(
+                        tf.errors.InvalidArgumentError,
+                        "descriptor flattened index range exceeds the supported 32-bit integer range",
+                    ),
+                ):
+                    sess.run(op)
+
     def test_rejects_mismatched_gradient_shape(self) -> None:
         gradients = op_module.tabulate_fusion_se_a_grad(
             self.table,

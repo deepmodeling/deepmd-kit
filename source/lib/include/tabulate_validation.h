@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <string>
 
@@ -22,10 +23,42 @@ inline bool tabulate_checked_product(const int64_t lhs,
 }
 
 // Native tabulation kernels accept 32-bit int dimensions (nloc, nnei,
-// last_layer_size). Validate non-negative int64 tensor sizes before narrowing
-// them so oversized CPU dimensions cannot wrap modulo 2^32.
+// last_layer_size) and compute flattened element offsets in signed 32-bit int.
+// Validate non-negative int64 tensor sizes before narrowing them so oversized
+// CPU/GPU dimensions cannot wrap modulo 2^32.
 inline bool tabulate_fits_native_int(const int64_t value) {
   return value >= 0 && value <= std::numeric_limits<int>::max();
+}
+
+// Validate that every dimension fits in a non-negative 32-bit int and that the
+// flattened element count fits in signed 32-bit int (the offset type used by
+// the native CPU/GPU tabulation kernels).
+//
+// When any dimension is zero, the tensor is empty and no native kernel loop
+// body indexes into it, so the flattened extent is 0 even if non-zero sibling
+// dimensions would otherwise multiply past INT_MAX.
+inline bool tabulate_checked_native_int_extent(
+    const std::initializer_list<int64_t> dims, int64_t& extent) {
+  for (const int64_t dim : dims) {
+    if (!tabulate_fits_native_int(dim)) {
+      return false;
+    }
+  }
+  for (const int64_t dim : dims) {
+    if (dim == 0) {
+      extent = 0;
+      return true;
+    }
+  }
+  int64_t product = 1;
+  for (const int64_t dim : dims) {
+    if (!tabulate_checked_product(product, dim, product) ||
+        !tabulate_fits_native_int(product)) {
+      return false;
+    }
+  }
+  extent = product;
+  return true;
 }
 
 // Validate the five table metadata values consumed by the native tabulation
@@ -173,7 +206,8 @@ bool tabulate_required_table_rows(const FPTYPE* table_info,
 }
 
 // Convert the validated row count into the flattened coefficient count while
-// guarding the multiplication used by both framework wrappers.
+// guarding the 32-bit int table offset arithmetic used by all native CPU/GPU
+// tabulation kernels (table[table_idx * last_layer_size * 6 + 6 * kk + c]).
 inline bool tabulate_required_table_elements(const int64_t required_rows,
                                              const int64_t last_layer_size,
                                              int64_t& required_elements,
@@ -187,12 +221,161 @@ inline bool tabulate_required_table_elements(const int64_t required_rows,
     error = "last_layer_size exceeds the supported 32-bit integer range";
     return false;
   }
-  int64_t feature_elements = 0;
-  if (!tabulate_checked_product(last_layer_size, coefficients_per_feature,
-                                feature_elements) ||
-      !tabulate_checked_product(required_rows, feature_elements,
-                                required_elements)) {
-    error = "required table size exceeds the supported integer range";
+  if (!tabulate_checked_native_int_extent(
+          {required_rows, last_layer_size, coefficients_per_feature},
+          required_elements)) {
+    error = "required table size exceeds the supported 32-bit integer range";
+    return false;
+  }
+  return true;
+}
+
+// Validate SE-A / SE-Attention dimensions and all flattened tensor extents
+// indexed with signed 32-bit int offsets by the native CPU/GPU forward, grad,
+// and grad_grad kernels:
+// - em_x / dy_dem_x / dz_dy_dem_x:     [nloc, nnei] (including the ago lookup
+//                                       ii * nnei + nnei - 1, whose additive
+//                                       intermediate reaches nloc * nnei)
+// - em / dy_dem / dz_dy_dem:           [nloc, nnei, ndescrpt]
+// - descriptor / dy / dz_dy:           [nloc, ndescrpt, last_layer_size]
+// - two_embed / dy_dtwo / dz_dy_dtwo:  [nloc, nnei, last_layer_size]
+//                                       (checked when has_two_embed is true)
+inline bool tabulate_validate_se_a_index_ranges(const int64_t nloc,
+                                                const int64_t nnei,
+                                                const int64_t ndescrpt,
+                                                const int64_t last_layer_size,
+                                                const bool has_two_embed,
+                                                int64_t& neighbor_count,
+                                                int64_t& two_embed_elements,
+                                                std::string& error) {
+  if (!tabulate_fits_native_int(nloc) || !tabulate_fits_native_int(nnei) ||
+      ndescrpt <= 0 || !tabulate_fits_native_int(ndescrpt)) {
+    error = "em dimensions exceed the supported 32-bit integer range";
+    return false;
+  }
+  if (last_layer_size <= 0) {
+    error = "last_layer_size must be positive";
+    return false;
+  }
+  if (!tabulate_fits_native_int(last_layer_size)) {
+    error = "last_layer_size exceeds the supported 32-bit integer range";
+    return false;
+  }
+  if (!tabulate_checked_native_int_extent({nloc, nnei}, neighbor_count)) {
+    error =
+        "em_x flattened index range exceeds the supported 32-bit integer range";
+    return false;
+  }
+  int64_t em_elements = 0;
+  if (!tabulate_checked_native_int_extent({nloc, nnei, ndescrpt},
+                                          em_elements)) {
+    error =
+        "em flattened index range exceeds the supported 32-bit integer range";
+    return false;
+  }
+  int64_t descriptor_elements = 0;
+  if (!tabulate_checked_native_int_extent({nloc, ndescrpt, last_layer_size},
+                                          descriptor_elements)) {
+    error =
+        "descriptor flattened index range exceeds the supported 32-bit integer "
+        "range";
+    return false;
+  }
+  two_embed_elements = 0;
+  if (has_two_embed && !tabulate_checked_native_int_extent(
+                           {nloc, nnei, last_layer_size}, two_embed_elements)) {
+    error =
+        "two_embed flattened index range exceeds the supported 32-bit integer "
+        "range";
+    return false;
+  }
+  return true;
+}
+
+// Validate SE-T / SE-T-TEBD dimensions and all flattened tensor extents
+// indexed with signed 32-bit int offsets by the native CPU/GPU forward, grad,
+// and grad_grad kernels:
+// - em / em_x / dy_dem / dy_dem_x / dz_dy_dem / dz_dy_dem_x:
+//     [nloc, nnei_i, nnei_j]
+// - descriptor / dy / dz_dy:
+//     [nloc, nnei_i, nnei_j, last_layer_size] when preserve_neighbor_dims is
+//     true (SE-T-TEBD), or [nloc, last_layer_size] otherwise (SE-T).
+inline bool tabulate_validate_se_t_index_ranges(
+    const int64_t nloc,
+    const int64_t nnei_i,
+    const int64_t nnei_j,
+    const int64_t last_layer_size,
+    const bool preserve_neighbor_dims,
+    int64_t& em_elements,
+    std::string& error) {
+  if (!tabulate_fits_native_int(nloc) || !tabulate_fits_native_int(nnei_i) ||
+      !tabulate_fits_native_int(nnei_j)) {
+    error = "em dimensions exceed the supported 32-bit integer range";
+    return false;
+  }
+  if (last_layer_size <= 0) {
+    error = "last_layer_size must be positive";
+    return false;
+  }
+  if (!tabulate_fits_native_int(last_layer_size)) {
+    error = "last_layer_size exceeds the supported 32-bit integer range";
+    return false;
+  }
+  if (!tabulate_checked_native_int_extent({nloc, nnei_i, nnei_j},
+                                          em_elements)) {
+    error =
+        "em flattened index range exceeds the supported 32-bit integer range";
+    return false;
+  }
+  int64_t descriptor_elements = 0;
+  const bool descriptor_ok =
+      preserve_neighbor_dims
+          ? tabulate_checked_native_int_extent(
+                {nloc, nnei_i, nnei_j, last_layer_size}, descriptor_elements)
+          : tabulate_checked_native_int_extent({nloc, last_layer_size},
+                                               descriptor_elements);
+  if (!descriptor_ok) {
+    error =
+        "descriptor flattened index range exceeds the supported 32-bit integer "
+        "range";
+    return false;
+  }
+  return true;
+}
+
+// Validate SE-R dimensions and all flattened tensor extents indexed with
+// signed 32-bit int offsets by the native CPU/GPU forward, grad, and grad_grad
+// kernels:
+// - em / dy_dem / dz_dy_dem:  [nloc, nnei]
+// - descriptor / dy / dz_dy:  [nloc, nnei, last_layer_size]
+inline bool tabulate_validate_se_r_index_ranges(const int64_t nloc,
+                                                const int64_t nnei,
+                                                const int64_t last_layer_size,
+                                                std::string& error) {
+  if (!tabulate_fits_native_int(nloc) || !tabulate_fits_native_int(nnei)) {
+    error = "em dimensions exceed the supported 32-bit integer range";
+    return false;
+  }
+  if (last_layer_size <= 0) {
+    error = "last_layer_size must be positive";
+    return false;
+  }
+  if (!tabulate_fits_native_int(last_layer_size)) {
+    error = "last_layer_size exceeds the supported 32-bit integer range";
+    return false;
+  }
+  int64_t em_elements = 0;
+  if (!tabulate_checked_native_int_extent({nloc, nnei}, em_elements)) {
+    error =
+        "em flattened index range exceeds the supported 32-bit integer range";
+    return false;
+  }
+  int64_t descriptor_elements = 0;
+  if (!tabulate_checked_native_int_extent({nloc, nnei, last_layer_size},
+                                          descriptor_elements)) {
+    error =
+        "descriptor flattened index range exceeds the supported 32-bit integer "
+        "range";
     return false;
   }
   return true;

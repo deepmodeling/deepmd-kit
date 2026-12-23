@@ -279,6 +279,92 @@ def test_cpu_rejects_last_layer_size_above_int_max(op_name: str) -> None:
                 torch.autograd.grad(sum(g.sum() for g in grads), dy)
 
 
+@pytest.mark.parametrize("op_name", OP_NAMES)
+def test_rejects_flattened_table_index_range_above_int_max(op_name: str) -> None:
+    """Forward, first-backward, and second-backward must reject 32-bit table overflow."""
+    tensors, inputs = _inputs(op_name)
+    huge_table_info = torch.tensor(
+        [0.0, 200000000.0, 200000000.0, 1.0, 1.0],
+        dtype=torch.float64,
+        device="cpu",
+    )
+
+    bad_forward = dict(tensors)
+    bad_forward["table_info"] = huge_table_info
+    with pytest.raises(
+        RuntimeError,
+        match="required table size exceeds the supported 32-bit integer range",
+    ):
+        _forward(op_name, bad_forward)
+
+    for derivative_order in (1, 2):
+        table_info_ptr = tensors["table_info"].data_ptr()
+
+        def unpack(tensor: torch.Tensor) -> torch.Tensor:
+            if tensor.data_ptr() == table_info_ptr:
+                return huge_table_info
+            return tensor
+
+        hooks = torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, unpack)
+        if derivative_order == 1:
+            with hooks:
+                desc = _forward(op_name, tensors)
+            with pytest.raises(
+                RuntimeError,
+                match="required table size exceeds the supported 32-bit integer range",
+            ):
+                torch.autograd.grad(desc.sum(), inputs)
+        else:
+            desc = _forward(op_name, tensors)
+            dy = torch.ones_like(desc, requires_grad=True)
+            with hooks:
+                grads = torch.autograd.grad(desc, inputs, dy, create_graph=True)
+            with pytest.raises(
+                RuntimeError,
+                match="required table size exceeds the supported 32-bit integer range",
+            ):
+                torch.autograd.grad(sum(g.sum() for g in grads), dy)
+
+
+def test_forward_rejects_flattened_descriptor_index_range_above_int_max() -> None:
+    """Forward ops must reject flattened descriptor extents > INT_MAX before allocation."""
+    table = torch.zeros((8, 6 * 512), dtype=torch.float64, device=env.DEVICE)
+    table_info = torch.tensor(
+        [0.0, 1.0, 2.0, 0.5, 0.5], dtype=torch.float64, device="cpu"
+    )
+    empty_em_x_a = torch.zeros((1100000, 0), dtype=torch.float64, device=env.DEVICE)
+    empty_em_a = torch.zeros((1100000, 0, 4), dtype=torch.float64, device=env.DEVICE)
+    empty_two = torch.zeros((1100000, 0), dtype=torch.float64, device=env.DEVICE)
+
+    with pytest.raises(
+        RuntimeError,
+        match="descriptor flattened index range exceeds the supported 32-bit integer range",
+    ):
+        torch.ops.deepmd.tabulate_fusion_se_a(
+            table, table_info, empty_em_x_a, empty_em_a, 512
+        )
+
+    with pytest.raises(
+        RuntimeError,
+        match="descriptor flattened index range exceeds the supported 32-bit integer range",
+    ):
+        torch.ops.deepmd.tabulate_fusion_se_atten(
+            table, table_info, empty_em_x_a, empty_em_a, empty_two, 512, True
+        )
+
+    with pytest.raises(
+        RuntimeError,
+        match="descriptor flattened index range exceeds the supported 32-bit integer range",
+    ):
+        torch.ops.deepmd.tabulate_fusion_se_t(
+            table,
+            table_info,
+            torch.zeros((4200000, 0), dtype=torch.float64, device=env.DEVICE),
+            torch.zeros((4200000, 0, 1), dtype=torch.float64, device=env.DEVICE),
+            512,
+        )
+
+
 class _DummyTabulate(BaseTabulate):
     """Minimal concrete BaseTabulate for testing producer grid alignment."""
 

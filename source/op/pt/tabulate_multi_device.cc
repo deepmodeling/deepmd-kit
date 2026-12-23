@@ -134,21 +134,20 @@ void CheckTabulateSeAInputs(const torch::Tensor& table_tensor,
   // An empty neighbor axis (nnei == 0) is a valid empty reduction (for example
   // in compressed models with a zero sel entry) and is handled by the shared
   // native SE-A CPU/GPU kernels by returning zeros.
-  TORCH_CHECK(deepmd::tabulate_fits_native_int(em_tensor.size(0)) &&
-                  deepmd::tabulate_fits_native_int(em_tensor.size(1)),
-              "em dimensions exceed the supported 32-bit integer range");
-  const int64_t neighbor_count = em_tensor.numel() / em_tensor.size(2);
+  int64_t neighbor_count = 0;
+  int64_t expected_two_embed_elements = 0;
+  std::string error;
+  TORCH_CHECK(deepmd::tabulate_validate_se_a_index_ranges(
+                  em_tensor.size(0), em_tensor.size(1), em_tensor.size(2),
+                  last_layer_size, two_embed_tensor.defined(), neighbor_count,
+                  expected_two_embed_elements, error),
+              error);
   TORCH_CHECK(em_x_tensor.dim() == 2 && em_x_tensor.numel() == neighbor_count,
               "em_x must be rank 2 and contain nloc * nnei values");
   CheckTabulateDataTensor(em_x_tensor, table_tensor, "em_x");
   CheckTabulateDataTensor(em_tensor, table_tensor, "em");
   if (two_embed_tensor.defined()) {
     TORCH_CHECK(two_embed_tensor.dim() == 2, "two_embed must be rank 2");
-    int64_t expected_two_embed_elements = 0;
-    TORCH_CHECK(
-        deepmd::tabulate_checked_product(neighbor_count, last_layer_size,
-                                         expected_two_embed_elements),
-        "two_embed element count exceeds the supported integer range");
     TORCH_CHECK(two_embed_tensor.numel() == expected_two_embed_elements,
                 "two_embed must contain nloc * nnei * last_layer_size values");
     CheckTabulateDataTensor(two_embed_tensor, table_tensor, "two_embed");
@@ -160,16 +159,20 @@ void CheckTabulateSeTInputs(const torch::Tensor& table_tensor,
                             const torch::Tensor& table_info_tensor,
                             const torch::Tensor& em_x_tensor,
                             const torch::Tensor& em_tensor,
-                            const int64_t last_layer_size) {
+                            const int64_t last_layer_size,
+                            const bool preserve_neighbor_dims) {
   CheckTabulateTable<FPTYPE>(table_tensor, table_info_tensor, last_layer_size,
                              true);
   TORCH_CHECK(em_tensor.dim() == 3, "em must be rank 3");
-  TORCH_CHECK(deepmd::tabulate_fits_native_int(em_tensor.size(0)) &&
-                  deepmd::tabulate_fits_native_int(em_tensor.size(1)) &&
-                  deepmd::tabulate_fits_native_int(em_tensor.size(2)),
-              "em dimensions exceed the supported 32-bit integer range");
+  int64_t expected_em_elements = 0;
+  std::string error;
   TORCH_CHECK(
-      em_x_tensor.dim() == 2 && em_x_tensor.numel() == em_tensor.numel(),
+      deepmd::tabulate_validate_se_t_index_ranges(
+          em_tensor.size(0), em_tensor.size(1), em_tensor.size(2),
+          last_layer_size, preserve_neighbor_dims, expected_em_elements, error),
+      error);
+  TORCH_CHECK(
+      em_x_tensor.dim() == 2 && em_x_tensor.numel() == expected_em_elements,
       "em_x must be rank 2 and contain the same number of values as em");
   CheckTabulateDataTensor(em_x_tensor, table_tensor, "em_x");
   CheckTabulateDataTensor(em_tensor, table_tensor, "em");
@@ -183,9 +186,10 @@ void CheckTabulateSeRInputs(const torch::Tensor& table_tensor,
   CheckTabulateTable<FPTYPE>(table_tensor, table_info_tensor, last_layer_size,
                              false);
   TORCH_CHECK(em_tensor.dim() == 2, "em must be rank 2");
-  TORCH_CHECK(deepmd::tabulate_fits_native_int(em_tensor.size(0)) &&
-                  deepmd::tabulate_fits_native_int(em_tensor.size(1)),
-              "em dimensions exceed the supported 32-bit integer range");
+  std::string error;
+  TORCH_CHECK(deepmd::tabulate_validate_se_r_index_ranges(
+                  em_tensor.size(0), em_tensor.size(1), last_layer_size, error),
+              error);
   CheckTabulateDataTensor(em_tensor, table_tensor, "em");
 }
 
@@ -537,7 +541,7 @@ void TabulateFusionSeTGradForward(const torch::Tensor& table_tensor,
     ValidateGpuLastLayerSize(last_layer_size);
   }
   CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
-                                 em_tensor, last_layer_size);
+                                 em_tensor, last_layer_size, false);
   CheckTabulateTensorShape(descriptor_tensor, table_tensor,
                            {em_tensor.size(0), last_layer_size}, "descriptor");
   CheckTabulateTensorShape(dy_tensor, table_tensor, descriptor_tensor.sizes(),
@@ -602,7 +606,7 @@ void TabulateFusionSeTGradGradForward(const torch::Tensor& table_tensor,
     ValidateGpuLastLayerSize(last_layer_size);
   }
   CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
-                                 em_tensor, last_layer_size);
+                                 em_tensor, last_layer_size, false);
   CheckTabulateTensorShape(descriptor_tensor, table_tensor,
                            {em_tensor.size(0), last_layer_size}, "descriptor");
   CheckTabulateTensorShape(dz_dy_dem_x_tensor, table_tensor,
@@ -721,7 +725,7 @@ void TabulateFusionSeTTebdGradForward(const torch::Tensor& table_tensor,
     ValidatePositiveLastLayerSize(last_layer_size);
   }
   CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
-                                 em_tensor, last_layer_size);
+                                 em_tensor, last_layer_size, true);
   CheckTabulateTensorShape(descriptor_tensor, table_tensor,
                            {em_tensor.size(0), em_tensor.size(1),
                             em_tensor.size(2), last_layer_size},
@@ -787,7 +791,7 @@ void TabulateFusionSeTTebdGradGradForward(
     ValidatePositiveLastLayerSize(last_layer_size);
   }
   CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
-                                 em_tensor, last_layer_size);
+                                 em_tensor, last_layer_size, true);
   CheckTabulateTensorShape(descriptor_tensor, table_tensor,
                            {em_tensor.size(0), em_tensor.size(1),
                             em_tensor.size(2), last_layer_size},
@@ -1536,7 +1540,7 @@ class TabulateFusionSeTOp
     CheckTabulateDevices(table_tensor, table_info_tensor,
                          {{"em_x", em_x_tensor}, {"em", em_tensor}});
     CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
-                                   em_tensor, last_layer_size);
+                                   em_tensor, last_layer_size, false);
     // allocate output tensors
     auto options = torch::TensorOptions()
                        .dtype(table_tensor.dtype())
@@ -1857,7 +1861,7 @@ class TabulateFusionSeTTebdOp
     CheckTabulateDevices(table_tensor, table_info_tensor,
                          {{"em_x", em_x_tensor}, {"em", em_tensor}});
     CheckTabulateSeTInputs<FPTYPE>(table_tensor, table_info_tensor, em_x_tensor,
-                                   em_tensor, last_layer_size);
+                                   em_tensor, last_layer_size, true);
     // allocate output tensors
     auto options = torch::TensorOptions()
                        .dtype(table_tensor.dtype())

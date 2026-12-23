@@ -239,23 +239,20 @@ deepmd::tf_compat::Status ValidateTabulateSeAInputs(
   // An empty neighbor axis (nnei == 0) is a valid empty reduction (for example
   // in compressed models with a zero sel entry) and is handled by the shared
   // native SE-A CPU/GPU kernels by returning zeros.
-  if (!deepmd::tabulate_fits_native_int(em_tensor.dim_size(0)) ||
-      !deepmd::tabulate_fits_native_int(em_tensor.dim_size(1))) {
-    return deepmd::tf_compat::InvalidArgument(
-        "em dimensions exceed the supported 32-bit integer range");
+  int64_t neighbor_count = 0;
+  int64_t expected_two_embed_elements = 0;
+  std::string error;
+  if (!deepmd::tabulate_validate_se_a_index_ranges(
+          em_tensor.dim_size(0), em_tensor.dim_size(1), 4, last_layer_size,
+          two_embed_tensor != nullptr, neighbor_count,
+          expected_two_embed_elements, error)) {
+    return deepmd::tf_compat::InvalidArgument(error);
   }
-  const int64_t neighbor_count = em_tensor.NumElements() / 4;
   if (em_x_tensor.dims() != 2 || em_x_tensor.NumElements() != neighbor_count) {
     return deepmd::tf_compat::InvalidArgument(
         "em_x must be rank 2 and contain nloc * nnei values");
   }
   if (two_embed_tensor != nullptr) {
-    int64_t expected_two_embed_elements = 0;
-    if (!deepmd::tabulate_checked_product(neighbor_count, last_layer_size,
-                                          expected_two_embed_elements)) {
-      return deepmd::tf_compat::InvalidArgument(
-          "two_embed element count exceeds the supported integer range");
-    }
     if (two_embed_tensor->dims() != 2 ||
         two_embed_tensor->NumElements() != expected_two_embed_elements) {
       return deepmd::tf_compat::InvalidArgument(
@@ -281,14 +278,15 @@ deepmd::tf_compat::Status ValidateTabulateSeTInputs(
   if (em_tensor.dims() != 3) {
     return deepmd::tf_compat::InvalidArgument("em must be rank 3");
   }
-  if (!deepmd::tabulate_fits_native_int(em_tensor.dim_size(0)) ||
-      !deepmd::tabulate_fits_native_int(em_tensor.dim_size(1)) ||
-      !deepmd::tabulate_fits_native_int(em_tensor.dim_size(2))) {
-    return deepmd::tf_compat::InvalidArgument(
-        "em dimensions exceed the supported 32-bit integer range");
+  int64_t expected_em_elements = 0;
+  std::string error;
+  if (!deepmd::tabulate_validate_se_t_index_ranges(
+          em_tensor.dim_size(0), em_tensor.dim_size(1), em_tensor.dim_size(2),
+          last_layer_size, false, expected_em_elements, error)) {
+    return deepmd::tf_compat::InvalidArgument(error);
   }
   if (em_x_tensor.dims() != 2 ||
-      em_x_tensor.NumElements() != em_tensor.NumElements()) {
+      em_x_tensor.NumElements() != expected_em_elements) {
     return deepmd::tf_compat::InvalidArgument(
         "em_x must be rank 2 and contain the same number of values as em");
   }
@@ -309,10 +307,11 @@ deepmd::tf_compat::Status ValidateTabulateSeRInputs(
   if (em_tensor.dims() != 2) {
     return deepmd::tf_compat::InvalidArgument("em must be rank 2");
   }
-  if (!deepmd::tabulate_fits_native_int(em_tensor.dim_size(0)) ||
-      !deepmd::tabulate_fits_native_int(em_tensor.dim_size(1))) {
-    return deepmd::tf_compat::InvalidArgument(
-        "em dimensions exceed the supported 32-bit integer range");
+  std::string error;
+  if (!deepmd::tabulate_validate_se_r_index_ranges(em_tensor.dim_size(0),
+                                                   em_tensor.dim_size(1),
+                                                   last_layer_size, error)) {
+    return deepmd::tf_compat::InvalidArgument(error);
   }
   return deepmd::tf_compat::Status();
 }
