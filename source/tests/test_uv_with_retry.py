@@ -277,9 +277,12 @@ sys.exit(2)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires POSIX bash tools")
-@pytest.mark.parametrize("invalid_value", ["abc", "-1"])
+@pytest.mark.parametrize(
+    "invalid_value",
+    ["abc", "-1", "9223372036854775808", "0009223372036854775808"],
+)
 def test_rejects_invalid_retry_max(tmp_path: Path, invalid_value: str):
-    """Non-numeric UV_RETRY_MAX fails fast before invoking uv."""
+    """Non-numeric or overflowing UV_RETRY_MAX fails fast before invoking uv."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _write_mock_uv(
@@ -299,3 +302,50 @@ Path("attempts.txt").write_text("1")
     assert res.returncode == 2
     assert f"Invalid UV_RETRY_MAX: {invalid_value}" in res.stderr
     assert not (tmp_path / "attempts.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires POSIX bash tools")
+@pytest.mark.parametrize(
+    ("print_existing_dir", "mktemp_exit"),
+    [
+        pytest.param(True, 1, id="nonzero-with-stdout-path"),
+        pytest.param(False, 1, id="nonzero-empty-stdout"),
+        pytest.param(False, 0, id="zero-empty-stdout"),
+    ],
+)
+def test_exits_immediately_when_mktemp_fails(
+    tmp_path: Path, print_existing_dir: bool, mktemp_exit: int
+):
+    """Wrapper exits before trap/FIFO/uv setup if mktemp -d fails or prints nothing."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sentinel_dir = tmp_path / "existing_dir"
+    sentinel_dir.mkdir()
+    sentinel = sentinel_dir / "keep.txt"
+    sentinel.write_text("keep")
+
+    stdout_line = f"{sentinel_dir}\n" if print_existing_dir else ""
+    mktemp_bin = bin_dir / "mktemp"
+    mktemp_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"sys.stdout.write({stdout_line!r})\n"
+        f"sys.exit({mktemp_exit})\n"
+    )
+    mktemp_bin.chmod(0o755)
+    _write_mock_uv(
+        bin_dir,
+        """
+from pathlib import Path
+
+Path("attempts.txt").write_text("1")
+""",
+    )
+
+    res = _run_wrapper(tmp_path, bin_dir, ["pip", "install", "foo"])
+    assert res.returncode == 1
+    assert "Failed to create temporary directory" in res.stderr
+    assert not (tmp_path / "attempts.txt").exists()
+    # Sentinel and directory contents must be untouched (no trap cleanup or FIFO).
+    assert sentinel.read_text() == "keep"
+    assert [path.name for path in sentinel_dir.iterdir()] == ["keep.txt"]

@@ -154,14 +154,29 @@ jobs:
           capability=$(nvidia-smi --id=0 --query-gpu=compute_cap --format=csv,noheader)
           wheel=cu128
           if (( ${capability%%.*} < 8 )); then wheel=cu126; fi
-          # Prefer PyPI (files.pythonhosted.org) for transitive nvidia-* CUDA
-          # wheels and resolve only torch itself from download.pytorch.org so
-          # installs do not stall on pypi.nvidia.com timeouts.
+          # Pin torch alone to the explicit PyTorch index so every transitive
+          # dependency (including nvidia-*-cu12 wheels) must resolve from PyPI
+          # instead of falling back to download.pytorch.org or pypi.nvidia.com.
+          manifest_dir=$(mktemp -d) && [ -n "$manifest_dir" ] || exit 1
+          trap 'rm -rf "$manifest_dir"' EXIT
+          cat >"$manifest_dir/pyproject.toml" <<EOF
+          [project]
+          name = "torch-cuda-ci"
+          version = "0.0.0"
+          dependencies = ["torch==2.11.0+$wheel"]
+
+          [[tool.uv.index]]
+          name = "pytorch"
+          url = "https://download.pytorch.org/whl/$wheel"
+          explicit = true
+
+          [tool.uv.sources]
+          torch = { index = "pytorch" }
+          EOF
           source/install/uv_with_retry.sh pip install --system \
-            --index https://pypi.org/simple \
-            --index "https://download.pytorch.org/whl/$wheel" \
-            --index-strategy unsafe-best-match \
-            "torch==2.11.0+$wheel"
+            --no-config \
+            --default-index https://pypi.org/simple \
+            -r "$manifest_dir/pyproject.toml"
       - run: |
           torch_version=$(python -c 'from importlib.metadata import version; print(version("torch"))')
           source/install/uv_with_retry.sh pip install --system -e '.[torch,test]' "torch==$torch_version"

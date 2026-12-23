@@ -21,8 +21,18 @@ case "${max_retries}" in
 	exit 2
 	;;
 esac
+# Reject values with >18 significant digits so Bash's signed 64-bit integer
+# comparison (`[ "${attempt}" -ge "${max_retries}" ]`) cannot overflow.
+significant="${max_retries#"${max_retries%%[!0]*}"}"
+if [ "${#significant}" -gt 18 ]; then
+	echo "Invalid UV_RETRY_MAX: ${max_retries}" >&2
+	exit 2
+fi
 
-tmpdir=$(mktemp -d)
+if ! tmpdir=$(mktemp -d) || [ -z "${tmpdir}" ]; then
+	echo "Failed to create temporary directory for uv stderr capture" >&2
+	exit 1
+fi
 tmpstderr="${tmpdir}/stderr.log"
 tmpfifo="${tmpdir}/stderr.fifo"
 trap 'rm -rf "${tmpdir}"' EXIT
