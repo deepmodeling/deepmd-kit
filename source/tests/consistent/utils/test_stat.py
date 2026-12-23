@@ -95,7 +95,12 @@ def test_output_stats_cache_depends_on_model_predictions(
         pytest.fail("Absolute output statistics must remain reusable")
 
     restored, _ = compute(
-        no_sampling, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset_bias
+        no_sampling,
+        NTYPES,
+        ["energy"],
+        stat_file_path=path,
+        preset_bias=preset_bias,
+        atom_exclude_types=[],
     )
     np.testing.assert_array_equal(
         as_numpy(restored["energy"]), as_numpy(original["energy"])
@@ -119,7 +124,12 @@ def test_output_stats_cache_depends_on_model_predictions(
         assert not list(fresh_dir.iterdir())
 
     restored, _ = compute(
-        no_sampling, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset_bias
+        no_sampling,
+        NTYPES,
+        ["energy"],
+        stat_file_path=path,
+        preset_bias=preset_bias,
+        atom_exclude_types=[],
     )
     np.testing.assert_array_equal(
         as_numpy(restored["energy"]), as_numpy(original["energy"])
@@ -140,7 +150,12 @@ def test_output_stats_cache_depends_on_model_predictions(
             sampled, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset
         )
         restored = compute(
-            no_sampling, NTYPES, ["energy"], stat_file_path=path, preset_bias=preset
+            no_sampling,
+            NTYPES,
+            ["energy"],
+            stat_file_path=path,
+            preset_bias=preset,
+            atom_exclude_types=[],
         )
         for reference, computed, cached in zip(expected, actual, restored, strict=True):
             np.testing.assert_allclose(
@@ -623,3 +638,46 @@ class TestComputeOutputStatNoMutationPD:
         np.testing.assert_array_equal(
             sampled_pd[0][natoms_key].numpy(), pd_natoms_before
         )
+
+
+@pytest.mark.parametrize("intensive", [True, False])
+def test_no_retained_frames(intensive: bool) -> None:
+    sampled, _, _ = _make_data(True, False, True, [])
+    with pytest.raises(RuntimeError, match="no retained frames"):
+        compute_output_stats_dp(
+            sampled,
+            NTYPES,
+            ["energy"],
+            intensive=intensive,
+            stats_distinguish_types=False,
+            atom_exclude_types=list(range(NTYPES)),
+        )
+
+
+@pytest.mark.parametrize(("intensive", "expected"), [(True, 2.0), (False, -0.5)])
+def test_masked_residual(intensive, expected):
+    from deepmd.dpmodel.utils.stat import (
+        compute_output_stats,
+    )
+
+    batch = {
+        "find_p": 1.0,
+        "natoms": np.array([[3, 3, 2, 1]]),
+        "atype": np.array([[0, 0, 1]]),
+        "coord": np.zeros((1, 9)),
+        "box": np.eye(3).reshape(1, 9),
+        "p": np.array([[5.0]]),
+    }
+
+    def forward(*args, **kwargs):
+        return {"p": np.array([[[2.0], [4.0], [0.0]]]), "mask": np.array([[1, 1, 0]])}
+
+    bias, _ = compute_output_stats(
+        [batch],
+        2,
+        ["p"],
+        intensive=intensive,
+        atom_exclude_types=[1],
+        model_forward=forward,
+    )
+    np.testing.assert_allclose(bias["p"].flatten(), [expected, 0])

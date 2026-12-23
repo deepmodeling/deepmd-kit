@@ -202,6 +202,7 @@ def test_update_mode_recomputes_partial_output_group(tmp_path: Path) -> None:
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=path,
+            atom_exclude_types=[],
         )
 
         sampler.assert_called_once_with()
@@ -215,7 +216,11 @@ def test_update_mode_recomputes_partial_output_group(tmp_path: Path) -> None:
             "std_atom_energy",
             "std_atom_property",
             "preset_bias_energy",
+            "output_type_mask_energy",
+            "output_fitting_mode_energy",
             "preset_bias_property",
+            "output_type_mask_property",
+            "output_fitting_mode_property",
         }
         assert not np.all(file["bias_atom_energy"][:] == 100.0)
 
@@ -233,6 +238,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=path,
+            atom_exclude_types=[],
         )
 
     sampler.assert_called_once_with()
@@ -243,6 +249,8 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             "bias_atom_energy",
             "std_atom_energy",
             "preset_bias_energy",
+            "output_type_mask_energy",
+            "output_fitting_mode_energy",
         }
     original = target.read_bytes()
 
@@ -257,6 +265,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=path,
+            atom_exclude_types=[],
         )
 
     sampler.assert_not_called()
@@ -325,10 +334,13 @@ def test_interrupted_preset_write_requires_recovery(
                 ["energy"],
                 path,
                 preset_bias=preset,
+                atom_exclude_types=[],
             )
     with open_stat_file(StatFileSpec(target)) as path:
         sampler = Mock(return_value=sampled)
-        actual = compute_output_stats(sampler, 2, ["energy"], path, preset_bias=preset)
+        actual = compute_output_stats(
+            sampler, 2, ["energy"], path, preset_bias=preset, atom_exclude_types=[]
+        )
         sampler.assert_called_once_with()
         expected = compute_output_stats(sampled, 2, ["energy"], preset_bias=preset)
         for reference, result in zip(expected, actual, strict=True):
@@ -350,6 +362,7 @@ def test_read_mode_rejects_entirely_missing_output_pair(tmp_path: Path) -> None:
                 ntypes=2,
                 keys=["energy", "property"],
                 stat_file_path=path,
+                atom_exclude_types=[],
             )
 
     sampler.assert_not_called()
@@ -361,6 +374,8 @@ def test_update_mode_preserves_absent_output_pair(tmp_path: Path) -> None:
         file.create_dataset("bias_atom_energy", data=np.zeros((2, 1)))
         file.create_dataset("std_atom_energy", data=np.ones((2, 1)))
         file.create_dataset("preset_bias_energy", data=np.empty(0))
+        file.create_dataset("output_fitting_mode_energy", data=[True, False])
+        file.create_dataset("output_type_mask_energy", data=np.ones(2, dtype=bool))
     original = target.read_bytes()
 
     sampler = Mock()
@@ -371,6 +386,7 @@ def test_update_mode_preserves_absent_output_pair(tmp_path: Path) -> None:
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=path,
+            atom_exclude_types=[],
         )
 
     sampler.assert_not_called()
@@ -396,28 +412,50 @@ def test_output_stats_presets_respect_output_and_read_mode(
     no_sampling = Mock(side_effect=AssertionError("A cache hit must not sample data"))
     with open_stat_file(StatFileSpec(target, "read")) as path:
         actual, _ = compute_output_stats(
-            no_sampling, 2, ["property"], path, preset_bias=changed
+            no_sampling,
+            2,
+            ["property"],
+            path,
+            preset_bias=changed,
+            atom_exclude_types=[],
         )
         np.testing.assert_array_equal(actual["property"], expected["property"])
         with pytest.raises(ValueError, match=r"different preset.*energy"):
-            compute_output_stats(no_sampling, 2, ["energy"], path, preset_bias=changed)
+            compute_output_stats(
+                no_sampling,
+                2,
+                ["energy"],
+                path,
+                preset_bias=changed,
+                atom_exclude_types=[],
+            )
     no_sampling.assert_not_called()
 
     with open_stat_file(StatFileSpec(target)) as path:
         sampler = Mock(return_value=sampled)
         actual, _ = compute_output_stats(
-            sampler, 2, ["energy"], path, preset_bias=changed
+            sampler, 2, ["energy"], path, preset_bias=changed, atom_exclude_types=[]
         )
         sampler.assert_called_once_with()
         fresh, _ = compute_output_stats(sampled, 2, ["energy"], preset_bias=changed)
         np.testing.assert_allclose(actual["energy"], fresh["energy"])
     with open_stat_file(StatFileSpec(target, "read")) as path:
         actual, _ = compute_output_stats(
-            no_sampling, 2, ["property"], path, preset_bias=preset
+            no_sampling,
+            2,
+            ["property"],
+            path,
+            preset_bias=preset,
+            atom_exclude_types=[],
         )
         np.testing.assert_array_equal(actual["property"], expected["property"])
         restored, _ = compute_output_stats(
-            no_sampling, 2, ["energy"], path, preset_bias={"energy": [None, 2.0]}
+            no_sampling,
+            2,
+            ["energy"],
+            path,
+            preset_bias={"energy": [None, 2.0]},
+            atom_exclude_types=[],
         )
         np.testing.assert_array_equal(restored["energy"], fresh["energy"])
 
@@ -437,12 +475,15 @@ def test_output_stats_without_preset_record_require_recomputation(
                 2,
                 ["energy"],
                 path,
+                atom_exclude_types=[],
             )
     sampled = energy_stat_sample()
     expected = compute_output_stats(sampled, 2, ["energy"])
     with open_stat_file(StatFileSpec(target)) as path:
         sampler = Mock(return_value=sampled)
-        actual = compute_output_stats(sampler, 2, ["energy"], path)
+        actual = compute_output_stats(
+            sampler, 2, ["energy"], path, atom_exclude_types=[]
+        )
         sampler.assert_called_once_with()
         for reference, result in zip(expected, actual, strict=True):
             np.testing.assert_array_equal(result["energy"], reference["energy"])

@@ -334,3 +334,37 @@ class TestGetReduStatScanner(unittest.TestCase):
         self.assertIsNone(get_redu_stat_scanner(unittest.mock.Mock()))
         self.assertIsNone(get_redu_stat_scanner(lambda: []))
         self.assertIsNone(get_redu_stat_scanner([{}]))
+
+
+def test_sampled_fit_excludes_empty_rows():
+    from deepmd.utils.out_stat import (
+        compute_stats_do_not_distinguish_types,
+        sampled_fit_rmse,
+        sampled_redu_stats,
+    )
+
+    data = [
+        {
+            "natoms": np.array([[2, 2, 1, 1], [2, 2, 2, 0], [2, 2, 0, 2]]),
+            "energy": np.array([[3.0], [4.0], [0.0]]),
+        }
+    ]
+    counts, labels = sampled_redu_stats(
+        data,
+        ["energy"],
+        {"energy": [0]},
+        np.asarray,
+        False,
+        np.array([1, 0]),
+        None,
+        distinguish_types=False,
+    )
+    bias, std = compute_stats_do_not_distinguish_types(
+        labels["energy"], counts["energy"], intensive=False
+    )
+    np.testing.assert_allclose(bias, 2.5)
+    np.testing.assert_allclose(std, 0.5)
+    atoms = np.array([[2, 0], [0, 0]])
+    fitted = np.array([4.0, 0.0])
+    assert sampled_fit_rmse(atoms, np.array([4.0, 0.0]), fitted, True) == 0.0
+    assert sampled_fit_rmse(atoms, np.array([8.0, 0.0]), fitted, False) == 0.0

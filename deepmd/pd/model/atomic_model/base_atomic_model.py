@@ -596,6 +596,7 @@ class BaseAtomicModel(paddle.nn.Layer, BaseAtomicModel_):
             rcond=self.rcond,
             stats_distinguish_types=distinguish_types,
             intensive=self.get_intensive(),
+            atom_exclude_types=self.atom_exclude_types,
         )
         self._store_out_stat(out_bias, out_std, add=change)
 

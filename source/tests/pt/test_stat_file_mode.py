@@ -45,7 +45,7 @@ from deepmd.utils.out_stat import (
 )
 from deepmd.utils.stat_file import (
     StatFileSpec,
-    load_output_stat_full_scan,
+    _output_scan_versions,
     open_stat_file,
 )
 
@@ -157,6 +157,8 @@ def test_full_scan_replaces_a_sampled_cache(tmp_path: Path) -> None:
             "bias_atom_energy",
             "std_atom_energy",
             "preset_bias_energy",
+            "output_type_mask_energy",
+            "output_fitting_mode_energy",
         }
 
     # those values were estimated from batches, which is what the flag exists
@@ -174,7 +176,7 @@ def test_full_scan_replaces_a_sampled_cache(tmp_path: Path) -> None:
 
 def _full_scan_claim(stat_file: Path) -> bool:
     with open_stat_file(StatFileSpec(str(stat_file), "read")) as stat_path:
-        return load_output_stat_full_scan(stat_path)
+        return bool(_output_scan_versions(stat_path, ["energy"])["energy"])
 
 
 def _compute_energy_stats(stat_file: Path, sampler: Mock) -> np.ndarray:
@@ -185,6 +187,7 @@ def _compute_energy_stats(stat_file: Path, sampler: Mock) -> np.ndarray:
             ntypes=2,
             keys=["energy"],
             stat_file_path=stat_path,
+            atom_exclude_types=[],
         )
     return bias["energy"].cpu().numpy()
 
@@ -203,7 +206,7 @@ def test_sampled_recompute_withdraws_the_full_scan_claim(tmp_path: Path) -> None
     assert not np.allclose(sampled, 7.0)
 
 
-def test_interrupted_replacement_drops_the_full_scan_claim(tmp_path: Path) -> None:
+def test_incomplete_full_scan_is_refitted_after_interruption(tmp_path: Path) -> None:
     stat_file = tmp_path / "stat.hdf5"
     _compute_energy_stats(stat_file, _energy_scan_sampler(7.0))
     assert _full_scan_claim(stat_file)
@@ -219,9 +222,9 @@ def test_interrupted_replacement_drops_the_full_scan_claim(tmp_path: Path) -> No
     ):
         _compute_energy_stats(stat_file, Mock(return_value=_energy_stat_sample()))
 
-    # the claim describes values that were about to be overwritten, so it must
-    # not outlive them: a lost claim only costs a rescan, a stale one is wrong
-    assert not _full_scan_claim(stat_file)
+    np.testing.assert_allclose(
+        _compute_energy_stats(stat_file, _energy_scan_sampler(9.0)), 9.0
+    )
 
 
 def test_default_stat_file_mode_remains_writable(tmp_path: Path) -> None:
@@ -290,6 +293,7 @@ def test_read_stat_file_mode_rejects_incomplete_statistics_cache(
                 ntypes=1,
                 keys=["energy"],
                 stat_file_path=stat_path,
+                atom_exclude_types=[],
             )
 
 
@@ -301,6 +305,8 @@ def test_read_stat_file_mode_loads_complete_cache_from_two_readers(
         file.create_dataset("bias_atom_energy", data=np.zeros((1, 1)))
         file.create_dataset("std_atom_energy", data=np.ones((1, 1)))
         file.create_dataset("preset_bias_energy", data=np.empty(0))
+        file.create_dataset("output_type_mask_energy", data=np.ones(1, dtype=bool))
+        file.create_dataset("output_fitting_mode_energy", data=[True, False])
 
     spec = StatFileSpec(str(stat_file), "read")
     with open_stat_file(spec) as reader_one, open_stat_file(spec) as reader_two:
@@ -312,6 +318,7 @@ def test_read_stat_file_mode_loads_complete_cache_from_two_readers(
                 ntypes=1,
                 keys=["energy"],
                 stat_file_path=reader,
+                atom_exclude_types=[],
             )
             assert bias["energy"].shape == (1, 1)
             assert std["energy"].shape == (1, 1)
@@ -364,6 +371,7 @@ def test_update_mode_recomputes_partial_multi_output_cache(tmp_path: Path) -> No
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=stat_path,
+            atom_exclude_types=[],
         )
 
         assert sample_count == 1
@@ -377,7 +385,11 @@ def test_update_mode_recomputes_partial_multi_output_cache(tmp_path: Path) -> No
             "std_atom_energy",
             "std_atom_property",
             "preset_bias_energy",
+            "output_type_mask_energy",
+            "output_fitting_mode_energy",
             "preset_bias_property",
+            "output_type_mask_property",
+            "output_fitting_mode_property",
         }
         assert not np.all(file["bias_atom_energy"][:] == 100.0)
 
@@ -395,6 +407,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=stat_path,
+            atom_exclude_types=[],
         )
 
     sampler.assert_called_once_with()
@@ -405,6 +418,8 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             "bias_atom_energy",
             "std_atom_energy",
             "preset_bias_energy",
+            "output_type_mask_energy",
+            "output_fitting_mode_energy",
         }
     original = stat_file.read_bytes()
 
@@ -419,6 +434,7 @@ def test_update_mode_replaces_orphaned_output_pair(tmp_path: Path) -> None:
             ntypes=2,
             keys=["energy", "property"],
             stat_file_path=stat_path,
+            atom_exclude_types=[],
         )
 
     sampler.assert_not_called()
@@ -587,7 +603,21 @@ def test_full_delta_bias_includes_late_type_and_preserves_absolute_cache(
     )
 
 
-def test_intensive_delta_bias_excludes_masked_atoms() -> None:
+def _residual_sampler(sampled_frames, all_frames):
+    loader = torch.utils.data.DataLoader(
+        all_frames, batch_size=None, collate_fn=lambda item: item
+    )
+    sampled = Mock(return_value=sampled_frames)
+    sampled.redu_stat_scanner = ReduStatScanner(
+        lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
+            [loader], ntypes, keys, intensive, **kwargs
+        )
+    )
+    return sampled
+
+
+@pytest.mark.parametrize("full_scan", [False, True])
+def test_intensive_delta_bias_excludes_masked_atoms(full_scan) -> None:
     sample = _energy_stat_sample()[0]
     frame = {
         key: value[:1] if isinstance(value, torch.Tensor) else value
@@ -607,26 +637,268 @@ def test_intensive_delta_bias_excludes_masked_atoms() -> None:
         natoms=frame["natoms"].new_tensor([[2, 2, 0, 2]]),
         foo=frame["foo"] + 100,
     )
-    loader = torch.utils.data.DataLoader(
-        [frame, excluded], batch_size=None, collate_fn=lambda item: item
-    )
-    sampled = Mock(return_value=[frame])
-    sampled.redu_stat_scanner = ReduStatScanner(
-        lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
-            [loader], ntypes, keys, intensive, **kwargs
-        )
-    )
-
+    sampled = _residual_sampler([frame], [frame, excluded])
     old_bias = model.get_out_bias().detach().clone()
-    model.change_out_bias(sampled)
+    model.change_out_bias(sampled if full_scan else [frame, excluded])
     delta = (model.get_out_bias() - old_bias).detach().cpu().numpy().ravel()
     np.testing.assert_allclose(delta, [2.0, 0.0])
 
-    loader = torch.utils.data.DataLoader(
-        [excluded], batch_size=None, collate_fn=lambda item: item
-    )
-    sampled.return_value = [excluded]
+    sampled = _residual_sampler([excluded], [excluded])
     before = model.get_out_bias().detach().clone()
     with pytest.raises(RuntimeError, match="Fail to compute stat"):
-        model.change_out_bias(sampled)
+        model.change_out_bias(sampled if full_scan else [excluded])
     torch.testing.assert_close(model.get_out_bias(), before)
+
+
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_residual_fit_with_excluded_frame(distinguish):
+    sample = _energy_stat_sample()[0]
+    frames = []
+    for index, residual in enumerate([2.0, 10.0, 100.0]):
+        frames.append(
+            dict(
+                sample,
+                coord=sample["coord"][:1],
+                atype=torch.full_like(sample["atype"][:1], index),
+                natoms=sample["natoms"].new_tensor(
+                    [[2, 2, *[2 * int(i == index) for i in range(3)]]]
+                ),
+                energy=sample["energy"].new_tensor([[residual + 2.0]]),
+            )
+        )
+    extra = dict(frames[0], energy=torch.full_like(frames[0]["energy"], 20.0))
+    sampled = _residual_sampler(frames, [*frames, extra])
+
+    def forward(coord, atype, box, **kwargs):
+        return {"energy": torch.ones_like(coord[..., :1])}
+
+    for data, expected in ((frames, [1.0, 5.0]), (sampled, [5.0, 5.0])):
+        bias, _ = compute_output_stats(
+            data,
+            3,
+            ["energy"],
+            model_forward=forward,
+            atom_exclude_types=[2],
+            stats_distinguish_types=distinguish,
+        )
+        np.testing.assert_allclose(
+            bias["energy"].cpu().numpy().ravel()[:2],
+            expected if distinguish else [3.0, 3.0],
+        )
+
+
+def test_full_intensive_scan_masks_before_normalization(monkeypatch):
+    from deepmd.pt.utils import (
+        stat,
+    )
+    from deepmd.utils.out_stat import (
+        ReduStatScanner,
+    )
+
+    batch = {
+        "find_energy": 1.0,
+        "natoms": torch.tensor([[2, 2, 1, 1], [1, 1, 0, 1]], device="cpu"),
+        "energy": torch.tensor([[2.0], [99.0]], device="cpu"),
+    }
+    monkeypatch.setattr(stat, "_full_pass_loader", lambda loader: loader)
+    scanner = ReduStatScanner(
+        lambda n, keys, intensive, **kwargs: stat.scan_redu_stats(
+            [[batch]], n, keys, intensive, **kwargs
+        )
+    )
+    for distinguish in (True, False):
+        fitted, _ = compute_output_stats(
+            [batch],
+            2,
+            ["energy"],
+            intensive=True,
+            atom_exclude_types=[1],
+            stats_distinguish_types=distinguish,
+        )
+        assert fitted["energy"].flatten()[0].item() == pytest.approx(2)
+    with pytest.raises(RuntimeError, match="no retained frames"):
+        compute_output_stats(
+            [batch], 2, ["energy"], intensive=True, atom_exclude_types=[0, 1]
+        )
+    result = scanner.scan(2, ["energy"], True, type_mask=np.array([1, 0]))
+    bias, _ = result.stats["energy"].solve()
+    np.testing.assert_allclose(bias.ravel(), [2, 0])
+    assert result.stats["energy"].nframes == 1
+    assert scanner.scan(2, ["energy"], True, type_mask=np.array([0, 1])) is not result
+
+    np.testing.assert_array_equal(result.natoms_total, [1, 2])
+    assert result.nframes == 2
+    sampled = Mock(return_value=[batch])
+    sampled.redu_stat_scanner = scanner
+    bias, _ = compute_output_stats(
+        sampled, 2, ["energy"], intensive=True, atom_exclude_types=[1]
+    )
+    np.testing.assert_allclose(bias["energy"].cpu().numpy().ravel(), [2, 0])
+    with pytest.raises(RuntimeError, match="Fail to compute stat"):
+        compute_output_stats(
+            sampled, 2, ["energy"], intensive=True, atom_exclude_types=[0, 1]
+        )
+
+
+@pytest.mark.parametrize("name", ["stat.hdf5", "stat"])
+def test_partial_intensive_refit_preserves_legacy_outputs(tmp_path, monkeypatch, name):
+    from deepmd.pt.utils import (
+        stat,
+    )
+
+    batch = {
+        "find_p": 1.0,
+        "find_q": 1.0,
+        "natoms": torch.tensor([[2, 2, 1, 1], [1, 1, 0, 1]], device="cpu"),
+        "p": torch.tensor([[2.0], [99.0]], device="cpu"),
+        "q": torch.tensor([[3.0], [99.0]], device="cpu"),
+    }
+    monkeypatch.setattr(stat, "_full_pass_loader", lambda loader: loader)
+    cache = tmp_path / name
+
+    def fit(path, keys, excluded=(1,), *, from_sample=False):
+        system = (
+            dict(batch, atom_exclude_types=list(excluded)) if from_sample else batch
+        )
+        sample = Mock(return_value=[system])
+        sample.redu_stat_scanner = ReduStatScanner(
+            lambda n, keys, intensive, **kwargs: scan_redu_stats(
+                [[batch]], n, keys, intensive, **kwargs
+            )
+        )
+        bias, _ = compute_output_stats(
+            sample,
+            2,
+            keys,
+            stat_file_path=path,
+            intensive=True,
+            atom_exclude_types=None if from_sample else list(excluded),
+        )
+        return [bias[key].flatten().cpu().tolist() for key in keys]
+
+    with open_stat_file(StatFileSpec(str(cache))) as path:
+        path.mkdir(exist_ok=True, parents=True)
+        for key, value in (("p", 4.0), ("q", 6.0)):
+            (path / f"bias_atom_{key}").save_numpy(np.array([[value], [0.0]]))
+            (path / f"std_atom_{key}").save_numpy(np.ones((2, 1)))
+            (path / f"preset_bias_{key}").save_numpy(np.array([]))
+        (path / "output_stat_full_scan").save_numpy(np.array([True]))
+        np.testing.assert_allclose(fit(path, ["p"]), [[2, 0]])
+    with open_stat_file(StatFileSpec(str(cache), "read")) as path:
+        with pytest.raises(ValueError, match="recompute statistics for 'q'"):
+            fit(path, ["p", "q"])
+    with open_stat_file(StatFileSpec(str(cache))) as path:
+        np.testing.assert_allclose(fit(path, ["p", "q"]), [[2, 0], [3, 0]])
+    with open_stat_file(StatFileSpec(str(cache), "read")) as path:
+        np.testing.assert_allclose(fit(path, ["p", "q"]), [[2, 0], [3, 0]])
+
+    for excluded in ([0], [], [1], []):
+        cold = fit(None, ["p"], excluded)
+        with open_stat_file(StatFileSpec(str(cache), "read")) as path:
+            with pytest.raises(ValueError, match="recompute statistics for 'p'"):
+                fit(path, ["p"], excluded)
+            np.testing.assert_allclose(fit(path, ["q"]), [[3, 0]])
+        with open_stat_file(StatFileSpec(str(cache))) as path:
+            np.testing.assert_allclose(fit(path, ["p"], excluded), cold)
+        with open_stat_file(StatFileSpec(str(cache), "read")) as path:
+            np.testing.assert_allclose(fit(path, ["p"], excluded), cold)
+
+    with open_stat_file(StatFileSpec(str(cache))) as path:
+        np.testing.assert_allclose(fit(None, ["p"], from_sample=True), [[2, 0]])
+        np.testing.assert_allclose(fit(path, ["p"], from_sample=True), [[2, 0]])
+    with open_stat_file(StatFileSpec(str(cache), "read")) as path:
+        np.testing.assert_allclose(fit(path, ["p"]), [[2, 0]])
+        with pytest.raises(ValueError, match="recompute statistics for 'p'"):
+            fit(path, ["p"], [], from_sample=True)
+
+
+@pytest.mark.parametrize("name", ["legacy", "legacy.h5"])
+@pytest.mark.parametrize("intensive", [False, True])
+def test_legacy_sampled_mask(tmp_path, name, intensive):
+    from deepmd.pt.utils.stat import (
+        compute_output_stats,
+    )
+
+    batch = {
+        "find_p": 1.0,
+        "natoms": torch.tensor([[2, 2, 1, 1], [2, 2, 2, 0]], device="cpu"),
+        "p": torch.tensor([[3.0], [4.0]], device="cpu"),
+        "atom_exclude_types": [1],
+    }
+    cache = str(tmp_path / name)
+
+    def fit(path, excluded=()):
+        bias, _ = compute_output_stats(
+            [batch],
+            2,
+            ["p"],
+            stat_file_path=path,
+            intensive=intensive,
+            atom_exclude_types=list(excluded),
+        )
+        return bias["p"].flatten().cpu().numpy()
+
+    with open_stat_file(StatFileSpec(cache)) as path:
+        path.mkdir(exist_ok=True, parents=True)
+        (path / "bias_atom_p").save_numpy(np.array([[3.5], [0.0]]))
+        (path / "std_atom_p").save_numpy(np.ones((2, 1)))
+        (path / "preset_bias_p").save_numpy(np.array([]))
+        if intensive:
+            (path / "output_type_mask_p").save_numpy(np.ones(2, dtype=bool))
+    with open_stat_file(StatFileSpec(cache, "read")) as path:
+        with pytest.raises(ValueError, match="recompute statistics for 'p'"):
+            fit(path)
+    with open_stat_file(StatFileSpec(cache)) as path:
+        np.testing.assert_allclose(fit(path), [4, 2] if intensive else [2, 1])
+    with open_stat_file(StatFileSpec(cache, "read")) as path:
+        np.testing.assert_allclose(fit(path), fit(None))
+
+    with open_stat_file(StatFileSpec(cache)) as path:
+        fit(path, [1])
+    with open_stat_file(StatFileSpec(cache, "read")) as path:
+        with pytest.raises(ValueError, match="recompute statistics"):
+            fit(path)
+    with open_stat_file(StatFileSpec(cache)) as path:
+        np.testing.assert_allclose(fit(path), fit(None))
+
+
+@pytest.mark.parametrize("name", ["mode", "mode.h5"])
+@pytest.mark.parametrize("flag", ["distinguish", "intensive"])
+def test_output_stats_fitting_mode(tmp_path, name, flag):
+    from deepmd.pt.utils.stat import (
+        compute_output_stats,
+    )
+
+    cache = str(tmp_path / name)
+    batch = {
+        "find_p": 1.0,
+        "natoms": torch.tensor([[2, 2, 1, 1], [2, 2, 2, 0]], device="cpu"),
+        "p": torch.tensor([[3.0], [4.0]], device="cpu"),
+    }
+
+    def fit(path, distinguish):
+        bias, _ = compute_output_stats(
+            [batch],
+            2,
+            ["p"],
+            stat_file_path=path,
+            atom_exclude_types=[],
+            stats_distinguish_types=distinguish if flag == "distinguish" else True,
+            intensive=flag == "intensive" and not distinguish,
+        )
+        return bias["p"].flatten().cpu().numpy()
+
+    with open_stat_file(StatFileSpec(cache)) as path:
+        np.testing.assert_allclose(fit(path, True), [2, 1])
+    for mode in (False, True):
+        cold = fit(None, mode)
+        np.testing.assert_allclose(
+            cold, [2, 1] if mode else ([4, 2] if flag == "intensive" else [1.75, 1.75])
+        )
+        with open_stat_file(StatFileSpec(cache, "read")) as path:
+            with pytest.raises(ValueError, match="recompute statistics"):
+                fit(path, mode)
+        with open_stat_file(StatFileSpec(cache)) as path:
+            np.testing.assert_allclose(fit(path, mode), cold)
+        with open_stat_file(StatFileSpec(cache, "read")) as path:
+            np.testing.assert_allclose(fit(path, mode), cold)

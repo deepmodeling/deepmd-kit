@@ -16,6 +16,62 @@ from deepmd.env import (
 )
 
 
+def retained_stat_frames(
+    natoms: np.ndarray, type_mask: np.ndarray | None
+) -> tuple[np.ndarray, slice | np.ndarray]:
+    """Return retained atom counts and the corresponding nonempty label rows."""
+    counts = natoms if type_mask is None else natoms * type_mask
+    keep = counts.sum(axis=1) > 0
+    if keep.all():
+        return counts, slice(None)
+    return counts[keep], keep
+
+
+def sampled_redu_stats(
+    sampled: list[dict],
+    keys: Sequence[str],
+    indices: dict,
+    to_numpy: Callable,
+    intensive: bool,
+    type_mask: np.ndarray | None,
+    predictions: dict[str, np.ndarray] | None,
+    *,
+    distinguish_types: bool = True,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Align sampled counts and residual labels after atom exclusions."""
+    counts, labels = {}, {}
+    field = "real_natoms_vec" if "real_natoms_vec" in sampled[0] else "natoms"
+    for key in keys:
+        systems = indices.get(key, [])
+        if not systems:
+            continue
+        atoms = np.concatenate([to_numpy(sampled[i][field])[:, 2:] for i in systems])
+        values = np.concatenate([to_numpy(sampled[i][key]) for i in systems])
+        if predictions is not None:
+            values = values - predictions[key].reshape(values.shape)
+        if intensive or not distinguish_types:
+            atoms, rows = retained_stat_frames(atoms, type_mask)
+            values = values[rows]
+        elif type_mask is not None:
+            atoms *= type_mask
+        counts[key], labels[key] = atoms, values
+    return counts, labels
+
+
+def sampled_fit_rmse(
+    counts: np.ndarray, labels: np.ndarray, bias: np.ndarray, intensive: bool
+) -> float | None:
+    """Compute per-atom error on frames with retained atoms."""
+    atoms = counts.sum(axis=1, keepdims=True)
+    keep = atoms[:, 0] > 0
+    if not keep.any():
+        return None
+    fit = counts[keep] @ bias.reshape(counts.shape[1], -1)
+    target = labels.reshape(len(counts), -1)[keep]
+    error = fit / atoms[keep] - target if intensive else (fit - target) / atoms[keep]
+    return float(np.sqrt(np.mean(np.square(error))))
+
+
 def compute_stats_from_redu(
     output_redu: np.ndarray,
     natoms: np.ndarray,
@@ -392,12 +448,27 @@ class ReduStatScanner:
         self._cache: dict[tuple, ReduScanResult] = {}
 
     def scan(
-        self, ntypes: int, keys: Sequence[str], intensive: bool = False
+        self,
+        ntypes: int,
+        keys: Sequence[str],
+        intensive: bool = False,
+        *,
+        type_mask: np.ndarray | None = None,
     ) -> ReduScanResult:
         """Return the statistics for *keys*, scanning the data once per request."""
-        cache_key = (ntypes, tuple(keys), bool(intensive))
+        mask = (
+            tuple(bool(value) for value in type_mask)
+            if intensive and type_mask is not None and not np.all(type_mask)
+            else None
+        )
+        cache_key = (ntypes, tuple(keys), bool(intensive), mask)
         if cache_key not in self._cache:
-            self._cache[cache_key] = self._scan_fn(ntypes, tuple(keys), bool(intensive))
+            self._cache[cache_key] = self._scan_fn(
+                ntypes,
+                tuple(keys),
+                bool(intensive),
+                **({"type_mask": type_mask} if mask is not None else {}),
+            )
         return self._cache[cache_key]
 
     def scan_residual(
@@ -433,3 +504,57 @@ def get_redu_stat_scanner(sampler: object) -> ReduStatScanner | None:
     """
     scanner = getattr(sampler, "redu_stat_scanner", None)
     return scanner if isinstance(scanner, ReduStatScanner) else None
+
+
+def reduce_model_predictions(
+    predictions: dict[str, list[np.ndarray]],
+    masks: list[np.ndarray],
+    indices: dict[str, list[int]],
+    sampled: list[dict],
+    retained: np.ndarray,
+    intensive: bool,
+    to_numpy: Callable,
+) -> dict[str, list[np.ndarray]]:
+    """Reduce labeled systems with the same retained counts for every output."""
+    counts = {}
+    if intensive and not retained.all():
+        for idx, system in enumerate(sampled):
+            natoms = (
+                system["real_natoms_vec"]
+                if "real_natoms_vec" in system
+                else system["natoms"]
+            )
+            counts[idx] = to_numpy(natoms)[:, 2:] @ retained
+    return {
+        key: [
+            reduce_model_prediction(values[idx], masks[idx], intensive, counts.get(idx))
+            for idx in indices[key]
+        ]
+        for key, values in predictions.items()
+    }
+
+
+def reduce_model_prediction(
+    prediction: np.ndarray,
+    mask: np.ndarray,
+    intensive: bool,
+    retained_counts: np.ndarray | None = None,
+) -> np.ndarray:
+    """Reduce atomic predictions, rejecting undefined intensive means."""
+    reduced = np.sum(prediction, axis=1)
+    if intensive:
+        atom_count = np.sum(mask, axis=1)
+        if retained_counts is not None:
+            # Sampled fitting discards rows with no retained atoms.
+            atom_count = np.where(retained_counts == 0, 1, atom_count)
+        empty_frames = np.flatnonzero(atom_count == 0)
+        if empty_frames.size:
+            raise ValueError(
+                "Cannot reduce intensive model predictions for frames with no "
+                f"unmasked atoms: {empty_frames.tolist()}."
+            )
+        atom_count = atom_count.reshape(
+            (atom_count.shape[0],) + (1,) * (reduced.ndim - 1)
+        )
+        reduced = reduced / atom_count
+    return reduced
