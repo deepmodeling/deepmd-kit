@@ -496,6 +496,7 @@ class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
             finetune_links=self.finetune_links,
             shared_links=self.shared_links,
         )
+        trainer.trace_output.check_paths(Path(options.input_file), Path(options.output))
         # Persist the neighbor statistic on the model so that `dp compress`
         # reads it from the checkpoint instead of rescanning the training data.
         if isinstance(neighbor_stat, dict):
