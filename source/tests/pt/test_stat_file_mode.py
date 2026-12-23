@@ -603,6 +603,19 @@ def test_full_delta_bias_includes_late_type_and_preserves_absolute_cache(
     )
 
 
+def _residual_sampler(sampled_frames, all_frames):
+    loader = torch.utils.data.DataLoader(
+        all_frames, batch_size=None, collate_fn=lambda item: item
+    )
+    sampled = Mock(return_value=sampled_frames)
+    sampled.redu_stat_scanner = ReduStatScanner(
+        lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
+            [loader], ntypes, keys, intensive, **kwargs
+        )
+    )
+    return sampled
+
+
 @pytest.mark.parametrize("full_scan", [False, True])
 def test_intensive_delta_bias_excludes_masked_atoms(full_scan) -> None:
     sample = _energy_stat_sample()[0]
@@ -624,25 +637,13 @@ def test_intensive_delta_bias_excludes_masked_atoms(full_scan) -> None:
         natoms=frame["natoms"].new_tensor([[2, 2, 0, 2]]),
         foo=frame["foo"] + 100,
     )
-    loader = torch.utils.data.DataLoader(
-        [frame, excluded], batch_size=None, collate_fn=lambda item: item
-    )
-    sampled = Mock(return_value=[frame])
-    sampled.redu_stat_scanner = ReduStatScanner(
-        lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
-            [loader], ntypes, keys, intensive, **kwargs
-        )
-    )
-
+    sampled = _residual_sampler([frame], [frame, excluded])
     old_bias = model.get_out_bias().detach().clone()
     model.change_out_bias(sampled if full_scan else [frame, excluded])
     delta = (model.get_out_bias() - old_bias).detach().cpu().numpy().ravel()
     np.testing.assert_allclose(delta, [2.0, 0.0])
 
-    loader = torch.utils.data.DataLoader(
-        [excluded], batch_size=None, collate_fn=lambda item: item
-    )
-    sampled.return_value = [excluded]
+    sampled = _residual_sampler([excluded], [excluded])
     before = model.get_out_bias().detach().clone()
     with pytest.raises(RuntimeError, match="Fail to compute stat"):
         model.change_out_bias(sampled if full_scan else [excluded])
@@ -665,20 +666,13 @@ def test_residual_fit_with_excluded_frame(distinguish):
                 energy=sample["energy"].new_tensor([[residual + 2.0]]),
             )
         )
-    loader = torch.utils.data.DataLoader(
-        frames, batch_size=None, collate_fn=lambda item: item
-    )
-    sampled = Mock(return_value=frames)
-    sampled.redu_stat_scanner = ReduStatScanner(
-        lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
-            [loader], ntypes, keys, intensive, **kwargs
-        )
-    )
+    extra = dict(frames[0], energy=torch.full_like(frames[0]["energy"], 20.0))
+    sampled = _residual_sampler(frames, [*frames, extra])
 
     def forward(coord, atype, box, **kwargs):
         return {"energy": torch.ones_like(coord[..., :1])}
 
-    for data in (frames, sampled):
+    for data, expected in ((frames, [1.0, 5.0]), (sampled, [5.0, 5.0])):
         bias, _ = compute_output_stats(
             data,
             3,
@@ -689,7 +683,7 @@ def test_residual_fit_with_excluded_frame(distinguish):
         )
         np.testing.assert_allclose(
             bias["energy"].cpu().numpy().ravel()[:2],
-            [1.0, 5.0] if distinguish else [3.0, 3.0],
+            expected if distinguish else [3.0, 3.0],
         )
 
 
