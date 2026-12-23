@@ -38,7 +38,9 @@ from deepmd.jax.model.native_spin_model import (
     NativeSpinEnergyModel,
 )
 from deepmd.utils.bridging import (
+    composition_pairs_for_child,
     expand_bridging_method,
+    resolve_sezm_pair_exclude_types,
 )
 from deepmd.utils.spin import (
     Spin,
@@ -70,7 +72,9 @@ def get_standard_model(data: dict) -> BaseModel:
     return _model_factory.get_standard_model(data)
 
 
-def get_sezm_model(data: dict) -> BaseModel:
+def get_sezm_model(
+    data: dict, *, composition_pairs: list[list[int]] | None = None
+) -> BaseModel:
     """Construct the DPA4 descriptor and gated energy fitting contract."""
     if data.get("long_range") is not None:
         raise NotImplementedError(
@@ -87,18 +91,9 @@ def get_sezm_model(data: dict) -> BaseModel:
         raise ValueError(
             "A DPA4 model requires an energy or invariant-property fitting net."
         )
-    descriptor_pairs = [
-        list(pair) for pair in (data["descriptor"].get("exclude_types") or [])
-    ]
-    pairs = [
-        list(pair) for pair in (data.get("pair_exclude_types", descriptor_pairs) or [])
-    ]
-    if descriptor_pairs and pairs != descriptor_pairs:
-        raise ValueError(
-            "Model pair_exclude_types and descriptor exclude_types must match."
-        )
-    data["pair_exclude_types"] = pairs
-    data["descriptor"]["exclude_types"] = pairs
+    data["pair_exclude_types"] = resolve_sezm_pair_exclude_types(
+        data, composition_pairs=composition_pairs
+    )
     if data["fitting_net"]["type"] == "property":
         return _get_dpa4_property_model(data)
     return get_standard_model(data)
@@ -173,13 +168,15 @@ def get_native_spin_model(data: dict) -> NativeSpinEnergyModel:
     return NativeSpinEnergyModel(atomic_model_=backbone.atomic_model, spin=spin)
 
 
-def _dpa4_child(sub: dict) -> DPAtomicModel | None:
+def _dpa4_child(
+    sub: dict, composition_pairs: list[list[int]] | None
+) -> DPAtomicModel | None:
     if sub.get("fitting_net", {}).get("type") == "property":
         raise ValueError("Linear energy compositions require energy fitting nets.")
     model_type = str(sub.get("type", "standard")).lower()
     descriptor_type = str(sub.get("descriptor", {}).get("type", "")).lower()
     if model_type in ("dpa4", "sezm") or descriptor_type in ("dpa4", "sezm"):
-        return get_sezm_model(sub).atomic_model
+        return get_sezm_model(sub, composition_pairs=composition_pairs).atomic_model
     return None
 
 
@@ -197,7 +194,10 @@ def get_linear_model(data: dict) -> BaseModel:
                     use_spin=spin.use_spin.tolist(), spin_mode=mode
                 )
     atomic_model = _model_factory.get_linear_atomic_model(
-        data, descriptor_child_builder=_dpa4_child
+        data,
+        descriptor_child_builder=lambda sub: _dpa4_child(
+            sub, composition_pairs_for_child(data, sub)
+        ),
     )
     if spin is not None:
         if not atomic_model.supports_native_spin():

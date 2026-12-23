@@ -180,8 +180,7 @@ def test_compile_attention_probe_tolerates_composition() -> None:
 def test_fine_tune_locates_the_learned_part_by_structure() -> None:
     """Fine-tuning finds the learned child of a composition by its descriptor.
 
-    A descriptor exclusion gives the child its own pair exclusion, which keeps
-    the composition off the fused route, but not its learned part off its path.
+    A child-specific pair exclusion prevents fusion.
     """
     from deepmd.pt.utils.finetune import (
         _learned_part_path,
@@ -189,8 +188,8 @@ def test_fine_tune_locates_the_learned_part_by_structure() -> None:
 
     plain = _dpa4_standard_config()
     plain["type"] = "dpa4"
-    plain["descriptor"]["exclude_types"] = [[0, 1]]
-    bridged = _bridged(copy.deepcopy(plain))
+    bridged = _canonical_config()
+    bridged["models"][0]["pair_exclude_types"] = [[0, 1]]
     bridged_model = get_model(bridged)
     assert bridged_model.atomic_model.fused_decomposition() is None
     assert _learned_part_path(get_model(plain)) == "atomic_model."

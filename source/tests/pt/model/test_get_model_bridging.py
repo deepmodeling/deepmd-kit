@@ -443,8 +443,8 @@ def test_canonical_conflicting_top_level_option_raises() -> None:
         get_model(cfg)
 
 
-def test_canonical_spin_rejects_mismatched_pair_exclusions() -> None:
-    """Spin models reject conflicting pair exclusions."""
+def test_canonical_spin_preserves_pair_exclusion_scopes() -> None:
+    """Spin models preserve both exclusion scopes."""
     cfg = _canonical_config()
     cfg["pair_exclude_types"] = [[0, 0]]
     cfg["models"][0]["descriptor"]["exclude_types"] = [[0, 1]]
@@ -452,8 +452,9 @@ def test_canonical_spin_rejects_mismatched_pair_exclusions() -> None:
         "scheme": "native",
         "use_spin": [True, False],
     }
-    with pytest.raises(ValueError, match="must match"):
-        get_model(cfg)
+    model = get_model(cfg)
+    assert model.atomic_model.pair_exclude_types == [[0, 0]]
+    assert model.atomic_model.descriptor.exclude_types == [[0, 1]]
 
 
 def test_normalized_canonical_top_level_option_survives_child_defaults() -> None:

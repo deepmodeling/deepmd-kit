@@ -32,20 +32,27 @@ handling can drift.
 """
 
 import copy
+import warnings
 from typing import (
     Any,
+)
+
+from deepmd.utils.type_map import (
+    map_pair_exclude_types,
 )
 
 __all__ = [
     "DEFAULT_CLAMP",
     "DEFAULT_SUPPORT",
     "DEFAULT_TRUNCATION",
+    "composition_pairs_for_child",
     "concise_bridging_options",
     "drop_retired_descriptor_options",
     "drop_retired_window_options",
     "expand_bridging_method",
     "is_bridged_sezm_config",
     "resolve_bridging_options",
+    "resolve_sezm_pair_exclude_types",
     "route_canonical_learned_options",
 ]
 
@@ -307,6 +314,38 @@ def concise_bridging_options(data: dict) -> dict:
     )
 
 
+def composition_pairs_for_child(parent: dict, child: dict) -> list[list[int]]:
+    """Express composition exclusions in the child type order for migration checks."""
+    pairs = parent.get("pair_exclude_types") or []
+    source = parent.get("type_map")
+    target = child.get("type_map")
+    if not pairs or not source or not target or source == target:
+        return pairs
+    parent_index = {name: i for i, name in enumerate(source)}
+    indices = [parent_index.get(name, -1) for name in target]
+    return [list(pair) for pair in map_pair_exclude_types(pairs, indices)]
+
+
+def resolve_sezm_pair_exclude_types(
+    data: dict, *, composition_pairs: list[list[int]] | None = None
+) -> list[list[int]]:
+    """Return only model-wide exclusions and flag descriptor-only migration."""
+    pairs = [list(pair) for pair in data.get("pair_exclude_types") or []]
+    local = data.get("descriptor", {}).get("exclude_types")
+    if local:
+        shared = {frozenset(pair) for pair in pairs}
+        shared.update(frozenset(pair) for pair in composition_pairs or [])
+        if any(frozenset(pair) not in shared for pair in local):
+            warnings.warn(
+                "Using descriptor.exclude_types excludes pairs only from the neural network. "
+                "Leave them there to retain ZBL. To exclude them from the whole model "
+                "as in older DPA4 configurations, move them to model.pair_exclude_types.",
+                FutureWarning,
+                stacklevel=3,
+            )
+    return pairs
+
+
 def expand_bridging_method(data: dict) -> dict:
     """Expand the ``bridging_method`` sugar into a ``linear_ener`` config.
 
@@ -319,10 +358,7 @@ def expand_bridging_method(data: dict) -> dict:
     training-owned keys (``lora``) stay at the top level; every other key
     stays on the learned child.
 
-    For backward compatibility with the legacy pt ``type: "dpa4"``
-    builder, ``descriptor.exclude_types`` is promoted to the composition's
-    ``pair_exclude_types`` (and the two must match when both are given).
-    Hand-written canonical configs get no such promotion.
+    Descriptor exclusions stay on the learned child.
 
     Parameters
     ----------
@@ -338,8 +374,7 @@ def expand_bridging_method(data: dict) -> dict:
     ------
     ValueError
         If ``bridging_method`` is set on a model type that does not
-        support it, or if ``pair_exclude_types`` and
-        ``descriptor.exclude_types`` are both given and differ.
+        support it.
     """
     method = str(data.get("bridging_method", "none"))
     if method.lower() in ("none", ""):
@@ -355,20 +390,7 @@ def expand_bridging_method(data: dict) -> dict:
     data = copy.deepcopy(data)
     options = concise_bridging_options(data)
 
-    # Legacy promotion (pt `type: "dpa4"` semantics): a descriptor-scoped
-    # exclusion also governs the analytical term of a bridged model.
-    descriptor_exclude_types = [
-        list(pair) for pair in (data.get("descriptor", {}).get("exclude_types") or [])
-    ]
-    if "pair_exclude_types" in data:
-        pair_exclude_types = [list(pair) for pair in (data["pair_exclude_types"] or [])]
-        if descriptor_exclude_types and descriptor_exclude_types != pair_exclude_types:
-            raise ValueError(
-                "SeZM `pair_exclude_types` and `descriptor.exclude_types` must match "
-                "when both are provided."
-            )
-    else:
-        pair_exclude_types = descriptor_exclude_types
+    pair_exclude_types = data.get("pair_exclude_types") or []
 
     learned = {key: value for key, value in data.items() if key not in _NON_CHILD_KEYS}
     learned["type"] = model_type

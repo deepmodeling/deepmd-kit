@@ -2178,16 +2178,7 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
         torch.Tensor
             Boolean mask with shape (E,), True means keep.
         """
-        if self.emask.no_exclusion:
-            return torch.ones_like(src, dtype=torch.bool, device=src.device)
-        type_i = atype_flat.index_select(0, dst)
-        type_j = atype_flat.index_select(0, src)
-        type_i = torch.where(type_i >= 0, type_i, self.ntypes)
-        type_j = torch.where(type_j >= 0, type_j, self.ntypes)
-        type_ij = type_i * (self.ntypes + 1) + type_j
-        type_mask = self.emask.type_mask.to(device=atype_flat.device)
-        keep = type_mask.index_select(0, type_ij.to(dtype=torch.long))
-        return keep.to(dtype=torch.bool)
+        return self.emask.edge_mask(atype_flat, src, dst)
 
     @staticmethod
     def _broadcast_grid_setting(

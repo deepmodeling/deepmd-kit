@@ -187,10 +187,10 @@ constrained.
 ### Exclusions
 
 Pairs in `pair_exclude_types` interact neither through the descriptor nor
-through the long-range module. In a standard DPA4C model,
-`descriptor.exclude_types` masks only local descriptor edges. The DPA4/SeZM
-model and the `bridging_method` shorthand also apply that setting to the
-model's pair exclusions. In an explicit `linear_ener` composition, put
+through the long-range module. Use `descriptor.exclude_types` to exclude pairs
+only from the neural network and retain ZBL and long-range interactions.
+To preserve whole-model exclusions from older DPA4/SeZM configurations,
+move these pairs to `pair_exclude_types`. In an explicit `linear_ener` composition, put
 `pair_exclude_types` on the composition: its children share one neighbor
 graph and one long-range pair topology. The reciprocal-space sum of a periodic
 system is global and excludes no pair, so `pair_exclude_types` is not

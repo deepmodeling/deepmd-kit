@@ -625,6 +625,7 @@ def _sezm_structure_key(model: SeZMModel) -> tuple[Any, ...]:
     )
     atomic_state = (
         _int_tuple(atomic_model.atom_exclude_types),
+        _int_pair_tuple(atomic_model.pair_exclude_types),
         # The reference conditions follow the task, the spin moments and the
         # charge/spin conditions its preset names, and the trace bakes them
         # in.
@@ -1510,8 +1511,8 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             descriptor_atype, descriptor_real_atom = self._sanitize_atom_types(
                 extended_atype
             )
+        edge_mask = self._apply_pair_exclusions(descriptor_atype, edge_index, edge_mask)
         inter_potential_edge_mask = self._make_inter_potential_edge_mask(
-            descriptor_atype,
             descriptor_real_atom,
             edge_index,
             edge_mask,
@@ -1717,6 +1718,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             nlist=nlist,
             mapping=mapping,
         )
+        edge_mask = self._apply_pair_exclusions(atype, edge_index, edge_mask)
 
         # === Step 2. Force embedding ===
         dens_fitting = self.atomic_model.get_dens_fitting_net()
@@ -3182,53 +3184,31 @@ class SeZMModel(DPModelCommon, SeZMModel_):
     # Bridging Helpers
     # =========================================================================
 
+    def _apply_pair_exclusions(
+        self, atype: torch.Tensor, edge_index: torch.Tensor, edge_mask: torch.Tensor
+    ) -> torch.Tensor:
+        pair_excl = self.atomic_model.pair_excl
+        if pair_excl is None:
+            return edge_mask
+        return edge_mask & pair_excl.edge_mask(
+            atype.reshape(-1), edge_index[0], edge_index[1]
+        )
+
     def _make_inter_potential_edge_mask(
         self,
-        atype: torch.Tensor,
         real_atom: torch.Tensor,
         edge_index: torch.Tensor,
         edge_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Build the complete validity mask for analytical pair energies.
-
-        The analytical term receives the pair exclusions of the descriptor and
-        skips every edge that touches a phantom atom. Atom exclusions do not
-        enter: they act on atomic outputs, so the final atom mask drops the
-        half-energy of an excluded atom while its partner keeps its own half,
-        as the composition of the other backends does.
-
-        Parameters
-        ----------
-        atype
-            Lookup-safe atom types with shape (nf, nall).
-        real_atom
-            Physical-atom mask with shape (nf, nall).
-        edge_index
-            Edge source and destination indices with shape (2, E).
-        edge_mask
-            Base edge-validity mask with shape (E,).
-
-        Returns
-        -------
-        torch.Tensor
-            Boolean analytical-potential mask with shape (E,).
-        """
+        """Drop phantom edges from the model-wide analytical interaction."""
         if self.inter_potential is None:
             return edge_mask
-
-        src = edge_index[0]
-        dst = edge_index[1]
-        real_atom_flat = real_atom.reshape(-1)
-        keep = (
+        real = real_atom.reshape(-1)
+        return (
             edge_mask
-            & real_atom_flat.index_select(0, src)
-            & real_atom_flat.index_select(0, dst)
+            & real.index_select(0, edge_index[0])
+            & real.index_select(0, edge_index[1])
         )
-
-        descriptor = self.atomic_model.descriptor
-        if descriptor.exclude_types:
-            keep = keep & descriptor._edge_type_keep_mask(atype.reshape(-1), src, dst)
-        return keep
 
     # =========================================================================
     # Type and Output Metadata

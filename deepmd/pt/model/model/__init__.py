@@ -40,6 +40,7 @@ from deepmd.utils.bridging import (
     concise_bridging_options,
     expand_bridging_method,
     resolve_bridging_options,
+    resolve_sezm_pair_exclude_types,
     route_canonical_learned_options,
 )
 from deepmd.utils.spin import (
@@ -465,48 +466,6 @@ def get_standard_model(model_params: dict) -> BaseModel:
     return model
 
 
-def _reconcile_sezm_pair_exclude_types(model_params: dict) -> list[list[int]]:
-    """Reconcile ``pair_exclude_types`` with ``descriptor.exclude_types``.
-
-    A DPA4/SeZM config may spell pair exclusions at the model level
-    (``pair_exclude_types``) or on the descriptor (``exclude_types``).
-    Every SeZM builder (plain, native spin, virtual spin) resolves the two
-    through this ONE helper so that a mismatch always fails fast instead
-    of one spelling silently overwriting the other.
-
-    Parameters
-    ----------
-    model_params : dict
-        The DPA4/SeZM model config; ``model_params["descriptor"]`` must
-        exist.
-
-    Returns
-    -------
-    list[list[int]]
-        The reconciled real-type pair exclusion list.
-
-    Raises
-    ------
-    ValueError
-        If both spellings are given and differ.
-    """
-    descriptor_exclude_types = [
-        list(pair) for pair in (model_params["descriptor"].get("exclude_types") or [])
-    ]
-    if "pair_exclude_types" in model_params:
-        pair_exclude_types = [
-            list(pair) for pair in (model_params["pair_exclude_types"] or [])
-        ]
-        if descriptor_exclude_types and descriptor_exclude_types != pair_exclude_types:
-            raise ValueError(
-                "SeZM `pair_exclude_types` and `descriptor.exclude_types` must match "
-                "when both are provided."
-            )
-    else:
-        pair_exclude_types = descriptor_exclude_types
-    return pair_exclude_types
-
-
 def get_sezm_model(model_params: dict) -> BaseModel:
     _reject_long_range(model_params)
     model_params_old = model_params
@@ -518,9 +477,7 @@ def get_sezm_model(model_params: dict) -> BaseModel:
     ntypes = len(model_params["type_map"])
     model_params["descriptor"]["ntypes"] = ntypes
     model_params["descriptor"]["type_map"] = copy.deepcopy(model_params["type_map"])
-    pair_exclude_types = _reconcile_sezm_pair_exclude_types(model_params)
-    model_params["pair_exclude_types"] = pair_exclude_types
-    model_params["descriptor"]["exclude_types"] = copy.deepcopy(pair_exclude_types)
+    pair_exclude_types = resolve_sezm_pair_exclude_types(model_params)
 
     # === Bridging parameters ===
     bridging_method = str(model_params.get("bridging_method", "none")).upper()
@@ -619,10 +576,7 @@ def get_sezm_spin_model(model_params: dict) -> BaseModel:
     model_params["descriptor"]["use_spin"] = use_spin
     model_params["descriptor"]["spin_mode"] = parse_spin_scheme(scheme)
 
-    pair_exclude_types = _reconcile_sezm_pair_exclude_types(model_params)
-    model_params["pair_exclude_types"] = pair_exclude_types
-    if pair_exclude_types:
-        model_params["descriptor"]["exclude_types"] = copy.deepcopy(pair_exclude_types)
+    pair_exclude_types = resolve_sezm_pair_exclude_types(model_params)
 
     # === Bridging parameters ===
     bridging_method = str(model_params.get("bridging_method", "none")).upper()

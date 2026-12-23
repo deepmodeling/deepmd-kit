@@ -231,8 +231,11 @@ def test_window_checkpoint_requires_retraining(tmp_path: Path, backend: str) -> 
 
 class TestZBLBridgingPtExpt:
     def setup_method(self) -> None:
+        self._build_models(ZBL_CONFIG)
+
+    def _build_models(self, config: dict) -> None:
         cpu = torch.device("cpu")
-        pt_model = pt_get_model(copy.deepcopy(ZBL_CONFIG)).to(torch.float64)
+        pt_model = pt_get_model(copy.deepcopy(config)).to(torch.float64)
         # JITTER the reference weights, see ``_make_sensitive_model``.
         from deepmd.pt.model.descriptor.sezm import (
             DescrptSeZM,
@@ -248,7 +251,7 @@ class TestZBLBridgingPtExpt:
         assert self.pt_model.inter_potential is not None
         _set_edges(self.pt_model.atomic_model.descriptor.contact_clamp, EDGES)
 
-        pt_expt_model = get_model(copy.deepcopy(ZBL_CONFIG))
+        pt_expt_model = get_model(copy.deepcopy(config))
         assert type(pt_expt_model) is LinearEnergyModel
         dp_child = pt_expt_model.atomic_model.models[0]
         # weight copy into the LEARNED child: pt DescrptSeZM / fitting
@@ -286,6 +289,25 @@ class TestZBLBridgingPtExpt:
             ).eval()
             out = learned(coord, atype, box=None)
         return float(out["energy"].detach().reshape(-1)[0])
+
+    @pytest.mark.parametrize("scope", ["descriptor", "model", "both"])
+    def test_pair_exclusion_scope(self, scope: str) -> None:
+        """Only a model-wide exclusion suppresses the analytical Ni-O pair."""
+        config = copy.deepcopy(ZBL_CONFIG)
+        if scope in ("descriptor", "both"):
+            config["descriptor"]["exclude_types"] = [[0, 1]]
+        if scope in ("model", "both"):
+            config["pair_exclude_types"] = [[1, 0]]
+        self._build_models(config)
+        coord, atype = _dimer(0.9)
+        reference = _truncated_pair(0.9, 0, 1) if scope == "descriptor" else 0.0
+        pt = self.pt_model(coord, atype)
+        expt = self.pt_expt_model(coord, atype)
+        learned = self._learned_energy("pt", coord, atype)
+        assert pt["energy"].item() - learned == pytest.approx(reference, abs=1e-9)
+        assert (pt["force"].abs().max().item() > 1.0) == (scope == "descriptor")
+        for key in ("energy", "force", "virial"):
+            torch.testing.assert_close(pt[key], expt[key], rtol=1e-10, atol=1e-9)
 
     def test_parity_vs_pt_with_zbl(self) -> None:
         """Composition == pt's flag architecture on the same weights (values).
@@ -1148,55 +1170,3 @@ def test_bridged_metadata_carries_charge_spin_dim(tmp_path) -> None:
     plain_model = get_model(plain).to(torch.device("cpu")).eval()
     plain_meta = _collect_metadata(plain_model, lower_kind="graph")
     assert meta["dim_chg_spin"] == plain_meta["dim_chg_spin"]
-
-
-def test_pair_exclusion_suppresses_the_analytical_term() -> None:
-    """Exclusion must remove the analytical term too, not just the learned one.
-
-    Model-level ``pair_exclude_types`` is a neighbor-graph BUILD transform,
-    and both children of the bridged composition read the same graph. So an
-    excluded pair type must contribute neither a learned nor a ZBL term.
-
-    This is not a free-standing preference: the composition is what drives
-    the build (and what the freeze metadata reads). Built without the
-    exclusion forwarded, the graph kept the excluded pairs and ZBL went on
-    interacting through them -- a large, silent error, since ZBL dominates at
-    short range.
-
-    Fixture: an Ni-O dimer at 0.9 A, where (0, 1) is the ONLY pair present,
-    so excluding it must remove the analytical term entirely.
-    """
-    cpu = torch.device("cpu")
-    coord = torch.tensor(
-        [[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]], dtype=torch.float64, device=cpu
-    ).reshape(1, -1)
-    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=cpu)
-    box = (torch.eye(3, dtype=torch.float64, device=cpu) * 20.0).reshape(1, 9)
-
-    def energy(*, bridged: bool, excluded: bool) -> float:
-        config = copy.deepcopy(ZBL_CONFIG)
-        if not bridged:
-            for key in ("bridging_method", "bridging_truncation", "bridging_clamp"):
-                config.pop(key, None)
-        if excluded:
-            config["pair_exclude_types"] = [[0, 1]]
-        model = get_model(config).to(torch.device("cpu")).eval()
-        out = model(coord, atype, box=box)["energy"]
-        return float(out.detach().cpu().numpy().reshape(-1)[0])
-
-    # anti-vacuity: without exclusion the analytical term must dominate,
-    # otherwise the suppression assertion below would hold trivially.
-    assert _truncated_pair(0.9, 0, 1) > 1.0
-    zbl_contribution = energy(bridged=True, excluded=False) - energy(
-        bridged=False, excluded=False
-    )
-    assert zbl_contribution > 1.0, (
-        f"ZBL contributes only {zbl_contribution} at 0.9 A; the fixture no "
-        "longer exercises the analytical term"
-    )
-
-    # ... and with the pair type excluded, the bridged model must fall back
-    # EXACTLY onto the unbridged one: no ZBL, not merely less ZBL.
-    assert energy(bridged=True, excluded=True) == energy(
-        bridged=False, excluded=True
-    ), "the analytical ZBL term survived a pair-type exclusion"

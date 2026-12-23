@@ -2604,6 +2604,13 @@ class TestSeZMModelBridging(unittest.TestCase):
         model_zbl.load_state_dict(model_plain.state_dict(), strict=False)
         return model_plain, model_zbl
 
+    def test_descriptor_pair_exclusion_warning(self) -> None:
+        for method in ("none", "ZBL"):
+            params = self._build_model_params(bridging_method=method)
+            params["descriptor"]["exclude_types"] = [[0, 1]]
+            with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
+                get_sezm_model(params)
+
     def test_zbl_respects_exclusions(self) -> None:
         """Excluded pairs and atoms leave the analytical term as they leave the learned one.
 
@@ -3069,6 +3076,26 @@ class TestSeZMModelModes(unittest.TestCase):
         self.assertIn("force", out)
         self.assertNotIn("virial", out)
         self.assertEqual(out["force"].shape, force.shape)
+
+    def test_dens_respects_model_pair_exclusions(self) -> None:
+        from unittest.mock import (
+            patch,
+        )
+
+        config = self._build_model_params()
+        config["pair_exclude_types"] = [[0, 1]]
+        model = get_sezm_model(config)
+        model.set_active_mode("dens")
+        coord, atype, box, force, noise_mask = self._tiny_system()
+        descriptor = model.atomic_model.descriptor
+        with patch.object(
+            descriptor, "forward_with_edges", wraps=descriptor.forward_with_edges
+        ) as forward:
+            model(coord, atype, box=box, force_input=force, noise_mask=noise_mask)
+        inputs = forward.call_args.kwargs
+        # Only the two directed O-O edges remain active.
+        active = inputs["edge_index"][:, inputs["edge_mask"]]
+        self.assertCountEqual(active.T.tolist(), [[0, 2], [2, 0]])
 
     def test_dens_force_reduction_pools_real_atoms(self) -> None:
         for counts in ((1, 2), (2, 2)):

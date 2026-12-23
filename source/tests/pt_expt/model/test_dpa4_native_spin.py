@@ -1416,9 +1416,6 @@ class TestNativeSpinModelPairExcludeContract:
 
         dpmodel builder -> serialize (+ inject the model-level exclusion) ->
         pt_expt deserialize, mirroring ``source/tests/infer/gen_dpa4_spin.py``.
-        The generic (no ``type: dpa4``) config is what keeps
-        ``descriptor.exclude_types`` empty; the DPA4 alias would mirror the
-        pairs into it (see ``test_dpa4_alias_mirrors_into_descriptor``).
         """
         from deepmd.dpmodel.model.model import get_model as dp_get_model
         from deepmd.pt_expt.model.model import (
@@ -1445,19 +1442,12 @@ class TestNativeSpinModelPairExcludeContract:
         assert [list(p) for p in model.atomic_model.pair_exclude_types] == [[0, 1]]
         assert not (model.atomic_model.descriptor.exclude_types or [])
 
-    def test_dpa4_alias_mirrors_into_descriptor(self) -> None:
-        """Contrast: the ``type="dpa4"`` alias DOES mirror the pairs.
-
-        Documented here so nobody rebuilds the C++ fixture from this config:
-        with the mirror in place the exclusion is applied inside the compiled
-        artifact and the external-seam regression becomes vacuous.
-        """
-        config = copy.deepcopy(NATIVE_SPIN_CONFIG)  # keeps type="dpa4"
+    def test_dpa4_alias_keeps_exclusions_on_model(self) -> None:
+        config = copy.deepcopy(NATIVE_SPIN_CONFIG)
         config["pair_exclude_types"] = [[0, 1]]
         model = get_model(config)
-        assert [list(p) for p in model.atomic_model.descriptor.exclude_types] == [
-            [0, 1]
-        ]
+        assert [list(p) for p in model.atomic_model.pair_exclude_types] == [[0, 1]]
+        assert not model.atomic_model.descriptor.exclude_types
 
     def test_metadata_carries_pair_exclude_types(self) -> None:
         """The graph-lower metadata is what external feeders rebuild from."""

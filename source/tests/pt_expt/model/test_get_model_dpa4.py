@@ -3,6 +3,7 @@
 
 import copy
 import unittest
+import warnings
 
 import torch
 
@@ -206,40 +207,124 @@ class TestGetModelDPA4(unittest.TestCase):
             get_model(raw)
 
     def test_pair_exclude_types_from_descriptor(self) -> None:
-        """descriptor.exclude_types propagates when pair_exclude_types absent."""
+        """Descriptor exclusions stay local to the learned model."""
         raw = _make_raw_model_config()
         raw["descriptor"]["exclude_types"] = [[0, 1]]
-        model = get_model(raw)
-        self.assertEqual(model.atomic_model.pair_exclude_types, [[0, 1]])
+        with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
+            model = get_model(raw)
+        self.assertEqual(model.atomic_model.pair_exclude_types, [])
+        self.assertEqual(model.atomic_model.descriptor.exclude_types, [[0, 1]])
+
+    def test_pair_warning_with_default_filters(self) -> None:
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import (
+            Path,
+        )
+
+        model = _make_raw_model_config(bridging_method="ZBL")
+        model["descriptor"]["exclude_types"] = [[0, 1]]
+        data = Path(__file__).resolve().parents[2] / "tf" / "init_frz_model" / "data"
+        config = {
+            "model": model,
+            "training": {
+                "training_data": {"systems": [str(data)], "batch_size": 1},
+                "numb_steps": 1,
+            },
+            "loss": {"type": "ener"},
+            "learning_rate": {"type": "exp", "start_lr": 1e-3},
+        }
+        env = os.environ.copy()
+        env.pop("PYTHONWARNINGS", None)
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "input.json").write_text(json.dumps(config))
+            result = subprocess.run(
+                [sys.executable, "-m", "deepmd", "--pt-expt", "train", "input.json"],
+                cwd=folder,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+        self.assertIn("FutureWarning: Using descriptor.exclude_types", result.stderr)
 
     def test_normalized_long_range_pair_exclusions(self) -> None:
-        """An omitted exclusion list inherits the descriptor's; an explicit one must match."""
+        """Local exclusions leave the long-range pair topology unchanged."""
         for method in ("none", "ZBL"):
             with self.subTest(bridging_method=method):
                 raw = _make_raw_model_config(
                     bridging_method=method, long_range={"type": "latent_charge"}
                 )
                 raw["descriptor"]["exclude_types"] = [[0, 1]]
-                model = get_model(_normalize_model(copy.deepcopy(raw)))
-                self.assertEqual(model.atomic_model.get_pair_exclude_types(), [[0, 1]])
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", FutureWarning)
+                    model = get_model(_normalize_model(copy.deepcopy(raw)))
+                self.assertEqual(
+                    sum(
+                        "Using descriptor.exclude_types" in str(w.message)
+                        for w in caught
+                    ),
+                    1,
+                )
+                self.assertEqual(model.atomic_model.get_pair_exclude_types(), [])
                 raw["pair_exclude_types"] = []
-                with self.assertRaisesRegex(ValueError, "must match"):
+                with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
                     get_model(_normalize_model(raw))
+
+    def test_linear_child_pair_exclusion_warning(self) -> None:
+        for native_spin in (False, True):
+            with self.subTest(native_spin=native_spin):
+                child = _make_raw_model_config()
+                if native_spin:
+                    child["spin"] = {"use_spin": [True, False], "scheme": "native"}
+                child["descriptor"]["exclude_types"] = [(0, 1), (1, 1)]
+                model = {
+                    "type": "linear_ener",
+                    "type_map": child["type_map"],
+                    "weights": "sum",
+                    "models": [child],
+                }
+                with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
+                    get_model(copy.deepcopy(model))
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "error", "Using descriptor.exclude_types", FutureWarning
+                    )
+                    model["pair_exclude_types"] = [[0, 1], [1, 1]]
+                    get_model(copy.deepcopy(model))
+                    model["pair_exclude_types"] = [(1, 1), (1, 0)]
+                    get_model(copy.deepcopy(model))
+
+    def test_reordered_child_exclusion(self) -> None:
+        from ...dpa4_fixtures import (
+            check_reordered_child_exclusion,
+        )
+
+        check_reordered_child_exclusion(_make_raw_model_config(), get_model)
 
     def test_pair_exclude_types_consistent(self) -> None:
         """Matching pair_exclude_types and descriptor.exclude_types are accepted."""
         raw = _make_raw_model_config()
         raw["descriptor"]["exclude_types"] = [[0, 1]]
-        raw["pair_exclude_types"] = [[0, 1]]
-        model = get_model(raw)
-        self.assertEqual(model.atomic_model.pair_exclude_types, [[0, 1]])
+        raw["pair_exclude_types"] = [[1, 0]]
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error", "Using descriptor.exclude_types", FutureWarning
+            )
+            model = get_model(raw)
+        self.assertEqual(model.atomic_model.pair_exclude_types, [[1, 0]])
 
-    def test_pair_exclude_types_mismatch_raises(self) -> None:
+    def test_independent_exclusion_scopes(self) -> None:
         raw = _make_raw_model_config()
         raw["descriptor"]["exclude_types"] = [[0, 1]]
         raw["pair_exclude_types"] = [[0, 0]]
-        with self.assertRaisesRegex(ValueError, "must match"):
-            get_model(raw)
+        with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
+            model = get_model(raw)
+        self.assertEqual(model.atomic_model.pair_exclude_types, [[0, 0]])
+        self.assertEqual(model.atomic_model.descriptor.exclude_types, [[0, 1]])
 
     def test_unsupported_keys_raise(self) -> None:
         """pt-only SeZM model-level features fail fast with NotImplementedError.
