@@ -81,7 +81,7 @@ def train(
     is_compress: bool = False,
     skip_neighbor_stat: bool = False,
     finetune: str | None = None,
-    use_pretrain_script: bool = False,
+    use_pretrain_script: bool | None = None,
     **kwargs: Any,
 ) -> None:
     """Run DeePMD model training.
@@ -110,9 +110,8 @@ def train(
         skip checking neighbor statistics
     finetune : Optional[str]
         path to pretrained model or None
-    use_pretrain_script : bool
-        Whether to use model script in pretrained model when doing init-model or init-frz-model.
-        Note that this option is true and unchangeable for fine-tuning.
+    use_pretrain_script : bool, optional
+        Use the pretrained configuration. Defaults to true for fine-tuning.
     **kwargs
         additional arguments
 
@@ -141,7 +140,9 @@ def train(
     origin_type_map = None
     if run_opt.finetune is not None:
         jdata, origin_type_map = replace_model_params_with_pretrained_model(
-            jdata, run_opt.finetune
+            jdata,
+            run_opt.finetune,
+            use_pretrain_script=use_pretrain_script is not False,
         )
 
     if (

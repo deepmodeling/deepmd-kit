@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 
 
 def replace_model_params_with_pretrained_model(
-    jdata: dict[str, Any], pretrained_model: str
+    jdata: dict[str, Any], pretrained_model: str, *, use_pretrain_script: bool = True
 ) -> tuple[dict[str, Any], list[str]]:
     """Replace the model params in input script according to pretrained model.
 
@@ -26,6 +26,8 @@ def replace_model_params_with_pretrained_model(
         input script
     pretrained_model : str
         filename of the pretrained model
+    use_pretrain_script : bool
+        Inherit network settings in addition to the pretrained type map.
     """
     # Get the input script from the pretrained model
     try:
@@ -62,6 +64,9 @@ def replace_model_params_with_pretrained_model(
             f"Change the type_map from {cur_type_map!s} to {pretrained_type_map!s}."
         )
         jdata["model"]["type_map"] = pretrained_type_map
+
+    if not use_pretrain_script:
+        return jdata, cur_type_map
 
     # Change model configurations
     log.info("Change the model configurations according to the pretrained one...")

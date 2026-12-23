@@ -306,3 +306,26 @@ class TestFinetuneSeAtten(unittest.TestCase):
                 finetune_shift, ground_truth_shift, default_places
             )
             np.testing.assert_almost_equal(finetune_results, 0.0, default_places)
+
+
+def test_finetune_input_script(tmp_path, monkeypatch):
+    """Fine-tuning keeps the input selection and the pretrained type order."""
+    monkeypatch.chdir(tmp_path)
+    config = j_loader(str(tests_path / "finetune/input_pretrain.json"))
+    for key in ("training_data", "validation_data"):
+        config["training"][key]["systems"] = str(tests_path / "finetune/data")
+    model = config["model"]
+    types = model["type_map"]
+    script = tmp_path / "input.json"
+    script.write_text(json.dumps(config))
+    run_dp("dp --tf train input.json")
+    run_dp("dp --tf freeze -o pre.pb")
+    model["descriptor"]["sel"] = 128
+    model["type_map"] = ["O", "H"]
+    script.write_text(json.dumps(config))
+    run_dp(
+        "dp --tf train input.json --finetune pre.pb --no-use-pretrain-script -o result.json"
+    )
+    result = json.loads((tmp_path / "result.json").read_text())["model"]
+    assert result["descriptor"]["sel"] == 128
+    assert result["type_map"] == types

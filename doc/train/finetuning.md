@@ -28,18 +28,16 @@ $ dp train input.json --finetune pretrained.pb
 The command above will change the energy bias in the last layer of the fitting net in `pretrained.pb`,
 according to the training dataset in input.json.
 
-> [!WARNING]
-> Note that in TensorFlow, model parameters including the `type_map` will be overwritten based on those in the pre-trained model.
-> Please ensure you are familiar with the configurations in the pre-trained model, especially `type_map`, before starting the fine-tuning process.
-> The elements in the training dataset must be contained in the pre-trained dataset.
+Fine-tuning uses the pretrained type map. All elements in the training data must appear in that map.
+By default, it also uses the pretrained descriptor, fitting network and type embedding. You can set `trainable` for each component in `input.json`.
 
-The finetune procedure will inherit the model structures in `pretrained.pb`,
-and thus it will ignore the model parameters in `input.json`,
-such as {ref}`descriptor <model[standard]/descriptor>`, {ref}`fitting_net <model[standard]/fitting_net>`,
-{ref}`type_embedding <model/type_embedding>` and {ref}`type_map <model/type_map>`.
-However, you can still set the `trainable` parameters in each part of `input.json` to control the training procedure.
+To use your own network settings, provide a complete model configuration compatible with the pretrained weights:
 
-To obtain a more simplified script, for example, you can change the {ref}`model <model>` part in `input.json` to perform finetuning:
+```bash
+dp --tf train input.json --finetune pretrained.pb --no-use-pretrain-script
+```
+
+With the default settings, the following model configuration is sufficient:
 
 ```json
     "model": {
