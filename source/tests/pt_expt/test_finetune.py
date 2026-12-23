@@ -125,6 +125,26 @@ model_dpa1 = {
     "data_stat_nbatch": 1,
 }
 
+model_dpa4c = {
+    "type_map": ["O", "H"],
+    "descriptor": {
+        "type": "dpa4c",
+        "rcut": 3.00,
+        "channels": 8,
+        "lmax": 2,
+        "n_radial": 4,
+        "radial_modes": 2,
+        "precision": "float64",
+        "seed": 1,
+    },
+    "fitting_net": {
+        "neuron": [16, 16],
+        "resnet_dt": False,
+        "seed": 1,
+    },
+    "data_stat_nbatch": 1,
+}
+
 
 def _subsample_data(src_dir: str, dst_dir: str, nframes: int = 2) -> None:
     """Copy a data system, keeping only the first *nframes* frames."""
@@ -533,6 +553,23 @@ class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
         )
         cls.data_dir = cls._tmpdir
         cls.config = _make_config(cls._tmpdir, model_dpa1)
+        cls.mixed_types = True
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls._tmpdir, ignore_errors=True)
+
+
+class TestEnergyModelDPA4C(FinetuneTest, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir = tempfile.mkdtemp(prefix="pt_expt_ft_dpa4c_data_")
+        _subsample_data(
+            os.path.join(EXAMPLE_DIR, "data", "data_0"),
+            os.path.join(cls._tmpdir, "data_0"),
+        )
+        cls.data_dir = cls._tmpdir
+        cls.config = _make_config(cls._tmpdir, model_dpa4c)
         cls.mixed_types = True
 
     @classmethod

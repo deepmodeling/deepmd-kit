@@ -74,6 +74,10 @@ from deepmd.utils.bridging import (
 from deepmd.utils.charge_state import (
     validate_charge_state,
 )
+from deepmd.utils.finetune import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -1734,18 +1738,65 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         type_map: list[str],
         model_with_new_type_stat: Any | None = None,
     ) -> None:
-        """Reject unsupported atom-type remapping.
+        """Change the ``type_map`` by adding, removing, or reordering elements.
+
+        The type embedding table is the only trainable parameter stored per
+        element; shared networks derive every element-pair parameter from it.
+        Existing elements keep their rows and new elements are randomly
+        initialized.
 
         Parameters
         ----------
         type_map
-            Requested atom-type map.
+            New list of element names.
         model_with_new_type_stat
-            Optional descriptor carrying statistics for newly introduced
-            types. DPA4C does not use descriptor input statistics.
+            Descriptor built with the new ``type_map``. The rows of new elements
+            are taken from its type embedding, so they follow the ``seed`` of the
+            fine-tuning input. If omitted, they are generated from the ``seed``
+            of this descriptor.
         """
-        del type_map, model_with_new_type_stat
-        raise NotImplementedError("DPA4C does not support changing `type_map`.")
+        if self.type_map is None:
+            raise ValueError("Changing `type_map` requires the current `type_map`.")
+        if self.compress:
+            raise NotImplementedError(
+                "A compressed DPA4C descriptor cannot change `type_map`."
+            )
+        # The spin tables and the contact clamp edges are also stored per element
+        # and are not remapped here.
+        if self.spin is not None or self.contact_clamp is not None:
+            raise NotImplementedError(
+                "DPA4C cannot change `type_map` with `use_spin` or `contact_clamp`."
+            )
+        remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
+        ntypes = len(type_map)
+        # Branches may share one table, so build a new one instead of editing it
+        # in place.
+        type_embedding = SeZMTypeEmbedding(
+            ntypes=ntypes,
+            embed_dim=self.channels,
+            precision=self.precision,
+            seed=child_seed(self.seed, 0),
+            trainable=self.trainable,
+            padding=True,
+        )
+        table = to_numpy_array(self.type_embedding.call())[: self.ntypes]
+        if has_new_type:
+            source = (
+                type_embedding
+                if model_with_new_type_stat is None
+                else model_with_new_type_stat.type_embedding
+            )
+            # New elements have negative indices in remap_index, which select from
+            # the last ntypes rows.
+            table = np.concatenate([table, to_numpy_array(source.call())[:ntypes]])
+        # The last row is the all-zero row used by padding atoms.
+        type_embedding.adam_type_embedding = np.concatenate(
+            [table[remap_index], np.zeros_like(table[:1])]
+        )
+        self.type_embedding = type_embedding
+        self.type_map = type_map
+        self.ntypes = ntypes
+        self.reinit_exclude(map_pair_exclude_types(self.exclude_types, remap_index))
 
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
         """Store fixed output calibration arrays.

@@ -469,6 +469,15 @@ class DescrptDPA4C(DescrptDPA4CDP):
         with torch.no_grad():
             super().compute_input_stats(merged, path)
 
+    def change_type_map(
+        self,
+        type_map: list[str],
+        model_with_new_type_stat: Any | None = None,
+    ) -> None:
+        """Change the ``type_map`` and register the new table as trainable."""
+        super().change_type_map(type_map, model_with_new_type_stat)
+        _promote_trainable_tree(self.type_embedding)
+
     def share_params(
         self,
         base_class: Any,
