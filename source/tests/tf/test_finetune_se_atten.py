@@ -321,6 +321,8 @@ def test_finetune_input_script(tmp_path, monkeypatch):
     run_dp("dp --tf train input.json")
     run_dp("dp --tf freeze -o pre.pb")
     model["descriptor"]["sel"] = 128
+    model["descriptor"]["exclude_types"] = [[0, 1]]
+    model["fitting_net"]["atom_ener"] = [-1.0, -0.5]
     model["type_map"] = ["O", "H"]
     script.write_text(json.dumps(config))
     run_dp(
@@ -328,4 +330,6 @@ def test_finetune_input_script(tmp_path, monkeypatch):
     )
     result = json.loads((tmp_path / "result.json").read_text())["model"]
     assert result["descriptor"]["sel"] == 128
+    assert result["descriptor"]["exclude_types"] == [[3, 0]]
+    assert result["fitting_net"]["atom_ener"] == [-0.5, None, None, -1.0]
     assert result["type_map"] == types

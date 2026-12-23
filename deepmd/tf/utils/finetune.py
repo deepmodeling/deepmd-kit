@@ -11,6 +11,9 @@ from deepmd.tf.utils.errors import (
 from deepmd.tf.utils.graph import (
     get_tensor_by_name,
 )
+from deepmd.utils.finetune import (
+    get_index_between_two_maps,
+)
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +69,26 @@ def replace_model_params_with_pretrained_model(
         jdata["model"]["type_map"] = pretrained_type_map
 
     if not use_pretrain_script:
+        if cur_type_map and cur_type_map != pretrained_type_map:
+            descriptor = jdata["model"]["descriptor"]
+            indices, _ = get_index_between_two_maps(pretrained_type_map, cur_type_map)
+            if descriptor.get("exclude_types"):
+                if any(
+                    not 0 <= index < len(indices)
+                    for pair in descriptor["exclude_types"]
+                    for index in pair
+                ):
+                    raise ValueError("exclude_types must index the input type_map")
+                descriptor["exclude_types"] = [
+                    [indices[i], indices[j]] for i, j in descriptor["exclude_types"]
+                ]
+            fitting = jdata["model"].get("fitting_net", {})
+            if fitting.get("atom_ener"):
+                energies = fitting["atom_ener"]
+                by_type = dict(zip(cur_type_map, energies, strict=True))
+                fitting["atom_ener"] = [
+                    by_type.get(name) for name in pretrained_type_map
+                ]
         return jdata, cur_type_map
 
     # Change model configurations
