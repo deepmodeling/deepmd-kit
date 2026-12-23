@@ -182,6 +182,22 @@ def resolve_neighbor_graph_method(
     return "nv"
 
 
+def packed_counts(
+    coord: torch.Tensor, atype: torch.Tensor, n_node: torch.Tensor
+) -> tuple[torch.Tensor, list[int]]:
+    """Validate packed frames and return device counts and host split sizes."""
+    if n_node.ndim != 1 or n_node.dtype not in (torch.int32, torch.int64):
+        raise ValueError("n_node must be a vector of integer counts")
+    sizes = n_node.tolist()
+    if (
+        any(n < 0 for n in sizes)
+        or coord.shape != (sum(sizes), 3)
+        or atype.shape != (coord.shape[0],)
+    ):
+        raise ValueError("packed coord and atype must match n_node")
+    return n_node.to(device=coord.device, dtype=torch.int64), sizes
+
+
 def build_ragged_neighbor_graph(
     method: str,
     coord: torch.Tensor,
@@ -237,16 +253,11 @@ def build_ragged_neighbor_graph(
     return attach_edge_csr(graph, kept.shape[0]) if with_csr else graph
 
 
-def _pad_frames(
-    coord: torch.Tensor, atype: torch.Tensor, n_node: torch.Tensor
+def pad_coordinates(
+    coord: torch.Tensor, n_node: torch.Tensor, frame: torch.Tensor, width: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    nf = int(n_node.shape[0])
-    width = int(n_node.max()) if nf else 0
-    # Position of each flat node in the padded batch, built without a pass over
-    # the frames: its frame times the width, plus its rank within that frame.
-    frame = torch.repeat_interleave(
-        torch.arange(nf, dtype=n_node.dtype, device=n_node.device), n_node
-    )
+    """Return rectangular coordinates and the flat slot of each packed atom."""
+    nf = n_node.shape[0]
     offset = torch.cumsum(n_node, 0) - n_node
     # The node total is the leading axis of the flat coordinates, so it is read
     # from the shape rather than from ``n_node.sum()``: summing on the device
@@ -258,10 +269,23 @@ def _pad_frames(
     padded_index = frame * width + slot
 
     padded_coord = coord.new_zeros((nf * width, 3))
+    padded_coord.index_copy_(0, padded_index.long(), coord)
+    return padded_coord.view(nf, width, 3), padded_index
+
+
+def _pad_frames(
+    coord: torch.Tensor, atype: torch.Tensor, n_node: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    nf = int(n_node.shape[0])
+    width = int(n_node.max()) if nf else 0
+    # Position of each flat node in the padded batch, built without a pass over
+    # the frames: its frame times the width, plus its rank within that frame.
+    frame = torch.repeat_interleave(
+        torch.arange(nf, dtype=n_node.dtype, device=n_node.device), n_node
+    )
+    padded_coord, padded_index = pad_coordinates(coord, n_node, frame, width)
     padded_atype = atype.new_full((nf * width,), PHANTOM_ATOM_TYPE)
-    padded_coord[padded_index] = coord
     padded_atype[padded_index] = atype
-    padded_coord = padded_coord.reshape(nf, width, 3)
     padded_atype = padded_atype.reshape(nf, width)
 
     return padded_coord, padded_atype

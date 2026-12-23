@@ -42,6 +42,9 @@ from deepmd.pt_expt.utils.canonical_graph import (
     CanonicalGraph,
     canonical_graph_from_pairs,
 )
+from deepmd.pt_expt.utils.graph_builder import (
+    packed_counts,
+)
 from deepmd.pt_expt.utils.vesin_neighbor_list import (
     is_vesin_torch_available,
 )
@@ -122,16 +125,7 @@ def build_neighbor_graph_vesin(
         frames = coord
         at = at.reshape(nf, nloc)
     else:
-        if n_node.ndim != 1 or n_node.dtype not in (torch.int32, torch.int64):
-            raise ValueError("n_node must be a vector of integer counts")
-        sizes = n_node.tolist()
-        if (
-            any(n < 0 for n in sizes)
-            or coord.shape != (sum(sizes), 3)
-            or at.shape != (coord.shape[0],)
-        ):
-            raise ValueError("packed coord and atype must match n_node")
-        counts = n_node.to(device=dev, dtype=torch.int64)
+        counts, sizes = packed_counts(coord, at, n_node)
         nf = len(sizes)
         frames = coord.split(sizes)
     if box is not None:

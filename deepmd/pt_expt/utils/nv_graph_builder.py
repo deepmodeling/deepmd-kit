@@ -49,20 +49,35 @@ from deepmd.pt.utils.nv_nlist import (
 from deepmd.pt.utils.region import (
     normalize_coord,
 )
+from deepmd.pt_expt.utils.graph_builder import (
+    packed_counts,
+    pad_coordinates,
+)
 
 
 def _normalize_packed_coord(
-    coord: torch.Tensor, cell: torch.Tensor, n_node: torch.Tensor, frame: torch.Tensor
+    coord: torch.Tensor,
+    cell: torch.Tensor,
+    n_node: torch.Tensor,
+    frame: torch.Tensor,
+    sizes: list[int],
 ) -> torch.Tensor:
     """Wrap packed coordinates with the periodic cell of each frame."""
     inverse, _ = torch.linalg.inv_ex(cell)
-    # Small frames favor a single batched operation. For large frames the
-    # cost of gathering two 3x3 matrices per atom dominates kernel launches.
-    if coord.shape[0] <= 24576 * n_node.numel():
+    if coord.shape[0] <= 24576 * len(sizes):
         fractional = torch.bmm(coord[:, None, :], inverse[frame])
         return torch.bmm(fractional.remainder(1.0), cell[frame]).squeeze(1)
 
-    frames = coord.split(n_node.tolist())
+    # Batch large, nearly uniform frames to amortize kernel launches. Limit
+    # padding to one eighth of the input and keep small batches unpadded.
+    width = max(sizes)
+    if len(sizes) >= 8 and width * len(sizes) <= coord.shape[0] * 9 // 8:
+        padded, index = pad_coordinates(coord, n_node, frame, width)
+        fractional = torch.bmm(padded, inverse)
+        wrapped = torch.bmm(fractional.remainder(1.0), cell)
+        return wrapped.view(-1, 3)[index]
+
+    frames = coord.split(sizes)
     return torch.cat(
         [
             (xyz @ inv).remainder(1.0) @ box
@@ -159,6 +174,7 @@ def nv_search_matrix(
     start_capacity: int,
     node_index: torch.Tensor | None = None,
     n_node: torch.Tensor | None = None,
+    sizes: list[int] | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -188,6 +204,8 @@ def nv_search_matrix(
         with explicit per-frame bounds -- so restricting it to the real atoms of
         a padded batch keeps the phantom slots out of a cost that grows with the
         square of the frame width.
+    n_node : optional per-frame counts for packed input.
+    sizes : matching host counts when already available.
 
     Returns
     -------
@@ -214,7 +232,13 @@ def nv_search_matrix(
             if frame is None:
                 coord = normalize_coord(coord, cell)
             else:
-                coord = _normalize_packed_coord(coord, cell, n_node, frame)
+                coord = _normalize_packed_coord(
+                    coord,
+                    cell,
+                    n_node,
+                    frame,
+                    n_node.tolist() if sizes is None else sizes,
+                )
             pbc = torch.ones((nf, 3), dtype=torch.bool, device=device)
         else:
             cell = None
@@ -359,15 +383,7 @@ def build_neighbor_graph_nv(
         coord = coord.reshape(nf, nloc, 3)
         counts = torch.full((nf,), nloc, dtype=torch.int64, device=device)
     else:
-        if n_node.ndim != 1 or n_node.dtype not in (torch.int32, torch.int64):
-            raise ValueError("n_node must be a vector of integer counts")
-        if (
-            coord.shape != (atype.numel(), 3)
-            or atype.ndim != 1
-            or bool((n_node < 0).any() | (n_node.sum() != atype.numel()))
-        ):
-            raise ValueError("packed coord and atype must match n_node")
-        counts = n_node.to(device=device, dtype=torch.int64)
+        counts, sizes = packed_counts(coord, atype, n_node)
         nloc = counts
     atype_flat = atype.reshape(-1)
     node_index = torch.nonzero(atype_flat >= 0, as_tuple=False).flatten()
@@ -394,6 +410,7 @@ def build_neighbor_graph_nv(
             start_capacity=initial_capacity,
             node_index=node_index,
             n_node=None if n_node is None else counts,
+            sizes=None if n_node is None else sizes,
         )
         box_out = cell  # edge_vec is recomputed from these (normalized) coords
 

@@ -181,7 +181,7 @@ def test_nv_search_empty_batch():
     assert shifts.shape == (0, 64, 3)
 
 
-@pytest.mark.parametrize("sizes", [(), (8, 7), (75000, 0, 1)])
+@pytest.mark.parametrize("sizes", [(), (8, 7), (75000, 0, 1), (25000, 24999) * 4])
 def test_packed_periodic_gradients(sizes):
     counts = torch.tensor(sizes, device="cuda", dtype=torch.int64)
     coord = (
@@ -201,7 +201,7 @@ def test_packed_periodic_gradients(sizes):
     frame = torch.arange(len(sizes), device="cuda").repeat_interleave(counts)
     fractional = torch.bmm(coord[:, None], torch.linalg.inv(cell)[frame])
     expected = torch.bmm(fractional.remainder(1.0), cell[frame]).squeeze(1)
-    actual = nv_builder._normalize_packed_coord(coord, cell, counts, frame)
+    actual = nv_builder._normalize_packed_coord(coord, cell, counts, frame, list(sizes))
     torch.testing.assert_close(actual, expected)
 
     def gradients(value):
