@@ -362,6 +362,39 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
         self.config["training"]["numb_steps"] = 1
         self.config["training"]["save_freq"] = 1
 
+    def test_direct_force(self) -> None:
+        for kind in ("direct_force", "direct_force_ener"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                config = deepcopy(self.config)
+                config["model"]["fitting_net"] = {"type": kind, "neuron": [8]}
+                config["loss"].update(start_pref_v=0, limit_pref_v=0)
+                if kind == "direct_force":
+                    config["loss"].update(start_pref_e=0, limit_pref_e=0)
+                config["training"]["save_ckpt"] = os.path.join(directory, kind)
+                trainer = get_trainer(normalize(config))
+                trainer.run()
+                self.assertTrue(trainer.latest_model.is_file())
+                model = trainer.model
+                self.assertIn("force", model.translated_output_def())
+                self.assertEqual(
+                    model.get_fitting_net().return_energy, kind == "direct_force_ener"
+                )
+                device = next(model.parameters()).device
+                coord = torch.tensor(
+                    [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+                    dtype=torch.float64,
+                    device=device,
+                )
+                atype = torch.tensor([[0, 1]], device=device)
+                path = os.path.join(directory, "model.pth")
+                torch.jit.script(model).save(path)
+                result = torch.jit.load(path)(coord, atype)
+                self.assertEqual(result["force"].shape, coord.shape)
+                self.assertTrue(torch.isfinite(result["force"]).all())
+                torch.testing.assert_close(
+                    result["force"], model(coord, atype)["force"]
+                )
+
     def test_yaml_input(self) -> None:
         import yaml
 

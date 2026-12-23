@@ -3194,6 +3194,35 @@ def fitting_density() -> list[Argument]:
 
 
 @fitting_args_plugin.register(
+    "direct_force",
+    doc=supported_backends("pt")
+    + "Predict forces directly. Set energy and virial loss weights to zero.",
+)
+@fitting_args_plugin.register(
+    "direct_force_ener",
+    doc=supported_backends("pt")
+    + "Predict energy and forces independently. Set virial loss weights to zero.",
+)
+def fitting_direct_force() -> list[Argument]:
+    return [
+        Argument(
+            "neuron",
+            list[int],
+            optional=True,
+            default=[120, 120, 120],
+            doc="Hidden layer widths.",
+        ),
+        Argument(
+            "resnet_dt",
+            bool,
+            optional=True,
+            default=True,
+            doc="Use a time step in residual connections.",
+        ),
+    ]
+
+
+@fitting_args_plugin.register(
     "ener",
     doc=supported_backends("tf", "pt", "jax", "pd", "pt_expt", "tf2") + doc_ener,
 )

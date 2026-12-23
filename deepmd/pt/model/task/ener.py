@@ -101,6 +101,10 @@ class EnergyFittingNet(InvarFitting):
 @Fitting.register("direct_force_ener")
 @fitting_check_output
 class EnergyFittingNetDirect(Fitting):
+    exclude_types: list[int]
+    return_energy: torch.jit.Final[bool]
+    use_tebd: torch.jit.Final[bool]
+
     def __init__(
         self,
         ntypes: int,
@@ -111,6 +115,7 @@ class EnergyFittingNetDirect(Fitting):
         resnet_dt: bool = True,
         use_tebd: bool = True,
         return_energy: bool = False,
+        type_map: list[str] | None = None,
         **kwargs: Any,
     ) -> None:
         """Construct a fitting net for energy.
@@ -125,6 +130,10 @@ class EnergyFittingNetDirect(Fitting):
         super().__init__()
         self.ntypes = ntypes
         self.dim_descrpt = dim_descrpt
+        self.type_map = type_map or []
+        self.numb_fparam = self.numb_aparam = 0
+        self.default_fparam = self.default_fparam_tensor = None
+        self.exclude_types = []
         self.use_tebd = use_tebd
         self.out_dim = out_dim
         if bias_atom_e is None:
@@ -192,9 +201,6 @@ class EnergyFittingNetDirect(Fitting):
     ) -> None:
         raise NotImplementedError
 
-    def get_type_map(self) -> list[str]:
-        raise NotImplementedError
-
     def forward(
         self,
         inputs: torch.Tensor,
@@ -205,17 +211,8 @@ class EnergyFittingNetDirect(Fitting):
         fparam: torch.Tensor | None = None,
         aparam: torch.Tensor | None = None,
         return_atomic_feature: bool = False,
-    ) -> tuple[torch.Tensor, None]:
-        """Based on embedding net output, alculate total energy.
-
-        Args:
-        - inputs: Embedding matrix. Its shape is [nframes, natoms[0], self.dim_descrpt].
-        - natoms: Tell atom count and element count. Its shape is [2+self.ntypes].
-
-        Returns
-        -------
-        - `torch.Tensor`: Total energy with shape [nframes, natoms[0]].
-        """
+    ) -> dict[str, torch.Tensor]:
+        """Predict direct forces and optional atomic energies."""
         if return_atomic_feature:
             raise NotImplementedError(
                 "EnergyFittingNetDirect does not expose an atomic feature."

@@ -439,7 +439,7 @@ def get_standard_model(model_params: dict) -> BaseModel:
         modelcls = PolarModel
     elif fitting_net_type == "dos":
         modelcls = DOSModel
-    elif fitting_net_type in ["ener", "direct_force_ener"]:
+    elif fitting_net_type in ["ener", "direct_force", "direct_force_ener"]:
         modelcls = EnergyModel
     elif fitting_net_type == "density":
         modelcls = GridDensityModel

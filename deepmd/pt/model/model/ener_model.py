@@ -56,6 +56,8 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         if self.do_grad_r("energy"):
             output_def["force"] = out_def_data["energy_derv_r"]
             output_def["force"].squeeze(-2)
+        elif "dforce" in out_def_data:
+            output_def["force"] = out_def_data["dforce"]
         if self.do_grad_c("energy"):
             output_def["virial"] = out_def_data["energy_derv_c_redu"]
             output_def["virial"].squeeze(-2)
