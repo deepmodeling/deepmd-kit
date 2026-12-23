@@ -173,7 +173,7 @@ def _fold_reader(
             raise ValueError(
                 f"Cross-validation requires one scalar per frame for {label_key!r}, got {labels.shape}."
             )
-        return desc, labels.ravel()
+        return desc, labels.ravel().astype(np.float64, copy=False)
 
     pooled = {}
     if granularity == "composition":
@@ -182,7 +182,7 @@ def _fold_reader(
             for index in indices:
                 x, y = read(systems[index])
                 features = features + x.sum(axis=0, keepdims=True)
-                target += y.sum(dtype=np.float64)
+                target += y.sum()
                 count += len(x)
             pooled[group] = (features / count, np.array([target / count]))
 

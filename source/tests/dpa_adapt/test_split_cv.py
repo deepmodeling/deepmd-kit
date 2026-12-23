@@ -399,22 +399,32 @@ def test_composition_pooling_weights_frames(fold_model, sizes):
     np.testing.assert_allclose(targets, [3])
 
 
-def test_composition_pooling_half_precision(fold_model):
-    from types import (
-        SimpleNamespace,
-    )
-
+def test_half_precision_labels(tmp_path, monkeypatch, fold_model):
     from dpa_adapt.cv import (
         _fold_reader,
     )
 
-    system = SimpleNamespace(
-        data={"energies": np.full(128, -1024, dtype=np.float16)},
-        features=np.ones((128, 2)),
+    systems = _write_oer_tree(str(tmp_path), ["A", "B"], nsets=1)
+    for system in systems:
+        system.features = np.ones((128, 2))
+        system.data["energies"] = np.tile(
+            np.array([-1024, -1104], dtype=np.float16), 64
+        )
+    monkeypatch.setattr(
+        "dpa_adapt.finetuner.ensure_per_system_cache", lambda *args, **kwargs: None
     )
-    read = _fold_reader([system], ["A"], "energy", "composition", fold_model)
+    result = cross_validate(
+        fold_model,
+        systems,
+        label_key="energy",
+        manifest=_make_manifest([["A"], ["B"]], test=[]),
+        granularity="frame",
+    )
+    np.testing.assert_allclose(result["test_r2"], [0, 0])
+    np.testing.assert_allclose(result["test_mae"], [40, 40])
+    read = _fold_reader(systems, ["A", "B"], "energy", "composition", fold_model)
     _, targets = read({"A"})
-    np.testing.assert_array_equal(targets, [-1024])
+    np.testing.assert_array_equal(targets, [-1064])
 
 
 @pytest.mark.parametrize("sizes", [(2, 4), (3, None)])
