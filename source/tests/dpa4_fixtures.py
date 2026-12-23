@@ -143,3 +143,31 @@ def jitter_zero_arrays(node, rng: np.random.Generator):
     ):
         return rng.normal(0.0, 0.05, size=node.shape).astype(node.dtype)
     return node
+
+
+def check_reordered_child_exclusion(child, get_model) -> None:
+    """Check exclusions in the child type map and in a projected parent map."""
+    import copy
+    import warnings
+
+    import pytest
+
+    child["type_map"] = ["O", "C", "H"]
+    model = {
+        "type": "linear_ener",
+        "type_map": ["O", "H", "C"],
+        "weights": "sum",
+        "models": [child],
+        "pair_exclude_types": [[0, 1]],
+    }
+    child["descriptor"]["exclude_types"] = [[0, 1]]
+    with pytest.warns(FutureWarning, match="pair_exclude_types"):
+        get_model(copy.deepcopy(model))
+    child["descriptor"]["exclude_types"] = [[0, 2]]
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error", "Using descriptor.exclude_types", FutureWarning
+        )
+        get_model(copy.deepcopy(model))
+        model["type_map"] = ["O", "H"]
+        get_model(copy.deepcopy(model))

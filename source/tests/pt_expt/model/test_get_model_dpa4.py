@@ -299,26 +299,11 @@ class TestGetModelDPA4(unittest.TestCase):
                     get_model(copy.deepcopy(model))
 
     def test_reordered_child_exclusion(self) -> None:
-        child = _make_raw_model_config()
-        child["type_map"] = ["O", "C", "H"]
-        model = {
-            "type": "linear_ener",
-            "type_map": ["O", "H", "C"],
-            "weights": "sum",
-            "models": [child],
-            "pair_exclude_types": [[0, 1]],
-        }
-        child["descriptor"]["exclude_types"] = [[0, 1]]
-        with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
-            get_model(copy.deepcopy(model))
-        child["descriptor"]["exclude_types"] = [[0, 2]]
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "error", "Using descriptor.exclude_types", FutureWarning
-            )
-            get_model(copy.deepcopy(model))
-            model["type_map"] = ["O", "H"]
-            get_model(copy.deepcopy(model))
+        from ...dpa4_fixtures import (
+            check_reordered_child_exclusion,
+        )
+
+        check_reordered_child_exclusion(_make_raw_model_config(), get_model)
 
     def test_pair_exclude_types_consistent(self) -> None:
         """Matching pair_exclude_types and descriptor.exclude_types are accepted."""
