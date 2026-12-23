@@ -46,16 +46,7 @@ from .wignerd import (
 
 
 def _import_e3nn_o3() -> Any:
-    """Import :mod:`e3nn.o3` on first use, naming the extra that ships it.
-
-    ``e3nn`` is optional: it ships with the ``torch`` and ``dpa-adapt``
-    extras, so most installations have it. It was imported at module scope,
-    though, which made it a hard requirement for importing
-    ``deepmd.pt.model.model`` at all -- so an installation that uses neither
-    extra, such as the PyTorch CPU install in ``doc/install/easy-install.md``,
-    could not use the PyTorch backend, even when no SeZM projector was ever
-    built. Only the two projection builders below need it.
-    """
+    """Load the optional e3nn dependency for SeZM projections."""
     try:
         from e3nn import (
             o3,
@@ -71,7 +62,7 @@ def _import_e3nn_o3() -> Any:
         raise ImportError(
             "The SeZM function-space nonlinearities require the optional "
             "'e3nn' package, which is not installed. Install it with "
-            "'pip install e3nn', or 'pip install deepmd-kit[dpa-adapt]'."
+            "pip install 'e3nn>=0.5.9' or use the deepmd-kit[torch] extra."
         ) from e
     return o3
 

@@ -126,7 +126,7 @@ pip install deepmd-kit[cpu]
 :::{tab-item} CUDA 12
 
 ```bash
-pip install deepmd-kit[torch]
+pip install 'deepmd-kit[torch]'
 ```
 :::
 
@@ -136,6 +136,8 @@ pip install deepmd-kit[torch]
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install deepmd-kit
 ```
+
+For SeZM function-space projections, also run `pip install 'e3nn>=0.5.9'`. The `torch` extra already includes it.
 :::
 
 ::::

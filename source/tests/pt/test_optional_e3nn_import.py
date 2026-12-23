@@ -124,7 +124,7 @@ class TestOptionalE3nnImport(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("e3nn", proc.stdout)
-        self.assertIn("dpa-adapt", proc.stdout)
+        self.assertIn("deepmd-kit[torch]", proc.stdout)
 
     def test_a_broken_e3nn_is_not_reported_as_a_missing_one(self) -> None:
         """An installed e3nn that fails to import must not say "not installed".
