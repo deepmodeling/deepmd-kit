@@ -58,7 +58,7 @@ def _normalize_packed_coord(
     inverse, _ = torch.linalg.inv_ex(cell)
     # Small frames favor a single batched operation. For large frames the
     # cost of gathering two 3x3 matrices per atom dominates kernel launches.
-    if coord.shape[0] < 24576 * n_node.numel():
+    if coord.shape[0] <= 24576 * n_node.numel():
         fractional = torch.bmm(coord[:, None, :], inverse[frame])
         return torch.bmm(fractional.remainder(1.0), cell[frame]).squeeze(1)
 
@@ -240,6 +240,16 @@ def nv_search_matrix(
             batch_ptr = torch.zeros(nf + 1, dtype=torch.int32, device=device)
             batch_ptr[1:] = torch.cumsum(counts, 0).to(torch.int32)
             widest_frame = int(counts.max()) if nf > 0 else 0
+        if not positions.shape[0]:
+            matrix = batch_idx.new_empty((0, start_capacity))
+            return (
+                coord,
+                cell,
+                matrix,
+                batch_idx,
+                matrix.new_empty((0, start_capacity, 3)),
+            )
+
         method = choose_nv_nlist_method(widest_frame, periodic=periodic, device=device)
         extra_nl_kwargs: dict[str, Any] = {}
         if method == "batch_naive":

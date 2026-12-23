@@ -167,9 +167,23 @@ def test_nv_pair_exclusion_matches_dense(csr_mode: str, exclude_pairs: bool) -> 
         assert_csr_consistent(actual)
 
 
-@pytest.mark.parametrize("sizes", [(8, 7), (75000, 0, 1)])
+def test_nv_search_empty_batch():
+    coord = torch.empty((0, 3), device="cuda", dtype=torch.float64)
+    cell = coord.reshape(0, 3, 3)
+    counts = torch.empty(0, device="cuda", dtype=torch.int64)
+    wrapped, box, matrix, neighbors, shifts = nv_builder.nv_search_matrix(
+        coord, cell, 2.0, 64, n_node=counts
+    )
+    assert wrapped.shape == coord.shape
+    assert box.shape == cell.shape
+    assert matrix.shape == (0, 64)
+    assert neighbors.shape == (0,)
+    assert shifts.shape == (0, 64, 3)
+
+
+@pytest.mark.parametrize("sizes", [(), (8, 7), (75000, 0, 1)])
 def test_packed_periodic_gradients(sizes):
-    counts = torch.tensor(sizes, device="cuda")
+    counts = torch.tensor(sizes, device="cuda", dtype=torch.int64)
     coord = (
         torch.linspace(-3.1, 4.7, sum(sizes) * 3, device="cuda", dtype=torch.float64)
         .reshape(-1, 3)
