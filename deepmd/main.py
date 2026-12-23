@@ -1214,11 +1214,6 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     """
     parser = main_parser()
     parsed_args = parser.parse_args(args=args)
-    if parsed_args.command == "train" and parsed_args.use_pretrain_script is None:
-        parsed_args.use_pretrain_script = (
-            BACKEND_TABLE[parsed_args.backend] == "tensorflow"
-            and parsed_args.finetune is not None
-        )
     if (
         parsed_args.command == "freeze"
         and (parsed_args.compress or parsed_args.no_comm_artifact)
