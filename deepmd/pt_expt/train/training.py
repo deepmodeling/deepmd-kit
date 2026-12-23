@@ -158,6 +158,7 @@ from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
 )
 from deepmd.pt_expt.train.checkpoint import (
+    latest_paths,
     publish_checkpoint,
     write_checkpoint,
 )
@@ -173,6 +174,9 @@ from deepmd.pt_expt.train.gradient import (
     NonFiniteGradGuard,
     clip_grad_norm_,
     separate_gradient_storage,
+)
+from deepmd.pt_expt.train.profiling import (
+    TraceOutput,
 )
 from deepmd.pt_expt.train.utils import (
     MatmulPrecisionPolicy,
@@ -2026,6 +2030,10 @@ class Trainer(AbstractTrainer):
         self.is_distributed = dist.is_available() and dist.is_initialized()
         self.rank = dist.get_rank() if self.is_distributed else 0
         self.world_size = dist.get_world_size() if self.is_distributed else 1
+        self.trace_output = TraceOutput.from_config(
+            training_params, self.rank, self.world_size
+        )
+        self.profiler = None
         self.task_sampling = task_sampling_mode(training_params, self.num_model)
         # Keep task draws separate from rank-local data-loader draws.
         self._task_rng = make_task_rng(
@@ -2766,6 +2774,8 @@ class Trainer(AbstractTrainer):
             validation_data=self.validation_data if not self.multi_task else None,
         )
 
+        self._validate_trace_destination(init_model, restart_model, finetune_model)
+
         if is_node_main_process(self.rank):
             log_parameter_counts(
                 {key: count_parameters(self.models[key]) for key in self.model_keys},
@@ -2777,6 +2787,31 @@ class Trainer(AbstractTrainer):
         self._restore_data_progress(
             data_progress, reset=training_params.get("reset_data_progress", False)
         )
+
+    def _validate_trace_destination(self, *sources: str | None) -> None:
+        """Keep profiler traces separate from training outputs."""
+        target = self.trace_output.destination
+        if target is None:
+            return
+        path = target.resolve()
+        outputs = [Path(self.disp_file), *(Path(p) for p in sources if p)]
+        for store in (self.ckpt_store, self.ema_ckpt_store):
+            outputs.extend(latest_paths(store))
+            if store.pointer_file is not None:
+                outputs.append(store.pointer_file)
+            if store.holds(path):
+                raise ValueError(f"profiling_file conflicts with checkpoint {target}")
+        for validator in (self.full_validator, self.ema_full_validator):
+            if validator is not None:
+                outputs.append(validator.full_val_file)
+                if (
+                    path.parent == validator.checkpoint_dir.resolve()
+                    and validator.best_checkpoint_pattern.fullmatch(path.name)
+                ):
+                    raise ValueError(
+                        f"profiling_file conflicts with best checkpoint {target}"
+                    )
+        self.trace_output.check_paths(*outputs)
 
     def _create_full_validators(
         self,
@@ -3760,16 +3795,31 @@ class Trainer(AbstractTrainer):
                     purge_step=self.start_step + 1,
                 )
 
+        self.profiler = self.trace_output.create_profiler(
+            self.num_steps - self.start_step
+        )
+        if self.profiler is not None:
+            self.profiler.start()
+
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:
-        if self.writer is not None:
-            try:
-                self.writer.close()
-            except Exception:
-                if not self._training_failed:
-                    raise
-                log.exception("Could not close the training writer")
-            finally:
-                self.writer = None
+        try:
+            if self.profiler is not None:
+                self._close_resource(self.profiler.stop, "profiler")
+        finally:
+            self.profiler = None
+            writer, self.writer = self.writer, None
+            if writer is not None:
+                self._close_resource(writer.close, "writer")
+
+    def _close_resource(self, close: Callable[[], None], name: str) -> None:
+        """Keep the first failure while releasing all training resources."""
+        try:
+            close()
+        except Exception:
+            if not self._training_failed:
+                self._training_failed = True
+                raise
+            log.exception("Could not close the training %s", name)
 
     def _write_train_event(
         self, task_key: str, step: int, metrics: dict[str, Any], lr: float
@@ -3863,7 +3913,7 @@ class Trainer(AbstractTrainer):
             step == 0 or (step + 1) % self.tensorboard_freq == 0
         ):
             self._write_train_event(task_key, step + 1, more_loss, cur_lr_sched)
-        return TrainStepResult(
+        result = TrainStepResult(
             task_key=task_key,
             step=step,
             train_results=(
@@ -3881,6 +3931,13 @@ class Trainer(AbstractTrainer):
                 "cur_lr_sched": cur_lr_sched,
             },
         )
+
+        return result
+
+    def on_iteration_end(self) -> None:
+        """Advance the profiler after all events for this step."""
+        if self.profiler is not None:
+            self.profiler.step()
 
     def evaluate_training(
         self,

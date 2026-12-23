@@ -6790,11 +6790,13 @@ def training_args(
         "Enable performance profiling. TensorFlow and PyTorch can export a Chrome "
         "JSON trace; PaddlePaddle starts its Nsight Systems profiling flow."
     )
-    doc_profiling_file = "Output file for the TensorFlow or PyTorch Chrome JSON trace."
+    capture_window = " PT Exportable records steps 17 to 19, or the last three available steps for shorter runs."
+    doc_profiling += capture_window
+    doc_profiling_file = "Output file for the Chrome JSON trace."
     doc_enable_profiler = (
         "Enable the backend profiler. TensorFlow and PyTorch write profiler data "
         "under `tensorboard_log_dir`; PaddlePaddle starts Nsight Systems profiling."
-    )
+    ) + capture_window
     doc_tensorboard = "Enable TensorBoard. PT Exportable training scalars are per-task arithmetic means of the metrics from participating ranks."
     doc_tensorboard_log_dir = "The log directory of tensorboard outputs"
     doc_tensorboard_freq = "The frequency of writing tensorboard events."
@@ -7022,21 +7024,21 @@ def training_args(
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("tf", "pt", "pd") + doc_profiling,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd") + doc_profiling,
         ),
         Argument(
             "profiling_file",
             str,
             optional=True,
             default="timeline.json",
-            doc=supported_backends("tf", "pt") + doc_profiling_file,
+            doc=supported_backends("tf", "pt", "pt_expt") + doc_profiling_file,
         ),
         Argument(
             "enable_profiler",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("tf", "pt", "pd") + doc_enable_profiler,
+            doc=supported_backends("tf", "pt", "pt_expt", "pd") + doc_enable_profiler,
         ),
         Argument(
             "tensorboard",

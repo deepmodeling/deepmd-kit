@@ -40,12 +40,15 @@ def write_checkpoint(state: dict[str, Any], path: Path) -> None:
         torch.save(state, staged)
 
 
+def latest_paths(store: CheckpointStore) -> list[Path]:
+    """Return the restart aliases in the working and checkpoint directories."""
+    name = store.prefix.name + store.suffix
+    return sorted({store.prefix.parent / name, store.directory / name})
+
+
 def publish_checkpoint(store: CheckpointStore, path: Path) -> None:
     """Publish the restart aliases before retiring older checkpoints."""
-    prefix = store.prefix
-    aliases = {prefix, store.directory / prefix.name}
-    for alias in sorted(aliases):
-        latest = alias.with_name(alias.name + store.suffix)
+    for latest in latest_paths(store):
         with _staged_path(latest) as staged:
             if os.name == "nt":
                 shutil.copyfile(path, staged)
