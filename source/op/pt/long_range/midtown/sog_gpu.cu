@@ -134,7 +134,7 @@ struct SogGpuState {
   // true volume |det A|, and a flag.  With the flag the kernels evaluate in
   // fractional coordinates on a unit cell, the k vectors come from the metric,
   // and the volume replaces lx*ly*lz.
-  double* d_hinv = nullptr;  // 9 doubles on the device
+  double* d_hinv = nullptr;       // 9 doubles on the device
   SogCellGeom* d_geom = nullptr;  // live device-resident cell geometry
   double volume = 0.0;
   int metric = 0;
@@ -4078,21 +4078,22 @@ __device__ __forceinline__ void fill_cs2_basis(
 }
 
 template <int ORD>
-__global__ void __launch_bounds__(256) k_gather_cubes2_term(int nlocal,
-                                                            const FracNode* fr,
-                                                            const double* q,
-                                                            double qscale,
-                                                            double ilx,
-                                                            double ily,
-                                                            double ilz,
-                                                            int nx,
-                                                            int ny,
-                                                            int nz,
-                                                            const float* pot,
-                                                            int want_pot,
-                                                            double* force,
-                                                            double* vpot,
-                                                            const SogCellGeom* geom = nullptr) {
+__global__ void __launch_bounds__(256)
+    k_gather_cubes2_term(int nlocal,
+                         const FracNode* fr,
+                         const double* q,
+                         double qscale,
+                         double ilx,
+                         double ily,
+                         double ilz,
+                         int nx,
+                         int ny,
+                         int nz,
+                         const float* pot,
+                         int want_pot,
+                         double* force,
+                         double* vpot,
+                         const SogCellGeom* geom = nullptr) {
   constexpr int NN = (ORD == 4) ? 32 : 88;
   __shared__ GpuNode sh_nodes[88];
   __shared__ long long sh_off[88];
@@ -6337,8 +6338,8 @@ extern "C" int sog_gpu_update_green_ortho_f32(SogGpuState* s,
                                               int spline,
                                               int use_form_a,
                                               int nth) {
-  if (s == nullptr || s->slab_mode || s->f_gp == nullptr ||
-      n_bands <= 0 || n_bands > kSogMaxFastBands) {
+  if (s == nullptr || s->slab_mode || s->f_gp == nullptr || n_bands <= 0 ||
+      n_bands > kSogMaxFastBands) {
     return -1;
   }
   const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
@@ -6359,8 +6360,7 @@ extern "C" int sog_gpu_update_green_ortho_f32(SogGpuState* s,
   const double dx = lx / nx, dy = ly / ny, dz = lz / nz;
   const double k_sq_max =
       M_PI * M_PI * (1.0 / (dx * dx) + 1.0 / (dy * dy) + 1.0 / (dz * dz));
-  const double tx = 2.0 * M_PI / lx, ty = 2.0 * M_PI / ly,
-               tz = 2.0 * M_PI / lz;
+  const double tx = 2.0 * M_PI / lx, ty = 2.0 * M_PI / ly, tz = 2.0 * M_PI / lz;
   const double xi =
       (nord == 6) ? sog_spline::kCubes2Xi6 : sog_spline::kCubes2Xi4;
   const double sig_x2 = (xi * dx) * (xi * dx);
@@ -6383,8 +6383,8 @@ extern "C" int sog_gpu_update_green_metric_f32(SogGpuState* s,
                                                const double* amp,
                                                const double* bw,
                                                int spline) {
-  if (s == nullptr || s->slab_mode || s->f_gp == nullptr ||
-      n_bands <= 0 || n_bands > kSogMaxFastBands) {
+  if (s == nullptr || s->slab_mode || s->f_gp == nullptr || n_bands <= 0 ||
+      n_bands > kSogMaxFastBands) {
     return -1;
   }
   SogBandParams bp;

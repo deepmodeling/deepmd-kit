@@ -632,16 +632,15 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     kernel_zero += a;
   }
   tm.mark("pack");
-  const bool box_pinned = box.device().is_cpu() &&
-                          box.scalar_type() == at::kDouble &&
-                          box.is_contiguous() && box.is_pinned() &&
-                          box.numel() > 0;
+  const bool box_pinned =
+      box.device().is_cpu() && box.scalar_type() == at::kDouble &&
+      box.is_contiguous() && box.is_pinned() && box.numel() > 0;
   const double* box_dev_base = nullptr;
   if (box_pinned) {
     void* mapped = nullptr;
-    if (cudaHostGetDevicePointer(
-            &mapped, const_cast<double*>(box.data_ptr<double>()), 0) ==
-        cudaSuccess) {
+    if (cudaHostGetDevicePointer(&mapped,
+                                 const_cast<double*>(box.data_ptr<double>()),
+                                 0) == cudaSuccess) {
       box_dev_base = static_cast<const double*>(mapped);
     } else {
       (void)cudaGetLastError();
@@ -825,8 +824,7 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         amp.size() <= 32 && local.ready && local.nx == nx && local.ny == ny &&
         local.nz == nz && local.spline == spline && form_ready &&
         sog_gpu_replicated_ready(local.state) != 0;
-    const bool use_device_cell =
-        can_device_cell && (call_capturing || !same);
+    const bool use_device_cell = can_device_cell && (call_capturing || !same);
     if (use_device_cell) {
       if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
         fprintf(stderr,
