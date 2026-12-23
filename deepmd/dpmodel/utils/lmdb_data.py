@@ -47,6 +47,7 @@ from typing import (
     overload,
 )
 
+import array_api_compat
 import lmdb
 import msgpack
 import numpy as np
@@ -1094,7 +1095,7 @@ def _resolve_derived_requirement(
         return
 
     box = frame.get("box")
-    if box is not None and np.allclose(box, 0.0):
+    if not _is_periodic(box):
         box = None
     frame[key] = np.array(
         [
@@ -1109,6 +1110,11 @@ def _resolve_derived_requirement(
         dtype=_resolve_frame_dtype(config, key),
     )
     frame[f"find_{key}"] = np.float32(1.0)
+
+
+def _normalize_box(box: np.ndarray, config: LmdbDecodeConfig) -> np.ndarray:
+    """Return a flat cell in the requested precision."""
+    return box.reshape(9).astype(_resolve_frame_dtype(config, "box"), copy=False)
 
 
 def decode_lmdb_frame(
@@ -1156,11 +1162,7 @@ def decode_lmdb_frame(
             .astype(_resolve_frame_dtype(config, "coord"), copy=False)
         )
     if "box" in frame and isinstance(frame["box"], np.ndarray):
-        frame["box"] = (
-            frame["box"]
-            .reshape(9)
-            .astype(_resolve_frame_dtype(config, "box"), copy=False)
-        )
+        frame["box"] = _normalize_box(frame["box"], config)
     if "energy" in frame:
         value = frame["energy"]
         if isinstance(value, np.ndarray):
@@ -3295,8 +3297,6 @@ def collate_lmdb_frames(
     dict[str, Any]
         One collated batch.
     """
-    import array_api_compat
-
     if not frames:
         raise ValueError("collate_lmdb_frames requires at least one frame")
 
@@ -4286,6 +4286,16 @@ class DistributedLmdbBatchSampler:
         return self._world_size
 
 
+def _periodic_cells(boxes: np.ndarray) -> np.ndarray:
+    """Return one periodicity flag per flattened cell."""
+    xp = array_api_compat.array_namespace(boxes)
+    return ~xp.all(xp.abs(xp.reshape(boxes, (-1, 9))) <= 1e-8, axis=1)
+
+
+def _is_periodic(box: np.ndarray | None) -> bool:
+    return box is not None and bool(_periodic_cells(box)[0])
+
+
 def make_neighbor_stat_data(
     lmdb_path: str,
     type_map: list[str] | None,
@@ -4309,23 +4319,22 @@ def make_neighbor_stat_data(
     else:
         indices = np.arange(nframes, dtype=np.int64)
 
-    # Read sampled frames, group by nloc
-    nloc_frames: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray | None]]] = {}
+    groups: dict[
+        tuple[int, bool], list[tuple[np.ndarray, np.ndarray, np.ndarray | None]]
+    ] = {}
     for idx in indices:
         frame = reader[int(idx)]
         atype = frame["atype"]
-        nloc = len(atype)
-        nloc_frames.setdefault(nloc, []).append(
-            (frame["coord"], atype, frame.get("box"))
+        box = frame.get("box")
+        groups.setdefault((len(atype), _is_periodic(box)), []).append(
+            (frame["coord"], atype, box)
         )
 
-    # Build per-nloc data_system proxies
     data_systems = []
     system_dirs: list[str] = []
-    for nloc, frames in nloc_frames.items():
+    for (nloc, has_box), frames in groups.items():
         coords = np.stack([c.reshape(nloc * 3) for c, _, _ in frames])
         types = np.stack([a.reshape(nloc) for _, a, _ in frames])
-        has_box = frames[0][2] is not None
         boxes = np.stack([b.reshape(9) for _, _, b in frames]) if has_box else None
         set_data = {"coord": coords, "type": types, "box": boxes}
         label = f"lmdb:{nloc}atoms"
@@ -4409,8 +4418,8 @@ class LmdbTestData:
             lmdb_type_map=self._lmdb_type_map,
         )
 
-        # Detect PBC from the first retained frame.
-        self.pbc = True
+        # Keep the original precision for box requirements registered after construction.
+        self._probe_box = None
         first = next(
             (indices[0] for indices in self._nloc_groups.values() if len(indices)), None
         )
@@ -4419,10 +4428,14 @@ class LmdbTestData:
                 raw = transaction.get(format(first, self._frame_fmt).encode())
             if raw is not None:
                 frame = _remap_keys(msgpack.unpackb(raw, raw=False))
-                box = _decode_value(frame.get("box"), copy_arrays=False)
-                self.pbc = isinstance(box, np.ndarray) and not np.allclose(box, 0.0)
-
+                self._probe_box = _decode_value(frame.get("box"), copy_arrays=True)
+        self._refresh_pbc()
         self.mixed_type = True
+
+    def _refresh_pbc(self) -> None:
+        self.pbc = self._probe_box is not None and _is_periodic(
+            _normalize_box(self._probe_box, self._decode_config)
+        )
 
     def _select_frames(
         self,
@@ -4647,6 +4660,8 @@ class LmdbTestData:
             source_policy=source_policy,
         )
         self._requirements[key] = requirement.dict
+        if key == "box":
+            self._refresh_pbc()
         self._uniform_availability = None
         self._availability_indices.clear()
         self._full_availability_index = None
@@ -4672,18 +4687,7 @@ class LmdbTestData:
             )
 
     def _resolve_dtype(self, key: str) -> np.dtype:
-        """Resolve target dtype for a key using registered requirements."""
-        if key in self._requirements:
-            req = self._requirements[key]
-            dtype = req.get("dtype")
-            if dtype is not None:
-                return dtype
-            if req.get("high_prec", False):
-                return GLOBAL_ENER_FLOAT_PRECISION
-            return GLOBAL_NP_FLOAT_PRECISION
-        if key in _HIGH_PREC_KEYS:
-            return GLOBAL_ENER_FLOAT_PRECISION
-        return GLOBAL_NP_FLOAT_PRECISION
+        return _resolve_frame_dtype(self._decode_config, key)
 
     def get_test(self, nloc: int | None = None) -> dict[str, Any]:
         """Return frames stacked as numpy arrays.
@@ -4793,6 +4797,7 @@ class LmdbTestData:
         # Core arrays
         coords = []
         boxes = []
+        zero_box = np.zeros(9, dtype=self._resolve_dtype("box"))
         atypes = []
 
         for frame in frames:
@@ -4802,10 +4807,7 @@ class LmdbTestData:
                     .reshape(natoms * 3)
                     .astype(self._resolve_dtype("coord"))
                 )
-            if "box" in frame and isinstance(frame["box"], np.ndarray):
-                boxes.append(frame["box"].reshape(9).astype(self._resolve_dtype("box")))
-            else:
-                boxes.append(np.zeros(9, dtype=self._resolve_dtype("box")))
+            boxes.append(frame["box"] if frame.get("box") is not None else zero_box)
             if "atype" in frame and isinstance(frame["atype"], np.ndarray):
                 atypes.append(frame["atype"].reshape(natoms).astype(np.int64))
 
@@ -4819,6 +4821,12 @@ class LmdbTestData:
             if boxes
             else np.zeros((0, 9), dtype=self._resolve_dtype("box"))
         )
+        xp = array_api_compat.array_namespace(result["box"])
+        if xp.any(_periodic_cells(result["box"]) != self.pbc):
+            raise ValueError(
+                "LMDB test frames mix periodic and nonperiodic boundary conditions. "
+                "Test periodic and nonperiodic systems separately."
+            )
         result["type"] = (
             np.stack(atypes) if atypes else np.zeros((0, natoms), dtype=np.int64)
         )
@@ -4836,8 +4844,7 @@ class LmdbTestData:
                     continue
                 if fk not in all_keys:
                     all_keys[fk] = {"ndof": None, "atomic": False, "default": 0.0}
-        for key, req in self._requirements.items():
-            all_keys[key] = req
+        all_keys.update(self._requirements)
 
         for key in all_keys:
             has_key = all(_frame_source_available(frame, key) for frame in frames)
@@ -4845,6 +4852,9 @@ class LmdbTestData:
             if requirement is None and not has_key:
                 # An unregistered field that only part of the group carries
                 # has no complete column and remains outside the result.
+                continue
+            result[f"find_{key}"] = float(has_key)
+            if key == "box":
                 continue
             arrays: list[np.ndarray] = []
             for frame in frames:
@@ -4861,7 +4871,6 @@ class LmdbTestData:
                         f"{frame.get('fid', '<unknown>')} of {self.lmdb_path}"
                     )
             result[key] = np.stack(arrays)
-            result[f"find_{key}"] = 1.0 if has_key else 0.0
 
         return result
 
