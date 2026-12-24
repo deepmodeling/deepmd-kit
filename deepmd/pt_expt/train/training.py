@@ -157,6 +157,11 @@ from deepmd.pt_expt.model.edge_transform_output import (
 from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
 )
+from deepmd.pt_expt.train.cuda_graph import (
+    CudaGraphStep,
+    graph_stream,
+    training_stream,
+)
 from deepmd.pt_expt.train.element_rows import (
     ElementRowReduction,
 )
@@ -2654,8 +2659,11 @@ class Trainer(AbstractTrainer):
 
         # Distribution --------------------------------------------------------
         # The weights are in place, so a sharding strategy may cut them up.
+        enable_cuda_graph = training_params.get("enable_cuda_graph", False)
+        stream = graph_stream(self) if enable_cuda_graph else None
         if self.is_distributed:
-            self._distribute_wrapper()
+            with training_stream(stream):
+                self._distribute_wrapper()
             self._log_sharding_strategy()
 
         # Optimiser -----------------------------------------------------------
@@ -2744,6 +2752,20 @@ class Trainer(AbstractTrainer):
                 log.info("torch.compile options: %s", compile_opts)
             self._compile_model(compile_opts)
 
+        self.cuda_graph = (
+            CudaGraphStep(self, stream)
+            if stream is not None and self._element_rows is None
+            else None
+        )
+        if enable_cuda_graph and self.rank == 0:
+            if self.cuda_graph is not None:
+                log.info("CUDA graph training enabled for DPA4C.")
+            elif self.enable_compile:
+                log.info(
+                    "Skipping CUDA graph training because enable_compile takes precedence."
+                )
+            else:
+                log.info("Skipping CUDA graph training for this configuration.")
         self.training_tasks = self._make_training_tasks()
         super().__init__(
             TrainerConfig.from_training_params(
@@ -3706,6 +3728,10 @@ class Trainer(AbstractTrainer):
 
     def _close_data_systems(self) -> None:
         """Release asynchronous data pipelines owned by this trainer."""
+        if self.cuda_graph is not None:
+            # Captured collectives keep the process group alive until the
+            # graphs are released, even after the final checkpoint.
+            self.cuda_graph.graphs.clear()
         closed: set[int] = set()
         for data_by_task in (
             self.training_data_by_task,
@@ -3883,13 +3909,22 @@ class Trainer(AbstractTrainer):
             self._element_rows.observe(input_dict["atype"])
 
         cur_lr_sched = self.scheduler.get_last_lr()[0]
-        _model_pred, loss, more_loss = self.wrapper(
-            **input_dict,
-            cur_lr=cur_lr_sched,
-            label=label_dict,
-            task_key=task_key,
+        replay = (
+            self.cuda_graph.run(input_dict, label_dict, cur_lr_sched)
+            if self.cuda_graph is not None
+            else None
         )
-        loss.backward()
+        if replay is None:
+            with training_stream(self.cuda_graph.stream if self.cuda_graph else None):
+                _model_pred, loss, more_loss = self.wrapper(
+                    **input_dict,
+                    cur_lr=cur_lr_sched,
+                    label=label_dict,
+                    task_key=task_key,
+                )
+                loss.backward()
+        else:
+            loss, more_loss = replay
 
         if self.gradient_max_norm > 0.0:
             self.nonfinite_grad_guard.update(

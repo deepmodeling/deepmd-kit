@@ -15,6 +15,9 @@ import torch
 from deepmd.dpmodel.utils.multi_task import (
     apply_shared_links,
 )
+from deepmd.dpmodel.utils.neighbor_graph import (
+    expand_node_values,
+)
 from deepmd.pt_expt.train.utils import (
     MatmulPrecisionPolicy,
 )
@@ -166,6 +169,8 @@ class ModelWrapper(torch.nn.Module):
         do_atomic_virial: bool = False,
         charge_spin: torch.Tensor | None = None,
         n_node: torch.Tensor | None = None,
+        edges: tuple[torch.Tensor, ...] | None = None,
+        node_index: torch.Tensor | None = None,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor | None, dict | None]:
         if not self.multi_task:
             task_key = "Default"
@@ -208,7 +213,45 @@ class ModelWrapper(torch.nn.Module):
                     model_pred = self._forward_without_loss(task_key, input_dict)
                 return model_pred, None, None
 
-            model_pred = self._forward_without_loss(task_key, input_dict)
+            if edges is None:
+                model_pred = self._forward_without_loss(task_key, input_dict)
+            else:
+                model = self.model[task_key]
+                counts, index, vec, mask = edges
+                flat = atype.reshape(-1)
+                if atype.ndim == 1:
+                    flat = flat.clamp_min(0)
+                if node_index is not None:
+                    flat = flat[node_index].clamp_min(0)
+                result = model.forward_common_lower_graph(
+                    flat, counts, counts, index, vec, mask
+                )
+                model_pred = model._translate_eager_call(result, flat)
+                if atype.ndim == 1:
+                    model_pred["n_node"] = counts
+                    valid = atype >= 0
+                    if "mask" in model_pred:
+                        valid = valid & model_pred["mask"].reshape(-1).bool()
+                    model_pred["mask"] = valid
+                else:
+                    if node_index is not None:
+                        for name in ("energy", "virial"):
+                            if name in model_pred:
+                                model_pred[name] = model_pred[name][:-1]
+                    for name in ("atom_energy", "force", "mask"):
+                        if name in model_pred:
+                            value = model_pred[name]
+                            if node_index is not None:
+                                value = expand_node_values(
+                                    value, node_index, atype.numel()
+                                )
+                                value = value.masked_fill(
+                                    (atype < 0).reshape(-1, *([1] * (value.ndim - 1))),
+                                    0,
+                                )
+                            model_pred[name] = value.reshape(
+                                *atype.shape, *value.shape[1:]
+                            )
             if label is None:
                 return model_pred, None, None
 

@@ -502,6 +502,73 @@ class TestTraining(unittest.TestCase):
         config = normalize(config)
         self.assertEqual(config["training"]["neighbor_graph_method"], "auto")
 
+    def test_cuda_graph_default_and_fallback(self) -> None:
+        """A dense descriptor keeps its ordinary step even on CUDA."""
+        config = normalize(
+            update_deepmd_input(_make_config(self.data_dir), warning=False)
+        )
+        self.assertFalse(config["training"]["enable_cuda_graph"])
+        config["training"]["enable_cuda_graph"] = True
+        trainer = get_trainer(config)
+        self.addCleanup(trainer._close_data_systems)
+        self.assertIsNone(trainer.cuda_graph)
+
+    @unittest.skipUnless(training_module.DEVICE.type == "cuda", "requires CUDA")
+    def test_cuda_graph_training(self) -> None:
+        """Replay fresh frames and a short batch with the same updates as eager."""
+        config = _make_config(self.data_dir, numb_steps=9)
+        config["model"]["descriptor"] = {
+            "type": "dpa4c",
+            "rcut": 4.0,
+            "channels": 8,
+            "lmax": 2,
+            "n_radial": 8,
+            "precision": "float32",
+            "use_amp": False,
+            "seed": 1,
+        }
+        config["model"]["fitting_net"]["precision"] = "float32"
+        config["learning_rate"]["decay_steps"] = 2
+        config["training"]["training_data"]["batch_size"] = 2
+        config = normalize(update_deepmd_input(config, warning=False))
+        eager = get_trainer(copy.deepcopy(config))
+        self.addCleanup(eager._close_data_systems)
+        config["training"]["enable_cuda_graph"] = True
+        replay = get_trainer(config)
+        self.addCleanup(replay._close_data_systems)
+        replay.wrapper.load_state_dict(eager.wrapper.state_dict())
+        self.assertIsNotNone(replay.cuda_graph)
+        for step, size in enumerate((2, 2, 2, 2, 1, 2, 1, 1, 1)):
+            inputs, labels = eager.get_data()
+            for batch in (inputs, labels):
+                for key, tensor in batch.items():
+                    if tensor is not None and tensor.ndim:
+                        batch[key] = tensor[:size]
+            if step >= 7:
+                # The flat batch needs both node and frame padding.
+                inputs["atype"] = inputs["atype"].flatten()
+                inputs["n_node"] = inputs["atype"].new_tensor([len(inputs["atype"])])
+                inputs["coord"] = inputs["coord"].reshape(-1, 3)
+                labels["force"] = labels["force"].reshape(-1, 3)
+            losses = []
+            for trainer in (eager, replay):
+                task = trainer.select_task(trainer.training_tasks)
+                with patch.object(trainer, "get_data", return_value=(inputs, labels)):
+                    losses.append(trainer.train_step(task, step).payload["loss"])
+            torch.testing.assert_close(*losses, rtol=1e-4, atol=1e-6)
+            for p, q in zip(
+                eager.wrapper.parameters(), replay.wrapper.parameters(), strict=True
+            ):
+                torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-6)
+                torch.testing.assert_close(p.grad, q.grad, rtol=1e-4, atol=1e-5)
+                torch.testing.assert_close(
+                    eager.optimizer.state[p],
+                    replay.optimizer.state[q],
+                    rtol=1e-4,
+                    atol=1e-5,
+                )
+        self.assertEqual(len(replay.cuda_graph.graphs), 3)
+
     def test_trainer_installs_resolved_graph_method(self) -> None:
         """The trainer installs the concrete graph backend on graph models."""
         config = _make_config(self.data_dir)
