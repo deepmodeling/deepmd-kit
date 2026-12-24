@@ -2,6 +2,7 @@
 """Testing of atomic tensor models, such as dipole and polarizability."""
 
 from typing import (
+    Any,
     ClassVar,
 )
 
@@ -39,6 +40,17 @@ class TensorTester(ModelTester):
     ndof: ClassVar[int]
     #: Per-component names used in the detail header.
     components: ClassVar[tuple[str, ...]]
+    #: Selected atoms per frame of the system being tested, fixed by its first
+    #: chunk so that every chunk of a per-atom test shares one layout.
+    _system_sel_natoms: int | None = None
+
+    def run(self, *args: Any, **kwargs: Any) -> dict[str, tuple[float, float]]:
+        """Test one system, with the selected-atom count reset for it."""
+        self._system_sel_natoms = None
+        try:
+            return super().run(*args, **kwargs)
+        finally:
+            self._system_sel_natoms = None
 
     def add_data_requirements(self, data: DeepmdData) -> None:
         """Declare the label a tensor test consumes."""
@@ -81,11 +93,15 @@ class TensorTester(ModelTester):
         sel_natoms = int(frame_sel_natoms[0]) if nframes else 0
 
         if self.atomic:
+            if self._system_sel_natoms is not None:
+                sel_natoms = self._system_sel_natoms
             if np.any(frame_sel_natoms != sel_natoms):
                 raise ValueError(
                     "Testing per-atom tensors of a mixed-type system requires "
                     "the same number of selected atoms in every frame."
                 )
+            if nframes:
+                self._system_sel_natoms = sel_natoms
             prediction = prediction.reshape((nframes, -1, self.ndof))[sel_mask].reshape(
                 (nframes, -1)
             )

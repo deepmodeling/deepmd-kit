@@ -26,6 +26,8 @@ class _Evaluator:
         return self.sel_type
 
     def eval(self, coord, box, atype, mixed_type=False):
+        if np.ndim(atype) == 2 and not mixed_type:
+            raise AssertionError("per-frame atom types require mixed_type=True")
         nframes = len(coord)
         atype = np.broadcast_to(atype, (nframes, coord.shape[1] // 3))
         atom_dipole = np.where(np.isin(atype, self.sel_type), atype + 1.0, 0.0)[
@@ -37,7 +39,9 @@ class _Evaluator:
 def _labels(types, evaluator, atomic):
     types = np.asarray(types)
     nframes, natoms = types.shape
-    atom_dipole = evaluator.eval(np.zeros((nframes, natoms * 3)), None, types)
+    atom_dipole = evaluator.eval(
+        np.zeros((nframes, natoms * 3)), None, types, mixed_type=True
+    )
     labels = {
         "type": types,
         "box": np.tile(np.eye(3).reshape(1, 9), (nframes, 1)),
@@ -92,3 +96,40 @@ def test_atomic_dipole_uses_the_types_of_every_frame() -> None:
 def test_atomic_dipole_rejects_varying_selected_atom_counts() -> None:
     with pytest.raises(ValueError, match="same number of selected atoms"):
         _evaluate([[0, 0, 1], [0, 1, 1]], sel_type=[0], atomic=True)
+
+
+class _ChunkedData:
+    """A mixed-type system that yields one frame per test chunk."""
+
+    mixed_type = True
+    pbc = False
+
+    def __init__(self, labels):
+        self.labels = labels
+
+    def add(self, *args, **kwargs):
+        pass
+
+    def iter_test(self, chunk_atoms, numb_test):
+        for ii in range(len(self.labels["type"])):
+            yield {key: value[ii : ii + 1] for key, value in self.labels.items()}
+
+
+def _run_chunked(types, sel_type):
+    evaluator = _Evaluator(sel_type)
+    tester = DipoleTester(evaluator, atomic=True)
+    data = _ChunkedData(_labels(np.asarray(types), evaluator, atomic=True))
+    return tester, data
+
+
+def test_atomic_dipole_rejects_varying_counts_across_chunks() -> None:
+    tester, data = _run_chunked([[0, 0, 1], [0, 1, 1]], sel_type=[0])
+    with pytest.raises(ValueError, match="same number of selected atoms"):
+        tester.run(data, "mixed", np.inf, None)
+
+
+def test_atomic_dipole_resets_the_count_for_the_next_system() -> None:
+    tester, data = _run_chunked([[0, 1, 1], [1, 0, 1]], sel_type=[0])
+    assert tester.run(data, "first", np.inf, None)["rmse"][0] == pytest.approx(0.0)
+    _, other = _run_chunked([[0, 0, 1], [1, 0, 0]], sel_type=[0])
+    assert tester.run(other, "second", np.inf, None)["rmse"][0] == pytest.approx(0.0)

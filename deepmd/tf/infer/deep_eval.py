@@ -460,6 +460,38 @@ class DeepEval(DeepEvalBackend):
             return coord, atom_type, idx_map, atom_type, idx_map
 
     @staticmethod
+    def _check_sel_layout(atom_type: np.ndarray, sel_atoms: np.ndarray) -> None:
+        """Reject frames whose selected atoms sit at different positions.
+
+        A tensor graph selects atoms from the per-type atom counts, which
+        describe the type layout of the first frame only, and its outputs are
+        mapped back with that layout. When per-frame (mixed) types select
+        different atom positions, later frames would be reported in the slots
+        of the first one. Virtual atoms (type -1) are counted as type 0, as in
+        the atom-count vector the graph receives.
+
+        Parameters
+        ----------
+        atom_type
+            The atom types, of shape [nframes, natoms]
+        sel_atoms
+            The selected atom types
+
+        Raises
+        ------
+        NotImplementedError
+            If the selected positions differ between frames.
+        """
+        graph_types = np.where(atom_type == -1, 0, atom_type)
+        sel_mask = np.isin(graph_types, sel_atoms)
+        if np.any(sel_mask != sel_mask[:1]):
+            raise NotImplementedError(
+                "The TensorFlow backend cannot evaluate tensor outputs of frames "
+                "whose selected atoms sit at different positions; evaluate such "
+                "frames separately or use another backend."
+            )
+
+    @staticmethod
     def reverse_map(vec: np.ndarray, imap: list[int]) -> np.ndarray:
         """Reverse mapping of a vector according to the index map.
 
@@ -949,6 +981,11 @@ class DeepEval(DeepEvalBackend):
             coords,
             atom_types,
         )
+        if self.sel_type is not None and natoms > 0:
+            self._check_sel_layout(
+                np.reshape(np.array(atom_types, dtype=int), [-1, natoms]),
+                self.get_sel_type(),
+            )
         (
             feed_dict_test,
             imap,
