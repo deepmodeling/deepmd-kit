@@ -14,7 +14,6 @@ from __future__ import (
 import logging
 import os
 import shutil
-import tempfile
 from contextlib import (
     ExitStack,
     contextmanager,
@@ -48,18 +47,14 @@ log = logging.getLogger(__name__)
 __all__ = ["CheckpointStore", "build_checkpoint_stores", "resolve_keep_ckpt_count"]
 
 
+CHECKPOINT_WORKSPACE = ".deepmd-checkpoints"
+
+
 @contextmanager
-def staged_checkpoint(path: Path, *, family: str | None = None) -> Iterator[Path]:
+def staged_checkpoint(path: Path, *, family: str) -> Iterator[Path]:
     """Reserve one reusable staging slot per single-writer checkpoint family."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if family is None:
-        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
-            staged = Path(directory) / "reference.pending"
-            yield staged
-            os.replace(staged, path)
-        return
-    workspace = path.parent / ".deepmd-checkpoints"
-    workspace.mkdir(exist_ok=True)
+    workspace = path.parent / CHECKPOINT_WORKSPACE
+    workspace.mkdir(parents=True, exist_ok=True)
     staged = workspace / (family + ".pending")
     staged.unlink(missing_ok=True)
     try:
@@ -205,11 +200,14 @@ class CheckpointStore:
         path = self.path_for(step)
         with ExitStack() as cleanup, ExitStack() as rollback:
 
-            def protect(target: Path) -> None:
-                directory = cleanup.enter_context(
-                    tempfile.TemporaryDirectory(dir=target.parent)
+            def protect(target: Path, role: str) -> None:
+                backup = (
+                    target.parent
+                    / CHECKPOINT_WORKSPACE
+                    / f"{self.latest.name}.{role}.previous"
                 )
-                backup = Path(directory) / "previous"
+                backup.unlink(missing_ok=True)
+                cleanup.callback(backup.unlink, missing_ok=True)
                 if target.is_symlink():
                     backup.symlink_to(os.readlink(target))
                 elif target.exists():
@@ -221,9 +219,9 @@ class CheckpointStore:
 
             with staged_checkpoint(path, family=self.latest.name) as staged:
                 yield staged
-                protect(path)
-            for alias in reversed(self.aliases):
-                with staged_checkpoint(alias) as staged:
+                protect(path, "step")
+            for alias in self.aliases:
+                with staged_checkpoint(alias, family=self.latest.name) as staged:
                     if os.name == "nt":
                         shutil.copyfile(path, staged)
                     else:
@@ -234,11 +232,13 @@ class CheckpointStore:
                                 alias.parent.resolve(),
                             )
                         )
-                    protect(alias)
+                    protect(alias, "alias")
             if self.pointer_file is not None:
-                with staged_checkpoint(self.pointer_file) as staged:
+                with staged_checkpoint(
+                    self.pointer_file, family=self.latest.name
+                ) as staged:
                     staged.write_text(str(path))
-                    protect(self.pointer_file)
+                    protect(self.pointer_file, "pointer")
             rollback.pop_all()
         self.prune(path)
 

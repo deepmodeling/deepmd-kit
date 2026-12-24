@@ -2782,6 +2782,13 @@ class Trainer(AbstractTrainer):
         if target is None:
             return
         path = target.resolve()
+        validators = [
+            v for v in (self.full_validator, self.ema_full_validator) if v is not None
+        ]
+        if self.checkpoints.in_workspace(path, *(v.checkpoint_dir for v in validators)):
+            raise ValueError(
+                f"profiling_file conflicts with checkpoint workspace {target}"
+            )
         outputs = [Path(self.disp_file), *(Path(p) for p in sources if p)]
         for store in (self.checkpoints.regular, self.checkpoints.ema):
             outputs.extend(store.aliases)
@@ -2789,16 +2796,15 @@ class Trainer(AbstractTrainer):
                 outputs.append(store.pointer_file)
             if store.holds(path):
                 raise ValueError(f"profiling_file conflicts with checkpoint {target}")
-        for validator in (self.full_validator, self.ema_full_validator):
-            if validator is not None:
-                outputs.append(validator.full_val_file)
-                if (
-                    path.parent == validator.checkpoint_dir.resolve()
-                    and validator.best_checkpoint_pattern.fullmatch(path.name)
-                ):
-                    raise ValueError(
-                        f"profiling_file conflicts with best checkpoint {target}"
-                    )
+        for validator in validators:
+            outputs.append(validator.full_val_file)
+            if (
+                path.parent == validator.checkpoint_dir.resolve()
+                and validator.best_checkpoint_pattern.fullmatch(path.name)
+            ):
+                raise ValueError(
+                    f"profiling_file conflicts with best checkpoint {target}"
+                )
         self.trace_output.check_paths(*outputs)
 
     def _create_full_validators(

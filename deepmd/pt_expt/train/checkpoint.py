@@ -14,6 +14,7 @@ from filelock import (
 )
 
 from deepmd.dpmodel.train.checkpoint import (
+    CHECKPOINT_WORKSPACE,
     build_checkpoint_stores,
     staged_checkpoint,
 )
@@ -44,6 +45,18 @@ class TorchCheckpointManager:
             else self.regular.prefix.parent
         )
 
+    def in_workspace(self, path: Path, *validation_dirs: Path) -> bool:
+        """Check the reserved directories for periodic and validation saves."""
+        directories = set(validation_dirs)
+        for store in (self.regular, self.ema):
+            directories.update(alias.parent for alias in store.aliases)
+            if store.pointer_file is not None:
+                directories.add(store.pointer_file.parent)
+        return any(
+            path.is_relative_to((directory / CHECKPOINT_WORKSPACE).resolve())
+            for directory in directories
+        )
+
     def save(
         self,
         state: dict[str, Any],
@@ -62,7 +75,7 @@ class TorchCheckpointManager:
             else staged_checkpoint(destination, family=store.latest.name)
         )
         directory = store.directory if destination is None else destination.parent
-        workspace = directory / ".deepmd-checkpoints"
+        workspace = directory / CHECKPOINT_WORKSPACE
         workspace.mkdir(parents=True, exist_ok=True)
         with (
             FileLock(str(workspace / (store.latest.name + ".lock"))),

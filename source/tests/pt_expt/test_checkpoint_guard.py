@@ -96,7 +96,7 @@ def _make_trainer(backend, directory, *, rank=0, stage=0, distributed=False):
     trainer.nonfinite_grad_guard = NonFiniteGradGuard()
     if backend == "pt_expt":
         trainer.checkpoints = TorchCheckpointManager(
-            {"save_ckpt": str(directory / "model.ckpt")},
+            {"save_ckpt": str(directory / "model.ckpt"), "save_dir": str(directory)},
             2,
             rank,
         )
@@ -490,6 +490,8 @@ def test_checkpoint_publication_survives_interrupted_save(
     original = explicit.read_bytes()
     residue = latest.parent / ".deepmd-checkpoints" / (latest.name + ".pending")
     residue.write_bytes(b"incomplete checkpoint")
+    backup = residue.with_name(latest.name + ".step.previous")
+    os.link(explicit, backup)
     unrelated = latest.with_name(f".{latest.name}.pending")
     unrelated.write_bytes(b"unrelated")
 
@@ -528,7 +530,23 @@ def test_checkpoint_publication_survives_interrupted_save(
             {"save_ckpt": "b/model.ckpt-1", "save_dir": "models"}, 3, 0
         )
     assert explicit.read_bytes() == original
-    trainer.save_checkpoint(2)
+    published = []
+
+    def record_publication(src, dst):
+        replace(src, dst)
+        published.append(dst)
+
+    with patch("os.replace", side_effect=record_publication):
+        trainer.save_checkpoint(2)
+    ema = trainer.checkpoints.ema
+    assert published == [
+        store.path_for(2),
+        *store.aliases,
+        pointer,
+        ema.path_for(2),
+        *ema.aliases,
+    ]
+    assert not backup.exists()
     assert not residue.exists()
     assert unrelated.read_bytes() == b"unrelated"
     assert not explicit.exists()

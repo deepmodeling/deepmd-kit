@@ -179,6 +179,11 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
         "model.ckpt.pt",
         "models/weights.pt",
         "models/weights_ema.pt",
+        "models/.deepmd-checkpoints/weights.pt.pending",
+        "models/.deepmd-checkpoints/weights_ema.pt.lock",
+        "models/weights.best/.deepmd-checkpoints/trace.json",
+        "custom/.deepmd-checkpoints/model.ckpt.pt.pending",
+        ".deepmd-checkpoints/model.ckpt.pt.pointer.previous",
         "model.ckpt-1.pt",
         "val.log",
     ],
@@ -193,6 +198,10 @@ def test_trace_rejects_training_outputs(tmp_path, monkeypatch, name):
         config["training"].update(
             save_dir="models", save_ckpt="weights", enable_ema=True
         )
+    if name.startswith("custom/"):
+        config["validating"]["save_best_dir"] = "custom"
+    if name.startswith(".deepmd-checkpoints/"):
+        config["training"]["save_ckpt"] = "run/model.ckpt"
     if name == "curve-link":
         try:
             Path(name).symlink_to("lcurve.out")
