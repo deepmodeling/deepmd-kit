@@ -645,24 +645,21 @@ class DescrptDPA4C(DescrptDPA4CDP):
 
     def auto_compression_ineligibility_reason(self) -> str | None:
         """Return the configuration constraint preventing a compressed snapshot."""
+        from deepmd.pt_expt.kernels.dpa4c.canonical import (
+            requires_canonical_compression,
+        )
         from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
             compression_ineligibility_reason,
-            cuda_shape_available,
             graph_operator_eligible,
             op_available,
         )
-        from deepmd.pt_expt.kernels.utils import (
-            backend_device_type,
-        )
 
         reason = compression_ineligibility_reason(self)
-        if reason:
+        # The canonical route checks its operators and shapes on the complete
+        # model, after folding case embeddings. It needs no generic graph kernel.
+        if reason or requires_canonical_compression(self):
             return reason
-        if (
-            not op_available(self.spin is not None)
-            or not cuda_shape_available(self)
-            or (backend_device_type() != "cuda" and not graph_operator_eligible(self))
-        ):
+        if not graph_operator_eligible(self) or not op_available(self.spin is not None):
             return "the target lacks a compressed operator for this descriptor"
         return None
 

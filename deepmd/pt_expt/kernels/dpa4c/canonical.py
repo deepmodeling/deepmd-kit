@@ -161,6 +161,13 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
     return None
 
 
+def requires_canonical_compression(descriptor: Any) -> bool:
+    """Only the canonical operators evaluate compressed multi-block DPA4C on CUDA."""
+    return backend_device_type() == "cuda" and bool(
+        getattr(descriptor, "attentions", None)
+    )
+
+
 def canonical_model_unsupported_reason(
     model: Any, *, as_compressed: bool = False
 ) -> str | None:
@@ -188,16 +195,14 @@ def canonical_model_unsupported_reason(
         Diagnostic of the failing condition, or ``None`` when the compact
         canonical path serves the model or the model does not need it.
     """
-    if backend_device_type() != "cuda":
-        return None
     atomic_model = getattr(model, "atomic_model", None)
     parts = None if atomic_model is None else atomic_model.fused_decomposition()
-    if parts is None:
+    if parts is None or parts[0] is None:
         return None
     descriptor = parts[0].descriptor
     if not (
         (as_compressed or bool(getattr(descriptor, "compress", False)))
-        and getattr(descriptor, "attentions", None)
+        and requires_canonical_compression(descriptor)
     ):
         return None
     condition = _canonical_ineligibility(model, as_compressed=as_compressed)

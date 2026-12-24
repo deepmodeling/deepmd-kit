@@ -9,7 +9,13 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.pt_expt.entrypoints.compress import (
+    can_auto_compress,
+)
 from deepmd.pt_expt.kernels.dpa4c import canonical as dpa4c_canonical
+from deepmd.pt_expt.kernels.dpa4c import (
+    graph_compress,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
@@ -738,9 +744,6 @@ def test_graph_export() -> None:
 def test_compressed_graph_export(
     monkeypatch: pytest.MonkeyPatch, fold_charge: bool
 ) -> None:
-    from deepmd.pt_expt.kernels.dpa4c import (
-        graph_compress,
-    )
     from deepmd.pt_expt.utils.serialization import (
         _match_charge_state_constants,
     )
@@ -951,10 +954,16 @@ def test_compression_preflight_checks_canonical_operator_availability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(dpa4c_canonical, "backend_device_type", lambda: "cuda")
-    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
     config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
     model = get_model(config).to("cpu").eval()
+    # The generic single-block operator is not part of this deployment.
+    monkeypatch.setattr(graph_compress, "op_available", lambda spin=False: False)
+    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
+    assert can_auto_compress(model)
+
+    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
+    assert not can_auto_compress(model)
     assert (
         "lacks the compact canonical operators"
         in compressed_export_unsupported_reason(model)
