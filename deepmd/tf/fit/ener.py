@@ -331,22 +331,17 @@ class EnerFitting(Fitting):
         sys_tynatom = np.array(sys_tynatom)
         sys_tynatom = np.reshape(sys_tynatom, [nsys, -1])
         sys_tynatom = sys_tynatom[:, 2:]
-        if len(self.atom_ener) > 0:
-            # Atomic energies stats are incorrect if atomic energies are assigned.
-            # In this situation, we directly use these assigned energies instead of computing stats.
-            # This will make the loss decrease quickly
-            assigned_atom_ener = np.array(
-                [ee if ee is not None else np.nan for ee in self.atom_ener_v]
-            )
-        else:
-            assigned_atom_ener = None
         energy_shift, _ = compute_stats_from_redu(
             sys_ener.reshape(-1, 1),
             sys_tynatom,
-            assigned_bias=assigned_atom_ener,
+            assigned_bias=self._assigned_bias(),
             rcond=rcond,
         )
         return energy_shift.ravel()
+
+    def _assigned_bias(self) -> np.ndarray | None:
+        """Return fixed atomic energies with NaN for trainable offsets."""
+        return np.asarray(self.atom_ener_v, dtype=float) if self.atom_ener else None
 
     def compute_input_stats(
         self,
@@ -850,6 +845,7 @@ class EnerFitting(Fitting):
             origin_type_map,
             full_type_map,
             self.bias_atom_e,
+            assigned_bias=self._assigned_bias(),
             bias_adjust_mode=bias_adjust_mode,
             ntest=ntest,
         )
@@ -1015,6 +1011,7 @@ def change_energy_bias_lower(
     bias_atom_e: np.ndarray,
     bias_adjust_mode: str = "change-by-statistic",
     ntest: int = 10,
+    assigned_bias: np.ndarray | None = None,
 ) -> np.ndarray:
     """Change the energy bias according to the input data and the pretrained model.
 
@@ -1037,6 +1034,8 @@ def change_energy_bias_lower(
         'set-by-statistic' : directly use the statistic energy bias in the target dataset.
     ntest : int
         The number of test samples in a system to change the energy bias.
+    assigned_bias : np.ndarray, optional
+        Fixed atomic energies in the full type map, with NaN for free types.
     """
     type_numbs = []
     energy_ground_truth = []
@@ -1102,10 +1101,16 @@ def change_energy_bias_lower(
     type_numbs = np.concatenate(type_numbs)
     energy_ground_truth = np.concatenate(energy_ground_truth)
     old_bias = bias_atom_e[idx_type_map]
+    fixed = None if assigned_bias is None else assigned_bias[idx_type_map]
     if bias_adjust_mode == "change-by-statistic":
         energy_predict = np.concatenate(energy_predict)
         bias_diff = energy_ground_truth - energy_predict
-        delta_bias = np.linalg.lstsq(type_numbs, bias_diff, rcond=None)[0]
+        delta_bias, _ = compute_stats_from_redu(
+            bias_diff,
+            type_numbs,
+            assigned_bias=None if fixed is None else fixed - old_bias,
+            rcond=None,
+        )
         unbias_e = energy_predict + type_numbs @ delta_bias
         atom_numbs = type_numbs.sum(-1)
         rmse_ae = np.sqrt(
@@ -1118,7 +1123,9 @@ def change_energy_bias_lower(
             f"RMSE of atomic energy after linear regression is: {rmse_ae} eV/atom."
         )
     elif bias_adjust_mode == "set-by-statistic":
-        statistic_bias = np.linalg.lstsq(type_numbs, energy_ground_truth, rcond=None)[0]
+        statistic_bias, _ = compute_stats_from_redu(
+            energy_ground_truth, type_numbs, assigned_bias=fixed, rcond=None
+        )
         bias_atom_e[idx_type_map] = statistic_bias.reshape(-1)
     else:
         raise RuntimeError("Unknown bias_adjust_mode mode: " + bias_adjust_mode)

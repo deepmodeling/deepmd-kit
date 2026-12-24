@@ -12,7 +12,7 @@ from deepmd.tf.utils.graph import (
     get_tensor_by_name,
 )
 from deepmd.utils.finetune import (
-    get_index_between_two_maps,
+    map_pair_exclude_types,
 )
 
 log = logging.getLogger(__name__)
@@ -71,16 +71,20 @@ def replace_model_params_with_pretrained_model(
     if not use_pretrain_script:
         if cur_type_map and cur_type_map != pretrained_type_map:
             descriptor = jdata["model"]["descriptor"]
-            indices, _ = get_index_between_two_maps(pretrained_type_map, cur_type_map)
             if descriptor.get("exclude_types"):
                 if any(
-                    not 0 <= index < len(indices)
+                    not 0 <= index < len(cur_type_map)
                     for pair in descriptor["exclude_types"]
                     for index in pair
                 ):
                     raise ValueError("exclude_types must index the input type_map")
+                input_index = {name: i for i, name in enumerate(cur_type_map)}
+                indices = [input_index.get(name, -1) for name in pretrained_type_map]
                 descriptor["exclude_types"] = [
-                    [indices[i], indices[j]] for i, j in descriptor["exclude_types"]
+                    list(pair)
+                    for pair in map_pair_exclude_types(
+                        descriptor["exclude_types"], indices
+                    )
                 ]
             fitting = jdata["model"].get("fitting_net", {})
             if fitting.get("atom_ener"):

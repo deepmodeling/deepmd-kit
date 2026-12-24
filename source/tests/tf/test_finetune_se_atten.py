@@ -333,3 +333,38 @@ def test_finetune_input_script(tmp_path, monkeypatch):
     assert result["descriptor"]["exclude_types"] == [[3, 0]]
     assert result["fitting_net"]["atom_ener"] == [-0.5, None, None, -1.0]
     assert result["type_map"] == types
+    run_dp("dp --tf freeze -o tuned.pb")
+    tuned = DeepPotential("tuned.pb")
+    for index, value in [(0, -0.5), (3, -1.0)]:
+        energy, _, _ = tuned.eval(np.zeros((1, 3)), None, [index])
+        np.testing.assert_allclose(energy, value, atol=1e-6)
+
+
+def test_partial_atomic_energy_assignment():
+    from unittest.mock import (
+        Mock,
+    )
+
+    from deepmd.tf.fit.ener import (
+        change_energy_bias_lower,
+    )
+
+    system = Mock(pbc=False)
+    system.get_test.return_value = {
+        "box": np.zeros((1, 9)),
+        "coord": np.zeros((1, 9)),
+        "type": np.array([[0, 0, 2]]),
+        "energy": np.array([[13.0]]),
+    }
+    model = Mock()
+    model.get_dim_fparam.return_value = model.get_dim_aparam.return_value = 0
+    model.eval.return_value = (np.array([[7.0]]),)
+    bias = change_energy_bias_lower(
+        Mock(data_systems=[system], mixed_type=False),
+        model,
+        ["O", "H"],
+        ["H", "X", "O"],
+        np.array([2.0, 8.0, 3.0]),
+        assigned_bias=np.array([4.0, np.nan, np.nan]),
+    )
+    np.testing.assert_allclose(bias, [4.0, 8.0, 5.0])
