@@ -770,7 +770,9 @@ def _export_with_comm_artifact(
     from torch._inductor import config as inductor_config
 
     sample_inputs = _make_comm_sample_inputs(model, nloc=7, device=torch.device("cpu"))
+    log.info("Tracing the multi-rank inference graph...")
     traced = model.forward_common_lower_exportable_with_comm(*sample_inputs)
+    log.info("Exporting the multi-rank inference graph...")
     exported = torch.export.export(
         traced,
         sample_inputs,
@@ -785,6 +787,11 @@ def _export_with_comm_artifact(
         )
 
         exported = move_to_device_pass(exported, target_device)
+    log.info(
+        "Compiling and optimizing the model for multi-rank inference on %s. "
+        "This may take several more minutes.",
+        target_device,
+    )
     with tempfile.TemporaryDirectory() as td:
         wc_path = os.path.join(td, "forward_lower_with_comm.pt2")
         with inductor_config.patch({**compile_options, "triton.max_tiles": 1}):
@@ -984,7 +991,8 @@ def _freeze_sezm_to_pt2(
 
     # Each model's exportable signature matches its sample tuple positionally
     # (energy or native-spin edge ABI).
-    log.info("Tracing the lower graph on CPU (make_fx)...")
+    log.info("Tracing the inference graph...")
+    log.debug("Tracing the lower graph on CPU (make_fx).")
     traced = model.forward_common_lower_exportable(*sample_inputs_cpu)
 
     # Output key order is read from the static FX output node. A CUDA-target
@@ -992,7 +1000,8 @@ def _freeze_sezm_to_pt2(
     # not be replayed on the CPU tracing inputs.
     output_keys = traced_output_keys(traced)
 
-    log.info("Exporting the traced graph (torch.export)...")
+    log.info("Exporting the inference graph...")
+    log.debug("Exporting the traced graph (torch.export).")
     exported = torch.export.export(
         traced,
         sample_inputs_cpu,
@@ -1018,8 +1027,8 @@ def _freeze_sezm_to_pt2(
     # keeps data-dependent edge axes on Triton's x grid, whose bound is large
     # enough for production-scale neighbor lists.
     log.info(
-        "Compiling the AOTInductor package for %s (the slowest freeze stage; "
-        "typically several minutes)...",
+        "Compiling and optimizing the model for efficient inference on %s. "
+        "This typically takes several minutes.",
         target_device,
     )
     with inductor_config.patch({**compile_options, "triton.max_tiles": 1}):
@@ -1037,10 +1046,6 @@ def _freeze_sezm_to_pt2(
     )
     with_comm_bytes: bytes | None = None
     if has_comm_artifact:
-        log.info(
-            "Compiling the parallel with-comm artifact (second AOTInductor "
-            "compilation)..."
-        )
         with_comm_bytes = _export_with_comm_artifact(
             model,
             target_device=target_device,
@@ -1066,11 +1071,9 @@ def _freeze_sezm_to_pt2(
             json.dumps(params, default=str),
         )
 
-    log.info(
-        "Saved SeZM .pt2 to %s (device=%s, output_keys=%s)",
-        out_path_str,
-        target_device,
-        output_keys,
+    log.info("Saved frozen model to %s", out_path_str)
+    log.debug(
+        "Frozen model metadata: device=%s, output_keys=%s", target_device, output_keys
     )
     log.info(
         "Thank you for using the DPA4/SeZM model! If it benefits your "
