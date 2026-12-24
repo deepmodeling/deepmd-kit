@@ -33,24 +33,6 @@ using namespace deepmd;
 
 namespace {
 
-// Wait for the evaluation that the calling thread enqueued on its current
-// stream of ``device``, on which the device-resident entry points without a
-// caller's stream enqueue all of their work; the work and the CUDA graph
-// captures of other threads on the device proceed meanwhile.
-void synchronize_current_accelerator_stream(const int device) {
-#if defined(DEEPMD_TORCH_HAS_CUDA)
-  c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device))
-      .synchronize();
-#elif defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM)
-  (void)device;
-  DPErrcheck(gpuDeviceSynchronize());
-#else
-  (void)device;
-  throw deepmd::deepmd_exception(
-      "GPU-resident inference requires a GPU-enabled DeePMD-kit build.");
-#endif
-}
-
 /**
  * @brief Reject conditioning inputs the loaded artifact has no slot for.
  *
@@ -1604,13 +1586,8 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
       execution.run(std::move(key), nall_nodes, edge_storage, index_width,
                     gpu_id, evaluate, step, halo);
     }
-    if (halo || execution.species.tables) {
-      execution.record_use();
-    }
     execution.copy_energy(d_atom_energy, nloc);
-    if (stream == nullptr) {
-      synchronize_current_accelerator_stream(gpu_id);
-    }
+    execution.finish(stream, gpu_id);
   });
 }
 

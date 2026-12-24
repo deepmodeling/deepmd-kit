@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include "errors.h"
 
 #ifdef DEEPMD_TORCH_HAS_CUDA
+#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <ATen/record_function.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -31,14 +33,31 @@ namespace ptexpt {
  * A wait for a whole device is invalid while any stream of the device
  * captures, and it invalidates the capture. Every such operation of the
  * backend holds this lock, so models in different threads of one process
- * capture, release their graphs and replace their constants in turn. The
- * lock outlives every model, including one destroyed with the static objects
- * of the process.
+ * capture and replace their constants in turn. The lock outlives every model,
+ * including one destroyed with the static objects of the process.
  */
 inline std::mutex& device_wide_mutex() {
   static auto* const mutex = new std::mutex;
   return *mutex;
 }
+
+#ifdef DEEPMD_TORCH_HAS_CUDA
+// An interrupted submission may have enqueued work without recording its
+// completion event. Drain only that stream and preserve the original error.
+class DrainOnError {
+ public:
+  explicit DrainOnError(cudaStream_t stream) : stream_(stream) {}
+  ~DrainOnError() noexcept {
+    if (std::uncaught_exceptions() > exceptions_) {
+      cudaStreamSynchronize(stream_);
+    }
+  }
+
+ private:
+  cudaStream_t stream_;
+  int exceptions_ = std::uncaught_exceptions();
+};
+#endif
 
 // Frozen graph programs report the transient peak for each schedule as a
 // linear function of the node and edge extents. The estimate includes outputs.
@@ -109,11 +128,10 @@ class GraphMemoryPlan {
  * whoever replaces them calls ``invalidate`` first. An evaluation that cannot
  * be captured runs eagerly instead (see ``capture``).
  *
- * A capture, like the release of a graph, waits for the whole device, and
- * both hold ``device_wide_mutex``, so the replays of different models capture
- * in turn and the evaluations and replays of other threads proceed
- * meanwhile. CUDA work outside the backend that waits for the whole device
- * while a capture is under way invalidates that capture, and the replay then
+ * A capture waits for the whole device under ``device_wide_mutex``. Retiring
+ * a graph waits only for the work of its session, so a capture on another
+ * thread can proceed meanwhile. CUDA work outside the backend that waits for
+ * the whole device during capture invalidates it, and the replay then
  * evaluates eagerly if the stream cannot finish capture.
  */
 class GraphReplay {
@@ -121,6 +139,12 @@ class GraphReplay {
   using Key = std::vector<std::int64_t>;
 
   GraphReplay() = default;
+#ifdef DEEPMD_TORCH_HAS_CUDA
+  // A session that already orders all its submissions can share its
+  // completion event. It must outlive the graph and cover every async use.
+  explicit GraphReplay(at::cuda::CUDAEvent& completion)
+      : shared_done_(&completion) {}
+#endif
   GraphReplay(const GraphReplay&) = delete;
   GraphReplay& operator=(const GraphReplay&) = delete;
 
@@ -245,13 +269,13 @@ class GraphReplay {
 
   void release() {
     if (graph_) {
-      // Replays still in flight run in the private pool of the graph, on the
-      // device it was captured on.
-      const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
+      // The last launch covers all uses of this executable's private pool,
+      // even if the caller changed streams or destroyed the launch stream.
       const c10::cuda::CUDAGuard device_guard(
           static_cast<c10::DeviceIndex>(device_));
-      c10::cuda::device_synchronize();
+      (shared_done_ ? *shared_done_ : local_done_).synchronize();
       graph_.reset();
+      local_done_ = at::cuda::CUDAEvent{};
     }
   }
 
@@ -262,7 +286,14 @@ class GraphReplay {
 
   void replay() {
     RECORD_USER_SCOPE("deepmd::canonical_graph_replay");
+    if (shared_done_) {
+      graph_->replay();
+      return;
+    }
+    const auto stream = c10::cuda::getCurrentCUDAStream(device_);
+    const DrainOnError drain(stream.stream());
     graph_->replay();
+    local_done_.record(stream);
   }
 
   /**
@@ -362,6 +393,8 @@ class GraphReplay {
   bool failed_key_ = false;
   int misses_ = 0;
   std::size_t pool_bytes_ = 0;
+  at::cuda::CUDAEvent local_done_;
+  const at::cuda::CUDAEvent* const shared_done_ = nullptr;
   std::unique_ptr<at::cuda::CUDAGraph> graph_;
   std::unique_ptr<at::cuda::CUDAGraph> abandoned_;
 #endif

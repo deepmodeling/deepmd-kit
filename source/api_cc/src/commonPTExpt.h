@@ -39,6 +39,7 @@
 #include "canonical_graph.h"
 #include "canonical_profile.h"
 #include "common.h"  // for remap_comm_sendlist
+#include "device.h"
 #include "errors.h"
 #include "graph_replay.h"
 #include "local_node_extent.h"
@@ -245,6 +246,21 @@ inline void check_reciprocal_nlist(const std::vector<std::vector<int>>& nlist,
   }
 }
 
+// Wait only for the calling stream so unrelated CUDA captures can proceed.
+inline void synchronize_current_accelerator_stream(const int device) {
+#if defined(DEEPMD_TORCH_HAS_CUDA)
+  c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device))
+      .synchronize();
+#elif defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM)
+  (void)device;
+  DPErrcheck(gpuDeviceSynchronize());
+#else
+  (void)device;
+  throw deepmd_exception(
+      "GPU-resident inference requires a GPU-enabled DeePMD-kit build.");
+#endif
+}
+
 /**
  * @brief Make a caller's accelerator stream current for one scope.
  *
@@ -257,24 +273,27 @@ inline void check_reciprocal_nlist(const std::vector<std::vector<int>>& nlist,
 class CallerStreamScope {
  public:
   CallerStreamScope(void* stream, int device) {
-    if (stream == nullptr) {
-      return;
-    }
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    guard_.emplace(c10::cuda::getStreamFromExternal(
-        static_cast<cudaStream_t>(stream),
-        static_cast<c10::DeviceIndex>(device)));
+    if (stream) {
+      guard_.emplace(c10::cuda::getStreamFromExternal(
+          static_cast<cudaStream_t>(stream),
+          static_cast<c10::DeviceIndex>(device)));
+    }
+    drain_.emplace(c10::cuda::getCurrentCUDAStream(device).stream());
 #else
     (void)device;
-    throw deepmd::deepmd_exception(
-        "a caller stream requires deepmd-kit built with USE_CUDA_TOOLKIT "
-        "against a CUDA-enabled PyTorch.");
+    if (stream) {
+      throw deepmd::deepmd_exception(
+          "a caller stream requires deepmd-kit built with USE_CUDA_TOOLKIT "
+          "against a CUDA-enabled PyTorch.");
+    }
 #endif
   }
 
  private:
 #ifdef DEEPMD_TORCH_HAS_CUDA
   std::optional<c10::cuda::CUDAStreamGuard> guard_;
+  std::optional<DrainOnError> drain_;
 #endif
 };
 
@@ -609,6 +628,9 @@ inline GraphReplay::Producer replay_producer(const DP_CanonicalStep* step) {
 class CollectiveReplay {
  public:
   using Key = GraphReplay::Key;
+
+  explicit CollectiveReplay(at::cuda::CUDAEvent& completion)
+      : graph_(completion) {}
 
   void begin(MPI_Comm comm,
              const at::Tensor& swaps,
@@ -1135,11 +1157,17 @@ class CanonicalExecution {
     return domain_ ? energy_.data_ptr<double>() : output;
   }
 
-  void record_use() {
+  // A synchronous submission leaves no pending work. For a caller stream,
+  // one event covers the graph pool, borrowed storage and final output copies.
+  void finish(void* stream, int device) {
+    if (!stream) {
+      synchronize_current_accelerator_stream(device);
+      return;
+    }
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    const auto stream = c10::cuda::getCurrentCUDAStream();
-    cache_done_.record(stream);
-    cache_stream_ = stream;
+    const auto current = c10::cuda::getCurrentCUDAStream(device);
+    cache_done_.record(current);
+    cache_stream_ = current;
 #endif
   }
 
@@ -1305,9 +1333,13 @@ class CanonicalExecution {
   std::uint64_t generation_ = 0;
 #if defined(DEEPMD_TORCH_HAS_CUDA) && defined(USE_MPI)
   MPI_Comm comm_ = MPI_COMM_NULL;
-  CollectiveReplay epoch_;
+  CollectiveReplay epoch_{cache_done_};
 #endif
+#ifdef DEEPMD_TORCH_HAS_CUDA
+  GraphReplay full_graph_{cache_done_}, domain_graph_{cache_done_};
+#else
   GraphReplay full_graph_, domain_graph_;
+#endif
 };
 
 // ============================================================================

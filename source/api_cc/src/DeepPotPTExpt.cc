@@ -40,24 +40,6 @@ namespace {
 // ``extend_graph_aparam`` and ``check_graph_aparam_flat`` live in commonPT.h
 // (deepmd namespace), which NativeSpinPTExpt.cc shares for its graph route.
 
-// Wait for the evaluation that the calling thread enqueued on its current
-// stream of ``device``, on which the device-resident entry points without a
-// caller's stream enqueue all of their work; the work and the CUDA graph
-// captures of other threads on the device proceed meanwhile.
-void synchronize_current_accelerator_stream(const int device) {
-#if defined(DEEPMD_TORCH_HAS_CUDA)
-  c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device))
-      .synchronize();
-#elif defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM)
-  (void)device;
-  DPErrcheck(gpuDeviceSynchronize());
-#else
-  (void)device;
-  throw deepmd::deepmd_exception(
-      "GPU-resident inference requires a GPU-enabled DeePMD-kit build.");
-#endif
-}
-
 template <typename VALUETYPE>
 at::Tensor make_aparam_tensor(const std::vector<VALUETYPE>& aparam,
                               std::int64_t nloc,
@@ -2863,7 +2845,7 @@ void DeepPotPTExpt::compute_edges_gpu_impl(double* d_atom_energy,
         torch::from_blob(d_atom_virial, {nnode, 9}, opt_f64).copy_(av);
       }
     }
-    synchronize_current_accelerator_stream(gpu_id);
+    ptexpt::synchronize_current_accelerator_stream(gpu_id);
   });
 }
 
@@ -2935,7 +2917,7 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       const ptexpt::CallerStreamScope stream_scope(stream, gpu_id);
       join_long_range_exchange(world, long_range_box);
       if (stream == nullptr) {
-        synchronize_current_accelerator_stream(gpu_id);
+        ptexpt::synchronize_current_accelerator_stream(gpu_id);
       }
     });
     return;
@@ -3156,9 +3138,6 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       execution.run(std::move(key), nall_nodes, edge_storage, index_width,
                     gpu_id, evaluate, step, halo, submission.retry);
     }
-    if (halo || execution.species.tables || execution.workspace.storage) {
-      execution.record_use();
-    }
     execution.copy_energy(d_atom_energy, nloc);
     // The next piece can grow its neighbor arrays. The panel sizes
     // remain stable across pieces, preserving each CSR reduction order.
@@ -3168,9 +3147,7 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
     if (long_range_periodic_) {
       long_range_cell_->record();
     }
-    if (stream == nullptr) {
-      synchronize_current_accelerator_stream(gpu_id);
-    }
+    execution.finish(stream, gpu_id);
   });
 }
 

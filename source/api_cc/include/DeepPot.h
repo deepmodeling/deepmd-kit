@@ -1011,15 +1011,15 @@ class DeepPot : public DeepBaseModel {
    * evaluations, consecutive evaluations on different streams run in call
    * order, and after the mesh size changes, the model evaluates without replay
    * for 64 calls, after which the capture follows as for new extents. The host
-   * waits for the device when a call captures or releases a graph, which
-   * happens on that second call and on a call whose buffers or extents change.
+   * waits for the device when capturing a graph. Releasing a graph after a
+   * change of buffers or extents waits only for pending work on this model.
    * set_charge_spin waits for the work in flight on the model device before it
    * replaces the constants and for the replacement before it returns, and the
    * caller completes the work on its stream before it destroys the model. A
    * null stream runs on the current stream of the calling thread for the model
    * device and waits for that stream before returning. Models in different
-   * threads of one process evaluate concurrently, and their captures, releases
-   * of graphs and charge-state updates, which wait for the whole device, take
+   * threads of one process evaluate concurrently, and their captures and
+   * charge-state updates, which wait for the whole device, take
    * turns; CUDA work outside DeePMD-kit that waits for the whole device while a
    * capture is under way invalidates it, and the model then evaluates without
    * replay.
