@@ -3196,12 +3196,12 @@ def fitting_density() -> list[Argument]:
 @fitting_args_plugin.register(
     "direct_force",
     doc=supported_backends("pt")
-    + "Predict forces directly. Set energy and virial loss weights to zero.",
+    + "Predict forces directly. Set energy and virial loss weights to zero. Use native Python inference. Energy is a placeholder and virial is unavailable.",
 )
 @fitting_args_plugin.register(
     "direct_force_ener",
     doc=supported_backends("pt")
-    + "Predict energy and forces independently. Set virial loss weights to zero.",
+    + "Predict energy and forces independently. Set virial loss weights to zero. Use native Python inference. Virial is unavailable.",
 )
 def fitting_direct_force() -> list[Argument]:
     return [

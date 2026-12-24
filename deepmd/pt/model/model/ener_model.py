@@ -118,6 +118,10 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         comm_dict: dict[str, torch.Tensor] | None = None,
         charge_spin: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
+        if not self.do_grad_c("energy"):
+            raise ValueError(
+                "Direct force models do not provide virials or extended forces. Use native Python inference."
+            )
         model_ret = self.forward_common_lower(
             extended_coord,
             extended_atype,
@@ -141,9 +145,6 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 model_predict["extended_virial"] = model_ret["energy_derv_c"].squeeze(
                     -2
                 )
-        else:
-            assert model_ret["dforce"] is not None
-            model_predict["dforce"] = model_ret["dforce"]
         if "mask" in model_ret:
             model_predict["mask"] = model_ret["mask"]
         return model_predict

@@ -398,12 +398,52 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
 
                 path = os.path.join(directory, "model.pth")
                 torch.jit.script(model).save(path)
-                result = torch.jit.load(path)(coord, atype)
+                frozen = torch.jit.load(path)
+                result = frozen(coord, atype)
+                with self.assertRaisesRegex(torch.jit.Error, "native Python inference"):
+                    frozen.forward_lower(
+                        coord,
+                        atype,
+                        torch.zeros((1, 2, 1), dtype=torch.long, device=device),
+                    )
                 self.assertEqual(result["force"].shape, coord.shape)
                 self.assertTrue(torch.isfinite(result["force"]).all())
                 torch.testing.assert_close(
                     result["force"], model(coord, atype)["force"]
                 )
+
+                from deepmd.infer import (
+                    DeepPot,
+                )
+
+                box = np.eye(3) * 12
+                xyz = coord.cpu().numpy()
+                for backend in ("native", "auto"):
+                    potential = DeepPot(path, nlist_backend=backend)
+                    _, forces, virial = potential.eval(xyz, box, [0, 1])
+                    np.testing.assert_allclose(
+                        forces, result["force"].detach().cpu().numpy(), atol=1e-6
+                    )
+                    self.assertTrue(np.isnan(virial).all())
+                with self.assertRaisesRegex(ValueError, "direct force"):
+                    DeepPot(path, nlist_backend="vesin")
+
+    def test_direct_force_incompatible_inputs(self):
+        for key in ("start_pref_e", "limit_pref_v", "se_e3"):
+            with self.subTest(key=key):
+                config = deepcopy(self.config)
+                config["model"]["fitting_net"] = {"type": "direct_force", "neuron": [8]}
+                config["loss"].update(
+                    start_pref_v=0, limit_pref_v=0, start_pref_e=0, limit_pref_e=0
+                )
+                if key == "se_e3":
+                    config["model"]["descriptor"] = {"type": key, "sel": [10, 10]}
+                    message = "rotation matrix"
+                else:
+                    config["loss"][key] = 1.0
+                    message = key
+                with self.assertRaisesRegex(ValueError, message):
+                    get_trainer(normalize(config))
 
     def test_yaml_input(self) -> None:
         import yaml

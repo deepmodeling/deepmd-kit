@@ -3149,17 +3149,26 @@ class TestSeZMModelModes(unittest.TestCase):
         """`DeNSLoss` should build noisy inputs and return a finite training loss."""
         model = get_sezm_model(self._build_model_params(use_compile=False))
         prepare_model_for_loss(model, {"type": "dens"})
-        loss_module = DeNSLoss(
-            starter_learning_rate=1.0e-3,
-            start_pref_e=1.0,
-            limit_pref_e=1.0,
-            start_pref_f=1.0,
-            limit_pref_f=1.0,
-            dens_prob=1.0,
-            dens_std=0.025,
-            dens_corrupt_ratio=0.5,
-            dens_denoising_pos_coefficient=10.0,
-            loss_func="mae",
+        from deepmd.pt.train.training import (
+            get_loss,
+        )
+
+        loss_module = get_loss(
+            {
+                "type": "dens",
+                "start_pref_e": 1.0,
+                "limit_pref_e": 1.0,
+                "start_pref_f": 1.0,
+                "limit_pref_f": 1.0,
+                "dens_prob": 1.0,
+                "dens_std": 0.025,
+                "dens_corrupt_ratio": 0.5,
+                "dens_denoising_pos_coefficient": 10.0,
+                "loss_func": "mae",
+            },
+            1.0e-3,
+            model.get_ntypes(),
+            model,
         )
         coord, atype, box, force, _ = self._tiny_system()
         label = {

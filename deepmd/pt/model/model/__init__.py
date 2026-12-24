@@ -137,6 +137,19 @@ def _get_standard_model_components(model_params: dict, ntypes: int) -> tuple:
     fitting_net["dim_descrpt"] = descriptor.get_dim_out()
     grad_force = "direct" not in fitting_net["type"]
     if not grad_force:
+        from deepmd.pt.model.descriptor.se_r import (
+            DescrptSeR,
+        )
+        from deepmd.pt.model.descriptor.se_t import (
+            DescrptSeT,
+        )
+
+        if any(
+            isinstance(part, (DescrptSeT, DescrptSeR)) for part in descriptor.modules()
+        ):
+            raise ValueError(
+                "Direct force fitting requires a descriptor with a rotation matrix"
+            )
         fitting_net["out_dim"] = descriptor.get_dim_emb()
         if "ener" in fitting_net["type"]:
             fitting_net["return_energy"] = True

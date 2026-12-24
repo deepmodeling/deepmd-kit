@@ -357,7 +357,11 @@ class DeepEval(DeepEvalBackend):
 
         # reason an external strategy cannot be used (None means it can)
         unsupported = None
-        if self._has_spin:
+        if "dforce" in inner.model_output_type():
+            if self.neighbor_list is not None:
+                raise ValueError("Direct force models require the native neighbor list")
+            unsupported = "direct force models"
+        elif self._has_spin:
             unsupported = "spin models"
         elif self._has_hessian:
             unsupported = "hessian models"

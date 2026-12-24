@@ -2469,6 +2469,22 @@ def get_loss(
     loss_params: dict[str, Any], start_lr: float, _ntypes: int, _model: Any
 ) -> TaskLoss:
     loss_type = loss_params.get("type", "ener")
+    from deepmd.pt.model.task.ener import (
+        EnergyFittingNetDirect,
+    )
+
+    fitting = getattr(getattr(_model, "atomic_model", None), "fitting_net", None)
+    if isinstance(fitting, EnergyFittingNetDirect):
+        if loss_type != "ener":
+            raise ValueError("Direct force fitting requires the ener loss")
+        unsupported = ("v",) if fitting.return_energy else ("v", "e", "ae")
+        for term in unsupported:
+            if any(
+                loss_params.get(f"{end}_pref_{term}", 0) for end in ("start", "limit")
+            ):
+                raise ValueError(
+                    f"Direct force fitting requires start_pref_{term} and limit_pref_{term} to be zero"
+                )
     if loss_type in {"ener", "ener_hess"}:
         loss_params["starter_learning_rate"] = start_lr
         return EnergyStdLoss(**loss_params)
