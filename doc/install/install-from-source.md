@@ -461,7 +461,7 @@ cmake -DENABLE_PYTORCH=TRUE -DUSE_PT_PYTHON_LIBS=TRUE -DCMAKE_INSTALL_PREFIX=$de
 ```
 
 
-For a CUDA build with the PyTorch wheel and [LAMMPS plugin](install-lammps.md#install-lammps-plugin-mode), download the LAMMPS source first. Set `LAMMPS_SOURCE_ROOT` to the absolute path of the directory containing `src`. Use the same MPI implementation for both builds.
+For a CUDA build with the PyTorch wheel and the host LAMMPS plugin, download the LAMMPS source first. Set `LAMMPS_SOURCE_ROOT` to the absolute path of the directory containing `src`. Use the same MPI implementation for both builds.
 
 ```sh
 cmake -DENABLE_PYTORCH=TRUE -DENABLE_TENSORFLOW=FALSE -DUSE_PT_PYTHON_LIBS=TRUE \
@@ -470,6 +470,8 @@ cmake -DENABLE_PYTORCH=TRUE -DENABLE_TENSORFLOW=FALSE -DUSE_PT_PYTHON_LIBS=TRUE 
 ```
 
 After installing the C++ interface, build LAMMPS from the same source directory.
+
+For `deepmd/kk` or `dpa4spin/kk`, build LAMMPS with Kokkos first. Follow the [Kokkos plugin instructions](install-lammps.md#install-lammps-plugin-mode).
 :::
 
 :::{tab-item} JAX {{ jax_icon }}
