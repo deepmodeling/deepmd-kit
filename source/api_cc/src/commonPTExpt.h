@@ -45,12 +45,11 @@
 #include "neighbor_list.h"
 
 #ifdef DEEPMD_TORCH_HAS_CUDA
+#include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDACachingAllocator.h>
-#include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
-
 #endif
 
 namespace deepmd {
@@ -1301,7 +1300,7 @@ class CanonicalExecution {
   CanonicalHalo halo_;
 #ifdef DEEPMD_TORCH_HAS_CUDA
   std::optional<c10::cuda::CUDAStream> cache_stream_;
-  c10::cuda::CUDAEvent cache_done_;
+  at::cuda::CUDAEvent cache_done_;
 #endif
   std::uint64_t generation_ = 0;
 #if defined(DEEPMD_TORCH_HAS_CUDA) && defined(USE_MPI)
