@@ -6,9 +6,13 @@ from unittest.mock import (
 
 import torch
 
+from deepmd.pt.optimizer.utils.triton_runtime import (
+    TRITON_AVAILABLE,
+)
 from deepmd.pt_expt.train.gradient import (
     NonFiniteGradGuard,
     clip_grad_norm_,
+    compute_grad_norm_,
 )
 
 
@@ -34,18 +38,70 @@ class TestClipGradNorm(unittest.TestCase):
 
         self.assertEqual(norm.item(), 0.0)
 
+    def test_ignores_empty_gradient_tensors(self) -> None:
+        empty = torch.nn.Parameter(torch.empty(0, device="cpu"))
+        empty.grad = torch.empty(0, device="cpu")
+        scalar = torch.nn.Parameter(torch.zeros(1, device="cpu"))
+        for stable in (True, False):
+            with self.subTest(stable=stable):
+                empty_norm = clip_grad_norm_([empty], max_norm=1.0, stable=stable)
+                self.assertEqual(empty_norm.item(), 0.0)
+                scalar.grad = torch.tensor([2.0], device="cpu")
+                norm = clip_grad_norm_([empty, scalar], max_norm=1.0, stable=stable)
+                self.assertAlmostEqual(norm.item(), 2.0, places=5)
+                self.assertAlmostEqual(scalar.grad.item(), 1.0, places=5)
+
     def test_stable_norm_survives_float32_overflow(self) -> None:
         # A single parameter whose gradient sum-of-squares overflows float32 is
         # still clipped via the scaled reduction rather than aborting.
         p = torch.nn.Parameter(torch.zeros(128, dtype=torch.float32, device="cpu"))
-        p.grad = torch.full((128,), 1.0e19, dtype=torch.float32, device="cpu")
+        p.grad = torch.full(
+            (128,), 1.0e19, dtype=torch.float32, device="cpu", requires_grad=True
+        )
 
+        norm, coef = compute_grad_norm_([p], max_norm=2.0)
+        self.assertFalse(norm.requires_grad or coef.requires_grad)
         total_norm = clip_grad_norm_([p], max_norm=2.0)  # stable=True (default)
+        self.assertFalse(total_norm.requires_grad)
         clipped_norm = torch.linalg.vector_norm(p.grad.double())
 
         self.assertEqual(total_norm.dtype, torch.float64)
         self.assertTrue(torch.isfinite(total_norm))
         self.assertAlmostEqual(clipped_norm.item(), 2.0, places=5)
+
+    @unittest.skipUnless(TRITON_AVAILABLE, "CUDA Triton gradient reduction")
+    def test_cuda_gradient_range(self) -> None:
+        params = []
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            for length in (4099, 73):
+                p = torch.nn.Parameter(torch.empty(length, device="cuda", dtype=dtype))
+                p.grad = torch.randn_like(p)
+                params.append(p)
+        for magnitude in (1e-35, 1e35):
+            for p in params[-2:]:
+                p.grad.fill_(magnitude)
+            for active in (params[-2:], params):
+                grads = [p.grad.double() for p in active]
+                expected = torch.linalg.vector_norm(torch.cat(grads))
+                norm, coef = compute_grad_norm_(active, 2.0)
+                torch.testing.assert_close(norm, expected, rtol=1e-12, atol=0)
+                torch.testing.assert_close(
+                    coef, (2.0 / (expected + 1e-6)).clamp_max(1), rtol=1e-12, atol=0
+                )
+                for p, grad in zip(active, grads, strict=True):
+                    torch.testing.assert_close(p.grad.double(), grad, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    compute_grad_norm_(active, 2.0)[0], norm, rtol=0, atol=0
+                )
+        for value in (float("inf"), float("nan")):
+            params[1].grad[0] = value
+            norm, _ = compute_grad_norm_(params, 2.0)
+            torch.testing.assert_close(norm, norm.new_tensor(value), equal_nan=True)
+
+        double = torch.nn.Parameter(torch.empty(2, dtype=torch.float64, device="cuda"))
+        double.grad = double.new_tensor([3e200, 4e200])
+        norm, _ = compute_grad_norm_([double], 2.0)
+        torch.testing.assert_close(norm, double.new_tensor(5e200))
 
     def test_sharded_path_clips_finite_grads(self) -> None:
         # The non-stable branch (sharded DTensor grads under FSDP2) still clips

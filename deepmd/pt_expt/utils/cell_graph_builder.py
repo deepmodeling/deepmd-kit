@@ -48,10 +48,12 @@ def is_cell_search_available() -> bool:
         Whether ``deepmd::neighbor_search`` can be called.
     """
     try:
-        import deepmd.pt.cxx_op  # noqa: F401
-    except ImportError:
+        from deepmd.pt.cxx_op import (
+            has_op,
+        )
+    except (ImportError, OSError, RuntimeError):
         return False
-    return hasattr(torch.ops.deepmd, "neighbor_search")
+    return has_op("neighbor_search", "cpu")
 
 
 def build_neighbor_graph_fused(

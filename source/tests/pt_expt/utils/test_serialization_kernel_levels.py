@@ -325,9 +325,9 @@ def test_communication_artifact_is_optional(
         assert metadata["freeze_profile"] == [19, 0]
         assert not metadata["autotune_gemm"]
         assert metadata["has_comm_artifact"] is (not single_process)
-        assert ("model/extra/forward_lower_with_comm.pt2" in archive.namelist()) is (
-            not single_process
-        )
+        assert (
+            "model/data/deepmd/forward_lower_with_comm.pt2" in archive.namelist()
+        ) is (not single_process)
 
 
 def test_hybrid_freeze_profile(monkeypatch: pytest.MonkeyPatch) -> None:

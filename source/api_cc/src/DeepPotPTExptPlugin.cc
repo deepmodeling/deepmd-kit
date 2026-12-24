@@ -48,7 +48,7 @@ bool native_spin_backend_serves(const char* model) {
 }  // namespace
 #endif
 
-extern "C" void* deepmd_create_deeppot_backend_v3(const char* model,
+extern "C" void* deepmd_create_deeppot_backend_v4(const char* model,
                                                   int gpu_rank,
                                                   const char* file_content,
                                                   std::size_t file_content_size,
@@ -65,11 +65,11 @@ extern "C" void* deepmd_create_deeppot_backend_v3(const char* model,
 #endif
 }
 
-extern "C" void deepmd_delete_deeppot_backend_v3(void* backend) {
+extern "C" void deepmd_delete_deeppot_backend_v4(void* backend) {
   deepmd::plugin::delete_deeppot_backend(backend);
 }
 
-extern "C" void* deepmd_create_deepspin_backend_v3(
+extern "C" void* deepmd_create_deepspin_backend_v5(
     const char* model,
     int gpu_rank,
     const char* file_content,
@@ -93,7 +93,7 @@ extern "C" void* deepmd_create_deepspin_backend_v3(
 #endif
 }
 
-extern "C" void deepmd_delete_deepspin_backend_v3(void* backend) {
+extern "C" void deepmd_delete_deepspin_backend_v5(void* backend) {
   deepmd::plugin::delete_deepspin_backend(backend);
 }
 

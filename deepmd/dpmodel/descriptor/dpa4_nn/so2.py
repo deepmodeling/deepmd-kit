@@ -92,6 +92,7 @@ from .utils import (
     ATTN_RES_MODES,
     get_promoted_dtype,
     init_trunc_normal_fan_in_out,
+    training_kernels_enabled,
 )
 
 if TYPE_CHECKING:
@@ -1885,7 +1886,10 @@ class SO2Convolution(NativeOP):
         run_cuda = self._cuda_conv_fn is not None and not training
         run_flash = (
             self._flash_atten_fn is not None
-            and (not training or self._flash_atten_trains)
+            and (
+                not training
+                or (self._flash_atten_trains and training_kernels_enabled(self))
+            )
             and not run_cuda
         )
         if run_cuda:
@@ -2452,7 +2456,12 @@ class SO2Convolution(NativeOP):
             # whole gated stack, keeping the inter-layer activations and the
             # gated-layer pre-activations off the traced graph entirely. ===
             x_local, rad_feat = self._cutile_value_path(x, edge_cache, radial_feat)
-        elif self._cuda_value_train is not None and training:
+        elif (
+            self._cuda_value_train is not None
+            and training
+            and device.type == "cuda"
+            and training_kernels_enabled(self)
+        ):
             # === Steps 1-5 (one CUDA kernel, training). The whole value
             # stream up to the attention aggregation runs in a single launch
             # with analytic backward and second order; only the backward

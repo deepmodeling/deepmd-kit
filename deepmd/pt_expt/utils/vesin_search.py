@@ -10,6 +10,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
+import numpy as np
 import torch
 
 if TYPE_CHECKING:
@@ -24,8 +25,9 @@ class VesinNeighborSearch:
     Each frame owns a calculator. Vesin refreshes displacements and filters
     candidates at the requested cutoff on every call, and rebuilds candidates
     when motion exceeds half the skin or the cell or point count changes.
-    Search results are copied so later calls cannot overwrite indices retained
-    by an earlier autograd graph.
+    A periodic CUDA search uses the host cell supplied at upload. A caller
+    with device geometry alone receives a fresh exact-cutoff search. The
+    default copy keeps indices valid for earlier autograd graphs.
 
     Parameters
     ----------
@@ -42,8 +44,32 @@ class VesinNeighborSearch:
             )
         self.skin = float(skin)
         self.sorted = sorted
-        self._key: tuple[float, torch.device] | None = None
+        self._key: tuple[float, torch.device, float] | None = None
         self._frames: dict[int, tuple[NeighborList, torch.Tensor | None]] = {}
+        self._host: torch.Tensor | None = None
+        self._device: torch.Tensor | None = None
+
+    def upload_cells(
+        self,
+        cells: np.ndarray | None,
+        device: torch.device,
+        dtype: torch.dtype = torch.float64,
+    ) -> torch.Tensor | None:
+        """Retain a host mirror for invalidation without a CUDA scalar read."""
+        if cells is None:
+            return None
+        host = torch.as_tensor(np.ascontiguousarray(cells), device="cpu", dtype=dtype)
+        if not self.skin or device.type == "cpu":
+            return host.to(device)
+        if (
+            self._device is None
+            or self._device.device != device
+            or self._device.dtype != dtype
+            or not torch.equal(host, self._host)
+        ):
+            self._host = host.clone()
+            self._device = self._host.to(device)
+        return self._device
 
     def compute(
         self,
@@ -53,6 +79,7 @@ class VesinNeighborSearch:
         *,
         frame: int = 0,
         return_vectors: bool = False,
+        copy: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return neighbor indices and image shifts or displacement vectors.
 
@@ -73,6 +100,8 @@ class VesinNeighborSearch:
             Return neighbor-minus-center vectors in angstrom instead of
             lattice shifts. These vectors are detached from the coordinates
             and are intended for inference with explicit force outputs.
+        copy : bool, optional
+            False borrows the pair arrays until the next search.
 
         Returns
         -------
@@ -83,7 +112,7 @@ class VesinNeighborSearch:
         geometry : torch.Tensor
             Integer lattice shifts with shape (E, 3), int64, or displacement
             vectors with the dtype of ``positions`` when ``return_vectors``
-            is True. All outputs reside on the device of ``positions`` and
+            is True. Outputs reside on the device of ``positions``. Only copies
             retain their values across subsequent searches.
         """
         from vesin_torch import (
@@ -91,34 +120,38 @@ class VesinNeighborSearch:
         )
 
         device = positions.device
-        key = (float(rcut), device)
+        # Storage identity associates a device view with the uploaded host
+        # cell. Independently supplied CUDA cells have no such guarantee.
+        skin = self.skin
+        current = cell
+        if skin and cell is not None and cell.is_cuda:
+            current = None
+            if self._device is not None and frame < self._device.numel() // 9:
+                if cell.is_set_to(self._device.view(-1, 3, 3)[frame]):
+                    current = self._host.view(-1, 3, 3)[frame]
+            if current is None:
+                skin = 0.0
+        key = (float(rcut), device, skin)
         if self._key != key:
             self._frames.clear()
             self._key = key
         calculator, previous_cell = self._frames.get(frame, (None, None))
-        # Cell deformation can bring uncached periodic images inside the
-        # cutoff even when Vesin's single-cell displacement bound permits
-        # reuse. Comparing CUDA cells synchronizes this invalidation decision.
         if calculator is None or (
-            self.skin > 0
+            skin > 0
             and (
-                (cell is None) != (previous_cell is None)
-                or (
-                    cell is not None
-                    and previous_cell is not None
-                    and not torch.equal(cell, previous_cell)
-                )
+                (current is None) != (previous_cell is None)
+                or (current is not None and not torch.equal(current, previous_cell))
             )
         ):
             calculator = NeighborList(
                 cutoff=float(rcut),
                 full_list=True,
                 sorted=self.sorted,
-                skin=self.skin,
+                skin=skin,
             )
             # An independent snapshot detects in-place updates to the input.
             previous_cell = (
-                cell.detach().clone() if self.skin > 0 and cell is not None else None
+                current.detach().clone() if skin and current is not None else None
             )
             self._frames[frame] = calculator, previous_cell
         box = (
@@ -133,6 +166,7 @@ class VesinNeighborSearch:
                     box=box.detach(),
                     periodic=cell is not None,
                     quantities="ijD" if return_vectors else "ijS",
+                    copy=copy,
                 )
             except RuntimeError as error:
                 # An empty CUDA Verlet cache can expose a null pair buffer that
@@ -140,7 +174,7 @@ class VesinNeighborSearch:
                 # tensors; nonempty results and unrelated errors still fail.
                 if (
                     device.type != "cuda"
-                    or self.skin == 0
+                    or skin == 0
                     or str(error)
                     != "The specified pointer resides on host memory and is not "
                     "registered with any CUDA device."

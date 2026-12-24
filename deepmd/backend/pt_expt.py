@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
     )
+    from deepmd.nvalchemi import (
+        NValchemiAdapter,
+    )
     from deepmd.utils.neighbor_stat import (
         NeighborStat,
     )
@@ -42,6 +45,7 @@ class PyTorchExportableBackend(Backend):
         | Backend.Feature.DEEP_EVAL
         | Backend.Feature.NEIGHBOR_STAT
         | Backend.Feature.IO
+        | Backend.Feature.NVALCHEMI
     )
     """The features of the backend."""
     suffixes: ClassVar[list[str]] = [".pte", ".pt2"]
@@ -115,6 +119,15 @@ class PyTorchExportableBackend(Backend):
         )
 
         return DeepEval
+
+    @property
+    def nvalchemi_adapter(self) -> type["NValchemiAdapter"]:
+        """Return the PT-expt graph adapter."""
+        from deepmd.pt_expt.infer.nvalchemi_adapter import (
+            PTExptAdapter,
+        )
+
+        return PTExptAdapter
 
     @property
     def neighbor_stat(self) -> type["NeighborStat"]:

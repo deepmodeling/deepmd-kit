@@ -24,9 +24,14 @@
 
 #include <cstdint>
 
+#include "../contact_clamp.cuh"
 #include "graph_compress_launch.h"
 
 namespace deepmd_dpa4c {
+
+using deepmd::clamp_parameter;
+using deepmd::clamp_slope;
+using deepmd::clamped_separation;
 
 constexpr unsigned kWarpMask = 0xffffffffu;
 constexpr int kMaxRadialModes = 8;
@@ -147,21 +152,27 @@ locate_table(float radius, float stride, float table_max, int interval_count) {
 
 /// Address of the two coefficient blocks of one channel.
 ///
-/// The interval row splits into a quartet block and a pair block, so the six
-/// spline coefficients arrive in one 128-bit and one 64-bit load rather than
-/// three 64-bit loads, at identical traffic. Both bases are resolved once per
-/// edge, which turns every channel offset into a compile-time immediate.
+/// The interval row contains a quartet and a pair for each channel. Its
+/// stride is six floats times the channel count. Odd widths leave every
+/// other row aligned to eight bytes, so both halves of the quartet must
+/// then be loaded as pairs.
 struct TableRow {
-  const float4* quartet;
+  const float2* quartet;
   const float2* pair;
+  bool odd_width;
 };
 
+// A split rank of two appends one channel to each even-width base
+// table. A negative rank is resolved at runtime. All other kernels have
+// even widths and use a single vector load for each quartet.
+template <int SplitModes = 0>
 __device__ __forceinline__ TableRow table_row(const float* table,
                                               const TableLocation& location,
                                               int width) {
   const float* row = table + static_cast<long>(location.index) * width * 6;
-  return {reinterpret_cast<const float4*>(row),
-          reinterpret_cast<const float2*>(row + 4 * width)};
+  return {reinterpret_cast<const float2*>(row),
+          reinterpret_cast<const float2*>(row + 4 * width),
+          SplitModes == 2 || (SplitModes < 0 && width % 2 != 0)};
 }
 
 /// The six spline coefficients of one channel of an interval row. A caller
@@ -174,7 +185,14 @@ struct TableCoefficients {
 
 __device__ __forceinline__ TableCoefficients
 table_coefficients(const TableRow& row, int channel) {
-  return {__ldg(row.quartet + channel), __ldg(row.pair + channel)};
+  if (row.odd_width) {
+    const float2* low = row.quartet + 2 * channel;
+    const float2 a = __ldg(low);
+    const float2 b = __ldg(low + 1);
+    return {make_float4(a.x, a.y, b.x, b.y), __ldg(row.pair + channel)};
+  }
+  return {__ldg(reinterpret_cast<const float4*>(row.quartet) + channel),
+          __ldg(row.pair + channel)};
 }
 
 __device__ __forceinline__ float spline_value(const TableCoefficients& k,
@@ -279,60 +297,110 @@ __device__ __forceinline__ void accumulate_modes_with_derivative(
   }
 }
 
-// === Contact clamp ===
-//
-// A bridged model reads every pair separation of the first block through the
-// contact clamp of its descriptor (deepmd/dpmodel/utils/contact_clamp.py): the
-// radial table and the cutoff envelope see the separation
-//
-//   r~ = r,                                r >= e,
-//   r~ = (1 + a) e / 2 + (1 - a) e S(t),   r < e,
-//   t  = clip((r - a e) / ((1 - a) e), 0, 1),
-//   S(t) = 7 t^5 - 14 t^6 + 10 t^7 - 2.5 t^8,
-//
-// where `e` is the data edge of the type pair, the shortest separation that the
-// configured number of training frames reach, and `a` in (0, 1) the inner
-// fraction of the clamp. `S` is the antiderivative of the septic smootherstep
-//
-//   h(t) = 35 t^4 - 84 t^5 + 70 t^6 - 20 t^7,   h(1) = 1,  S(1) = 1/2,
-//
-// so `dr~/dr = h(t)`: one at the edge, zero at and below `a e`, where `r~` is
-// frozen at `(1 + a) e / 2`. The bond direction and the analytical pair
-// potential read the true separation. The polynomials are evaluated in the
-// Horner forms of the portable descriptor, so that all three agree term by
-// term.
-//
-// A kernel reads the clamp of a pair from its data edge `e` and the inner
-// fraction `a` of the launch alone: the window is `[a e, e]`, of width
-// `(1 - a) e`, and only a bond inside it evaluates the polynomials. A bond at
-// or beyond the edge takes the plain path, which in a simulation is nearly
-// every bond: it costs one load of the edge and one comparison.
-
-/// Position of a bond of length `radius` inside the clamp window of a pair of
-/// data edge `edge`.
-__device__ __forceinline__ float clamp_parameter(float radius,
-                                                 float edge,
-                                                 float inner) {
-  return fminf(
-      fmaxf(__fdividef(radius - inner * edge, (1.0f - inner) * edge), 0.0f),
-      1.0f);
+/// Accumulate a pair-conditioned mode residual from lane-held mode profiles
+/// (rank <= kFoldedModes) distributed across ``ModeTiles`` tiles of an
+/// ``EdgeWidth``-lane edge group without staging a shared-memory profile cache.
+template <int EdgeWidth, int ModeTiles>
+__device__ __forceinline__ void accumulate_shfl_modes(
+    const float* mixing,
+    const float (&mode_profiles)[ModeTiles],
+    int rank,
+    int leader,
+    unsigned mask,
+    float& value) {
+  static_assert(EdgeWidth >= 2 && (EdgeWidth & (EdgeWidth - 1)) == 0,
+                "edge group width must be a power of two >= 2");
+  static_assert(ModeTiles * EdgeWidth >= kFoldedModes,
+                "mode profile tiles must cover kFoldedModes");
+  if (rank == 4) {
+    const float4 weight = __ldg(reinterpret_cast<const float4*>(mixing));
+    value = fmaf(
+        weight.x,
+        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth),
+        value);
+    value = fmaf(
+        weight.y,
+        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth),
+        value);
+    value = fmaf(
+        weight.z,
+        __shfl_sync(mask, mode_profiles[2 / EdgeWidth], leader + 2 % EdgeWidth),
+        value);
+    value = fmaf(
+        weight.w,
+        __shfl_sync(mask, mode_profiles[3 / EdgeWidth], leader + 3 % EdgeWidth),
+        value);
+  } else if (rank == 2) {
+    const float2 weight = __ldg(reinterpret_cast<const float2*>(mixing));
+    value = fmaf(
+        weight.x,
+        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth),
+        value);
+    value = fmaf(
+        weight.y,
+        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth),
+        value);
+  }
 }
 
-/// The separation a bond at window position `t` is read at.
-__device__ __forceinline__ float clamped_separation(float t,
-                                                    float edge,
-                                                    float inner) {
-  const float t2 = t * t;
-  const float rise =
-      t2 * t2 * t * (7.0f + t * (-14.0f + t * (10.0f - 2.5f * t)));
-  return fmaf((1.0f - inner) * edge, rise, 0.5f * (1.0f + inner) * edge);
-}
-
-/// The slope `dr~/dr` of the separation a bond at window position `t` is read
-/// at.
-__device__ __forceinline__ float clamp_slope(float t) {
-  const float t2 = t * t;
-  return t2 * t2 * (35.0f + t * (-84.0f + t * (70.0f - 20.0f * t)));
+/// Accumulate a mode residual and its radial derivative from lane-held mode
+/// profiles (rank <= kFoldedModes) distributed across ``ModeTiles`` tiles of
+/// an ``EdgeWidth``-lane edge group without shared-memory staging.
+template <int EdgeWidth, int ModeTiles>
+__device__ __forceinline__ void accumulate_shfl_modes_with_derivative(
+    const float* mixing,
+    const float (&mode_profiles)[ModeTiles],
+    const float (&mode_slopes)[ModeTiles],
+    int rank,
+    int leader,
+    unsigned mask,
+    float& value,
+    float& derivative) {
+  static_assert(EdgeWidth >= 2 && (EdgeWidth & (EdgeWidth - 1)) == 0,
+                "edge group width must be a power of two >= 2");
+  static_assert(ModeTiles * EdgeWidth >= kFoldedModes,
+                "mode profile tiles must cover kFoldedModes");
+  if (rank == 4) {
+    const float4 weight = __ldg(reinterpret_cast<const float4*>(mixing));
+    const float p0 =
+        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth);
+    const float p1 =
+        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth);
+    const float p2 =
+        __shfl_sync(mask, mode_profiles[2 / EdgeWidth], leader + 2 % EdgeWidth);
+    const float p3 =
+        __shfl_sync(mask, mode_profiles[3 / EdgeWidth], leader + 3 % EdgeWidth);
+    const float d0 =
+        __shfl_sync(mask, mode_slopes[0 / EdgeWidth], leader + 0 % EdgeWidth);
+    const float d1 =
+        __shfl_sync(mask, mode_slopes[1 / EdgeWidth], leader + 1 % EdgeWidth);
+    const float d2 =
+        __shfl_sync(mask, mode_slopes[2 / EdgeWidth], leader + 2 % EdgeWidth);
+    const float d3 =
+        __shfl_sync(mask, mode_slopes[3 / EdgeWidth], leader + 3 % EdgeWidth);
+    value = fmaf(weight.x, p0, value);
+    value = fmaf(weight.y, p1, value);
+    value = fmaf(weight.z, p2, value);
+    value = fmaf(weight.w, p3, value);
+    derivative = fmaf(weight.x, d0, derivative);
+    derivative = fmaf(weight.y, d1, derivative);
+    derivative = fmaf(weight.z, d2, derivative);
+    derivative = fmaf(weight.w, d3, derivative);
+  } else if (rank == 2) {
+    const float2 weight = __ldg(reinterpret_cast<const float2*>(mixing));
+    const float p0 =
+        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth);
+    const float p1 =
+        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth);
+    const float d0 =
+        __shfl_sync(mask, mode_slopes[0 / EdgeWidth], leader + 0 % EdgeWidth);
+    const float d1 =
+        __shfl_sync(mask, mode_slopes[1 / EdgeWidth], leader + 1 % EdgeWidth);
+    value = fmaf(weight.x, p0, value);
+    value = fmaf(weight.y, p1, value);
+    derivative = fmaf(weight.x, d0, derivative);
+    derivative = fmaf(weight.y, d1, derivative);
+  }
 }
 
 __device__ __forceinline__ float c3_envelope(float radius, float rcut) {

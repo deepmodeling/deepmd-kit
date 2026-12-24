@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include "common.h"
@@ -80,6 +81,12 @@ class DeepBaseModelBackend {
    * @return true if the model has default frame parameters.
    **/
   virtual bool has_default_fparam() const = 0;
+
+  /** Whether the model's current state needs a whole-system atom count. */
+  virtual bool requires_global_natoms() const { return false; }
+
+  /** Set the global model-atom count for single-frame domain evaluations. */
+  virtual void set_global_natoms(std::int64_t) {}
 };
 
 /**
@@ -151,6 +158,13 @@ class DeepBaseModel {
    * @return true if the model has default frame parameters.
    **/
   bool has_default_fparam() const;
+
+  /** Whether the current charge or multiplicity needs global normalization. */
+  bool requires_global_natoms() const;
+
+  /** Set the number of physical model atoms across all domains. A nonpositive
+   * value restores the per-frame fallback. Local ownership is unchanged. */
+  void set_global_natoms(std::int64_t count);
 
  protected:
   bool inited;

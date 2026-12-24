@@ -121,6 +121,11 @@ if(ENABLE_PYTORCH AND "${OP_CXX_ABI_PT}" EQUAL "${OP_CXX_ABI}")
   deepmd_configure_backend_plugin(deepmd_backend_ptexpt)
   target_link_libraries(deepmd_backend_ptexpt PRIVATE "${TORCH_LIBRARIES}")
   target_compile_definitions(deepmd_backend_ptexpt PRIVATE BUILD_PYTORCH)
+  find_package(MPI COMPONENTS CXX)
+  if(MPI_CXX_FOUND)
+    target_link_libraries(deepmd_backend_ptexpt PRIVATE MPI::MPI_CXX)
+    target_compile_definitions(deepmd_backend_ptexpt PRIVATE USE_MPI)
+  endif()
   # Device-resident inference enqueues on the caller's stream, which needs the
   # c10 CUDA stream API of a CUDA-enabled PyTorch.
   if(USE_CUDA_TOOLKIT AND DEEPMD_TORCH_HAS_CUDA)

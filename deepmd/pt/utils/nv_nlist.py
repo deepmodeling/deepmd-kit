@@ -19,9 +19,12 @@ from __future__ import (
 )
 
 import contextlib
+import importlib
+import importlib.util
 import logging
 import os
 import sys
+import threading
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -56,48 +59,213 @@ if TYPE_CHECKING:
     )
 
 
-@contextlib.contextmanager
-def _suppress_native_stderr() -> Iterator[None]:
-    """Redirect the process ``stderr`` file descriptor to ``os.devnull``.
+_CUDA12_WARP_REMEDIATION = (
+    "On CUDA 12 drivers (R525-R575), install warp-lang<1.18 "
+    "(for example, `uv pip install --torch-backend=cu126 "
+    '"deepmd-kit[torch,nvalchemi]" "warp-lang<1.18"`) '
+    "or a +cu12 wheel from NVIDIA Warp GitHub Releases, "
+    "or upgrade the NVIDIA driver to R580+."
+)
+_WARP_LOCK = threading.Lock()
+_WARP_STDERR_MUTED_ONCE = False
+# Maps (device_type, device_index) -> (available, kind, diagnostic).
+_NV_PROBE_CACHE: dict[tuple[str, int | None], tuple[bool, str, str]] = {}
 
-    ``nvalchemiops`` initializes NVIDIA Warp on first import, which probes for a
-    CUDA driver and prints a native ``Warp CUDA error 100`` line straight to the
-    ``stderr`` fd on CPU-only hosts. That line bypasses Python logging, so the
-    only way to mute it is at the descriptor level around the triggering import.
-    """
+
+def clear_nv_probe_cache() -> None:
+    """Clear cached Toolkit-Ops device probes (intended for tests)."""
+    with _WARP_LOCK:
+        _NV_PROBE_CACHE.clear()
+
+
+def configure_warp_quiet() -> None:
+    """Configure NVIDIA Warp log level before initialization to prevent stdout banners."""
+    if "warp" not in sys.modules and importlib.util.find_spec("warp") is None:
+        return
     try:
-        stderr_fd = sys.stderr.fileno()
-    except (AttributeError, OSError, ValueError):
-        # stderr is not a real file descriptor (e.g. captured in tests); the
-        # native chatter cannot be redirected, so import without suppression.
+        wp = importlib.import_module("warp")
+    except (ImportError, OSError, RuntimeError):
+        return
+    config = getattr(wp, "config", None)
+    if config is None:
+        return
+    log_warning = getattr(wp, "LOG_WARNING", None)
+    if log_warning is not None and hasattr(config, "log_level"):
+        if config.log_level < log_warning:
+            config.log_level = log_warning
+    elif hasattr(config, "quiet"):
+        config.quiet = True
+
+
+@contextlib.contextmanager
+def _suppress_native_stderr_once() -> Iterator[None]:
+    """Mute OS fd 2 once during Warp's first CPU-only CUDA probe."""
+    global _WARP_STDERR_MUTED_ONCE
+    if _WARP_STDERR_MUTED_ONCE:
         yield
         return
-    saved_fd = os.dup(stderr_fd)
-    with open(os.devnull, "w") as devnull:
-        os.dup2(devnull.fileno(), stderr_fd)
-        try:
-            yield
-        finally:
-            os.dup2(saved_fd, stderr_fd)
-            os.close(saved_fd)
-
-
-def is_nv_available() -> bool:
-    """Whether the ``nvalchemiops`` Toolkit-Ops neighbor list is importable."""
-    # Warp's one-time CUDA probe prints to the native stderr on CPU-only hosts;
-    # mute it there without hiding diagnostics on machines that have a GPU.
-    import_ctx = (
-        _suppress_native_stderr()
-        if not torch.cuda.is_available()
-        else contextlib.nullcontext()
-    )
     try:
-        with import_ctx:
-            import nvalchemiops.torch.neighbors  # noqa: F401
-    except (ImportError, OSError, RuntimeError) as err:
+        saved_fd = os.dup(2)
+    except OSError:
+        _WARP_STDERR_MUTED_ONCE = True
+        yield
+        return
+    try:
+        with open(os.devnull, "w") as devnull:
+            os.dup2(devnull.fileno(), 2)
+            _WARP_STDERR_MUTED_ONCE = True
+            yield
+    finally:
+        os.dup2(saved_fd, 2)
+        os.close(saved_fd)
+
+
+def _format_warp_version(raw: Any) -> str:
+    if isinstance(raw, tuple) and len(raw) >= 2:
+        return f"{raw[0]}.{raw[1]}"
+    if isinstance(raw, int) and raw > 0:
+        return f"{raw // 1000}.{(raw % 1000) // 10}"
+    return "unknown"
+
+
+def _import_nv_warp() -> tuple[Any | None, tuple[bool, str, str] | None]:
+    """Import ``nvalchemiops`` and ``warp``, returning ``(warp_mod, error_status)``."""
+    configure_warp_quiet()
+    try:
+        importlib.import_module("nvalchemiops.torch.neighbors")
+    except ImportError as err:
         log.debug("nvalchemiops Toolkit-Ops neighbor list is unavailable: %s", err)
-        return False
-    return True
+        return None, (
+            False,
+            "missing",
+            "nvalchemi-toolkit-ops is not installed. "
+            "Install it with `pip install nvalchemi-toolkit-ops`.",
+        )
+    except (OSError, RuntimeError) as err:
+        log.debug("nvalchemiops Toolkit-Ops initialization failed: %s", err)
+        return None, (
+            False,
+            "load_error",
+            f"Failed to initialize nvalchemi-toolkit-ops/Warp: {err}",
+        )
+
+    try:
+        return importlib.import_module("warp"), None
+    except (ImportError, OSError, RuntimeError) as err:
+        return None, (
+            False,
+            "load_error",
+            f"NVIDIA Warp is unavailable after importing nvalchemiops: {err}",
+        )
+
+
+def _probe_warp_device(wp: Any, target: torch.device) -> tuple[bool, str, str]:
+    """Query Warp readiness on ``target`` while guarding lazy ``wp.init()`` failures."""
+    try:
+        if target.type == "cpu":
+            is_cpu = getattr(wp, "is_cpu_available", None)
+            if callable(is_cpu) and not is_cpu():
+                return (False, "load_error", "NVIDIA Warp CPU backend is unavailable.")
+            return (True, "ok", "")
+
+        is_cuda = getattr(wp, "is_cuda_available", None)
+        get_count = getattr(wp, "get_cuda_device_count", None)
+        cuda_ok = bool(is_cuda()) if callable(is_cuda) else False
+        count = int(get_count()) if callable(get_count) else (1 if cuda_ok else 0)
+        if cuda_ok and count > 0:
+            if target.index is None or (0 <= target.index < count):
+                return (True, "ok", "")
+            return (
+                False,
+                "unsupported_device",
+                f"NVIDIA Warp sees {count} CUDA device(s); cannot target {target!s}.",
+            )
+
+        wp_ver = getattr(wp, "__version__", "unknown")
+        get_ctk = getattr(wp, "get_cuda_toolkit_version", None)
+        get_drv = getattr(wp, "get_cuda_driver_version", None)
+        ctk = _format_warp_version(get_ctk()) if callable(get_ctk) else "unknown"
+        drv = _format_warp_version(get_drv()) if callable(get_drv) else "unknown"
+    except (OSError, RuntimeError) as err:
+        return (False, "load_error", f"NVIDIA Warp initialization failed: {err}")
+
+    return (
+        False,
+        "driver_mismatch",
+        f"NVIDIA Warp {wp_ver} (CUDA Toolkit {ctk}) detected no usable CUDA "
+        f"device (host CUDA driver {drv}) while PyTorch CUDA is available. "
+        f"{_CUDA12_WARP_REMEDIATION}",
+    )
+
+
+def _probe_nv_device(device: str | torch.device | None) -> tuple[bool, str, str]:
+    """Probe whether ``nvalchemiops`` and Warp can execute on ``device``."""
+    target = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    if target.type not in ("cpu", "cuda"):
+        return (
+            False,
+            "unsupported_device",
+            f"nvalchemi-toolkit-ops requires CPU or CUDA tensors, got {target!s}.",
+        )
+
+    cache_key = (target.type, target.index)
+    cached = _NV_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    torch_cuda = torch.cuda.is_available()
+    if target.type == "cuda" and not torch_cuda:
+        return (
+            False,
+            "unsupported_device",
+            "nvalchemi-toolkit-ops on CUDA requires CUDA to be available in PyTorch.",
+        )
+
+    with _WARP_LOCK:
+        cached = _NV_PROBE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        # Mute native fd 2 once on CPU-only hosts without hiding GPU driver errors.
+        import_ctx = (
+            _suppress_native_stderr_once()
+            if not torch_cuda
+            else contextlib.nullcontext()
+        )
+        with import_ctx:
+            wp, error = _import_nv_warp()
+            result = error if error is not None else _probe_warp_device(wp, target)
+        _NV_PROBE_CACHE[cache_key] = result
+        return result
+
+
+def is_nv_available(device: str | torch.device | None = None) -> bool:
+    """Whether the ``nvalchemiops`` Toolkit-Ops neighbor list is usable on ``device``."""
+    return _probe_nv_device(device)[0]
+
+
+def nv_unavailable_reason(device: str | torch.device | None = None) -> str | None:
+    """Return a diagnostic explaining why ``nvalchemiops`` cannot run on ``device``."""
+    ok, _, reason = _probe_nv_device(device)
+    return None if ok else reason
+
+
+def require_nv_available(
+    device: str | torch.device, context: str = "NV neighbor search"
+) -> None:
+    """Raise an informative error if ``nvalchemiops``/Warp cannot execute on ``device``."""
+    ok, kind, reason = _probe_nv_device(device)
+    if ok:
+        return
+    message = f"{context}: {reason}"
+    if kind == "missing":
+        raise ImportError(message)
+    if kind == "unsupported_device":
+        raise ValueError(message)
+    raise RuntimeError(message)
 
 
 def choose_nv_nlist_method(

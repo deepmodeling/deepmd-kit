@@ -105,18 +105,21 @@ if TYPE_CHECKING:
 __all__ = [
     "CHARGE_STATE_ARTIFACTS",
     "ChargeStateFold",
+    "all_shapes_available",
     "build_charge_state_artifacts",
     "build_compression_artifacts",
     "build_low_rank_table",
     "build_radial_table",
     "compression_ineligibility_reason",
     "coupling_records",
+    "cuda_shape_available",
     "descriptor_profile",
     "dpa4c_graph_compress",
     "dpa4c_graph_compress_energy_force",
     "ef_op_available",
     "ensure_registered",
     "fitting_energy_and_gradient",
+    "graph_layout_supported",
     "graph_operator_eligible",
     "mega_eligible",
     "op_available",
@@ -219,6 +222,47 @@ def ef_op_available(spin: bool = False) -> bool:
     )
 
 
+def all_shapes_available() -> bool:
+    """Return whether the loaded CUDA library compiles extended DPA4C shapes.
+
+    Default builds (``DEEPMD_ENABLE_DPA4_ALL_SHAPES=OFF``) instantiate only the
+    exact union of shapes used by official DPA4C presets across ``v20260901``,
+    ``v20260911`` and ``v20261111``. Rebuilding with
+    ``-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`` instantiates the full extended
+    custom width/degree/spin matrix.
+    """
+    if backend_device_type() != "cuda" or not op_available():
+        return False
+    fn = getattr(torch.ops.deepmd, "dpa4c_all_shapes_available", None)
+    if fn is None:
+        return True
+    return bool(fn())
+
+
+def cuda_shape_available(descriptor: Any) -> bool:
+    """Check the compiled width, degree and spin layout on CUDA."""
+    if backend_device_type() != "cuda":
+        return True
+    has_blocks = int(getattr(descriptor, "n_blocks", 1)) > 1
+    fn = getattr(torch.ops.deepmd, "dpa4c_shape_compiled", None)
+    if fn is None:
+        return True
+    spin = getattr(descriptor, "spin", None)
+    if spin is None:
+        spin_mode_int = 0
+    else:
+        is_orbit = str(getattr(descriptor, "spin_mode", "orbit")) == "orbit"
+        spin_mode_int = 1 if is_orbit else 2
+    return bool(
+        fn(
+            int(descriptor.channels),
+            int(descriptor.lmax),
+            has_blocks,
+            spin_mode_int,
+        )
+    )
+
+
 def mega_eligible(descriptor: Any) -> bool:
     """Return whether the descriptor has a compiled fp32 specialization.
 
@@ -252,25 +296,14 @@ def mega_eligible(descriptor: Any) -> bool:
     )
 
 
-def graph_operator_eligible(descriptor: Any) -> bool:
-    """Return whether the NeighborGraph operators evaluate the descriptor.
-
-    The descriptor operator and the fused energy-force route of the generic
-    graph compile one reduction, so a descriptor with further blocks takes the
-    compact canonical operator on its deployment path and its own equations
-    elsewhere.
-
-    Parameters
-    ----------
-    descriptor
-        Descriptor instance, which need not be a DPA4C.
-
-    Returns
-    -------
-    bool
-        Whether the NeighborGraph operators cover this configuration.
-    """
+def graph_layout_supported(descriptor: Any) -> bool:
+    """Check whether a single reduction can evaluate the frozen tables."""
     return mega_eligible(descriptor) and int(getattr(descriptor, "n_blocks", 1)) == 1
+
+
+def graph_operator_eligible(descriptor: Any) -> bool:
+    """Check both the descriptor layout and the compiled operator shapes."""
+    return graph_layout_supported(descriptor) and cuda_shape_available(descriptor)
 
 
 def compression_ineligibility_reason(descriptor: Any) -> str | None:
@@ -368,58 +401,43 @@ def descriptor_profile(
     bispectrum_dim = int(layout.probe_index.shape[0])
     gram_base = degree_channels[0]
     bispectrum_base = gram_base + gram_total
-    spin_channels = derive_spin_channels(degree_channels) if has_spin else 0
+    geometric_width = (
+        bispectrum_base + bispectrum_dim + ranks[0] * ranks[1] + 2 + degree_channels[0]
+    )
+
+    def _inner_spin_dim(orbit_flag: bool) -> int:
+        c_s = derive_spin_channels(degree_channels)
+        v_w = 1 + (2 if orbit_flag else 1) * c_s
+        return (
+            v_w * (v_w + 1) // 2
+            + 2
+            + (2 * degree_channels[2] if orbit_flag else 0)
+            + 2 * c_s
+        )
+
     if has_spin and output_width is not None:
-        orbit_vector = 1 + 2 * spin_channels
-        orbit_dim = (
-            orbit_vector * (orbit_vector + 1) // 2
-            + 2
-            + 2 * degree_channels[2]
-            + 2 * spin_channels
-        )
-        geometric_width = (
-            bispectrum_base
-            + bispectrum_dim
-            + ranks[0] * ranks[1]
-            + 2
-            + degree_channels[0]
-        )
         spin_mode = (
-            "orbit" if output_width == geometric_width + orbit_dim else "exchange"
+            "orbit"
+            if output_width == geometric_width + _inner_spin_dim(True)
+            else "exchange"
         )
+
     orbit = spin_mode == "orbit"
     if has_spin:
-        # Reduced families, then the node-local on-site vector and quadrupole.
+        spin_channels = derive_spin_channels(degree_channels)
         moment_width += (8 if orbit else 5) * spin_channels + 5 + 8
-        # The joint degree-one spin block holds the on-site moment beside the
-        # isotropic neighbor channels and, in orbit mode, the bond-projected
-        # channels. The quadrupole Gram drops only its on-site self-term.
-        vector_width = 1 + (2 if orbit else 1) * spin_channels
-        spin_dim = (
-            vector_width * (vector_width + 1) // 2
-            + 2
-            + (2 * degree_channels[2] if orbit else 0)
-            + 2 * spin_channels
-        )
+        spin_dim = _inner_spin_dim(orbit)
     else:
+        spin_channels = 0
         spin_dim = 0
-    # Geometric block, the spin invariants, the two moment divisors, then the
-    # center type tail.
-    output_width = (
-        bispectrum_base
-        + bispectrum_dim
-        + ranks[0] * ranks[1]
-        + spin_dim
-        + 2
-        + degree_channels[0]
-    )
+    resolved_output_width = geometric_width + spin_dim
     return DescriptorProfile(
         channels=int(channels),
         lmax=int(lmax),
         degree_channels=degree_channels,
         ranks=ranks,
         moment_width=moment_width,
-        output_width=output_width,
+        output_width=resolved_output_width,
         gram_base=gram_base,
         bispectrum_base=bispectrum_base,
         spin_channels=spin_channels,
@@ -626,6 +644,8 @@ def _quintic_coefficients(
     )
 
 
+@torch.inference_mode(False)
+@torch.enable_grad()
 def _radial_knots(
     descriptor: Any,
     stride: float,
@@ -1185,50 +1205,17 @@ class ChargeStateFold(torch.nn.Module):
 
 
 def _build_spin_type_cache(descriptor: Any, device: torch.device) -> torch.Tensor:
-    """Freeze the per-type table of the native spin branch.
-
-    The table packs the four per-type scalars a node needs into one 128-bit
-    row: the gate divided by the reference magnitude, which conditions the
-    moment; the bare gate, which the magnetic-coordination family reads
-    because it counts neighbours that carry a moment rather than the moments
-    themselves; and the two on-site weights. None of them passes through the
-    ordered pair encoder, so unlike ``spin_pair`` this table is independent of
-    the frame charge state.
-
-    Parameters
-    ----------
-    descriptor
-        Evaluated pt_expt DPA4C descriptor.
-    device
-        Device that receives the packed table.
-
-    Returns
-    -------
-    torch.Tensor
-        Per-type table with shape ``(T + 1, 4)``, or an empty tensor for a
-        spin-free descriptor.
-    """
+    """Freeze the per-type table of the native spin branch ``(T + 1, 4)``."""
     if descriptor.spin is None:
         return torch.zeros(0, dtype=torch.float32, device=device)
     spin = descriptor.spin
     gate = spin.spin_mask.to(device=device, dtype=torch.float32)
     reference = spin.spin_reference.to(device=device, dtype=torch.float32)
+    scale = gate / reference
+    vec_w = spin.adam_spin_vector_weight.to(device=device, dtype=torch.float32)
+    quad_w = spin.adam_spin_quadrupole_weight.to(device=device, dtype=torch.float32)
     with torch.no_grad():
-        return (
-            torch.stack(
-                (
-                    gate / reference,
-                    gate,
-                    spin.adam_spin_vector_weight.to(device=device, dtype=torch.float32),
-                    spin.adam_spin_quadrupole_weight.to(
-                        device=device, dtype=torch.float32
-                    ),
-                ),
-                dim=-1,
-            )
-            .detach()
-            .contiguous()
-        )
+        return torch.stack((scale, gate, vec_w, quad_w), dim=-1).detach().contiguous()
 
 
 def _build_readout_matrices(
@@ -1594,9 +1581,10 @@ def _reference_descriptor(
     # keeps them.
     spin_moments = None
     if has_spin:
+        edge_moment = spin[source] if edge_spin is None else edge_spin
         spin_moments = _reference_spin_moments(
             spin,
-            spin[source] if edge_spin is None else edge_spin,
+            edge_moment,
             spin_pair,
             spin_type,
             atype,
@@ -1612,7 +1600,10 @@ def _reference_descriptor(
         )
     center_type_embedding = type_embedding[atype]
 
-    def readout(moments: list[torch.Tensor]) -> torch.Tensor:
+    def readout(
+        moments: list[torch.Tensor],
+        cur_spin_moments: tuple[torch.Tensor, ...] | None = spin_moments,
+    ) -> torch.Tensor:
         """Contract the moments of one block into its calibrated invariants."""
         # === Align, project, and contract the invariant readout ===
         width_one, width_two = profile.degree_channels[1], profile.degree_channels[2]
@@ -1672,8 +1663,8 @@ def _reference_descriptor(
 
         # === Contract the native spin families ===
         spin_blocks: list[torch.Tensor] = []
-        if spin_moments is not None:
-            magnitude, coordination, spin_vector, spin_tensor = spin_moments
+        if cur_spin_moments is not None:
+            magnitude, coordination, spin_vector, spin_tensor = cur_spin_moments
             spin_blocks = [
                 _half_gram(spin_vector),
                 # The quadrupole Gram omits its leading diagonal entry, the
@@ -1713,12 +1704,13 @@ def _reference_descriptor(
     if blocks_record is not None and blocks_record.numel() > 0:
         layout = block_layout(profile)
         for record in blocks_record:
+            invariants = readout(moments, spin_moments)
             moments = further_block_moments(
                 record,
                 layout,
                 blocks,
                 moments,
-                readout(moments),
+                invariants,
                 amplitude,
                 basis,
                 envelope,
@@ -1729,7 +1721,7 @@ def _reference_descriptor(
                 angular_divisor,
                 exchange,
             )
-    return readout(moments)
+    return readout(moments, spin_moments)
 
 
 def _reference_spin_moments(

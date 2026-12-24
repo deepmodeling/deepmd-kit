@@ -42,6 +42,9 @@ from deepmd.dpmodel.train import (
     TrainStepResult,
     change_model_out_bias_by_task,
 )
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
 from deepmd.dpmodel.utils.batch import (
     normalize_batch,
     split_batch,
@@ -241,8 +244,9 @@ class Trainer(AbstractTrainer):
         self.finetune_links = finetune_links
         self.shared_links = shared_links
         self.restart_training = restart_model is not None
-        model_params = config["model"]
         training_params = config["training"]
+        validate_training_backend(training_params, "tf2")
+        model_params = config["model"]
         self.validating_params = config.get("validating", {}) or {}
         self._validate_unsupported_config(config)
 

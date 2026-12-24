@@ -12,10 +12,50 @@ from dargs.dargs import (
     ArgumentTypeError,
 )
 
+from deepmd.dpmodel.train.amp import (
+    AmpSchedule,
+)
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
 from deepmd.utils.argcheck import (
     normalize,
     training_args,
 )
+
+
+def test_amp_schedule() -> None:
+    argument = training_args()
+    values = argument.normalize_value({"numb_steps": 1})
+    assert values["enable_amp"] is None
+    invalid_ratio = {**values, "enable_amp": "fp16:1.1"}
+    with pytest.raises(ValueError, match=r"training\.enable_amp"):
+        argument.check_value(invalid_ratio, strict=True)
+    with pytest.raises(ValueError, match=r"training\.enable_amp"):
+        argument.check({"training": invalid_ratio}, strict=True)
+    assert AmpSchedule.parse(None).cutoff_step(17) == 0
+    assert AmpSchedule.parse("BF16").cutoff_step(2**54 + 1) == 2**54 + 1
+    assert AmpSchedule.parse("Fp16:0.85").cutoff_step(17) == 14
+    assert AmpSchedule.parse("bf16:0").cutoff_step(17) == 0
+    assert AmpSchedule.parse("bf16:0.57").cutoff_step(10000) == 5700
+    assert AmpSchedule.parse("fp16").cutoff_step(0) == 0
+    for invalid in (
+        "",
+        "fp32",
+        "half",
+        "fp16:",
+        "bf16:1:1",
+        "bf16:inf",
+        "fp16:nan",
+        "fp16:-0.1",
+        "bf16:1.01",
+        True,
+    ):
+        with pytest.raises(ValueError, match=r"training\.enable_amp"):
+            normalize({"training": {"enable_amp": invalid}})
+    for backend in ("jax", "tf", "tf2", "pt", "pd"):
+        with pytest.raises(ValueError, match=backend):
+            validate_training_backend({"enable_amp": "fp16:0"}, backend)
 
 
 def test_ema_checkpoint_retention_is_left_for_runtime_inheritance() -> None:
@@ -78,7 +118,7 @@ def test_task_sampling_is_optional_and_multitask_only(sampling) -> None:
     values["data_dict"].pop("second")
     normalized = argument.normalize_value(values | {"task_sampling": sampling})
     with pytest.raises(ValueError, match="at least two tasks"):
-        argument.check_value(normalized, strict=True)
+        argument.check({"training": normalized}, strict=True)
 
 
 @pytest.mark.parametrize("sampling", ["uniform", "", None, 1])

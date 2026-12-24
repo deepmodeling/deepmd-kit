@@ -64,7 +64,7 @@ def test_dense_oracle_retains_atomic_energy_and_total_virial(generator, periodic
         else:
             np.testing.assert_array_equal(actual_box, box.reshape(2, 9))
         assert actual_types is types
-        assert atomic is False
+        assert atomic is True
         return output
 
     dp = SimpleNamespace(deep_eval=SimpleNamespace(eval=evaluate))

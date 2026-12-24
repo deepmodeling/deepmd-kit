@@ -149,7 +149,7 @@ def bounded_reference(model: DPAtomicModel):
         flat_atype,
         type_embedding=descriptor.graph_type_embedding_table(),
         **conditions,
-    )[0]
+    ).invariant
     if not model.add_spin_ebd:
         dense = descriptor(coord, atype, nlist, mapping=mapping, **conditions)[0]
         rtol, atol = (1e-7, 2e-6) if dtype == np.float32 else (1e-12, 1e-12)
@@ -157,6 +157,29 @@ def bounded_reference(model: DPAtomicModel):
             dense.reshape(expected.shape), expected, rtol=rtol, atol=atol
         )
     return expected, graph, flat_atype, conditions
+
+
+@pytest.mark.parametrize("kind", ["dpa4", "dpa4c"])
+def test_cartesian_node_features(kind: str) -> None:
+    """Requesting final vectors preserves scalar features under rigid rotation."""
+    descriptor = make_model(kind).descriptor
+    coord = np.array([[[0.0, 0.0, 0.0], [1.2, 0.3, -0.6]]])
+    atype = np.array([[0, 1]], dtype=np.int64)
+    graph, types = graph_from_dense_quartet(coord, atype, np.array([[[1], [0]]]), None)
+    plain = descriptor.call_graph(graph, types)
+    assert plain.l1 is None
+    features = descriptor.call_graph(graph, types, return_l1=True)
+    assert features.rot_mat is None
+    assert features.l1.shape == (2, 3, descriptor.get_l1_channels())
+    assert np.linalg.norm(features.l1) > 1e-8
+    np.testing.assert_array_equal(features.invariant, plain.invariant)
+    rotation, _ = np.linalg.qr(np.random.default_rng(71).normal(size=(3, 3)))
+    rotated = descriptor.call_graph(
+        dataclasses.replace(graph, edge_vec=graph.edge_vec @ rotation),
+        types,
+        return_l1=True,
+    )
+    np.testing.assert_allclose(rotated.l1, rotation.T @ features.l1, atol=1e-11)
 
 
 @pytest.mark.parametrize("kind", ["dpa4", "dpa4c"])
@@ -227,7 +250,7 @@ def test_empty_and_masked_edges_preserve_conditions(kind) -> None:
             source_order=None,
             source_row_ptr=None,
         )
-        actual = model.descriptor.call_graph(graph, atype, **conditions)[0]
+        actual = model.descriptor.call_graph(graph, atype, **conditions).invariant
         np.testing.assert_allclose(actual, expected, atol=1e-12)
     # The reference is the stored condition of each type, not zero and not
     # the descriptor default, even when no real edges exist.
@@ -237,7 +260,7 @@ def test_empty_and_masked_edges_preserve_conditions(kind) -> None:
             # a charged, higher-multiplicity state differs from the stored one
             other[name][:, 0] = 1.0
             other[name][:, 1] = 2.0
-        actual = model.descriptor.call_graph(dense_graph, atype, **other)[0]
+        actual = model.descriptor.call_graph(dense_graph, atype, **other).invariant
         assert np.max(np.abs(actual - expected)) > 1e-7, name
 
 
@@ -271,7 +294,7 @@ def test_dense_forward_keeps_its_own_reference_semantics() -> None:
         graph,
         flat_atype,
         type_embedding=model.descriptor.graph_type_embedding_table(),
-    )[0]
+    ).invariant
     dense_reference = model.vacuum_descriptor()
     assert np.max(np.abs(graph_reference - dense_reference)) > 1e-7
     before = model.forward_atomic(coord, atype, nlist, mapping=mapping)["energy"]
@@ -352,7 +375,7 @@ def test_legacy_graph_uses_dense_vacuum_reference(
     )
     graph_reference = descriptor.call_graph(
         iso_graph, iso_atype, type_embedding=descriptor.graph_type_embedding_table()
-    )[0]
+    ).invariant
     dense_reference = model.vacuum_descriptor()
     assert np.max(np.abs(graph_reference - dense_reference)) > 1e-7
 
@@ -364,7 +387,7 @@ def test_legacy_graph_uses_dense_vacuum_reference(
     aparam = np.array([[0.2], [0.6]]) if numb_aparam else None
     gg = descriptor.call_graph(
         graph, atype, type_embedding=descriptor.graph_type_embedding_table()
-    )[0]
+    ).invariant
     expected = model.fitting_net.call_graph(
         gg,
         atype,
@@ -376,9 +399,7 @@ def test_legacy_graph_uses_dense_vacuum_reference(
         mock.patch.object(
             model, "append_vacuum_frames", wraps=model.append_vacuum_frames
         ) as append,
-        mock.patch.object(
-            model, "vacuum_descriptor", wraps=model.vacuum_descriptor
-        ) as reference,
+        mock.patch.object(descriptor, "call", wraps=descriptor.call) as reference,
     ):
         before = model.forward_atomic_graph(graph, atype, fparam=fparam, aparam=aparam)[
             "energy"

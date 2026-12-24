@@ -43,6 +43,9 @@ from deepmd.pt_expt.kernels.utils import (
     use_cute_infer,
     use_cutile_infer,
 )
+from deepmd.pt_expt.utils.amp import (
+    supports_training_kernels,
+)
 
 from .edge_cache import (
     cached_edge_csr,
@@ -67,7 +70,9 @@ def _active_triton_level(module: Any) -> int:
     int
         The training level in training mode, the inference level otherwise.
     """
-    return module.triton_train_level if module.training else module.triton_infer_level
+    if not module.training:
+        return module.triton_infer_level
+    return module.triton_train_level if supports_training_kernels() else 0
 
 
 if TYPE_CHECKING:
@@ -178,6 +183,8 @@ class DynamicRadialDegreeMixer(DynamicRadialDegreeMixerDP):
 @torch_module
 class SO2Convolution(SO2ConvolutionDP):
     """SO(2) convolution with opt-in accelerated inference kernels."""
+
+    _training_kernel_policy = staticmethod(supports_training_kernels)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

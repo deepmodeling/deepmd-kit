@@ -104,6 +104,11 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.autotune import (
+    TRITON_LOWER_KINDS,
+    register_autotuner,
+)
+
 from .gated_activation import (
     gated_activation_second_order,
     gated_activation_second_order_reference,
@@ -5291,13 +5296,16 @@ class _TritonSO2ValuePath:
     At ``DP_TRITON_INFER >= 3`` the mixing stack runs through the fp16x3
     tensor-core operator when the ``(focus_dim, lmax)`` key of the weight
     layout (plain or parity) carries a validated configuration (see
-    :mod:`.so2_stack_fp16x3`); the selection is
-    fixed at construction, so exactly one stack operator reaches the traced
-    graph.
+    :mod:`.so2_stack_fp16x3`). Packing the weights resolves the choice
+    against the tuned target device before tracing.
     """
 
     def __init__(self, conv: SO2Convolution) -> None:
         self._conv = conv
+        self._bind_stack()
+
+    def _bind_stack(self) -> None:
+        conv = self._conv
         self._stack_op = _mixing_stack_op
         if (
             conv.triton_infer_level >= 3
@@ -5354,6 +5362,7 @@ class _TritonSO2ValuePath:
         """Cache fixed packed weights after checkpoint loading and evaluation."""
         if self._conv.training:
             raise RuntimeError("SO(2) inference weights require evaluation mode")
+        self._bind_stack()
         with torch.no_grad():
             weights = self._assemble_weights(differentiable=False)
         for name, weight in zip(_PACKED_WEIGHT_BUFFER_NAMES, weights, strict=True):
@@ -5552,3 +5561,23 @@ def make_triton_value_path(conv: SO2Convolution) -> _TritonSO2ValuePath | None:
     if not SO2_VALUE_PATH_TRITON_AVAILABLE or not _is_supported(conv):
         return None
     return _TritonSO2ValuePath(conv)
+
+
+def _autotune_sezm_triton(
+    model: torch.nn.Module, level: int, device: torch.device
+) -> None:
+    """Tune uncovered SeZM Triton value-path shapes for ``model`` on ``device``."""
+    from .sweep_tile_configs import (
+        collect_model_shape_keys,
+        tune_missing_configs,
+    )
+
+    specs = collect_model_shape_keys(model, active_only=True)
+    if specs:
+        tune_missing_configs(specs, level=level, device=device)
+
+
+if SO2_VALUE_PATH_TRITON_AVAILABLE:
+    register_autotuner(
+        "sezm_triton", _autotune_sezm_triton, lower_kinds=TRITON_LOWER_KINDS
+    )

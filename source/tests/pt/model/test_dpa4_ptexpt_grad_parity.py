@@ -2,7 +2,7 @@
 """Parameter-gradient parity: pt SeZM (reference) vs pt_expt DPA4 wrappers.
 
 The pt_expt wrappers register dpmodel numpy attributes as torch buffers by
-default; ``_promote_trainable_tree`` (deepmd/pt_expt/descriptor/dpa4.py) must
+default; ``promote_trainable_tree`` (deepmd/pt_expt/common.py) must
 re-register every weight that is a trainable ``nn.Parameter`` in pt as a
 Parameter so the optimizer sees it and autograd populates its grad.  This file
 proves that promotion is complete and correct:

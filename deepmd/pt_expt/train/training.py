@@ -7,13 +7,16 @@ converted to torch tensors at the boundary.
 """
 
 import functools
+import gc
 import logging
 import time
 from collections.abc import (
     Callable,
+    Iterator,
     Mapping,
 )
 from contextlib import (
+    contextmanager,
     nullcontext,
 )
 from copy import (
@@ -24,6 +27,7 @@ from pathlib import (
 )
 from typing import (
     Any,
+    NamedTuple,
 )
 
 import numpy as np
@@ -52,6 +56,7 @@ from deepmd.dpmodel.model.expert_merge import (
     check_slot_elements,
     element_banks,
     fitting_has_experts,
+    learned_atomic_models,
 )
 from deepmd.dpmodel.train import (
     DEFAULT_TASK_KEY,
@@ -86,13 +91,18 @@ from deepmd.dpmodel.train.task_sampling import (
     task_sampling_mode,
     validate_task_rng_checkpoint,
 )
+from deepmd.dpmodel.train.trainer import (
+    run_on_chief,
+)
 from deepmd.dpmodel.utils.batch import (
     normalize_batch,
-    split_batch,
 )
 from deepmd.dpmodel.utils.contact_clamp import ContactClamp as ContactClampDP
 from deepmd.dpmodel.utils.learning_rate import (
     make_learning_rate_schedule,
+)
+from deepmd.dpmodel.utils.lmdb_data_system import (
+    LmdbDataSystem,
 )
 from deepmd.dpmodel.utils.multi_task import (
     get_case_embd_config as _get_case_embd_config,
@@ -112,9 +122,6 @@ from deepmd.loggers.training import (
 )
 from deepmd.pt.optimizer import (
     HybridMuonOptimizer,
-)
-from deepmd.pt.optimizer.hybrid_muon import (
-    adam_route_patterns,
 )
 from deepmd.pt.utils.compile_compat import (
     apply_global_compile_patches,
@@ -151,11 +158,21 @@ from deepmd.pt_expt.loss import (
 from deepmd.pt_expt.model import (
     get_model,
 )
+from deepmd.pt_expt.model.batch_graph import (
+    forward_batch_graph,
+    use_batch_graph,
+)
 from deepmd.pt_expt.model.edge_transform_output import (
     releaf_topologies,
 )
 from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
+)
+from deepmd.pt_expt.train.batches import (
+    Batch,
+    BatchPlanner,
+    BatchPrefetch,
+    to_device,
 )
 from deepmd.pt_expt.train.element_rows import (
     ElementRowReduction,
@@ -168,6 +185,7 @@ from deepmd.pt_expt.train.ema import (
 from deepmd.pt_expt.train.gradient import (
     NonFiniteGradGuard,
     clip_grad_norm_,
+    compute_grad_norm_,
     separate_gradient_storage,
 )
 from deepmd.pt_expt.train.profiling import (
@@ -187,7 +205,16 @@ from deepmd.pt_expt.train.validation import (
 from deepmd.pt_expt.train.wrapper import (
     ModelWrapper,
 )
+from deepmd.pt_expt.train.zero import (
+    collect_optimizer_state,
+    load_optimizer_state,
+)
+from deepmd.pt_expt.utils.amp import (
+    TrainingAmpPolicy,
+    precision_scope,
+)
 from deepmd.pt_expt.utils.contact_clamp import (
+    ContactClamp,
     synchronize_contact_edges,
 )
 from deepmd.pt_expt.utils.env import (
@@ -217,71 +244,83 @@ from deepmd.utils.pt_checkpoint import (
 from deepmd.utils.stat_file import (
     StatFileSpec,
     open_stat_file,
-    run_stat_on_chief,
     stat_file_specs_by_task,
 )
 
 log = logging.getLogger(__name__)
 
-# Buffer names in atomic_model that are per-task (energy/output statistics).
-# These live one level above the fitting net and are not reached by
-# fitting-net share_params.  They are always promoted to FX placeholders
-# because model_change_out_bias may replace them out-of-place after
-# compilation, so the compiled forward must read them fresh each call.
-_ATOMIC_MODEL_TASK_BUFFER_NAMES: tuple[str, ...] = ("out_bias", "out_std")
+# A bias adjustment can replace a tensor even in a single-task model. A
+# composition can carry statistics on both the parent and its learned child.
+_TASK_BUFFER_NAMES = frozenset(
+    {
+        "out_bias",
+        "out_std",
+        "bias_atom_e",
+        "case_embd",
+        "vacuum_charge_spin",
+        "vacuum_spin",
+        "reference_charge_spin",
+    }
+)
 
-# Prefix used in task_buf_order keys to distinguish atomic_model buffers
-# from fitting-net buffers.
-_AM_PREFIX = "am/"
+
+class _TaskBuffer(NamedTuple):
+    """One compiled input identified by path, with its live module binding."""
+
+    path: str
+    owner: torch.nn.Module
+    name: str
 
 
 def _detect_task_buffers(
     model: torch.nn.Module,
     group_models: list["torch.nn.Module"],
-) -> dict[str, torch.Tensor]:
-    """Collect per-task buffers to promote to FX placeholders.
+) -> tuple[_TaskBuffer, ...]:
+    """Collect live branch state by its qualified path in the original model.
 
-    Fitting-net buffers are auto-detected by identity diff across
-    *group_models* (all tasks that share this model's structure key after
-    ``share_params``).  Any buffer that is a *different* Python object in at
-    least one other group member is task-specific and gets promoted.
-
-    Atomic-model buffers listed in ``_ATOMIC_MODEL_TASK_BUFFER_NAMES`` are
-    always promoted because ``model_change_out_bias`` may replace them
-    out-of-place after compilation.
+    A shared fitting may keep additional buffers on the branch. Other than
+    the explicitly replaceable state, promote a fitting buffer only when
+    parameter sharing leaves different tensors in the group.
     """
-    result: dict[str, torch.Tensor] = {}
+    fittings = {
+        learned.fitting_net
+        for branch in group_models
+        for learned in learned_atomic_models(getattr(branch, "atomic_model", None))
+    }
+    result = []
+    for path, module in model.named_modules():
+        for name, value in module.named_buffers(recurse=False):
+            if (
+                name in _TASK_BUFFER_NAMES
+                or (isinstance(module, ContactClampDP) and name in ("edges", "start"))
+                or (
+                    module in fittings
+                    and any(other._buffers.get(name) is not value for other in fittings)
+                )
+            ):
+                qualified = f"{path}.{name}" if path else name
+                result.append(_TaskBuffer(qualified, module, name))
+    return tuple(result)
 
-    # Auto-detect fitting-net task buffers by identity diff across the group.
+
+def _task_buffer_values(buffers: tuple[_TaskBuffer, ...]) -> tuple[torch.Tensor, ...]:
+    """Read the active branch after contact observation and bias updates."""
+    return tuple(buf.owner._buffers[buf.name] for buf in buffers)
+
+
+@contextmanager
+def _trace_task_buffers(
+    buffers: tuple[_TaskBuffer, ...], values: tuple[torch.Tensor, ...]
+) -> Iterator[None]:
+    """Bind FX inputs to the same module slots that supply runtime values."""
+    originals = _task_buffer_values(buffers)
     try:
-        fitting = model.get_fitting_net()
-        for name, val in fitting._buffers.items():
-            if val is None or not torch.is_tensor(val):
-                continue
-            for other in group_models:
-                if other is model:
-                    continue
-                try:
-                    other_val = other.get_fitting_net()._buffers.get(name)
-                    if other_val is not val:
-                        result[name] = val.detach().clone()
-                        break
-                except AttributeError:
-                    pass
-    except AttributeError:
-        pass
-
-    # Atomic-model task buffers (always promote).
-    try:
-        am = model.atomic_model
-        for name in _ATOMIC_MODEL_TASK_BUFFER_NAMES:
-            val = am._buffers.get(name)
-            if val is not None and torch.is_tensor(val):
-                result[_AM_PREFIX + name] = val.detach().clone()
-    except AttributeError:
-        pass
-
-    return result
+        for buf, value in zip(buffers, values, strict=True):
+            buf.owner._buffers[buf.name] = value
+        yield
+    finally:
+        for buf, value in zip(buffers, originals, strict=True):
+            buf.owner._buffers[buf.name] = value
 
 
 def _warn_compiled_attention(model: torch.nn.Module, task_key: str) -> None:
@@ -294,9 +333,7 @@ def _warn_compiled_attention(model: torch.nn.Module, task_key: str) -> None:
     energies remain well within training tolerance and the user may accept
     the trade-off for compile speed.
 
-    Compositions (``LinearEnergyAtomicModel``) have no single descriptor to
-    probe; ``enable_compile`` must degrade gracefully for them instead of
-    crashing on the reach-in (issue #5906 Task 4 audit).
+    In a composition, only learned children carry a descriptor.
 
     Parameters
     ----------
@@ -307,12 +344,10 @@ def _warn_compiled_attention(model: torch.nn.Module, task_key: str) -> None:
     """
     from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
 
-    try:
-        descriptor = model.get_descriptor()
-    except AttributeError:
-        return
-    if isinstance(descriptor, DescrptDPA1DP):
-        n_attn = descriptor.get_numb_attn_layer()
+    for learned in learned_atomic_models(getattr(model, "atomic_model", None)):
+        if not isinstance(learned.descriptor, DescrptDPA1DP):
+            continue
+        n_attn = learned.descriptor.get_numb_attn_layer()
         if n_attn > 0:
             log.warning(
                 "Compiling DPA1/se_atten_v2 with %d attention "
@@ -335,119 +370,71 @@ def _branch_local_names(model: torch.nn.Module) -> list[str]:
 
 
 def _get_model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
-    """Return a key that is identical iff two tasks can safely share a compiled graph.
+    """Identify branches that can share the same compiled lower.
 
-    The key captures both the descriptor identity and the fitting-net
-    structure so that tasks sharing a fitting net but using *different*
-    descriptors (which bake distinct descriptor constants into the traced
-    graph) are never assigned the same compiled graph.
-
-    Descriptor identity uses the id of the first shared parameter tensor.
-    ``share_params`` makes descriptor *parameters* the same Python objects
-    across tasks while the descriptor modules remain distinct.  Two
-    descriptors sharing params therefore collapse to the same key here.
-    Partial sharing (shared_level=1, type-embedding only) is detected in
-    ``_compile_model`` and raises an explicit error rather than silently
-    producing a wrong compiled graph.
-
-    A contact clamp belongs to its task even when descriptor parameters
-    are shared. The graph captures its edge buffer, which contact
-    observations update in place, so reuse requires the same clamp.
-
-    After ``share_params``, the fitting net's child sub-modules are the same
-    Python objects across tasks, so ``id(first_child)`` is equal for all
-    shared tasks and unique across unrelated models.
-
-    ``has_spin()`` leads the key because native-spin models trace an extra
-    per-node moment input and return additional magnetic outputs. A spin task
-    must therefore never reuse a spin-free task's compiled graph even when the
-    descriptor and fitting parameters are shared. Native-spin replicas may
-    differ in their magnetic types, whose masks the trace bakes in, so the
-    per-type spin flags of the descriptor are part of the key as well.
-
-    The fitting's vacuum-reference state selects static branches in the
-    atomic model and fitting. Shared weights do not make those branches
-    interchangeable: tasks without a preset bias disable the reference,
-    while a folded reference no longer appends isolated atoms to the graph.
-    The spin moments of the reference atoms follow the preset of the branch
-    and the trace bakes them in, so they are part of the key as well.
-
-    Block cutoffs are baked into edge filtering and normalization, so shared
-    parameter identities do not make different schedules interchangeable.
-
-    The task increments and the task embedding of an MoE model are
-    branch-local and the trace bakes them in, so their identities are part of
-    the key.
-
-    A long-range module is part of the traced computation and of its input
-    schema, so its identity (that of its first parameter) is part of the key;
-    tasks share a graph only when they share the module as well.
+    FX captures parameter objects, the spin masks and cutoff schedule,
+    the reference convention, and analytical terms. Contact edges and
+    fitting and atomic biases enter as live inputs. A composition that is
+    not a plain sum of one learned model and an analytical potential keeps
+    its own graph, since its weights and type mappings affect the trace.
     """
-    descriptor_id: int = 0
-    block_cutoffs: tuple = ()
-    contact_clamps: tuple = ()
-    spin_flags: tuple = ()
-    branch_local: tuple = ()
-    try:
-        desc = model.get_descriptor()
-        spin_flags = tuple(getattr(desc, "use_spin", None) or ())
-        block_cutoffs = tuple(
-            (name, tuple(module.block_rcut))
-            for name, module in desc.named_modules()
-            if hasattr(module, "block_rcut")
-        )
-        contact_clamps = tuple(
-            id(module)
-            for module in desc.modules()
-            if isinstance(module, ContactClampDP)
-        )
-        # Parameters a branch of a multi-task model owns (the task of its MoE)
-        # make the traced graph specific to the branch.
-        branch_local = tuple(id(p) for p in branch_local_parameters(model))
-        for _, p in desc.named_parameters():
-            descriptor_id = id(p)
-            break
-        else:
-            descriptor_id = id(desc)
-    except AttributeError:
-        pass
+    atomic = getattr(model, "atomic_model", None)
+    parts = atomic.fused_decomposition() if atomic is not None else None
+    if parts is None or parts[0] is None:
+        return (id(model),)
+    learned, pair = parts
+    desc, fitting = learned.descriptor, learned.fitting_net
 
-    fitting_id: int = id(model)
-    vacuum_state = (0, 0)
-    try:
-        fitting = model.get_fitting_net()
-        vacuum_state = (
-            int(fitting.vacuum_ref),
-            int(fitting.needs_vacuum_descriptor()),
+    # Exclusions can change both the input masks and kernel selection.
+    # Compressed descriptors can read a snapshot of their contact tables.
+    if (
+        atomic.atom_exclude_types
+        or atomic.pair_exclude_types
+        or getattr(desc, "exclude_types", None)
+        or getattr(fitting, "exclude_types", None)
+        or getattr(desc, "compress", False)
+    ):
+        return (id(model),)
+
+    composition = ()
+    if learned is not atomic:
+        if pair is None:
+            return (id(model),)
+        composition = (
+            tuple(type(child) for child in atomic.models),
+            pair.mode,
+            pair.precision,
+            pair.truncation,
+            tuple(pair.type_map),
         )
-        for _, child in fitting.named_children():
-            fitting_id = id(child)
-            break
-    except AttributeError:
-        pass
-    long_range_id = 0
-    long_range = getattr(getattr(model, "atomic_model", None), "long_range", None)
-    if long_range is not None:
-        long_range_id = next((id(p) for p in long_range.parameters()), id(long_range))
-    # The reference conditions follow the task: the spin moments and the
-    # charge/spin conditions its preset names, and the default condition of
-    # the descriptor for every element it leaves unnamed.
+    block_cutoffs = tuple(
+        (name, tuple(module.block_rcut))
+        for name, module in desc.named_modules()
+        if hasattr(module, "block_rcut")
+    )
+    contact_clamps = tuple(
+        (name, module.inner, module.support, tuple(module.type_map))
+        for name, module in desc.named_modules()
+        if isinstance(module, ContactClampDP)
+    )
     reference_conditions = tuple(
         (name, tuple(condition.flatten().tolist()))
-        for module in model.modules()
-        for name, condition in getattr(module, "vacuum_conditions", dict)().items()
+        for name, condition in learned.vacuum_conditions().items()
     )
     return (
         int(model.has_spin()),
-        spin_flags,
-        descriptor_id,
-        fitting_id,
-        *vacuum_state,
+        tuple(getattr(desc, "use_spin", None) or ()),
+        tuple(map(id, desc.parameters())) or (id(desc),),
+        tuple(map(id, fitting.parameters())) or (id(fitting),),
+        fitting.vacuum_ref,
+        fitting.needs_vacuum_descriptor(),
         reference_conditions,
-        long_range_id,
+        id(learned.long_range),
+        type(model),
+        composition,
         block_cutoffs,
         contact_clamps,
-        branch_local,
+        tuple(map(id, branch_local_parameters(model))),
     )
 
 
@@ -626,8 +613,8 @@ def _trace_and_compile(
     aparam: torch.Tensor | None,
     compile_opts: dict[str, Any] | None = None,
     charge_spin: torch.Tensor | None = None,
-    task_buffers: dict[str, torch.Tensor] | None = None,
-) -> tuple[torch.nn.Module, tuple[str, ...]]:
+    task_buffers: tuple[_TaskBuffer, ...] = (),
+) -> torch.nn.Module:
     """Symbolic-trace ``forward_lower`` and compile with inductor + dynamic=True.
 
     Parameters
@@ -643,7 +630,7 @@ def _trace_and_compile(
         built-in defaults (user values take precedence).
     charge_spin : torch.Tensor or None
         Frame-level charge and spin conditioning used by the traced model.
-    task_buffers : dict or None
+    task_buffers : tuple of _TaskBuffer
         Per-task buffers (e.g. ``bias_atom_e``, ``case_embd``, ``out_bias``,
         ``out_std``) detected by ``_detect_task_buffers``.  These are promoted
         to explicit FX ``placeholder`` nodes so the compiled graph is reusable
@@ -653,8 +640,6 @@ def _trace_and_compile(
     -------
     compiled : torch.nn.Module
         The compiled ``forward_lower`` callable.
-    task_buf_order : tuple[str, ...]
-        Ordered names of the promoted buffers (empty when none).
     """
     from torch.fx.experimental.proxy_tensor import (
         make_fx,
@@ -666,23 +651,7 @@ def _trace_and_compile(
     # with create_graph=self.training, so a train-mode trace keeps the
     # double-backward the force loss needs to reach the weights, while an
     # eval-mode trace omits it.
-    task_buf_order: tuple[str, ...] = tuple(task_buffers.keys()) if task_buffers else ()
-    task_buf_vals_trace: tuple[torch.Tensor, ...] = (
-        tuple(task_buffers[k] for k in task_buf_order) if task_buffers else ()
-    )
-
-    # Resolve fitting net and atomic_model once for buffer patching inside fn.
-    _fitting: torch.nn.Module | None = None
-    _atomic_model: torch.nn.Module | None = None
-    if task_buf_order:
-        try:
-            _fitting = model.get_fitting_net()
-        except AttributeError:
-            pass  # no fitting net → no fitting-net buffers to patch
-        try:
-            _atomic_model = model.atomic_model
-        except AttributeError:
-            pass  # no atomic_model → no atomic-model buffers to patch
+    task_buf_vals_trace = _task_buffer_values(task_buffers)
 
     def fn(
         extended_coord: torch.Tensor,
@@ -696,23 +665,7 @@ def _trace_and_compile(
         *task_buf_vals: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         extended_coord = extended_coord.detach().requires_grad_(True)
-        # Temporarily patch task-specific buffers with the proxy tensors so
-        # make_fx records them as FX placeholders rather than baked-in constants.
-        # Keys prefixed with _AM_PREFIX are atomic_model buffers; the rest are
-        # fitting-net buffers.
-        originals: dict[str, torch.Tensor | None] = {}
-        if task_buf_order:
-            for name, val in zip(task_buf_order, task_buf_vals, strict=True):
-                if name.startswith(_AM_PREFIX):
-                    actual = name[len(_AM_PREFIX) :]
-                    if _atomic_model is not None:
-                        originals[name] = _atomic_model._buffers.get(actual)
-                        _atomic_model._buffers[actual] = val
-                else:
-                    if _fitting is not None:
-                        originals[name] = _fitting._buffers.get(name)
-                        _fitting._buffers[name] = val
-        try:
+        with _trace_task_buffers(task_buffers, task_buf_vals):
             if extended_spin is not None:
                 return model.forward_lower(
                     extended_coord,
@@ -733,15 +686,6 @@ def _trace_and_compile(
                 aparam=aparam,
                 charge_spin=charge_spin,
             )
-        finally:
-            for name, orig in originals.items():
-                if name.startswith(_AM_PREFIX):
-                    actual = name[len(_AM_PREFIX) :]
-                    if _atomic_model is not None:
-                        _atomic_model._buffers[actual] = orig
-                else:
-                    if _fitting is not None:
-                        _fitting._buffers[name] = orig
 
     # Pad nf to a safe prime; keep real nloc and nall from the data.
     #
@@ -806,10 +750,7 @@ def _trace_and_compile(
         *task_buf_vals_trace,
     )
 
-    return (
-        _finalize_compiled_lower(traced_lower, compile_opts),
-        task_buf_order,
-    )
+    return _finalize_compiled_lower(traced_lower, compile_opts)
 
 
 def _finalize_compiled_lower(
@@ -826,8 +767,8 @@ def _finalize_compiled_lower(
     # make_fx inserts aten.detach.default for saved tensors used in the
     # decomposed autograd.grad backward ops.  These detach nodes break
     # second-order gradient flow (d(force)/d(params) for force training).
-    # The training trace is fed already-detached, grad-enabled inputs, so
-    # every detach is removed unconditionally to restore the gradient path.
+    # The tracer differentiates with respect to geometry leaves. Removing
+    # the detach nodes restores the path to every trainable parameter.
     _strip_saved_tensor_detach(traced_lower, remove_all=True)
     # Fake strides can make make_fx specialize a reshape to an aten.view that
     # is invalid for a runtime transpose. Keep view-compatible cases free and
@@ -869,8 +810,8 @@ def _trace_and_compile_graph(
     charge_spin: torch.Tensor | None,
     spin: torch.Tensor | None,
     compile_opts: dict[str, Any] | None = None,
-    task_buffers: dict[str, torch.Tensor] | None = None,
-) -> tuple[torch.nn.Module, tuple[str, ...]]:
+    task_buffers: tuple[_TaskBuffer, ...] = (),
+) -> torch.nn.Module:
     """Symbolic-trace ``forward_common_lower_graph`` and inductor-compile it.
 
     The GRAPH analogue of :func:`_trace_and_compile`.  Builds a small synthetic
@@ -918,22 +859,7 @@ def _trace_and_compile_graph(
     # Traced in the model's current mode, which the caller keys the graph by:
     # forward_common_lower_graph passes create_graph=self.training to the force
     # backward, so the mode decides whether the graph carries it.
-    task_buf_order: tuple[str, ...] = tuple(task_buffers.keys()) if task_buffers else ()
-    task_buf_vals_trace: tuple[torch.Tensor, ...] = (
-        tuple(task_buffers[k] for k in task_buf_order) if task_buffers else ()
-    )
-
-    _fitting: torch.nn.Module | None = None
-    _atomic_model: torch.nn.Module | None = None
-    if task_buf_order:
-        try:
-            _fitting = model.get_fitting_net()
-        except AttributeError:
-            pass  # optional accessor; a model without a fitting net keeps None
-        try:
-            _atomic_model = model.atomic_model
-        except AttributeError:
-            pass  # optional attribute; a model without an atomic model keeps None
+    task_buf_vals_trace = _task_buffer_values(task_buffers)
 
     do_grad_r = model.do_grad_r("energy")
     do_grad_c = model.do_grad_c("energy")
@@ -1063,21 +989,7 @@ def _trace_and_compile_graph(
     ) -> dict[str, torch.Tensor]:
         topologies = unflatten_topologies(topology_names, extra_vals[:n_topology_vals])
         task_buf_vals = extra_vals[n_topology_vals:]
-        # Patch task-specific buffers with the proxy tensors so make_fx records
-        # them as FX placeholders (mirrors the dense ``_trace_and_compile``).
-        originals: dict[str, torch.Tensor | None] = {}
-        if task_buf_order:
-            for name, val in zip(task_buf_order, task_buf_vals, strict=True):
-                if name.startswith(_AM_PREFIX):
-                    actual = name[len(_AM_PREFIX) :]
-                    if _atomic_model is not None:
-                        originals[name] = _atomic_model._buffers.get(actual)
-                        _atomic_model._buffers[actual] = val
-                else:
-                    if _fitting is not None:
-                        originals[name] = _fitting._buffers.get(name)
-                        _fitting._buffers[name] = val
-        try:
+        with _trace_task_buffers(task_buffers, task_buf_vals):
             # forward_common_lower_graph makes edge_vec and, when present,
             # spin the autograd leaves internally.
             model_ret = model.forward_common_lower_graph(
@@ -1111,15 +1023,6 @@ def _trace_and_compile_graph(
                 atype,
                 do_atomic_virial=False,
             )
-        finally:
-            for name, orig in originals.items():
-                if name.startswith(_AM_PREFIX):
-                    actual = name[len(_AM_PREFIX) :]
-                    if _atomic_model is not None:
-                        _atomic_model._buffers[actual] = orig
-                else:
-                    if _fitting is not None:
-                        _fitting._buffers[name] = orig
 
     decomp_table = build_make_fx_decompositions()
 
@@ -1152,13 +1055,8 @@ def _trace_and_compile_graph(
     # scalar index (``index.is_vec``).  Disable CPU SIMD for the graph lower so
     # the scatter is emitted scalar — numerically this only removes a
     # reduction-order source, keeping eager==compiled within fp64 tolerance.
-    return (
-        _finalize_compiled_lower(
-            traced_lower,
-            compile_opts,
-            extra_options={"cpp.simdlen": 0},
-        ),
-        task_buf_order,
+    return _finalize_compiled_lower(
+        traced_lower, compile_opts, extra_options={"cpp.simdlen": 0}
     )
 
 
@@ -1186,8 +1084,7 @@ class _CompiledModel(torch.nn.Module):
         self,
         original_model: torch.nn.Module,
         structure_key: tuple[Any, ...],
-        task_buf_order: tuple[str, ...] = (),
-        task_buffers: dict[str, torch.Tensor] | None = None,
+        task_buffers: tuple[_TaskBuffer, ...] = (),
         compile_opts: dict[str, Any] | None = None,
         compiled_by_structure: dict | None = None,
         task_key: str = DEFAULT_TASK_KEY,
@@ -1204,13 +1101,11 @@ class _CompiledModel(torch.nn.Module):
         # ``(attributes, start time)`` of a graph whose Inductor compile the
         # next call will trigger; see :meth:`_report_pending_compile`.
         self._pending_compile: tuple[str, float] | None = None
-        self._task_buf_order = task_buf_order
+        self._task_buffers = task_buffers
         self._structure_key = structure_key
         self._task_key = task_key
         self._compile_opts = compile_opts
         self._compile_eval = compile_eval
-        # Stored only for the first-forward compile call; freed afterwards.
-        self._task_buffers = task_buffers
         # Shared dict across all _CompiledModel instances in the same Trainer.
         # A cache hit lets a second task with the same structure reuse the
         # already-traced graph without re-running make_fx.
@@ -1221,11 +1116,44 @@ class _CompiledModel(torch.nn.Module):
         # (graph-eligible mixed_types descriptors) or the dense forward_lower.
         self._graph_eligible: bool | None = None
 
+    def _frame_parameters(
+        self,
+        coord: torch.Tensor,
+        nframes: int,
+        fparam: torch.Tensor | None,
+        charge_spin: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Supply per-frame defaults before tracing and every compiled call.
+
+        FX specializes on the presence of each optional tensor. Dynamo also
+        guards its strides, so the rows broadcast from a default must have
+        the same contiguous layout as the rows supplied by a dataset.
+        """
+        model = self.original_model
+
+        def broadcast(
+            default: torch.Tensor | list[float] | None, dim: int
+        ) -> torch.Tensor | None:
+            if default is None:
+                return None
+            row = torch.as_tensor(default, dtype=coord.dtype, device=coord.device)
+            return row.reshape(1, dim).expand(nframes, -1).contiguous()
+
+        if fparam is None and hasattr(model, "get_dim_fparam"):
+            dim = model.get_dim_fparam()
+            if dim > 0:
+                fparam = broadcast(model.get_default_fparam(), dim)
+        if charge_spin is None:
+            dim = model.get_dim_chg_spin()
+            if dim > 0:
+                charge_spin = broadcast(model.get_default_chg_spin(), dim)
+        return fparam, charge_spin
+
     def _compiled_lower_for(
         self,
         path: str,
-        trace: "Callable[[], tuple[torch.nn.Module, tuple[str, ...]]]",
-    ) -> tuple[torch.nn.Module, tuple[str, ...]]:
+        trace: Callable[[], torch.nn.Module],
+    ) -> torch.nn.Module:
         """Return the compiled graph of this model, tracing it at most once.
 
         Tasks that share a model structure share one compiled graph per mode,
@@ -1235,18 +1163,18 @@ class _CompiledModel(torch.nn.Module):
         ----------
         path : str
             Name of the lowering being compiled, as it appears in the log.
-        trace : Callable[[], tuple[torch.nn.Module, tuple[str, ...]]]
-            Traces and compiles the graph, returning it together with the
-            order of the per-task buffers it expects.
+        trace
+            Traces and compiles the graph with the current branch's buffers.
 
         Returns
         -------
-        tuple[torch.nn.Module, tuple[str, ...]]
-            The compiled graph and its buffer order.
+        torch.nn.Module
+            The compiled lower for the current path, buffer schema and mode.
         """
         mode = "train" if self.training else "eval"
         attributes = f"task={self._task_key}, path={path}, mode={mode}"
-        cache_key = (*self._structure_key, self.training)
+        schema = tuple(buf.path for buf in self._task_buffers)
+        cache_key = (*self._structure_key, path, schema, self.training)
         cached = self._compiled_by_structure.get(cache_key)
         if cached is not None:
             log.debug(
@@ -1267,6 +1195,14 @@ class _CompiledModel(torch.nn.Module):
         self._pending_compile = (attributes, started)
         self._compiled_by_structure[cache_key] = compiled
         return compiled
+
+    def discard_training_graph(self) -> None:
+        """Evict the training lower from both task and shared caches."""
+        lower = self._compiled_lower_by_mode.pop(True, None)
+        if lower is not None:
+            for key, compiled in tuple(self._compiled_by_structure.items()):
+                if key[-1] and compiled is lower:
+                    del self._compiled_by_structure[key]
 
     def _report_pending_compile(self) -> None:
         """Log the compile time of a graph whose first call just returned.
@@ -1383,7 +1319,6 @@ class _CompiledModel(torch.nn.Module):
                 spin,
                 nframes,
                 nloc,
-                rcut,
             )
 
         nsel = self.original_model.get_nsel()
@@ -1430,64 +1365,12 @@ class _CompiledModel(torch.nn.Module):
                 mapping.unsqueeze(-1).expand(-1, -1, 3),
             )
 
-        # Mirror the uncompiled path's optional-input defaulting (see
-        # ``SeZMModel._forward_common`` -> ``convert_fparam_aparam`` /
-        # ``convert_charge_spin``): a model configured with fparam or
-        # charge_spin (``dim > 0``) substitutes its default when the data
-        # omits it.  The compiled ``forward_lower`` is frozen to the *traced*
-        # branch -- a present optional input bakes ``aten._to_copy(x, ...)``
-        # into the graph, while an absent one is dropped during make_fx pytree
-        # flattening -- so these inputs must be normalized to tensors here,
-        # before both tracing and every compiled call.  Otherwise a graph
-        # traced with the input present crashes when a later call (e.g. a
-        # share_params task whose dataset omits it and relies on the default)
-        # invokes it with None.  ``aparam`` has no default (it is required
-        # whenever ``dim_aparam > 0``), so it needs no normalization; a genuine
-        # absence is reported by ``forward_lower`` itself, as in eager mode.
-        # ``get_default_*`` may return either a tensor or a raw ``list[float]``
-        # (the sezm descriptor stores ``default_chg_spin`` as a list, and only
-        # ``sezm_atomic_model`` wraps it via ``new_tensor``; the dp_atomic_model
-        # family returns the descriptor list as-is), so coerce with
-        # ``torch.as_tensor`` and ``reshape`` to ``(1, dim)`` before broadcasting.
-        _model = self.original_model
-        _dim_fparam = (
-            _model.get_dim_fparam() if hasattr(_model, "get_dim_fparam") else 0
+        fparam, charge_spin = self._frame_parameters(
+            ext_coord, nframes, fparam, charge_spin
         )
-        if fparam is None and _dim_fparam > 0:
-            _default_fparam = _model.get_default_fparam()
-            if _default_fparam is not None:
-                fparam = (
-                    torch.as_tensor(
-                        _default_fparam, dtype=ext_coord.dtype, device=ext_coord.device
-                    )
-                    .reshape(1, _dim_fparam)
-                    .expand(nframes, -1)
-                )
-        _dim_cs = _model.get_dim_chg_spin()
-        if charge_spin is None and _dim_cs > 0:
-            _default_cs = _model.get_default_chg_spin()
-            if _default_cs is not None:
-                charge_spin = (
-                    torch.as_tensor(
-                        _default_cs, dtype=ext_coord.dtype, device=ext_coord.device
-                    )
-                    .reshape(1, _dim_cs)
-                    .expand(nframes, -1)
-                )
-
-        # Lazy compile: trace on the first real forward call using this
-        # batch's tensors (prime-padded inside _trace_and_compile).
-        # Mirrors DPA4's on-cache-miss compile so no separate get_data()
-        # is needed during __init__.
         compiled_lower = self._compiled_lower_by_mode.get(self.training)
         if compiled_lower is None:
-            # Optional inputs (fparam / charge_spin) are normalized to their
-            # defaults above, so their presence is now config-driven (a
-            # function of the model's ``dim_*``) rather than data-driven.
-            # Tasks sharing this structure key share the same descriptor /
-            # fitting net and therefore the same dims, so a single compiled
-            # graph is safe to reuse across them.
-            compiled_lower, buf_order = self._compiled_lower_for(
+            compiled_lower = self._compiled_lower_for(
                 "neighbor-list",
                 lambda: _trace_and_compile(
                     self.original_model,
@@ -1504,32 +1387,9 @@ class _CompiledModel(torch.nn.Module):
                 ),
             )
             self._compiled_lower_by_mode[self.training] = compiled_lower
-            self._task_buf_order = buf_order
 
         ext_coord = ext_coord.detach().requires_grad_(True)
 
-        if self._task_buf_order:
-            try:
-                _am = getattr(self.original_model, "atomic_model", None)
-                _vals: list[torch.Tensor] = []
-                for _name in self._task_buf_order:
-                    if _name.startswith(_AM_PREFIX):
-                        _actual = _name[len(_AM_PREFIX) :]
-                        _vals.append(_am._buffers[_actual])
-                    else:
-                        # Only a fitting-net buffer needs the fitting net; a
-                        # composition promotes atomic-model buffers alone.
-                        _fitting = self.original_model.get_fitting_net()
-                        _vals.append(getattr(_fitting, _name))
-                task_buf_vals: tuple = tuple(_vals)
-            except AttributeError as exc:
-                raise RuntimeError(
-                    f"Compiled graph expects task buffers {self._task_buf_order!r} "
-                    "but they could not be retrieved from the model. "
-                    "This is a bug in the compile path."
-                ) from exc
-        else:
-            task_buf_vals = ()
         # The evaluation graph carries no double-backward, so nothing outside
         # it needs an autograd tape; forces come from the decomposed backward
         # ops baked into the graph itself.
@@ -1543,7 +1403,7 @@ class _CompiledModel(torch.nn.Module):
                 fparam,
                 aparam,
                 charge_spin,
-                *task_buf_vals,
+                *_task_buffer_values(self._task_buffers),
             )
         self._report_pending_compile()
 
@@ -1663,7 +1523,6 @@ class _CompiledModel(torch.nn.Module):
             spin,
             int(n_node.shape[0]),
             0,
-            self.original_model.get_rcut(),
             n_node=n_node,
         )
 
@@ -1678,7 +1537,6 @@ class _CompiledModel(torch.nn.Module):
         spin: torch.Tensor | None,
         nframes: int,
         nloc: int,
-        rcut: float,
         n_node: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Carry-all GRAPH forward -> compiled ``forward_common_lower_graph``.
@@ -1698,12 +1556,7 @@ class _CompiledModel(torch.nn.Module):
         between a spin and a spin-free task.
         """
         from deepmd.dpmodel.utils.neighbor_graph import (
-            compact_nodes,
             expand_node_values,
-        )
-        from deepmd.pt_expt.utils.graph_builder import (
-            build_neighbor_graph_for_method,
-            build_ragged_neighbor_graph,
         )
 
         _model = self.original_model
@@ -1731,64 +1584,19 @@ class _CompiledModel(torch.nn.Module):
             if spin is not None:
                 spin = spin.reshape(n_padded, 3)
 
-        # Mirror the optional-input defaulting of the dense path / eager
-        # call_common: a model configured with fparam / charge_spin substitutes
-        # its default when the data omits it, so the compiled (frozen) branch
-        # always sees a tensor.
-        _dim_fparam = (
-            _model.get_dim_fparam() if hasattr(_model, "get_dim_fparam") else 0
+        fparam, charge_spin = self._frame_parameters(
+            coord_3d, nframes, fparam, charge_spin
         )
-        if fparam is None and _dim_fparam > 0:
-            _default_fparam = _model.get_default_fparam()
-            if _default_fparam is not None:
-                fparam = (
-                    torch.as_tensor(
-                        _default_fparam, dtype=coord_3d.dtype, device=coord_3d.device
-                    )
-                    .reshape(1, _dim_fparam)
-                    .expand(nframes, -1)
-                )
-        _dim_cs = _model.get_dim_chg_spin()
-        if charge_spin is None and _dim_cs > 0:
-            _default_cs = _model.get_default_chg_spin()
-            if _default_cs is not None:
-                charge_spin = (
-                    torch.as_tensor(
-                        _default_cs, dtype=coord_3d.dtype, device=coord_3d.device
-                    )
-                    .reshape(1, _dim_cs)
-                    .expand(nframes, -1)
-                )
-
-        # Carry-all graph (dynamic E, no edge_capacity) — identical to the eager
-        # uncompiled ``_call_common_graph`` builder so the two paths match. Model-
-        # level pair_exclude is a graph-BUILD transform (decision #18): fold it
-        # into edge_mask here so the compiled lower consumes a pre-excluded graph
-        # (the lower no longer re-applies it), matching the eager path exactly.
         pair_excl = _model.atomic_model.pair_excl
         method = getattr(_model, "neighbor_graph_method", "dense")
-        if ragged:
-            ng = build_ragged_neighbor_graph(
-                method, coord_3d, atype, n_node, box_flat, rcut, pair_excl
-            )
-            atype_flat, node_index = atype, None
-        else:
-            ng = build_neighbor_graph_for_method(
-                method, coord_3d, atype, box_flat, rcut, pair_excl
-            )
-            # A rectangular batch of unequal atom counts is padded to a common
-            # width with phantom atoms (atype < 0). The builders leave them out
-            # of every edge, so dropping them from the node axis costs nothing
-            # and spares the network from evaluating them. On a batch of
-            # uniform atom count this is a renumbering by the identity.
-            atype_flat = atype.reshape(n_padded)
-            ng, node_index = compact_nodes(ng, atype_flat >= 0)
-            atype_flat = atype_flat[node_index]
+        ng, atype_flat, node_index = forward_batch_graph(
+            _model, method, coord_3d, atype, box_flat, n_node
+        )
+        if node_index is not None:
             if aparam is not None:
                 aparam = aparam[node_index]
             if spin is not None:
                 spin = spin[node_index]
-        _model.observe_contacts(ng, atype_flat)
         # The topologies the atomic model declares are built here as well,
         # outside the compiled region, on the node axis of the graph.
         topologies = _model.atomic_model.build_topologies(
@@ -1802,7 +1610,7 @@ class _CompiledModel(torch.nn.Module):
         # Lazy compile of the GRAPH lower (cached per structure key and mode).
         compiled_lower = self._compiled_lower_by_mode.get(self.training)
         if compiled_lower is None:
-            compiled_lower, buf_order = self._compiled_lower_for(
+            compiled_lower = self._compiled_lower_for(
                 "neighbor-graph",
                 lambda: _trace_and_compile_graph(
                     _model,
@@ -1815,42 +1623,16 @@ class _CompiledModel(torch.nn.Module):
                 ),
             )
             self._compiled_lower_by_mode[self.training] = compiled_lower
-            self._task_buf_order = buf_order
 
-        # Feed a detached, grad-enabled edge_vec leaf: the traced graph's internal
-        # ``edge_vec.detach()`` is stripped by ``_strip_saved_tensor_detach`` (as
-        # for the dense ext_coord leaf), so the force backward roots at this input.
-        # ``spin`` is the graph lower's second leaf and gets the same treatment,
-        # rooting the magnetic-force backward at the moment input.
-        edge_vec = ng.edge_vec.detach().requires_grad_(True)
+        # make_fx traces the spatial and magnetic forces into the forward
+        # graph. Parameter gradients pass through both derivatives. Neither
+        # detached input consumes a Hessian-vector product of its own.
+        edge_vec = ng.edge_vec.detach()
         if spin is not None:
-            spin = spin.detach().requires_grad_(True)
+            spin = spin.detach()
         # The topologies enter as their fields, the geometry of every one a
         # further leaf.
         topology_vals = flatten_topologies(releaf_topologies(topologies))
-
-        if self._task_buf_order:
-            try:
-                _am = getattr(_model, "atomic_model", None)
-                _vals: list[torch.Tensor] = []
-                for _name in self._task_buf_order:
-                    if _name.startswith(_AM_PREFIX):
-                        _actual = _name[len(_AM_PREFIX) :]
-                        _vals.append(_am._buffers[_actual])
-                    else:
-                        # Only a fitting-net buffer needs the fitting net; a
-                        # composition promotes atomic-model buffers alone.
-                        _fitting = _model.get_fitting_net()
-                        _vals.append(getattr(_fitting, _name))
-                task_buf_vals: tuple = tuple(_vals)
-            except AttributeError as exc:
-                raise RuntimeError(
-                    f"Compiled graph expects task buffers {self._task_buf_order!r} "
-                    "but they could not be retrieved from the model. "
-                    "This is a bug in the compile path."
-                ) from exc
-        else:
-            task_buf_vals = ()
 
         # See the dense path: an evaluation graph needs no surrounding tape.
         with nullcontext() if self.training else torch.no_grad():
@@ -1870,7 +1652,7 @@ class _CompiledModel(torch.nn.Module):
                 charge_spin,
                 spin,
                 *topology_vals,
-                *task_buf_vals,
+                *_task_buffer_values(self._task_buffers),
             )
         self._report_pending_compile()
 
@@ -1942,6 +1724,10 @@ class Trainer(AbstractTrainer):
     shared_links : dict or None
         Parameter sharing rules for multi-task training.
     """
+
+    # Data reads also serve statistics and compilation before the training
+    # loop acquires a prefetch stream.
+    _prefetch: BatchPrefetch | None = None
 
     def __init__(
         self,
@@ -2069,6 +1855,7 @@ class Trainer(AbstractTrainer):
         self.enable_compile = bool(training_params.get("enable_compile", False))
         self.enable_tf32 = bool(training_params.get("enable_tf32", False))
         self._raise_if_sharding_unsupported()
+        self.training_amp = TrainingAmpPolicy(training_params.get("enable_amp"), DEVICE)
 
         # Model ---------------------------------------------------------------
         self.models: dict[str, torch.nn.Module] = {}
@@ -2235,15 +2022,24 @@ class Trainer(AbstractTrainer):
                         _make_sample
                     ),
                 ) -> None:
-                    with open_stat_file(
-                        self.stat_file_specs[_model_key]
-                    ) as stat_file_path:
+                    # Calibration precedes the resolved step schedule. An explicit
+                    # policy keeps the descriptor's legacy AMP flag out of statistics.
+                    with (
+                        precision_scope(
+                            torch.float32
+                            if self.training_amp.dtype is not None
+                            else None
+                        ),
+                        open_stat_file(
+                            self.stat_file_specs[_model_key]
+                        ) as stat_file_path,
+                    ):
                         self.models[_model_key].compute_or_load_stat(
                             sampled_func=_sample_func,
                             stat_file_path=stat_file_path,
                         )
 
-                self._run_stat_on_chief(
+                self._run_on_chief(
                     initialize_statistics,
                     operation=f"statistics initialization for task {model_key!r}",
                 )
@@ -2259,6 +2055,7 @@ class Trainer(AbstractTrainer):
             rank=self.rank,
         )
         self.num_steps = schedule.num_steps
+        self.training_amp.bind_steps(self.num_steps)
         self.model_prob = schedule.model_prob
 
         # Checkpoint layout ----------------------------------------------------
@@ -2316,7 +2113,7 @@ class Trainer(AbstractTrainer):
                 "data_stat_protect": _data_stat_protect[0],
             }
             if synchronize_model_state:
-                self._run_stat_on_chief(
+                self._run_on_chief(
                     lambda: self.wrapper.share_params(
                         shared_links,
                         resume=False,
@@ -2341,6 +2138,8 @@ class Trainer(AbstractTrainer):
         # because a checkpoint records the model as a whole and its tensors
         # cannot be copied into sharded parameters.
         ema_state_dict = None
+        scaler_state = None
+        scheduler_step = None
         optimizer_state_dict = None
         data_progress = None
         if resuming:
@@ -2353,7 +2152,11 @@ class Trainer(AbstractTrainer):
                 self.start_step = 0
             else:
                 state_dict = torch.load(
-                    resume_model, map_location=DEVICE, weights_only=True
+                    resume_model,
+                    map_location="cpu"
+                    if self.restart_training and self.sharding.stage == 1
+                    else DEVICE,
+                    weights_only=True,
                 )
                 if "model" in state_dict:
                     # Optimizer and EMA state describe the weights of the run
@@ -2366,6 +2169,9 @@ class Trainer(AbstractTrainer):
                     ema_state_dict = (
                         state_dict.get(EMA_CHECKPOINT_KEY) if continues_run else None
                     )
+                    if continues_run:
+                        scheduler_step = state_dict.get("scheduler_step")
+                        scaler_state = state_dict.get("grad_scaler")
                     data_progress = (
                         state_dict.get(DATA_PROGRESS_CHECKPOINT_KEY)
                         if continues_run
@@ -2558,7 +2364,7 @@ class Trainer(AbstractTrainer):
                             self._sample_funcs[_model_key]
                         )
 
-                    self._run_stat_on_chief(
+                    self._run_on_chief(
                         long_range_stat,
                         operation=f"long-range statistics for task {model_key!r}",
                     )
@@ -2594,7 +2400,7 @@ class Trainer(AbstractTrainer):
                             _bias_adjust_mode=_bias_mode,
                         )
 
-                    self._run_stat_on_chief(
+                    self._run_on_chief(
                         update_finetune_bias,
                         operation=f"fine-tuning statistics for task {model_key!r}",
                     )
@@ -2605,15 +2411,9 @@ class Trainer(AbstractTrainer):
                 )
             else:
                 # --- Normal resume (init_model / restart) --------------------
-                # MoE starts at zero, so the state of a model without it to
-                # the same architecture initializes the plain part of an MoE
-                # model; the terms of MoE keep their initial zero.
-                target_state = self._unwrapped.state_dict()
-                # Keep the effective model parameters from the current
-                # construction.  Legacy checkpoints omit property
-                # ``distinguish_types``; restoring their extra state here
-                # would make a subsequent save lose an explicit config value.
-                current_extra_state = target_state["_extra_state"]
+                # The current configuration resolves defaults omitted by legacy
+                # checkpoints. Only a restart retains the saved training progress.
+                current_extra_state = self._unwrapped.get_extra_state()
                 if self.restart_training:
                     state_dict["_extra_state"] = {
                         **state_dict.get("_extra_state", {}),
@@ -2621,11 +2421,16 @@ class Trainer(AbstractTrainer):
                     }
                 else:
                     state_dict["_extra_state"] = current_extra_state
+
+                # MoE starts at zero, so the state of a model without it to
+                # the same architecture initializes the plain part of an MoE
+                # model; the terms of MoE keep their initial zero.
+                # Module loaders migrate archived keys and reconstruct derived
+                # buffers before reporting which model parameters remain absent.
+                incompatible = self._unwrapped.load_state_dict(state_dict, strict=False)
                 check_expert_state(
-                    [name for name in target_state if name not in state_dict],
-                    [name for name in state_dict if name not in target_state],
+                    incompatible.missing_keys, incompatible.unexpected_keys
                 )
-                self._unwrapped.load_state_dict(state_dict, strict=False)
 
             if shared_links is not None:
                 # Re-apply sharing after loading checkpoint
@@ -2683,7 +2488,6 @@ class Trainer(AbstractTrainer):
                 weight_decay=weight_decay,
             )
         else:
-            adam_patterns = adam_route_patterns(self.models.values())
             self.optimizer = self._create_optimizer(
                 HybridMuonOptimizer,
                 lr=initial_lr,
@@ -2696,7 +2500,6 @@ class Trainer(AbstractTrainer):
                 enable_gram=bool(optimizer_params["enable_gram"]),
                 flash_muon=bool(optimizer_params["flash_muon"]),
                 magma_muon=bool(optimizer_params["magma_muon"]),
-                adam_patterns=adam_patterns,
                 # Sharded parameters are DTensors, and several torch._foreach_*
                 # ops lack sharding propagation, so the per-tensor path applies.
                 use_foreach=False if self.sharding.shards_parameters else None,
@@ -2707,7 +2510,7 @@ class Trainer(AbstractTrainer):
             # default, which would serialize the whole model into each
             # checkpoint.
             self._local_optimizer.set_param_names(
-                tuple(self.wrapper.named_parameters())
+                self.wrapper.named_parameters(), task_models=self.models.values()
             )
 
         if optimizer_state_dict is not None:
@@ -2715,12 +2518,17 @@ class Trainer(AbstractTrainer):
         for param_group in self.optimizer.param_groups:
             param_group["initial_lr"] = initial_lr
 
-        # The resumed step offset is carried by last_epoch; the lambda must not
-        # add it again, which would advance the schedule twice.
+        self._last_train_lr: tuple[int, float] | None = None
+        self._set_training_precision(self.start_step)
+        self.training_amp.restore(scaler_state)
+        # The scheduler counts successful updates. The AMP cutoff and data
+        # cursor use the number of consumed batches, including skipped steps.
+        if scheduler_step is None:
+            scheduler_step = self.start_step
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
             self.optimizer,
             lambda step: self.lr_schedule.value(step) / initial_lr,
-            last_epoch=self.start_step - 1,
+            last_epoch=scheduler_step - 1,
         )
 
         # Exponential moving average -------------------------------------------
@@ -2744,6 +2552,10 @@ class Trainer(AbstractTrainer):
                 log.info("torch.compile options: %s", compile_opts)
             self._compile_model(compile_opts)
 
+        self._planner: BatchPlanner | None = None
+        self._graph_tasks = {
+            key for key, model in self.models.items() if model_uses_graph_lower(model)
+        }
         self.training_tasks = self._make_training_tasks()
         super().__init__(
             TrainerConfig.from_training_params(
@@ -2979,11 +2791,12 @@ class Trainer(AbstractTrainer):
         # Grouping is needed so _detect_task_buffers can diff buffer identities
         # across all tasks that share the same compiled graph.
         _key_for: dict[str, tuple[Any, ...]] = {}
-        _groups: defaultdict[tuple[Any, ...], list[str]] = defaultdict(list)
+        _groups: defaultdict[tuple[Any, ...], list[torch.nn.Module]] = defaultdict(list)
         for task_key in self.model_keys:
-            sk = _get_model_structure_key(wrapper_mod.model[task_key])
+            model = wrapper_mod.model[task_key]
+            sk = _get_model_structure_key(model)
             _key_for[task_key] = sk
-            _groups[sk].append(task_key)
+            _groups[sk].append(model)
 
         # Reject partial descriptor sharing (shared_level > 0) with torch.compile.
         # The compiled graph bakes the first task's descriptor constants, so tasks
@@ -3006,19 +2819,8 @@ class Trainer(AbstractTrainer):
                             f"or set 'enable_compile: false'."
                         )
 
-        _task_bufs_for: dict[str, dict[str, torch.Tensor]] = {}
-        for group_keys in _groups.values():
-            group_models = [wrapper_mod.model[k] for k in group_keys]
-            for task_key in group_keys:
-                _task_bufs_for[task_key] = _detect_task_buffers(
-                    wrapper_mod.model[task_key], group_models
-                )
-
-        # Shared cache: structure_key -> (compiled_lower, task_buf_order).
-        # Tasks with the same structure key reuse the same compiled graph.
-        # The dict is passed to every _CompiledModel instance so the lazy
-        # compile on the first forward can populate and share it.
-        _compiled_by_structure: dict[tuple[Any, ...], tuple] = {}
+        # Each graph is traced lazily by the first compatible branch.
+        _compiled_by_structure: dict[tuple[Any, ...], torch.nn.Module] = {}
 
         for task_key in self.model_keys:
             model = wrapper_mod.model[task_key]
@@ -3026,13 +2828,10 @@ class Trainer(AbstractTrainer):
             _warn_compiled_attention(model, task_key)
 
             structure_key = _key_for[task_key]
-            task_bufs = _task_bufs_for[task_key]
-
             wrapper_mod.model[task_key] = _CompiledModel(
                 model,
                 structure_key=structure_key,
-                task_buf_order=tuple(task_bufs.keys()) if task_bufs else (),
-                task_buffers=task_bufs if task_bufs else None,
+                task_buffers=_detect_task_buffers(model, _groups[structure_key]),
                 compile_opts=compile_opts,
                 compiled_by_structure=_compiled_by_structure,
                 task_key=task_key,
@@ -3074,6 +2873,10 @@ class Trainer(AbstractTrainer):
         )
         if data_sys is None:
             return {}, {}
+        if is_train and self._prefetch is not None:
+            pending = self._prefetch.take()
+            if pending is not None:
+                return pending
 
         batch = (
             next_training_batch(
@@ -3084,35 +2887,7 @@ class Trainer(AbstractTrainer):
             if is_train
             else normalize_batch(data_sys.get_batch())
         )
-        input_dict, label_dict = split_batch(batch)
-
-        # Drop optional inputs whose find_* flag is False so the model sees None.
-        for opt_key in ("fparam", "charge_spin"):
-            find_key = f"find_{opt_key}"
-            if (
-                opt_key in input_dict
-                and find_key in label_dict
-                and not bool(label_dict[find_key])
-            ):
-                input_dict.pop(opt_key)
-
-        # Convert numpy values to torch tensors.
-        for dd in (input_dict, label_dict):
-            for key, val in dd.items():
-                if val is None:
-                    continue
-                if isinstance(val, np.ndarray):
-                    if np.issubdtype(val.dtype, np.integer):
-                        dd[key] = torch.from_numpy(val).to(DEVICE)
-                    else:
-                        dd[key] = torch.from_numpy(val).to(
-                            dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
-                        )
-                elif isinstance(val, (float, np.bool_)):
-                    dd[key] = torch.tensor(
-                        float(val), dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
-                    )
-        return input_dict, label_dict
+        return to_device(batch)
 
     def _epoch_length(self, model_key: str) -> int:
         """Return the steps this rank takes during one epoch of a task.
@@ -3199,7 +2974,10 @@ class Trainer(AbstractTrainer):
         if not self.sharding.shards_parameters:
             # Multi-task uses only one fitting_net per step, so unused
             # parameters exist in the graph. Single-task doesn't need this.
-            kwargs: dict[str, Any] = {"find_unused_parameters": self.multi_task}
+            kwargs: dict[str, Any] = {
+                "find_unused_parameters": self.multi_task,
+                "gradient_as_bucket_view": True,
+            }
             if local_rank is not None:
                 kwargs |= {"device_ids": [local_rank], "output_device": local_rank}
             self.wrapper = torch.nn.parallel.DistributedDataParallel(
@@ -3250,7 +3028,13 @@ class Trainer(AbstractTrainer):
         optimizer_state_dict : dict[str, Any]
             The optimizer state as recorded in a checkpoint.
         """
-        if not self.sharding.shards_parameters:
+        if self.sharding.stage == 1:
+            load_optimizer_state(self.optimizer, optimizer_state_dict)
+            return
+        # An overflow before the first update leaves no state to shard.
+        # Distributed checkpoint loading bootstraps empty slots with a dummy
+        # update, which would advance Adam's first real step.
+        if not self.sharding.shards_parameters or not optimizer_state_dict["state"]:
             self.optimizer.load_state_dict(optimizer_state_dict)
             return
         set_optimizer_state_dict(
@@ -3282,13 +3066,26 @@ class Trainer(AbstractTrainer):
             two on FSDP2 already shards the state that the optimizer derives
             from its sharded parameters.
         """
+        params = list(self.wrapper.parameters())
+        # ZeRO chooses the bucket dtype from every parameter in a partition,
+        # including frozen tensors that contribute no storage to that bucket.
+        uniform = len({(p.device, p.dtype) for p in params}) == 1
+        if (
+            uniform
+            and not self.sharding.shards_parameters
+            and params[0].is_cuda
+            and params[0].is_floating_point()
+            and optimizer_class in (torch.optim.Adam, torch.optim.AdamW)
+        ):
+            kwargs["fused"] = True
         if self.sharding.stage == 1:
             return ZeroRedundancyOptimizer(
-                self.wrapper.parameters(),
+                params,
+                parameters_as_bucket_view=uniform,
                 optimizer_class=optimizer_class,
                 **kwargs,
             )
-        return optimizer_class(self.wrapper.parameters(), **kwargs)
+        return optimizer_class(params, **kwargs)
 
     @property
     def _local_optimizer(self) -> torch.optim.Optimizer:
@@ -3309,27 +3106,19 @@ class Trainer(AbstractTrainer):
             return self.wrapper.module
         return self.wrapper
 
-    def _run_stat_on_chief(
+    def _run_on_chief(
         self,
         action: Callable[[], None],
         *,
         operation: str,
     ) -> None:
-        """Run a statistics action on rank 0 and synchronize its outcome."""
-        synchronize_failure: Callable[[bool], bool] | None = None
-        if self.is_distributed:
-
-            def broadcast_failure(failed: bool) -> bool:
-                holder = [failed if self.rank == 0 else False]
-                dist.broadcast_object_list(holder, src=0, device=DEVICE)
-                return bool(holder[0])
-
-            synchronize_failure = broadcast_failure
-
-        run_stat_on_chief(
+        """Run an action on rank zero and broadcast its outcome."""
+        run_on_chief(
             action,
             is_chief=self.rank == 0,
-            synchronize_failure=synchronize_failure,
+            synchronize_failure=self._broadcast_value_from_rank0
+            if self.is_distributed
+            else None,
             operation=operation,
         )
 
@@ -3554,6 +3343,10 @@ class Trainer(AbstractTrainer):
         state: dict[str, Any] = {"model": model_state}
         if optim_state is not None:
             state["optimizer"] = optim_state
+            if self.training_amp.scaler is not None:
+                state["grad_scaler"] = self.training_amp.scaler.state_dict()
+            if self.scheduler.last_epoch != step:
+                state["scheduler_step"] = self.scheduler.last_epoch
             state[DATA_PROGRESS_CHECKPOINT_KEY] = data_progress
         if include_ema_state and self.model_ema is not None:
             state[EMA_CHECKPOINT_KEY] = self.model_ema.state_dict()
@@ -3587,33 +3380,101 @@ class Trainer(AbstractTrainer):
         if self.sharding.shards_parameters:
             # FSDP2 reassembles the shards, so every rank has to take part.
             options = StateDictOptions(full_state_dict=True, cpu_offload=True)
-            return (
-                get_model_state_dict(wrapper, options=options),
-                get_optimizer_state_dict(wrapper, self.optimizer, options=options)
-                if include_optimizer
-                else None,
+            model_state = get_model_state_dict(wrapper, options=options)
+            if not include_optimizer:
+                return model_state, None
+            if self.scheduler.last_epoch == 0 and not self.optimizer.state:
+                return model_state, self.optimizer.state_dict()
+            return model_state, get_optimizer_state_dict(
+                wrapper, self.optimizer, options=options
             )
         model_state = wrapper.state_dict()
         if not include_optimizer:
             return model_state, None
         if self.sharding.shards_optimizer_state:
-            self.optimizer.consolidate_state_dict(to=0)
-            return model_state, self.optimizer.state_dict() if self.rank == 0 else {}
+            return model_state, collect_optimizer_state(self.optimizer)
         return model_state, self.optimizer.state_dict()
 
     # ------------------------------------------------------------------
     # Training loop
     # ------------------------------------------------------------------
 
-    @torch.compiler.disable
-    def _optimizer_step(self) -> None:
-        """Run optimizer and scheduler step outside torch._dynamo.
+    def _set_training_precision(self, step: int) -> None:
+        self.training_amp.set_step(step)
+        if self.training_amp.dtype is torch.float32:
+            self.matmul_precision.train_precision = "highest"
 
-        Dynamo intercepts tensor creation inside Adam._init_group,
-        which can trigger CUDA init on CPU-only builds.
-        """
-        self.optimizer.step()
+    @contextmanager
+    def _training_precision(self) -> Iterator[None]:
+        """Keep the precision policy active through the parameter pullback."""
+        if self.training_amp.dtype is None:
+            yield
+            return
+        with self.training_amp.applied(), self.matmul_precision.applied(training=True):
+            yield
+
+    def _switch_training_precision(self, step: int) -> None:
+        self._set_training_precision(step)
+        if self._planner is not None:
+            self._planner = BatchPlanner(self.model)
+        if not self.enable_compile:
+            return
+        for model in self._unwrapped.model.values():
+            model.discard_training_graph()
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._precompile_outside_collectives(step)
+
+    @torch.compiler.disable
+    def _optimizer_step(self) -> bool:
+        """Unscale the global gradient and advance clocks only on a successful update."""
+        scaler = self.training_amp.scaler
+        local = self._local_optimizer
+        deferred = (
+            isinstance(local, HybridMuonOptimizer)
+            and not self.sharding.shards_parameters
+            and DEVICE.type == "cuda"
+            and self.gradient_max_norm > 0
+        )
+        # This choice must be independent of the local ZeRO partition. A
+        # skipped optimizer update still participates in every rank broadcast.
+        fused = scaler is not None and deferred
+        if scaler is not None and not fused:
+            scaler.unscale_(self.optimizer)
+        norm = scale = skip = None
+        if deferred:
+            norm, scale = compute_grad_norm_(
+                self.wrapper.parameters(),
+                self.gradient_max_norm,
+                loss_scale=self.training_amp.device_scale() if fused else None,
+            )
+            if fused:
+                skip = self.training_amp.record_norm(norm, scale)
+            local.set_next_grad_scale(scale, skip)
+        elif self.gradient_max_norm > 0:
+            norm = clip_grad_norm_(
+                self.wrapper.parameters(),
+                self.gradient_max_norm,
+                stable=not self.sharding.shards_parameters,
+            )
+        try:
+            if scaler is None or fused:
+                self.optimizer.step()
+            else:
+                scaler.step(self.optimizer)
+        finally:
+            if scale is not None:
+                local.set_next_grad_scale(None)
+        if scaler is not None and not fused and not self.training_amp.update_scale():
+            return False
+        if self.model_ema is not None:
+            self.model_ema.update(skip)
+        if fused and not self.training_amp.finish_update():
+            return False
+        if norm is not None:
+            self.nonfinite_grad_guard.update(norm)
         self.scheduler.step()
+        return True
 
     def _make_training_tasks(self) -> TrainingTaskCollection:
         """Build the backend-independent task collection."""
@@ -3630,7 +3491,27 @@ class Trainer(AbstractTrainer):
             probabilities=self.model_prob,
         )
 
-    def _precompile_outside_collectives(self) -> None:
+    @contextmanager
+    def _warmup_context(self) -> Iterator[None]:
+        """Keep speculative training forwards out of data, random and contact histories."""
+        records = [
+            (m, m.contacts.clone())
+            for m in self._unwrapped.modules()
+            if isinstance(m, ContactClamp)
+        ]
+        devices = [DEVICE] if DEVICE.type == "cuda" else []
+        with (
+            self._training_precision(),
+            preserve_training_data_progress(self.training_data_by_task),
+            torch.random.fork_rng(devices=devices),
+        ):
+            try:
+                yield
+            finally:
+                for clamp, contacts in records:
+                    clamp.adopt(contacts)
+
+    def _precompile_outside_collectives(self, step: int | None = None) -> None:
         """Trigger every training-graph compilation before the first collective.
 
         The first optimization step both compiles the model and joins the
@@ -3664,7 +3545,7 @@ class Trainer(AbstractTrainer):
         trainable_parameters = tuple(
             parameter for parameter in inner.parameters() if parameter.requires_grad
         )
-        with preserve_training_data_progress(self.training_data_by_task):
+        with self._warmup_context():
             for task in self.training_tasks:
                 input_dict, label_dict = self.get_data(is_train=True, task_key=task.key)
                 _, loss, _ = inner(
@@ -3682,7 +3563,7 @@ class Trainer(AbstractTrainer):
             extra={"rank_scope": "all"},
         )
         store = dist.distributed_c10d._get_default_store()
-        key = "deepmd/precompile_ready"
+        key = f"deepmd/precompile_ready/{self.start_step if step is None else step}"
         world_size = dist.get_world_size()
         ready = int(store.add(key, 1))
         while ready < world_size:
@@ -3693,13 +3574,17 @@ class Trainer(AbstractTrainer):
     def run(self) -> None:
         """Run pt_expt training through the backend-independent trainer loop."""
         log.info("Start to train %d steps.", self.num_steps)
-        self._precompile_outside_collectives()
         try:
+            self._precompile_outside_collectives()
             super().run(self.training_tasks)
             if self.change_bias_after_training and self.num_steps > self.start_step:
                 self._change_bias_after_training()
                 self.save_checkpoint(self.num_steps)
         finally:
+            if self._prefetch is not None:
+                self._prefetch.close()
+                self._prefetch = None
+                self._planner = None
             self._close_data_systems()
         if self.rank_context.is_chief:
             log.info(f"Trained model has been saved to: {self.save_ckpt}")
@@ -3792,12 +3677,46 @@ class Trainer(AbstractTrainer):
                     log_dir=self.tensorboard_dir,
                     purge_step=self.start_step + 1,
                 )
-
         self.profiler = self.trace_output.create_profiler(
             self.num_steps - self.start_step
         )
         if self.profiler is not None:
             self.profiler.start()
+
+        # Only a deterministic queued decode can run ahead of task selection,
+        # filtering and data-source RNG draws.
+        if DEVICE.type != "cuda" or self.multi_task or self.sharding.shards_parameters:
+            return
+        data = self.training_data_by_task[DEFAULT_TASK_KEY]
+        if (
+            isinstance(data, LmdbDataSystem)
+            and not self.pair_filter_enabled_by_task[DEFAULT_TASK_KEY]
+        ):
+            model = self.model if DEFAULT_TASK_KEY in self._graph_tasks else None
+            # DDP may broadcast the exclusion table in the next forward.
+            # Build that graph on the consumer stream after the transfer.
+            if (
+                self.is_distributed
+                and model is not None
+                and model.atomic_model.pair_excl is not None
+            ):
+                model = None
+            self._prefetch = BatchPrefetch(data, model)
+            self._planner = BatchPlanner(self.model)
+
+    def _can_prefetch(self, step: int) -> bool:
+        # Checkpoints and validation can inspect or rewind the data reader.
+        display_step = step + 1
+        if display_step == self.training_amp.cutoff_step:
+            return False
+        if display_step >= self.num_steps or self._should_display(display_step):
+            return False
+        if self.save_freq > 0 and display_step % self.save_freq == 0:
+            return False
+        return not any(
+            validator is not None and validator.should_run(display_step)
+            for validator in (self.full_validator, self.ema_full_validator)
+        )
 
     def on_train_end(self, tasks: TrainingTaskCollection) -> None:
         try:
@@ -3878,49 +3797,74 @@ class Trainer(AbstractTrainer):
         """Run one pt_expt optimizer step."""
         task_key = task.key
         self.optimizer.zero_grad(set_to_none=True)
-        input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
-        if self._element_rows is not None:
-            self._element_rows.observe(input_dict["atype"])
-
+        switching = step == self.training_amp.cutoff_step and step > self.start_step
+        if switching:
+            self._switch_training_precision(step)
         cur_lr_sched = self.scheduler.get_last_lr()[0]
-        _model_pred, loss, more_loss = self.wrapper(
-            **input_dict,
-            cur_lr=cur_lr_sched,
-            label=label_dict,
-            task_key=task_key,
+        self._last_train_lr = (step, cur_lr_sched)
+        model = self.models[task_key]
+        batch = Batch(*self.get_data(is_train=True, task_key=task_key))
+        geometry = (
+            self._prefetch.take_geometry() if self._prefetch is not None else None
         )
-        loss.backward()
-
-        if self.gradient_max_norm > 0.0:
-            self.nonfinite_grad_guard.update(
-                clip_grad_norm_(
-                    self.wrapper.parameters(),
-                    self.gradient_max_norm,
-                    # A sharded gradient is a DTensor: the overflow-safe
-                    # reduction would measure this rank's shard alone, so the
-                    # distributed-native norm applies instead.
-                    stable=not self.sharding.shards_parameters,
-                )
+        if (
+            self._prefetch is not None
+            and geometry is None
+            and task_key in self._graph_tasks
+        ):
+            geometry = batch.geometry(model)
+        if self._element_rows is not None:
+            self._element_rows.observe(batch.inputs["atype"])
+        if self._planner is not None:
+            self._planner.update(batch, geometry)
+        if (
+            self._prefetch is not None
+            and self._planner is not None
+            and not switching
+            and self._prefetch.can_overlap
+            and self._planner.can_prefetch
+            and self._can_prefetch(step)
+        ):
+            self._prefetch.submit()
+        with self._training_precision(), use_batch_graph(model, geometry):
+            _, loss, more_loss = self.wrapper(
+                **batch.inputs,
+                cur_lr=cur_lr_sched,
+                label=batch.labels,
+                task_key=task_key,
             )
+            scaler = self.training_amp.scaler
+            (loss if scaler is None else scaler.scale(loss)).backward()
+        if self._prefetch is not None:
+            self._prefetch.mark_backward()
+        if self._planner is not None:
+            self._planner.observe()
 
-        self._optimizer_step()
+        # The scaler reads its updated value on the host. Sample the backward
+        # backlog before that synchronization when FP16 is active.
+        if self._prefetch is not None and scaler is not None:
+            self._prefetch.observe_overlap()
+        step_applied = self._optimizer_step()
+        if self._prefetch is not None and scaler is None:
+            self._prefetch.observe_overlap()
         synchronize_contact_edges(self.wrapper)
-        if self.model_ema is not None:
-            self.model_ema.update()
-        if self.tensorboard_dir is not None and (
-            step == 0 or (step + 1) % self.tensorboard_freq == 0
+        if (
+            step_applied
+            and self.tensorboard_dir is not None
+            and (step == 0 or (step + 1) % self.tensorboard_freq == 0)
         ):
             self._write_train_event(task_key, step + 1, more_loss, cur_lr_sched)
         result = TrainStepResult(
             task_key=task_key,
             step=step,
+            step_applied=step_applied,
             train_results=(
                 {
                     key: value.detach() if torch.is_tensor(value) else value
                     for key, value in more_loss.items()
                     if "l2_" not in key
                 }
-                if self.metric_accumulator is not None
+                if step_applied and self.metric_accumulator is not None
                 else None
             ),
             payload={
@@ -4006,7 +3950,9 @@ class Trainer(AbstractTrainer):
         return valid_results
 
     def learning_rate(self, step: int) -> float:
-        """Return the configured learning rate for a zero-based step."""
+        """Report the rate used by the current batch even after skipped updates."""
+        if self._last_train_lr is not None and self._last_train_lr[0] == step:
+            return float(self._last_train_lr[1])
         return float(self.lr_schedule.value(step))
 
     @staticmethod

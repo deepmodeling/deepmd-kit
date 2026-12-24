@@ -61,6 +61,7 @@ Layout make_layout(int channels,
   for (int degree = 0; degree <= lmax; ++degree) {
     layout.moment_width += (2 * degree + 1) * layout.degree_channels[degree];
   }
+  layout.state_stride = (layout.moment_width + 2 + 7) / 8 * 8;
 
   int gram_total = 0;
   for (int degree = 1; degree <= lmax; ++degree) {
@@ -483,7 +484,7 @@ std::tuple<torch::Tensor, torch::Tensor> forward(
   auto descriptor =
       torch::empty({inputs.atype.size(0), layout.output_width}, options);
   auto state =
-      torch::empty({inputs.atype.size(0), layout.moment_width + 2}, options);
+      torch::zeros({inputs.atype.size(0), layout.state_stride}, options);
   Arguments arguments = build_arguments(
       inputs, type_embedding.contiguous(), readout_matrices.contiguous(),
       coupling_meta.contiguous(), coupling_entry.contiguous(),

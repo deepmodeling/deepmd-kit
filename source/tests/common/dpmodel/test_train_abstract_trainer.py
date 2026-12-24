@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import math
+from collections.abc import (
+    Callable,
+)
 from pathlib import (
     Path,
 )
@@ -17,6 +21,9 @@ from deepmd.dpmodel.train import (
     TrainingTask,
     TrainingTaskCollection,
     TrainStepResult,
+)
+from deepmd.dpmodel.train.trainer import (
+    run_on_chief,
 )
 
 
@@ -53,6 +60,7 @@ class DummyTrainer(AbstractTrainer):
         )
         self.steps: list[tuple[str, int, float]] = []
         self.checkpoints: list[int] = []
+        self.skipped: set[int] = set()
 
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
         batch = task.training_data.get_batch()
@@ -61,7 +69,8 @@ class DummyTrainer(AbstractTrainer):
             task_key=task.key,
             step=step,
             payload=batch,
-            train_results={"rmse": batch["value"]},
+            train_results=None if step in self.skipped else {"rmse": batch["value"]},
+            step_applied=step not in self.skipped,
         )
 
     def evaluate_training(
@@ -174,13 +183,68 @@ def test_single_task_averages_only_training_steps(tmp_path: Path) -> None:
     assert valid_data.index == 2
 
 
-def test_averaged_display_keeps_real_nan_guard(tmp_path: Path) -> None:
+@pytest.mark.parametrize("average", [False, True])
+def test_skipped_display_step(tmp_path: Path, average: bool) -> None:
+    """Only applied steps contribute, while validation keeps its own clock."""
+    path = tmp_path / "skipped.out"
     trainer = DummyTrainer(
-        TrainerConfig(num_steps=1, disp_file=str(tmp_path / "nan.out")),
-        metric_accumulator=TrainingMetricAccumulator({"Default": ("rmse",)}),
+        TrainerConfig(num_steps=6, disp_freq=3, disp_file=str(path)),
+        metric_accumulator=TrainingMetricAccumulator({"Default": ("rmse",)})
+        if average
+        else None,
     )
-    with pytest.raises(RuntimeError, match="NaN detected"):
-        trainer.run(TrainingTaskCollection.single(DummyData([float("nan")])))
+    trainer.skipped = {0, 2, 3, 4, 5}
+    data = DummyData([float("nan"), 3.0, float("nan"), 7.0, 8.0, 9.0])
+    trainer.run(TrainingTaskCollection.single(data, DummyData([1.0, 2.0, 3.0])))
+    rows = [
+        line.split()
+        for line in path.read_text().splitlines()
+        if not line.startswith("#")
+    ]
+    assert [float(row[1]) for row in rows] == [1.0, 2.0, 3.0]
+    first, middle, last = (float(row[2]) for row in rows)
+    assert math.isnan(first) and math.isnan(last)
+    assert middle == 3.0 if average else math.isnan(middle)
+
+
+@pytest.mark.parametrize("average", [False, True])
+def test_display_failure_reaches_peers(tmp_path: Path, average: bool) -> None:
+    """A skipped batch permits progress, but an applied NaN stops every rank."""
+    notifications: list[bool] = []
+
+    class DistributedTrainer(DummyTrainer):
+        def _run_on_chief(self, action: Callable[[], None], *, operation: str) -> None:
+            def broadcast(failed: bool) -> bool:
+                if self.rank_context.is_chief:
+                    notifications.append(failed)
+                    return failed
+                return notifications.pop(0)
+
+            run_on_chief(
+                action,
+                is_chief=self.rank_context.is_chief,
+                synchronize_failure=broadcast,
+                operation=operation,
+            )
+
+    for rank, error in enumerate(
+        ("NaN detected", "Rank 0 failed during training display")
+    ):
+        trainer = DistributedTrainer(
+            TrainerConfig(
+                num_steps=3, disp_freq=1, disp_file=str(tmp_path / "nan.out")
+            ),
+            rank_context=RankContext(rank=rank, world_size=2),
+            metric_accumulator=TrainingMetricAccumulator({"Default": ("rmse",)})
+            if average
+            else None,
+        )
+        trainer.skipped = {0}
+        data = DummyData([float("nan"), float("nan") if rank == 0 else 1.0, 2.0])
+        with pytest.raises(RuntimeError, match=error):
+            trainer.run(TrainingTaskCollection.single(data))
+        assert data.index == 2
+    assert not notifications
 
 
 def test_nonchief_resets_metric_windows(tmp_path: Path) -> None:

@@ -78,7 +78,6 @@ from __future__ import (
     annotations,
 )
 
-import math
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -98,6 +97,10 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.utils import (
+    half_gram,
+    half_gram_layout,
 )
 from deepmd.dpmodel.utils.seed import (
     child_seed,
@@ -296,11 +299,11 @@ class SpinChannels(NativeOP):
         # are homogeneous, so |B_2(s)|^2 = |s|^4 exactly and that entry is a
         # per-type constant times the square of the on-site self-term the
         # vector block already emits.
-        self.vector_gram_index, self.vector_gram_scale = _half_gram_layout(
+        self.vector_gram_index, self.vector_gram_scale = half_gram_layout(
             self.vector_width,
             precision_dtype,
         )
-        quadrupole_index, quadrupole_scale = _half_gram_layout(
+        quadrupole_index, quadrupole_scale = half_gram_layout(
             self.quadrupole_width,
             precision_dtype,
         )
@@ -326,8 +329,8 @@ class SpinChannels(NativeOP):
         xp = array_api_compat.array_namespace(spin_moments)
         magnitude, coordination, vector, quadrupole = self.split(spin_moments, xp)
         parts = [
-            _half_gram(vector, self.vector_gram_index, self.vector_gram_scale, xp),
-            _half_gram(
+            half_gram(vector, self.vector_gram_index, self.vector_gram_scale, xp),
+            half_gram(
                 quadrupole, self.quadrupole_gram_index, self.quadrupole_gram_scale, xp
             ),
         ]
@@ -764,57 +767,3 @@ class SpinChannels(NativeOP):
                 f"got {reference.tolist()}"
             )
         self.spin_reference = reference.astype(PRECISION_DICT[self.precision.lower()])
-
-
-def _half_gram_layout(
-    width: int,
-    precision_dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build the isometric upper-triangular Gram index and scale.
-
-    The entries are ordered row by row, so entry zero is always the self-term
-    of the leading channel and a caller that does not emit it drops the first
-    element of both arrays.
-
-    Parameters
-    ----------
-    width
-        Channel width of the block.
-    precision_dtype
-        Element type of the emitted scale.
-
-    Returns
-    -------
-    index
-        Flattened Gram coordinates of the upper triangle.
-    scale
-        Matching isometric scales, ``sqrt(2)`` off the diagonal.
-    """
-    row, column = np.triu_indices(int(width))
-    return (
-        (row * int(width) + column).astype(np.int64),
-        np.where(row == column, 1.0, math.sqrt(2.0)).astype(precision_dtype),
-    )
-
-
-def _half_gram(
-    block: Array,
-    index: np.ndarray,
-    scale: np.ndarray,
-    xp: Any,
-) -> Array:
-    """Return the Frobenius-isometric upper-triangular channel Gram."""
-    device = array_api_compat.device(block)
-    width = block.shape[-1]
-    gram = xp.reshape(
-        xp.matmul(xp.permute_dims(block, (0, 2, 1)), block),
-        (block.shape[0], width * width),
-    )
-    return (
-        xp.take(
-            gram,
-            xp_asarray_nodetach(xp, index, device=device),
-            axis=1,
-        )
-        * xp_asarray_nodetach(xp, scale, device=device)[None, :]
-    )

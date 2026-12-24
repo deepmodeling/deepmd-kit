@@ -10,6 +10,8 @@ from collections.abc import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
+    NamedTuple,
     NoReturn,
 )
 
@@ -34,6 +36,19 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.utils.expert_route import (
         ExpertScenario,
     )
+
+
+class GraphFeatures(NamedTuple):
+    """Node features on a common graph axis before vacuum subtraction.
+
+    The optional Cartesian vectors have shape (N, 3, C1). The rotation
+    matrix belongs to the fitting and is independent of the vector channels.
+    """
+
+    invariant: Array
+    rot_mat: Array | None = None
+    site_energy: Array | None = None
+    l1: Array | None = None
 
 
 def make_base_descriptor(
@@ -61,6 +76,7 @@ def make_base_descriptor(
         # getattr probes; descriptors that configure them assign instance
         # attributes in __init__ (issue #5897). Mirrors the same defaults on
         # ``DescriptorBlock``.
+        manages_amp: ClassVar[bool] = False
         set_davg_zero: bool = False
         set_stddev_constant: bool = False
 
@@ -116,6 +132,10 @@ def make_base_descriptor(
             """Return descriptor-relative parameter name patterns for HybridMuon's AdamW path."""
             return []
 
+        def adamw_route_patterns(self) -> list[str]:
+            """Return descriptor-relative explicit AdamW override patterns for HybridMuon."""
+            return []
+
         def get_dim_chg_spin(self) -> int:
             """Returns the dimension of charge_spin input (0 if not supported)."""
             return 0
@@ -134,6 +154,24 @@ def make_base_descriptor(
             none. The two agree everywhere else.
             """
             return False
+
+        def set_reference_charge_spin(self, conditions: Any) -> None:
+            """Receive the charge/spin condition the isolated atoms reference.
+
+            The atomic model resolves the condition of the reference atom of
+            every type from the preset of its fitting (see
+            :mod:`deepmd.utils.vacuum_reference`) and passes it here. A
+            descriptor that measures a learned quantity from that condition
+            stores the table; a descriptor without such a quantity ignores it,
+            which is the concrete default.
+
+            Parameters
+            ----------
+            conditions : array-like
+                The charge and multiplicity of every type with shape
+                (ntypes, 2).
+            """
+            del conditions
 
         def get_geo_compress(self) -> bool:
             """Return whether geometric tabulated compression is active.
@@ -198,6 +236,60 @@ def make_base_descriptor(
             this method to return ``True``.
             """
             return False
+
+        def has_onsite_spin_energy(self) -> bool:
+            """Return whether the descriptor emits an additive on-site spin energy."""
+            return False
+
+        def onsite_spin_energy(self, spin: Any, atype: Any) -> Any | None:
+            """Return additive per-atom on-site spin energy with shape ``(N, 1)``, or ``None``."""
+            del spin, atype
+            return None
+
+        def has_additive_energy(self) -> bool:
+            """Return whether the descriptor emits additive per-atom site energy."""
+            return False
+
+        def call_with_energy(
+            self,
+            coord_ext: Any,
+            atype_ext: Any,
+            nlist: Any,
+            mapping: Any = None,
+            comm_dict: dict | None = None,
+            **kwargs: Any,
+        ) -> tuple[Any, Any, Any, Any, Any, Any]:
+            """Evaluate ``call`` and return ``(descriptor, rot_mat, g2, h2, sw, site_energy)``."""
+            return (
+                *self(
+                    coord_ext,
+                    atype_ext,
+                    nlist,
+                    mapping=mapping,
+                    comm_dict=comm_dict,
+                    **kwargs,
+                ),
+                None,
+            )
+
+        def get_l1_channels(self) -> int:
+            """Return the number of Cartesian vector channels in the final state."""
+            return 0
+
+        def call_graph(
+            self,
+            graph: Any,
+            atype: Array,
+            type_embedding: Array | None = None,
+            comm_dict: dict | None = None,
+            **kwargs: Any,
+        ) -> GraphFeatures:
+            """Return node features for a descriptor with a graph lower.
+
+            Descriptors with nonzero ``get_l1_channels()`` accept the
+            keyword ``return_l1=True`` to include Cartesian vectors.
+            """
+            raise NotImplementedError("This descriptor has no graph lower")
 
         def supports_charge_spin(self) -> bool:
             """Returns whether the descriptor conditions on a frame-level ``charge_spin`` input.

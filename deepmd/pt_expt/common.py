@@ -23,6 +23,9 @@ from collections.abc import (
 from functools import (
     wraps,
 )
+from itertools import (
+    chain,
+)
 from typing import (
     Any,
     overload,
@@ -162,11 +165,16 @@ def auto_wrapped_class(cls: type) -> type:
         The ``torch_module``-wrapped subclass.
     """
     if cls not in _AUTO_WRAPPED_CLASSES:
-        wrapped = type(
-            cls.__name__,
-            (cls,),
-            {"forward": lambda self, *args, **kwargs: self.call(*args, **kwargs)},
-        )
+        namespace: dict[str, Any] = {
+            "forward": lambda self, *args, **kwargs: self.call(*args, **kwargs)
+        }
+        if hasattr(cls, "_descriptor_amp_context"):
+            from deepmd.pt_expt.utils.amp import (
+                descriptor_amp_context,
+            )
+
+            namespace["_descriptor_amp_context"] = staticmethod(descriptor_amp_context)
+        wrapped = type(cls.__name__, (cls,), namespace)
         _AUTO_WRAPPED_CLASSES[cls] = torch_module(wrapped)
     return _AUTO_WRAPPED_CLASSES[cls]
 
@@ -475,9 +483,45 @@ def promote_buffers(
         setattr(module, name, torch.nn.Parameter(buf, requires_grad=trainable))
 
 
+def promote_trainable_tree(
+    module: torch.nn.Module, attributes: dict[str, tuple[str, ...]]
+) -> torch.nn.Module:
+    """Expose learned arrays as parameters after construction or deserialization.
+
+    Explicit parameter names on the owner take priority over the class table.
+    Promotion precedes recursive freezing so a frozen parent covers every
+    parameter in its subtree, including lists of learned matrices.
+    """
+    for child in module.modules():
+        names = getattr(
+            child, "parameter_names", attributes.get(type(child).__name__, ())
+        )
+        if names:
+            promote_buffers(child, names, bool(getattr(child, "trainable", True)))
+    for child in module.modules():
+        if not getattr(child, "trainable", True):
+            child.requires_grad_(False)
+    return module
+
+
 # ---------------------------------------------------------------------------
 # Utility
 # ---------------------------------------------------------------------------
+def module_tensor_versions(module: torch.nn.Module) -> list[tuple[int, int]] | None:
+    """Identify the current parameters and buffers without reading device data.
+
+    Replacing a tensor changes its identity and an in-place update advances
+    its version. Inference tensors have no version counter and cannot
+    participate in a cache of derived weights.
+    """
+    versions = []
+    for tensor in chain(module.parameters(), module.buffers()):
+        if tensor.is_inference():
+            return None
+        versions.append((id(tensor), tensor._version))
+    return versions
+
+
 @overload
 def to_torch_array(array: np.ndarray) -> torch.Tensor: ...
 

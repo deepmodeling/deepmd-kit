@@ -2002,6 +2002,22 @@ class TestTileConfigLookup(_TileConfigRuntimeIsolation):
         with self.assertRaises(ValueError):
             tc._runtime_tile_configs("bogus")
 
+    def test_builtin_tables_match_whole_name_tokens(self):
+        tc = self.tile_configs
+        for name, expected in (
+            ("NVIDIA H20", True),
+            ("NVIDIA H20 Edition", True),
+            ("NVIDIA H200", False),
+            ("NVIDIA H100 80GB HBM3", False),
+        ):
+            self.assertIs(tc._names_model(name, "NVIDIA H20"), expected, name)
+        # The built-in tables resolve by the same rule.
+        self.assertEqual(tc._match_builtin_tables("NVIDIA H200"), {})
+        self.assertIs(
+            tc._match_builtin_tables("NVIDIA H20"),
+            tc._match_builtin_tables("NVIDIA H20 Edition"),
+        )
+
 
 @_GPU_KERNELS
 class TestTileConfigLayering(_TileConfigRuntimeIsolation):
@@ -2409,32 +2425,33 @@ class TestParityTileConfigs(_TileConfigRuntimeIsolation):
             mixing_stack_fp16x3,
         )
         from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
-            make_triton_value_path,
+            prepare_triton_value_path_weights,
         )
 
         key = (32, 2)
         config = ((64, 64, 32, 4, 1),) * 4
+        with (
+            mock.patch.dict(os.environ, {"DP_TRITON_INFER": "3"}),
+            mock.patch.object(self.tile_configs, "_builtin_tables", return_value={}),
+        ):
+            plain = _build_so2_conv(key[1], key[0], parity=False).eval()
+            parity = _build_so2_conv(key[1], key[0], parity=True).eval()
+            for conv in (plain, parity):
+                if conv._triton_value_path is None:
+                    self.skipTest("the fused value path is unavailable")
+                self.assertIsNot(conv._triton_value_path._stack_op, mixing_stack_fp16x3)
 
-        def selects_fp16x3(parity):
-            # The convolution reads the inference level when it is built.
-            with mock.patch.dict(os.environ, {"DP_TRITON_INFER": "3"}):
-                conv = _build_so2_conv(key[1], key[0], parity=parity)
-                entry = make_triton_value_path(conv)
-            if entry is None:
-                self.skipTest("the fused value path is unavailable")
-            return entry._stack_op is mixing_stack_fp16x3
-
-        with mock.patch.object(self.tile_configs, "_builtin_tables", return_value={}):
-            self.assertFalse(selects_fp16x3(False))
-            self.assertFalse(selects_fp16x3(True))
-            # A validated plain entry does not cover the parity launch.
             self.tile_configs.register_tile_configs("stack_fp16x3", {key: config})
-            self.assertTrue(selects_fp16x3(False))
-            self.assertFalse(selects_fp16x3(True))
+            for conv in (plain, parity):
+                prepare_triton_value_path_weights(conv)
+            self.assertIs(plain._triton_value_path._stack_op, mixing_stack_fp16x3)
+            self.assertIsNot(parity._triton_value_path._stack_op, mixing_stack_fp16x3)
+
             self.tile_configs.register_tile_configs(
                 "stack_fp16x3_parity", {key: config}
             )
-            self.assertTrue(selects_fp16x3(True))
+            prepare_triton_value_path_weights(parity)
+            self.assertIs(parity._triton_value_path._stack_op, mixing_stack_fp16x3)
 
 
 if __name__ == "__main__":

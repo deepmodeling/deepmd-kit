@@ -653,7 +653,7 @@ class _SeZMExportArchiveChecks:
 
         self.assertTrue(metadata["has_comm_artifact"])
         self.assertTrue(metadata["has_message_passing"])
-        self.assertIn("model/extra/forward_lower_with_comm.pt2", names)
+        self.assertIn("model/data/deepmd/forward_lower_with_comm.pt2", names)
 
 
 @unittest.skipIf(_SKIP_OFF_COMPILE_TORCH, _SKIP_OFF_COMPILE_TORCH_REASON)
@@ -1077,7 +1077,7 @@ class TestSeZMFreezeGuards(_ClearDefaultDeviceTestCase):
         # the freeze embeds the multi-rank with-comm artifact (extended spin leaf
         # plus the eight border_op communication tensors).
         self.assertTrue(metadata["has_comm_artifact"])
-        self.assertIn("model/extra/forward_lower_with_comm.pt2", names)
+        self.assertIn("model/data/deepmd/forward_lower_with_comm.pt2", names)
 
 
 if __name__ == "__main__":

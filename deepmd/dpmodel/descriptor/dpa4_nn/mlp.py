@@ -176,6 +176,25 @@ class SwiGLUMLP(NativeOP):
         """
         return self.layers[0](inputs)
 
+    def call_hidden_from_affine(self, pre_activation: Any) -> Any:
+        """Complete all hidden layers from the first hidden affine pre-activation.
+
+        Parameters
+        ----------
+        pre_activation
+            Pre-activation with shape ``(..., 2 * mlp_layers[1])``, as
+            returned by :meth:`call_hidden_affine`.
+
+        Returns
+        -------
+        Any
+            Final activated latent state with shape ``(..., mlp_layers[-2])``.
+        """
+        output = self.activation(pre_activation)
+        for layer in self.layers[1:-1]:
+            output = self.activation(layer(output))
+        return output
+
     def call_from_hidden_affine(self, pre_activation: Any) -> Any:
         """Complete the MLP from the first hidden affine pre-activation.
 
@@ -193,10 +212,7 @@ class SwiGLUMLP(NativeOP):
         Any
             Output with shape ``(..., mlp_layers[-1])``.
         """
-        output = self.activation(pre_activation)
-        for layer in self.layers[1:-1]:
-            output = self.activation(layer(output))
-        return self.call_output(output)
+        return self.call_output(self.call_hidden_from_affine(pre_activation))
 
     def call_output(self, hidden: Any) -> Any:
         """Apply the final scaled linear projection to a latent state.

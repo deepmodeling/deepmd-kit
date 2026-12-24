@@ -1,211 +1,352 @@
-# Molecular dynamics with nvalchemi-toolkit
+# Molecular dynamics with nvalchemi
 
-[`nvalchemi-toolkit`](https://github.com/NVIDIA/nvalchemi-toolkit) is NVIDIA's
-GPU-accelerated framework for batched molecular dynamics and structure
-optimization with machine-learning interatomic potentials. DeePMD-kit ships a
-thin adapter, `DPA4Wrapper`, that exposes a trained DPA-4 / SeZM model to any
-`nvalchemi` dynamics engine (NVE, NVT, NPT, FIRE, ...). The model itself runs
-unmodified; the wrapper only translates between the `nvalchemi` graph batch and
-the model's internal interface.
+[NVIDIA ALCHEMI Toolkit](https://github.com/NVIDIA/nvalchemi-toolkit) evaluates energies and forces, runs molecular dynamics and relaxes structures. Systems in a batch can have different numbers of atoms.
 
-> [!NOTE]
-> **Supported backends**: PyTorch {{ pytorch_icon }}, for DPA-4 / SeZM energy
-> models. `nvalchemi-toolkit` is an optional dependency and must be installed
-> separately. A CUDA device is recommended, since `nvalchemi`'s neighbour-list and
-> integrator kernels are GPU-accelerated.
+## Installation and models
 
-## Installation
-
-Install the optional toolkit through the DeePMD-kit extra:
+Install DeePMD-kit with PyTorch support on Linux or Apple Silicon. Use Python 3.11–3.14, `nvalchemi-toolkit>=0.3.0` and `nvalchemi-toolkit-ops>=0.6.0`.
 
 ```bash
-pip install deepmd-kit[nvalchemi]
+pip install 'deepmd-kit[torch,nvalchemi]' ase
 ```
 
-This pulls in the `nvalchemi-toolkit` package; equivalently, install it directly
-with `pip install nvalchemi-toolkit`. Refer to the `nvalchemi-toolkit`
-documentation for the build that matches your Python, platform, and CUDA
-environment.
+The default installation targets CUDA 13 (NVIDIA driver R580+). On CUDA 12 drivers (R525–R575), install with `uv pip install --torch-backend=cu126 'deepmd-kit[torch,nvalchemi]' 'warp-lang<1.18' ase`, or use a `+cu12` wheel from NVIDIA Warp GitHub Releases.
 
-The DeePMD-kit adapter lives in `deepmd.pt.nvalchemi`; importing it without
-`nvalchemi-toolkit` present raises an actionable error.
+Use a graph-native PyTorch Exportable (PT-expt) energy model. For models that require dense neighbor lists or legacy edge vectors, use [ASE](ase.md) or [LAMMPS](lammps-command.md).
 
-## Loading a model
+| Model source            | How to load it                                                                        |
+| ----------------------- | ------------------------------------------------------------------------------------- |
+| Frozen model            | `DeePMDModelWrapper("model.pt2", device="cuda")` or `DeePMDModelWrapper("model.pte")` |
+| Training checkpoint     | `DeePMDModelWrapper.from_checkpoint("model.pt", freeze=True)`                         |
+| Multi-task checkpoint   | `DeePMDModelWrapper("multitask.pt", head="water", freeze=True)`                       |
+| Portable weights        | `DeePMDModelWrapper("model.dp")`                                                      |
+| In-memory PT-expt model | `DeePMDModelWrapper(model)`                                                           |
 
-A trained DeePMD-kit checkpoint (`.pt`) is loaded and wrapped in one call:
+Use `freeze=True` to compile a checkpoint for repeated evaluations. Replace `water` with the branch name in your checkpoint. Select a CPU with `device="cpu"` or a specific GPU with `device="cuda:1"`. A `.pt2` file requires the device type used at freeze time.
+
+Each call with `freeze=True` recompiles an on-disk checkpoint and writes `<checkpoint-stem>-nvalchemi_single.pt2` beside it; pass that `.pt2` file directly to reuse the export. Supported DPA4C models are compressed automatically. The default `freeze=False` loads checkpoints directly and warns for `.pt` checkpoints, which avoids compilation overhead but can make repeated evaluations substantially slower. Frozen `.pt2` and `.pte` files ignore `freeze`.
+
+The wrapper matches element symbols automatically. For custom type names, map atomic numbers to zero-based model type indices. For example, `atomic_number_to_type={8: 0, 1: 1}` assigns oxygen to type 0 and hydrogen to type 1.
+
+## Evaluate one structure or a batch
+
+The examples use `model.pt2` and an ASE-readable file named `structures.extxyz`. The file may contain one or more frames. Group periodic and isolated structures into separate batches and supply the same input fields in every frame.
+
+Run this setup once, then choose an example. Each example builds its own batch from the input frames.
 
 ```python
 import torch
-from deepmd.pt.nvalchemi import DPA4Wrapper
-
-model = DPA4Wrapper.from_checkpoint(
-    "model.ckpt.pt",
-    device=torch.device("cuda"),
-    compute_stress=True,  # enable the Cauchy stress output (needs a periodic cell)
-)
-```
-
-For a multi-task checkpoint, pass the branch name with `head="..."`. An
-already-instantiated model can be wrapped directly with `DPA4Wrapper(model)`.
-
-`from_checkpoint` also accepts a frozen `.pt2` (AOTInductor) package produced by
-`dp --pt freeze`; it is loaded through its precompiled callable (float64 I/O,
-and device-locked to the host it was frozen on).
-
-### Performance
-
-The model runs eagerly by default. To use DeePMD-kit's compiled inference path,
-set the environment variables **before** loading the model:
-
-- `DP_COMPILE_INFER=1` — compile the model. The first call pays a one-time
-  compile cost (~1–2 min); subsequent steps are roughly 3x faster, and the
-  dynamic-shape graph handles the changing neighbour count during MD without
-  recompiling.
-- `DP_TRITON_INFER=1` — additionally enable the Triton inference kernels for a
-  further speedup on larger cells.
-
-A frozen `.pt2` package bakes the compilation in — and, when you run
-`dp --pt freeze` with `DP_TRITON_INFER=1` set, the Triton kernels too — so it
-skips the warm-up at the cost of being device-locked.
-
-## Single-point evaluation
-
-Build an `AtomicData` object, batch it, compute a neighbour list, and call the
-model. The wrapper returns a dictionary with `energy` (shape `(B, 1)`),
-`forces` (shape `(N, 3)`), and, when enabled, `stress` (shape `(B, 3, 3)`):
-
-```python
+from ase.io import read
 from nvalchemi.data import AtomicData, Batch
 from nvalchemi.neighbors import compute_neighbors
 
-data = AtomicData(
-    atomic_numbers=atomic_numbers,  # (N,) integer atomic numbers
-    positions=positions,  # (N, 3) in Angstrom
-    cell=cell,  # (1, 3, 3) lattice vectors, or omit for a cluster
-    pbc=pbc,  # (1, 3) booleans, or omit for a cluster
-)
-batch = Batch.from_data_list([data], device="cuda")
-compute_neighbors(batch, config=model.model_config.neighbor_config)
+from deepmd.nvalchemi import DeePMDModelWrapper
 
-out = model(batch)
-energy = out["energy"]  # (B, 1) eV
-forces = out["forces"]  # (N, 3) eV/A
-stress = out["stress"]  # (B, 3, 3) eV/A^3 (Cauchy stress = virial / volume)
+device = "cuda"
+frames = read("structures.extxyz", index=":")
+
+
+def make_batch(model, structures):
+    samples = [AtomicData.from_atoms(a, device=model.device) for a in structures]
+    return Batch.from_data_list(samples)
 ```
 
-Forces and stress are computed conservatively inside the model and returned
-directly, so no gradient bookkeeping is required on the caller side.
+Call `compute_neighbors` before a single-point evaluation and after any manual change to positions or cells. Long-range models require full periodicity or no periodicity.
 
-## Molecular dynamics
+::::{tab-set}
 
-For dynamics, register a neighbour-list hook so the list is rebuilt before each
-force evaluation, then drive the batch with an integrator. The following snippet
-runs canonical (NVT) dynamics with a Langevin thermostat:
+:::{tab-item} Energy and forces
+
+For `B` systems with `N` atoms in total, `energy` has shape `(B, 1)` in eV and `forces` has shape `(N, 3)` in eV/Å. Split the forces by atom count to recover the original order in each frame. Pass `frames[:1]` to evaluate only the first structure.
 
 ```python
-from nvalchemi.data import AtomicData, Batch
+with DeePMDModelWrapper("model.pt2", device=device) as model:
+    batch = make_batch(model, frames)
+    compute_neighbors(batch, config=model.model_config.neighbor_config)
+    result = model(batch)
+    forces = result["forces"].split(batch.num_nodes_list)
+    print(result["energy"].flatten().tolist())
+    print(forces[0])
+```
+:::
+
+:::{tab-item} Stress
+
+Set `compute_stress=True` for tensile-positive stress of shape `(B, 3, 3)` in eV/Å³. Stress requires a cell for each frame. A nonperiodic frame with a supplied cell returns zero stress.
+
+```python
+with DeePMDModelWrapper("model.pt2", device=device, compute_stress=True) as model:
+    batch = make_batch(model, frames)
+    compute_neighbors(batch, config=model.model_config.neighbor_config)
+    print(model(batch)["stress"])
+```
+:::
+
+:::{tab-item} Embeddings
+
+For a nonmagnetic model with descriptor weights, `compute_embeddings` adds one descriptor per atom and its sum over each system to the batch.
+
+```python
+with DeePMDModelWrapper("model.pt2", device=device) as model:
+    batch = make_batch(model, frames)
+    compute_neighbors(batch, config=model.model_config.neighbor_config)
+    model.compute_embeddings(batch)
+    print(batch.node_embeddings.shape, batch.graph_embeddings.shape)
+```
+:::
+
+::::
+
+## Run molecular dynamics
+
+Pass `model.make_neighbor_hooks()` to the integrator or optimizer to update neighbors before each force evaluation. Each run updates its batch in place.
+
+The NVE, NVT and NPT examples use this helper to initialize velocities. It assigns one temperature in K to each system.
+
+```python
 from nvalchemi.dynamics import initialize_velocities
-from nvalchemi.dynamics.base import DynamicsStage
-from nvalchemi.dynamics.integrators import NVTLangevin
-from nvalchemi.hooks import NeighborListHook
-from nvalchemi.neighbors import compute_neighbors
 
-# ``forces`` and ``energy`` are pre-allocated so the integrator can read forces
-# and the engine can write results back into the batch in place.
-data = AtomicData(
-    atomic_numbers=atomic_numbers,
-    positions=positions,
-    cell=cell,
-    pbc=pbc,
-    forces=torch.zeros_like(positions),
-    energy=torch.zeros((1, 1), dtype=positions.dtype, device=positions.device),
-)
-batch = Batch.from_data_list([data], device="cuda")
 
-# Seed Maxwell-Boltzmann velocities at the target temperature.
-temperature = torch.full(
-    (batch.num_graphs,), 330.0, dtype=positions.dtype, device="cuda"
-)
-initialize_velocities(
-    batch.velocities, batch.atomic_masses, temperature, batch.batch_idx.int()
-)
-
-nl_hook = NeighborListHook(
-    model.model_config.neighbor_config, stage=DynamicsStage.BEFORE_COMPUTE
-)
-nvt = NVTLangevin(model, dt=0.5, temperature=330.0, friction=0.01, hooks=[nl_hook])
-
-# Prime the neighbour list and forces, then integrate.
-compute_neighbors(batch, config=model.model_config.neighbor_config)
-nvt.compute(batch)
-batch = nvt.run(batch, n_steps=1000)
+def thermal_batch(model, low=300.0, high=300.0):
+    batch = make_batch(model, frames)
+    temperature = torch.linspace(
+        low, high, batch.num_graphs, device=batch.device, dtype=batch.positions.dtype
+    )
+    initialize_velocities(
+        batch.velocities, batch.atomic_masses, temperature, batch.batch_idx
+    )
+    return batch, temperature
 ```
 
-Switching ensemble is a one-line change: use `NVE(model, dt=...)` for the
-microcanonical ensemble or `NPT(...)` for constant pressure (which consumes the
-`stress` output). `nvalchemi` also provides logging and monitoring hooks (e.g.
-`LoggingHook`, `EnergyDriftMonitorHook`) that attach to the same engine.
+::::{tab-set}
 
-## Geometry optimization
+:::{tab-item} NVE
 
-The same model drives the FIRE optimizer. Convergence is controlled by a
-maximum-force criterion:
+Initialize velocities at 300 K and run 100 steps of 0.5 fs at fixed volume. A 1 Å skin allows the integrator to reuse neighbors between steps.
 
 ```python
-from nvalchemi.dynamics.base import ConvergenceHook
-from nvalchemi.dynamics.optimizers import FIRE2
+from nvalchemi.dynamics import NVE
 
-opt = FIRE2(
-    model,
-    dt=1.0,
-    hooks=[nl_hook],
-    convergence_hook=ConvergenceHook.from_fmax(threshold=0.05),
-)
-compute_neighbors(batch, config=model.model_config.neighbor_config)
-opt.compute(batch)
-batch = opt.run(batch, n_steps=200)  # stops early once fmax <= 0.05 eV/A
+with DeePMDModelWrapper("model.pt2", device=device, neighbor_skin=1.0) as model:
+    batch, _ = thermal_batch(model)
+    md = NVE(model, dt=0.5, hooks=model.make_neighbor_hooks())
+    md.run(batch, n_steps=100)
+    print(batch.energy.flatten().tolist())
+```
+:::
+
+:::{tab-item} Langevin NVT
+
+The target temperatures range from 250 to 350 K in frame order. Set both endpoints to the same value for a common temperature. The Langevin friction is in fs⁻¹. The logging hook writes energy, temperature and maximum force to `nvt.csv` every ten steps.
+
+```python
+from nvalchemi.dynamics import NVTLangevin
+from nvalchemi.dynamics.hooks import LoggingHook
+
+with DeePMDModelWrapper("model.pt2", device=device, neighbor_skin=1.0) as model:
+    batch, temperature = thermal_batch(model, 250.0, 350.0)
+    log = LoggingHook(backend="csv", log_path="nvt.csv", frequency=10)
+    md = NVTLangevin(
+        model,
+        dt=0.5,
+        temperature=temperature,
+        friction=0.01,
+        hooks=[*model.make_neighbor_hooks(), log],
+    )
+    md.run(batch, n_steps=100)
+```
+:::
+
+:::{tab-item} NPT
+
+Use fully periodic cells, enable stress and leave the neighbor skin at zero. Pressure is in eV/Å³ with positive compression. Thermostat and barostat times are in fs. This example prints the final volumes in Å³.
+
+```python
+from nvalchemi.dynamics import NPT
+
+with DeePMDModelWrapper("model.pt2", device=device, compute_stress=True) as model:
+    batch, temperature = thermal_batch(model)
+    md = NPT(
+        model,
+        dt=0.5,
+        temperature=temperature,
+        pressure=0.0,
+        thermostat_time=100.0,
+        barostat_time=1000.0,
+        hooks=model.make_neighbor_hooks(),
+    )
+    md.run(batch, n_steps=100)
+    print(torch.linalg.det(batch.cell).abs().tolist())
+```
+:::
+
+::::
+
+## Relax structures
+
+Use the same setup as for single-point evaluation. For variable-cell relaxation and NPT, supply fully periodic cells and enable stress.
+
+::::{tab-set}
+
+:::{tab-item} Fixed cell
+
+FIRE2 relaxes atomic positions until convergence or the step limit. The maximum force threshold is in eV/Å.
+
+```python
+from nvalchemi.dynamics import ConvergenceHook, FIRE2
+
+with DeePMDModelWrapper("model.pt2", device=device) as model:
+    batch = make_batch(model, frames)
+    opt = FIRE2(
+        model,
+        dt=0.2,
+        hooks=model.make_neighbor_hooks(),
+        convergence_hook=ConvergenceHook.from_fmax(0.05),
+    )
+    opt.run(batch, n_steps=100)
+```
+:::
+
+:::{tab-item} Variable cell
+
+L-BFGS relaxes positions and cells. Save the final structures in the original frame order with ASE.
+
+```python
+from ase import Atoms
+from ase.io import write
+from nvalchemi.dynamics import ConvergenceHook, LBFGSVariableCell
+
+with DeePMDModelWrapper("model.pt2", device=device, compute_stress=True) as model:
+    batch = make_batch(model, frames)
+    opt = LBFGSVariableCell(
+        model,
+        hooks=model.make_neighbor_hooks(),
+        convergence_hook=ConvergenceHook.from_fmax(0.05),
+    )
+    opt.run(batch, n_steps=100)
+    positions = batch.positions.cpu().split(batch.num_nodes_list)
+    relaxed = [
+        Atoms(a.symbols, positions=x.numpy(), cell=h.numpy(), pbc=a.pbc)
+        for a, x, h in zip(frames, positions, batch.cell.cpu(), strict=True)
+    ]
+    write("relaxed.extxyz", relaxed)
+```
+:::
+
+:::{tab-item} FIRE2 → NVT → NPT
+
+`FusedStage` lets each system advance independently from FIRE2 to Langevin NVT and then NPT. Each stage has a limit of 50 steps. A final status of `3` indicates that the system has completed all three stages.
+
+```python
+from nvalchemi.dynamics import ConvergenceHook, FIRE2, FusedStage, NPT, NVTLangevin
+
+with DeePMDModelWrapper("model.pt2", device=device, compute_stress=True) as model:
+    batch = make_batch(model, frames)
+    relax = FIRE2(
+        model, dt=0.2, n_steps=50, convergence_hook=ConvergenceHook.from_fmax(0.05)
+    )
+    nvt = NVTLangevin(model, dt=0.5, temperature=300.0, friction=0.01, n_steps=50)
+    npt = NPT(
+        model,
+        dt=0.5,
+        temperature=300.0,
+        pressure=0.0,
+        thermostat_time=100.0,
+        barostat_time=1000.0,
+        n_steps=50,
+    )
+    workflow = FusedStage(
+        [(0, relax), (1, nvt), (2, npt)], hooks=model.make_neighbor_hooks()
+    )
+    workflow.run(batch, n_steps=150)
+    print(batch.status.flatten().tolist())
+```
+:::
+
+::::
+
+## Supply model-specific inputs
+
+Choose a checkpoint trained with the corresponding inputs. The frame-level spin multiplicity and the per-atom magnetic moments are separate inputs.
+
+::::{tab-set}
+
+:::{tab-item} Charge and multiplicity
+
+`default_charge_spin=(0, 1)` selects a neutral singlet. Per-frame `charge` and `spin` tensors override the defaults. This example evaluates the same geometry as a neutral singlet and a singly charged doublet.
+
+```python
+with DeePMDModelWrapper(
+    "charge.pt", device=device, default_charge_spin=(0, 1)
+) as model:
+    batch = make_batch(model, [frames[0], frames[0]])
+    batch.charge = batch.positions.new_tensor([[0], [1]])
+    batch.spin = batch.positions.new_tensor([[1], [2]])
+    compute_neighbors(batch, config=model.model_config.neighbor_config)
+    print(model(batch)["energy"])
 ```
 
-## Outputs and configuration
+When loading structures from ASE, `AtomicData.from_atoms` reads the total charge from `atoms.info["charge"]`. Set `batch.spin` explicitly for multiplicities.
+:::
 
-The wrapper advertises its capabilities through `model.model_config`
-(an `nvalchemi` `ModelConfig`):
+:::{tab-item} Frame and atom parameters
 
-- `outputs` — `energy`, `forces`, and `stress`.
-- `active_outputs` — the subset computed on each call. `energy` and `forces` are
-  active by default; `stress` is added when `compute_stress=True` (or via
-  `model.set_config("active_outputs", {"energy", "forces", "stress"})`).
-- `neighbor_config` — the cutoff and neighbour-list format the model requires.
-  Pass it to `compute_neighbors` or `NeighborListHook` as shown above.
+Match the parameter widths and units used in training. This model takes two values per frame and one per atom. The batch fields `state` and `site` override the shared defaults. Omit `fparam_key` and `aparam_key` to use the standard field names `fparam` and `aparam`.
 
-## Heterogeneous batches
+```python
+with DeePMDModelWrapper(
+    "parameters.pt",
+    device=device,
+    fparam_key="state",
+    aparam_key="site",
+    default_fparam=[1.0, 2.0],
+    default_aparam=[0.1],
+) as model:
+    batch = make_batch(model, frames)
+    batch.state = batch.positions.new_tensor([[3.0, 4.0]] * batch.num_graphs)
+    values = [batch.positions.new_full((n, 1), 0.3) for n in batch.num_nodes_list]
+    batch.add_key("site", values, level="node")
+    compute_neighbors(batch, config=model.model_config.neighbor_config)
+    print(model(batch)["energy"])
+```
+:::
 
-A single `Batch` may contain several structures of different sizes and cells.
-The wrapper evaluates the whole batch in one pass and returns per-structure
-energy and stress (`(B, 1)` and `(B, 3, 3)`) together with the concatenated
-per-atom forces (`(N, 3)`), making it straightforward to evaluate many systems
-at once.
+:::{tab-item} Magnetic moments
 
-## Units and conventions
+A native-spin potential takes one three-component magnetic moment per atom. Here each frame in `magnetic.extxyz` carries a `magnetic_moments` array of shape `(N, 3)`. The Boolean `magnetic_mask` marks atoms with active spin.
 
-- Lengths are in Angstrom, energies in eV, masses in amu, and time in
-  femtoseconds.
-- Atomic numbers are mapped to model types using the checkpoint `type_map`. Pass
-  `atomic_number_to_type={Z: type_index, ...}` to `DPA4Wrapper` to override this
-  for non-standard type maps.
-- The reported `stress` is the Cauchy stress, equal to the virial divided by the
-  cell volume; it requires a periodic cell.
+```python
+with DeePMDModelWrapper("spin.pt", device=device) as model:
+    magnetic = read("magnetic.extxyz", index=":")
+    batch = make_batch(model, magnetic)
+    moments = [
+        batch.positions.new_tensor(a.arrays["magnetic_moments"]) for a in magnetic
+    ]
+    batch.add_key("magnetic_moments", moments, level="node")
+    compute_neighbors(batch, config=model.model_config.neighbor_config)
+    result = model(batch)
+    print(result["magnetic_forces"][result["magnetic_mask"]])
+```
+:::
 
-## Limitations
+::::
 
-- Only DPA-4 / SeZM energy models are supported.
-- Acceleration uses DeePMD-kit's own compiled inference (`DP_COMPILE_INFER` or a
-  frozen `.pt2`); `nvalchemi`'s `FusedStage` `torch.compile` is not used.
-- Embeddings (`compute_embeddings`) require the `.pt` backend, not `.pt2`.
-- Charge / spin conditioning is applied as a single global value per batch.
+## Add DFT-D3(BJ) dispersion
 
-## Examples
+Add dispersion only when the potential does not already include it. Choose damping parameters for the reference functional. The combined model's neighbor hooks cover both cutoffs.
 
-Complete, runnable scripts for single-point evaluation, NVE, NVT, and geometry
-optimization are provided in
-[`examples/water/dpa4/nvalchemi/`](https://github.com/deepmodeling/deepmd-kit/tree/master/examples/water/dpa4/nvalchemi).
+```python
+from nvalchemi.hooks import HookContext
+from nvalchemi.models.dftd3 import DFTD3ModelWrapper
+
+with DeePMDModelWrapper("model.pt2", device=device) as model:
+    d3 = DFTD3ModelWrapper(a1=0.4289, a2=4.4407, s8=0.7875, cutoff=15.0)
+    potential = model + d3.to(model.device)
+    batch = make_batch(model, frames)
+    context = HookContext(batch=batch, model=potential)
+    for hook in potential.make_neighbor_hooks():
+        hook(context, hook.stage)
+    print(potential(batch)["energy"])
+```
+
+For dynamics, pass `potential` and `hooks=potential.make_neighbor_hooks()` to the integrator. The toolkit downloads the DFT-D3 tables on first use. For offline runs, pass `param_file="dftd3_parameters.pt", auto_download=False` to `DFTD3ModelWrapper`.

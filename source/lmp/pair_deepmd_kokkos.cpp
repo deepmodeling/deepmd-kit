@@ -60,12 +60,11 @@ template <class DeviceType>
 PairDeepMDKokkos<DeviceType>::PairDeepMDKokkos(LAMMPS* lmp)
     : PairDeepMD(lmp),
       compact_graph(lmp),
+      slabs(lmp),
       multi_rank(false),
       edge_capacity(0),
       edge_vec_fp32(false),
       canonical_graph(false),
-      canonical_source_csr(false),
-      canonical_halo(false),
       device_path_ok(false),
       reverse_used_host(false) {
   respa_enable = 0;
@@ -75,6 +74,19 @@ PairDeepMDKokkos<DeviceType>::PairDeepMDKokkos(LAMMPS* lmp)
   datamask_read = X_MASK | TYPE_MASK | ENERGY_MASK | VIRIAL_MASK;
   datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
   reverse_comm_device = 1;
+}
+
+template <class DeviceType>
+void PairDeepMDKokkos<DeviceType>::settings(int narg, char** arg) {
+  PairDeepMD::settings(narg, arg);
+  halo_exchange.invalidate();
+  slab_profile = {};
+  if (comm->nprocs == 1 && ensemble.empty() &&
+      deep_pot.uses_canonical_graph_inference() &&
+      deep_pot.canonical_graph_requires_source_csr() &&
+      !deep_pot.has_long_range()) {
+    slab_profile = detect_canonical_slab(arg[0]);
+  }
 }
 
 template <class DeviceType>
@@ -206,8 +218,12 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
   request->enable_full();
   edge_vec_fp32 = deep_pot.uses_fp32_edge_vectors();
   canonical_graph = deep_pot.uses_canonical_graph_inference();
-  canonical_source_csr = deep_pot.canonical_graph_requires_source_csr();
-  canonical_halo = canonical_graph && deep_pot.canonical_graph_requires_halo();
+  requirements = {};
+  requirements.single_model = ensemble.empty();
+  requirements.long_range = long_range;
+  if (canonical_graph) {
+    requirements.include(deep_pot);
+  }
   // The further models of an ensemble evaluate the graph of the first one,
   // so they take its cutoff, its input schema and its long-range module; the
   // graph carries the source CSR, and the halo exchange is planned, when any
@@ -224,9 +240,7 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
                  "input schema and long-range module.");
     }
     if (canonical_graph) {
-      canonical_source_csr =
-          canonical_source_csr || model.canonical_graph_requires_source_csr();
-      canonical_halo = canonical_halo || model.canonical_graph_requires_halo();
+      requirements.include(model);
     }
   }
   // PairDeepMD::init_style() has confined a model with a long-range module to
@@ -248,24 +262,16 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
 
   // The model node set is shared by both input schemas; type_idx_map is
   // populated by the base coeff().
-  compact_graph.setup(type_idx_map, multi_rank);
-  // The halo exchange follows the swaps of the communication atom for atom,
-  // which the nodes of an extended node set do only without virtual atoms.
-  if (canonical_halo && multi_rank && compact_graph.has_null_types) {
-    error->all(FLERR,
-               "pair style deepmd/kk exchanges the features of ghost atoms of "
-               "a model with further message-passing blocks atom for atom "
-               "across ranks, which atoms of a type mapped to NULL in "
-               "pair_coeff break; map every type to an element, or run on a "
-               "single rank.");
-  }
+  const bool fold_images =
+      requirements.reads_halo && requirements.single_short_range();
+  compact_graph.setup(type_idx_map, multi_rank, fold_images);
 }
 
 template <class DeviceType>
 int PairDeepMDKokkos<DeviceType>::build_edges_device() {
   const int nlocal = atom->nlocal;
   const int nall = atom->nlocal + atom->nghost;
-  compact_graph.refresh_nodes();
+  compact_graph.refresh_nodes(multi_rank && global_atoms.needs_membership());
   const int nnode_model = compact_graph.nnode_model;
 
   // === Neighbor list and atom views on the device ===
@@ -465,6 +471,31 @@ const double* PairDeepMDKokkos<DeviceType>::model_node_positions() {
 }
 
 template <class DeviceType>
+template <class T>
+void PairDeepMDKokkos<DeviceType>::scatter_force(const T* force) {
+  const int nodes = scatter_rows;
+  const auto* model2loc =
+      compact_graph.halo_mapping() ? compact_graph.d_model2loc.data() : nullptr;
+  const double fscale = scale[1][1] * force_unit_cvt_factor;
+  const auto destination = compact_graph.force_target;
+  const auto* count = compact_graph.guarded_count();
+  const auto capacity = compact_graph.storage_count;
+  Kokkos::parallel_for(
+      "deepmd/kk:scatter_f",
+      Kokkos::RangePolicy<DeviceType>(compact_graph.step_space(), 0, nodes),
+      KOKKOS_LAMBDA(const int m) {
+        const auto f = destination();
+        if (m >= f.nodes || (count && *count > capacity)) {
+          return;
+        }
+        const int i = model2loc ? model2loc[m] : m;
+        f(i, 0) += fscale * force[3 * m + 0];
+        f(i, 1) += fscale * force[3 * m + 1];
+        f(i, 2) += fscale * force[3 * m + 2];
+      });
+}
+
+template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   if (!device_path_ok) {
     error->all(FLERR,
@@ -481,19 +512,74 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   int nedge = 0;
   // The source CSR feeds the source-attributed per-atom virial, and every
   // force assembly of an artifact that groups edges by source.
-  const bool source_csr = canonical_source_csr || cvflag_atom;
+  void* const model_stream =
+      compact_canonical_stream(typename DeviceType::execution_space());
+  const bool source_csr = requirements.source_csr || cvflag_atom;
+  const bool deviation = model_deviation.due();
+  // An ensemble stores each model's unscaled force for comparison. All
+  // other canonical steps can consume forces on the shared stream.
+  const bool direct = canonical_graph && model_stream && !deviation;
+  // A short-range step with a halo retries collectively. Whether the
+  // consumer also needs a source ordering is independent of that decision.
+  const bool short_range = direct && !long_range;
+  const bool independent =
+      short_range && !multi_rank && requirements.source_csr;
+  // A frame tally at a run boundary shares the same graph as force-only
+  // steps. Otherwise an intermittent tally changes both output addresses.
+  const bool fixed_tallies =
+      requirements.source_csr || (multi_rank && canonical_graph &&
+                                  (short_range || !requirements.reads_halo));
+  const bool global = vflag_global || deviation || fixed_tallies;
+  const bool per_atom = cvflag_atom || (!canonical_graph && global);
+  auto* device_list = static_cast<NeighListKokkos<DeviceType>*>(list);
+  bool partitioned = false;
+  CanonicalDomain partition;
   int model_rows = 0;
   if (canonical_graph) {
-    // Keep the exact node extent for source-attributed atomic virials.
-    model_rows =
-        compact_graph.build(list, cutoff, dist_unit_cvt_factor, source_csr,
-                            multi_rank && !canonical_halo && !long_range);
+    // Membership changes rebuild the swap plan on all ranks, including
+    // ranks that have no model nodes and skip the subsequent evaluation.
+    const auto bounds = compact_graph.prepare(device_list, multi_rank);
+    partition =
+        compact_graph.partition(halo_exchange, device_list, requirements,
+                                neighbor->ago == 0, direct, cvflag_atom);
+    partitioned =
+        independent && slabs.needed(slab_profile, compact_graph, *device_list,
+                                    bounds, type_idx_map);
+    if (partitioned) {
+      model_rows = compact_graph.nnode_model;
+    } else {
+      const auto sizing = compact_graph.edge_storage(partition, independent);
+      // A collective replay keeps the producer on the caller stream so
+      // a change in the fill schedule cannot alter one rank's graph key.
+      model_rows = compact_graph.materialize(
+          device_list, cutoff, dist_unit_cvt_factor, source_csr,
+          multi_rank && !partition.halo && !long_range,
+          short_range && !partition.collective && !domain->box_change, sizing);
+    }
+#ifdef DEEPMD_CANONICAL_BINDING
+    if (compact_graph.nodes_refreshed_last_build &&
+        deepmd::canonical_profiling()) {
+      deepmd::canonical_profile(model_device())
+          << "event=geometry rank=" << comm->me
+          << " owned=" << compact_graph.nloc_model << " nodes=" << model_rows
+          << " images=" << atom->nghost << " candidates=" << bounds.total
+          << " storage=" << compact_graph.storage_count
+          << " fixed=" << compact_graph.fixed_extent
+          << " replicas=" << (partitioned ? slabs.replicas() : 0) << '\n';
+    }
+#endif
   } else {
     nedge = build_edges_device();
     model_rows = compact_graph.nnode_model;
   }
   const int nloc_m = compact_graph.nloc_model;    // local nodes (energy)
   const int nnode_m = compact_graph.nnode_model;  // all nodes (force / virial)
+
+  const bool fold_force = partition.fold;
+  const bool collective_retry = partition.retry;
+  scatter_rows = fold_force ? nloc_m : model_rows;
+  global_atoms.update(deep_pot, ensemble, atom->natoms, nloc_m, world,
+                      multi_rank, compact_graph.nodes_refreshed_last_build);
 
   // Energy is per local node; force / virial span the model node set, which is
   // the local atoms (folded) or local + real ghost atoms (extended). The two
@@ -508,9 +594,14 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
     d_atom_energy =
         Kokkos::View<double*, DeviceType>("deepmd/kk:atom_energy", nlocal);
   }
-  if (d_out_force.extent(0) < 3 * static_cast<std::size_t>(model_rows)) {
-    d_out_force = Kokkos::View<double*, DeviceType>(
-        "deepmd/kk:out_force", 3 * static_cast<std::size_t>(model_rows));
+  const bool buffered = !direct || partitioned || collective_retry;
+  const auto force_size = 3 * static_cast<std::size_t>(scatter_rows);
+  if (buffered && d_out_force.extent(0) < force_size) {
+    d_out_force =
+        Kokkos::View<double*, DeviceType>("deepmd/kk:out_force", force_size);
+  }
+  if (per_atom &&
+      d_atom_virial.extent(0) < 9 * static_cast<std::size_t>(model_rows)) {
     d_atom_virial = Kokkos::View<double*, DeviceType>(
         "deepmd/kk:atom_virial", 9 * static_cast<std::size_t>(model_rows));
   }
@@ -570,16 +661,7 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
     comm_ptr = &comm_list;
   }
 
-  // A model with a long-range module evaluates the system over all the ranks
-  // that hold it, so on several ranks every rank calls it at every step, one
-  // without nodes included, and passes it the communicator. A model with
-  // further message-passing blocks refreshes the features of the ghost nodes
-  // from the ranks that own them, through the communicator and the swaps of
-  // the communication, which a rank without nodes takes no part in.
-  const DP_HaloExchange* const halo =
-      canonical_halo && multi_rank
-          ? halo_exchange.plan(comm, error, neighbor->ago == 0)
-          : nullptr;
+  // Every rank participates in a long-range partition, including empty ones.
   const bool joins_long_range = long_range && multi_rank;
   const bool evaluates =
       (canonical_graph && (nnode_m > 0 || joins_long_range)) ||
@@ -602,21 +684,87 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   }
   const double* cell_ptr =
       long_range && !domain->nonperiodic ? cell.data() : nullptr;
-  void* const model_stream =
-      compact_canonical_stream(typename DeviceType::execution_space());
 
-  // Evaluate ``model`` on the graph into the output buffers, with the
-  // per-node virial of the canonical path into ``atom_virial`` when it is
-  // not null; the edge-input path always returns the per-node virial.
+  reverse_used_host = false;
+  // The KOKKOS package runs 'newton off', so the integrator's force_clear only
+  // zeros the local forces (f[0, nlocal)); the ghost slots f[nlocal, nall) are
+  // left untouched. The extended scatter writes ghost slots and folds them onto
+  // their owners by reverse communication, so those slots must be zeroed first,
+  // or their contribution accumulates across steps.
+  atomKK->sync(execution_space, F_MASK);
+  auto f = atomKK->k_f.template view<DeviceType>();
+  compact_graph.bind_force(f);
+  if (multi_rank && !fold_force) {
+    Kokkos::parallel_for(
+        "deepmd/kk:clear_ghost_f",
+        Kokkos::RangePolicy<DeviceType>(nlocal, nall),
+        KOKKOS_LAMBDA(const int m) {
+          f(m, 0) = 0.0;
+          f(m, 1) = 0.0;
+          f(m, 2) = 0.0;
+        });
+  }
+
+  DP_CanonicalStep step{};
+  const auto prepare_step = [&] {
+    compact_graph.prepare_step(step, step_layout,
+                               scale[1][1] * force_unit_cvt_factor,
+                               collective_retry ? d_out_force.data() : nullptr);
+  };
+  if (direct && !partitioned) {
+    step.context = this;
+    step.bind_stream = [](void* context, void* stream) {
+      static_cast<PairDeepMDKokkos*>(context)->compact_graph.bind_stream(
+          stream);
+    };
+    prepare_step();
+    if (compact_graph.deferred) {
+      step.fill = [](void* context) {
+        static_cast<PairDeepMDKokkos*>(context)->compact_graph.launch_fill();
+      };
+    }
+    if (collective_retry) {
+      // A speculative submission overwrites only this pair's contribution.
+      // The in-graph fold returns the owned prefix. The caller's centroid
+      // fold also needs the ghost suffix after the partition accepts it.
+      step.consume = [](void* context, const DP_DeviceField* fields, int) {
+        auto* pair = static_cast<PairDeepMDKokkos*>(context);
+        pair->compact_graph.stage_vector(fields[0], pair->d_out_force,
+                                         pair->scatter_rows);
+      };
+    } else {
+      step.consume = [](void* context, const DP_DeviceField* fields, int) {
+        auto* pair = static_cast<PairDeepMDKokkos*>(context);
+        if (fields[0].item_size == sizeof(float)) {
+          pair->scatter_force(static_cast<const float*>(fields[0].data));
+        } else {
+          pair->scatter_force(static_cast<const double*>(fields[0].data));
+        }
+      };
+    }
+  }
+  const auto row_bound = short_range && requirements.source_csr && !partitioned
+                             ? device_list->d_neighbors.extent(1)
+                             : 0;
+  CanonicalHaloBindings<DeviceType> bindings(
+      compact_graph, partition, world, row_bound,
+      !cvflag_atom && !domain->box_change && scale[1][1] == 1.0);
+
+  // Legacy edge inputs supply per-node contributions to the global virial.
+  // Canonical inputs can request the two tallies independently.
   const auto evaluate = [&](deepmd_compat::DeepPot& model,
                             double* const atom_virial) {
     // The canonical evaluation overwrites every output entry the step reads,
     // so only its absence leaves outputs to clear; the virial of the graph
     // is read on the canonical path alone.
     if (!canonical_graph || nnode_m == 0) {
-      Kokkos::deep_copy(d_out_force, 0.0);
+      if (!direct) {
+        Kokkos::deep_copy(d_out_force, 0.0);
+      }
       Kokkos::deep_copy(d_atom_energy, 0.0);
-      Kokkos::deep_copy(d_atom_virial, 0.0);
+      if (per_atom) {
+        Kokkos::deep_copy(d_atom_virial, 0.0);
+      }
     }
     if (canonical_graph && nnode_m == 0) {
       Kokkos::deep_copy(d_graph_virial, 0.0);
@@ -634,86 +782,86 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
     if (!canonical_graph || model_stream == nullptr) {
       Kokkos::fence();
     }
-    const DP_HaloExchange* const model_halo =
-        halo != nullptr && model.canonical_graph_requires_halo() ? halo
-                                                                 : nullptr;
+    const auto* model_halo = partition.for_model(model);
     void* const world_ptr = (long_range || model_halo != nullptr) && multi_rank
                                 ? static_cast<void*>(&world)
                                 : nullptr;
     try {
-      if (canonical_graph) {
+      if (partitioned) {
+        slabs.evaluate(slab_profile, compact_graph, *device_list, cutoff,
+                       dist_unit_cvt_factor, model, model_stream, d_out_force,
+                       d_atom_energy, d_graph_virial, d_atom_virial, global,
+                       per_atom);
+      } else if (canonical_graph) {
         model.compute_canonical_graph_gpu(
-            d_atom_energy.data(), d_out_force.data(), d_graph_virial.data(),
-            atom_virial, compact_graph.d_model_type.data(),
-            compact_graph.d_source.data(), DP_CANONICAL_INDEX32,
-            compact_graph.d_edge_vec.data(),
+            !direct || fixed_tallies || eflag_global || eflag_atom
+                ? d_atom_energy.data()
+                : nullptr,
+            direct ? nullptr : d_out_force.data(),
+            global ? d_graph_virial.data() : nullptr, atom_virial,
+            compact_graph.d_model_type.data(), compact_graph.d_source.data(),
+            DP_CANONICAL_INDEX32, compact_graph.d_edge_vec.data(),
             compact_graph.d_destination_row_ptr.data(),
             source_csr ? compact_graph.d_source_row_ptr.data() : nullptr,
             source_csr ? compact_graph.d_source_order.data() : nullptr,
             coord_ptr, world_ptr, model_halo, cell_ptr, nloc_m, model_rows,
-            compact_graph.storage_count, model_stream);
+            compact_graph.storage_count, model_stream,
+            direct ? &step : nullptr);
       } else if (edge_vec_fp32) {
-        model.compute_edges_gpu(d_atom_energy.data(), d_out_force.data(),
-                                d_atom_virial.data(), coord_ptr,
-                                d_model_type.data(), d_edge_index.data(),
-                                d_edge_vec_float.data(), nloc_m, nedge, fparam,
-                                aparam_step, nnode_m, comm_ptr);
+        model.compute_edges_gpu(
+            d_atom_energy.data(), d_out_force.data(),
+            per_atom ? d_atom_virial.data() : nullptr, coord_ptr,
+            d_model_type.data(), d_edge_index.data(), d_edge_vec_float.data(),
+            nloc_m, nedge, fparam, aparam_step, nnode_m, comm_ptr);
       } else {
         model.compute_edges_gpu(d_atom_energy.data(), d_out_force.data(),
-                                d_atom_virial.data(), coord_ptr,
-                                d_model_type.data(), d_edge_index.data(),
-                                d_edge_vec.data(), nloc_m, nedge, fparam,
-                                aparam_step, nnode_m, comm_ptr);
+                                per_atom ? d_atom_virial.data() : nullptr,
+                                coord_ptr, d_model_type.data(),
+                                d_edge_index.data(), d_edge_vec.data(), nloc_m,
+                                nedge, fparam, aparam_step, nnode_m, comm_ptr);
       }
     } catch (deepmd_compat::deepmd_exception& e) {
       error->one(FLERR, e.what());
     }
   };
-  evaluate(deep_pot, cvflag_atom ? d_atom_virial.data() : nullptr);
-
-  // === Scatter the model-node forces onto their atoms ===
-  // ``model2loc`` maps a model node back to its LAMMPS atom (the identity when
-  // there are no virtual atoms); virtual atoms receive no contribution. For the
-  // extended multi-domain set the nodes past ``nloc_m`` are ghosts, whose
-  // forces are written to the ghost slots and folded onto their owners by the
-  // reverse communication that the KOKKOS package (which forces 'newton off'
-  // with a full list) would otherwise skip.
-  // The scatter and the fold stay device-resident: the reverse communication
-  // packs and unpacks on the device (CompactCanonicalGhostFold). Only a
-  // communication style other than the Kokkos brick communication calls the
-  // host pack/unpack methods, which synchronize the force DualView, and the
-  // completed fold is then copied back once.
-  auto model2loc = compact_graph.d_model2loc;
-  const double fscale = scale[1][1] * force_unit_cvt_factor;
-  reverse_used_host = false;
-  // The KOKKOS package runs 'newton off', so the integrator's force_clear only
-  // zeros the local forces (f[0, nlocal)); the ghost slots f[nlocal, nall) are
-  // left untouched. The extended scatter writes ghost slots and folds them onto
-  // their owners by reverse communication, so those slots must be zeroed first,
-  // or their contribution accumulates across steps.
-  atomKK->sync(execution_space, F_MASK);
-  auto f = atomKK->k_f.template view<DeviceType>();
-  auto out_force = d_out_force;
-  if (multi_rank) {
-    Kokkos::parallel_for(
-        "deepmd/kk:clear_ghost_f",
-        Kokkos::RangePolicy<DeviceType>(nlocal, nall),
-        KOKKOS_LAMBDA(const int m) {
-          f(m, 0) = 0.0;
-          f(m, 1) = 0.0;
-          f(m, 2) = 0.0;
-        });
+  double e_sum = 0.0;
+  std::vector<double> model_virial;
+  for (;;) {
+    evaluate(deep_pot, cvflag_atom ? d_atom_virial.data() : nullptr);
+#ifdef DEEPMD_CANONICAL_BINDING
+    if (bindings.repeat()) {
+      if (deepmd::canonical_profiling()) {
+        deepmd::canonical_profile(model_device())
+            << "event=retry rank=" << comm->me
+            << " storage=" << compact_graph.storage_count << '\n';
+      }
+      prepare_step();
+      continue;
+    }
+#endif
+    if (eflag_global) {
+      auto atom_energy = d_atom_energy;
+      Kokkos::parallel_reduce(
+          "deepmd/kk:esum", Kokkos::RangePolicy<DeviceType>(0, nloc_m),
+          KOKKOS_LAMBDA(const int m, double& acc) { acc += atom_energy(m); },
+          e_sum);
+    }
+    if (vflag_global) {
+      model_virial = output_virial();
+    }
+    const bool tally_ready = vflag_global || (eflag_global && nloc_m > 0);
+    if (!independent || partitioned || !compact_graph.overflow(tally_ready)) {
+      break;
+    }
+    compact_graph.retry(false);
+    prepare_step();
   }
-  Kokkos::parallel_for(
-      "deepmd/kk:scatter_f", Kokkos::RangePolicy<DeviceType>(0, nnode_m),
-      KOKKOS_LAMBDA(const int m) {
-        const int i = model2loc(m);
-        f(i, 0) += fscale * out_force(3 * m + 0);
-        f(i, 1) += fscale * out_force(3 * m + 1);
-        f(i, 2) += fscale * out_force(3 * m + 2);
-      });
+
+  if (buffered) {
+    scatter_force(d_out_force.data());
+  }
   atomKK->modified(execution_space, F_MASK);
-  if (multi_rank) {
+  if (multi_rank && !fold_force) {
     ghost_fold.fold(comm, world, this, 3);
     if (reverse_used_host) {
       atomKK->sync(execution_space, F_MASK);
@@ -721,19 +869,12 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   }
 
   if (eflag_global) {
-    auto atom_energy = d_atom_energy;
-    double e_sum = 0.0;
-    Kokkos::parallel_reduce(
-        "deepmd/kk:esum", Kokkos::RangePolicy<DeviceType>(0, nloc_m),
-        KOKKOS_LAMBDA(const int m, double& acc) { acc += atom_energy(m); },
-        e_sum);
     eng_vdwl += scale[1][1] * e_sum * ener_unit_cvt_factor;
   }
 
   if (vflag_global) {
     // Map the 9-component virial to the LAMMPS global 6 (xx, yy, zz, xy, xz,
     // yz), matching the standalone pair's index map.
-    const std::vector<double> model_virial = output_virial();
     const int comp[6] = {0, 4, 8, 3, 6, 7};
     for (int k = 0; k < 6; ++k) {
       virial[k] += scale[1][1] * model_virial[comp[k]] * ener_unit_cvt_factor;
@@ -756,7 +897,7 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   // graph of the first one, once its outputs are consumed, into the same
   // buffers; the rows of the ghost atoms of an extended node set are folded
   // onto their owners.
-  if (model_deviation.due()) {
+  if (deviation) {
     store_outputs(0);
     for (std::size_t kk = 0; kk < ensemble.size(); ++kk) {
       evaluate(ensemble[kk], nullptr);
@@ -775,15 +916,19 @@ std::vector<double> PairDeepMDKokkos<DeviceType>::output_virial() {
   // A compact canonical artifact returns the virial of the whole graph; the
   // per-node virial of the edge-input form sums over all nodes (local and
   // extended ghost) to the reduced virial of the edges of this rank.
+  const auto space = compact_graph.step_space();
   if (!canonical_graph) {
     Kokkos::parallel_reduce(
         "deepmd/kk:vsum",
-        Kokkos::RangePolicy<DeviceType>(0, compact_graph.nnode_model),
+        Kokkos::RangePolicy<DeviceType>(space, 0, compact_graph.nnode_model),
         NodeVirialSum<DeviceType>{9, d_atom_virial}, d_graph_virial);
   }
-  auto h_virial = Kokkos::create_mirror_view(d_graph_virial);
-  Kokkos::deep_copy(h_virial, d_graph_virial);
-  return std::vector<double>(h_virial.data(), h_virial.data() + 9);
+  std::vector<double> result(9);
+  Kokkos::View<double[9], Kokkos::HostSpace, Kokkos::MemoryUnmanaged> host(
+      result.data());
+  Kokkos::deep_copy(space, host, d_graph_virial);
+  space.fence("deepmd/kk:graph_virial");
+  return result;
 }
 
 template <class DeviceType>

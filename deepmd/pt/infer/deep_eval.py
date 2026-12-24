@@ -15,11 +15,6 @@ import numpy as np
 import torch
 
 from deepmd.dpmodel.common import PRECISION_DICT as NP_PRECISION_DICT
-from deepmd.dpmodel.output_def import (
-    ModelOutputDef,
-    OutputVariableCategory,
-    OutputVariableDef,
-)
 from deepmd.infer.deep_density import (
     DeepDensity,
 )
@@ -31,8 +26,7 @@ from deepmd.infer.deep_dos import (
 )
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
-    DeepEvalBackend,
-    _standardize_fparam_aparam,
+    FeatureEvaluator,
 )
 from deepmd.infer.deep_polar import (
     DeepGlobalPolar,
@@ -81,6 +75,9 @@ from deepmd.pt.utils.utils import (
 from deepmd.pt_expt.utils.auto_neighbor_list import (
     make_neighbor_list,
 )
+from deepmd.pt_expt.utils.vesin_search import (
+    VesinNeighborSearch,
+)
 from deepmd.utils.batch_size import (
     RetrySignal,
 )
@@ -107,6 +104,10 @@ if TYPE_CHECKING:
         NewPrimitiveNeighborList,
     )
 
+    from deepmd.dpmodel.output_def import (
+        ModelOutputDef,
+        OutputVariableDef,
+    )
     from deepmd.pt.model.model.model import (
         BaseModel,
     )
@@ -136,7 +137,7 @@ def _is_sezm_model_params(model_params: dict[str, Any]) -> bool:
     return False
 
 
-class DeepEval(DeepEvalBackend):
+class DeepEval(FeatureEvaluator):
     """PyTorch backend implementation of DeepEval.
 
     Parameters
@@ -184,7 +185,7 @@ class DeepEval(DeepEvalBackend):
         self.model_path = model_file
         self.neighbor_list = neighbor_list
         self._neighbor_graph_method = neighbor_graph_method
-        self._neighbor_skin = neighbor_skin
+        self._vesin_search = VesinNeighborSearch(skin=neighbor_skin)
         # data modifier, populated only for frozen .pth models that carry one
         self.modifier = None
         if str(self.model_path).endswith(".pt"):
@@ -340,7 +341,7 @@ class DeepEval(DeepEvalBackend):
                 method = nlist_backend
             configure(
                 make_neighbor_list(
-                    method, DEVICE, self._neighbor_skin, return_mode="edges"
+                    method, DEVICE, return_mode="edges", search=self._vesin_search
                 )
             )
             return
@@ -388,7 +389,7 @@ class DeepEval(DeepEvalBackend):
                     "explicitly supplied ASE neighbor_list; pass only one."
                 )
         self._nlist_builder = (
-            make_neighbor_list(nlist_backend, DEVICE, self._neighbor_skin)
+            make_neighbor_list(nlist_backend, DEVICE, search=self._vesin_search)
             if unsupported is None and not ase_provided
             else None
         )
@@ -583,24 +584,11 @@ class DeepEval(DeepEvalBackend):
             The output of the evaluation. The keys are the names of the output
             variables, and the values are the corresponding output arrays.
         """
-        # convert all of the input to numpy array
-        atom_types = np.array(atom_types, dtype=np.int32)
-        coords = np.array(coords)
-        if cells is not None:
-            cells = np.array(cells)
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords, atom_types, len(atom_types.shape) > 1
-        )
-        fparam, aparam = _standardize_fparam_aparam(
-            fparam,
-            aparam,
-            numb_test,
-            natoms,
-            self.get_dim_fparam(),
-            self.get_dim_aparam(),
+        coords, cells, atom_types, fparam, aparam, numb_test, natoms = (
+            self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
         if "grid" in kwargs and kwargs["grid"] is not None:
-            grid_input = np.array(kwargs["grid"])
+            grid_input = np.ascontiguousarray(kwargs["grid"])
             # the directional neighbor list is dense in ngrid x nall, so the
             # batching size proxy must account for the grid extent, not just
             # the atom count
@@ -644,103 +632,13 @@ class DeepEval(DeepEvalBackend):
                 coords,
                 cells,
                 atom_types,
-                np.array(kwargs["spin"]),
+                np.ascontiguousarray(kwargs["spin"]),
                 fparam,
                 aparam,
                 request_defs,
                 charge_spin,
             )
-        return dict(
-            zip(
-                [x.name for x in request_defs],
-                out,
-            )
-        )
-
-    def _get_request_defs(self, atomic: bool) -> list[OutputVariableDef]:
-        """Get the requested output definitions.
-
-        When atomic is True, all output_def are requested.
-        When atomic is False, only energy (tensor), force, and virial
-        are requested.
-
-        Parameters
-        ----------
-        atomic : bool
-            Whether to request the atomic output.
-
-        Returns
-        -------
-        list[OutputVariableDef]
-            The requested output definitions.
-        """
-        if atomic:
-            output_defs = list(self.output_def.var_defs.values())
-        else:
-            output_defs = [
-                x
-                for x in self.output_def.var_defs.values()
-                if x.category
-                in (
-                    OutputVariableCategory.OUT,
-                    OutputVariableCategory.REDU,
-                    OutputVariableCategory.DERV_R,
-                    OutputVariableCategory.DERV_C_REDU,
-                    OutputVariableCategory.DERV_R_DERV_R,
-                )
-            ]
-        if not self.get_has_hessian():
-            output_defs = [
-                x
-                for x in output_defs
-                if x.category != OutputVariableCategory.DERV_R_DERV_R
-            ]
-        return output_defs
-
-    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
-        """Wrapper method with auto batch size.
-
-        Parameters
-        ----------
-        inner_func : Callable
-            the method to be wrapped
-        numb_test : int
-            number of tests
-        natoms : int
-            number of atoms
-
-        Returns
-        -------
-        Callable
-            the wrapper
-        """
-        if self.auto_batch_size is not None:
-
-            def eval_func(*args: Any, **kwargs: Any) -> Any:
-                return self.auto_batch_size.execute_all(
-                    inner_func, numb_test, natoms, *args, **kwargs
-                )
-
-        else:
-            eval_func = inner_func
-        return eval_func
-
-    def _get_natoms_and_nframes(
-        self,
-        coords: np.ndarray,
-        atom_types: np.ndarray,
-        mixed_type: bool = False,
-    ) -> tuple[int, int]:
-        if mixed_type:
-            natoms = len(atom_types[0])
-        else:
-            natoms = len(atom_types)
-        if natoms == 0:
-            assert coords.size == 0
-        else:
-            coords = np.reshape(np.array(coords), [-1, natoms * 3])
-        nframes = coords.shape[0]
-        return natoms, nframes
+        return self._named_outputs(request_defs, out)
 
     def _eval_model(
         self,
@@ -758,7 +656,7 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
@@ -772,14 +670,9 @@ class DeepEval(DeepEvalBackend):
             dtype=torch.long,
             device=DEVICE,
         )
-        if cells is not None:
-            box_input = torch.tensor(
-                cells.reshape([nframes, 3, 3]).astype(prec),
-                dtype=GLOBAL_PT_FLOAT_PRECISION,
-                device=DEVICE,
-            )
-        else:
-            box_input = None
+        box_input = self._vesin_search.upload_cells(
+            cells, DEVICE, GLOBAL_PT_FLOAT_PRECISION
+        )
         if fparam is not None:
             fparam_input = to_torch_tensor(
                 fparam.reshape(nframes, self.get_dim_fparam())
@@ -796,9 +689,7 @@ class DeepEval(DeepEvalBackend):
             charge_spin_input = to_torch_tensor(charge_spin.reshape(nframes, 2))
         else:
             charge_spin_input = None
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C for x in request_defs
-        )
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
         if self._nlist_builder is not None:
             batch_output = self._eval_lower_strategy(
                 coord_input,
@@ -926,7 +817,7 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
@@ -966,9 +857,7 @@ class DeepEval(DeepEvalBackend):
         else:
             charge_spin_input = None
 
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C_REDU for x in request_defs
-        )
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
         batch_output = model(
             coord_input,
             type_input,
@@ -1018,7 +907,7 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
@@ -1059,9 +948,7 @@ class DeepEval(DeepEvalBackend):
         else:
             charge_spin_input = None
 
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C_REDU for x in request_defs
-        )
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
         batch_output = model(
             coord_input,
             type_input,
@@ -1081,32 +968,6 @@ class DeepEval(DeepEvalBackend):
         out = batch_output[pt_name].reshape(density_shape).detach().cpu().numpy()
         results.append(out)
         return tuple(results)
-
-    def _get_output_shape(
-        self, odef: OutputVariableDef, nframes: int, natoms: int
-    ) -> list[int]:
-        if odef.category == OutputVariableCategory.DERV_C_REDU:
-            # virial
-            return [nframes, *odef.shape[:-1], 9]
-        elif odef.category == OutputVariableCategory.REDU:
-            # energy
-            return [nframes, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_C:
-            # atom_virial
-            return [nframes, *odef.shape[:-1], natoms, 9]
-        elif odef.category == OutputVariableCategory.DERV_R:
-            # force
-            return [nframes, *odef.shape[:-1], natoms, 3]
-        elif odef.category == OutputVariableCategory.OUT:
-            # atom_energy, atom_tensor
-            # Something wrong here?
-            # return [nframes, *shape, natoms, 1]
-            return [nframes, natoms, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_R_DERV_R:
-            return [nframes, 3 * natoms, 3 * natoms]
-            # return [nframes, *odef.shape, 3 * natoms, 3 * natoms]
-        else:
-            raise RuntimeError("unknown category")
 
     def eval_typeebd(self) -> np.ndarray:
         """Evaluate output of type embedding network by using this model.
@@ -1214,53 +1075,28 @@ class DeepEval(DeepEvalBackend):
         """
         return self.dp.model["Default"]
 
-    def eval_descriptor(
+    def _check_embedding(self, charge_spin: np.ndarray | None) -> None:
+        if self._has_spin:
+            raise NotImplementedError(
+                "eval_embedding is not supported for spin models in the PyTorch backend."
+            )
+        if not hasattr(self.dp.model["Default"], "forward_embedding"):
+            raise NotImplementedError(
+                "eval_embedding requires a model frozen with forward_embedding "
+                "support. Please re-freeze the model with a newer DeePMD-kit version."
+            )
+
+    def _eval_feature(
         self,
+        feature: str,
         coords: np.ndarray,
         cells: np.ndarray | None,
         atom_types: np.ndarray,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
+        fparam: np.ndarray | None,
+        aparam: np.ndarray | None,
+        charge_spin: np.ndarray | None,
         **kwargs: Any,
     ) -> np.ndarray:
-        """Evaluate descriptors by using this DP.
-
-        .. deprecated::
-            Use :meth:`eval_embedding` instead, which returns the descriptor
-            together with the atomic and structural features in a single
-            forward pass. This method is a thin wrapper kept for compatibility.
-            For models frozen before ``forward_embedding`` existed, it falls
-            back to the descriptor hook baked into that TorchScript module.
-
-        Parameters
-        ----------
-        coords
-            The coordinates of atoms.
-            The array should be of size nframes x natoms x 3
-        cells
-            The cell of the region.
-            If None then non-PBC is assumed, otherwise using PBC.
-            The array should be of size nframes x 9
-        atom_types
-            The atom types
-            The list should contain natoms ints
-        fparam
-            The frame parameter.
-            The array can be of size :
-            - nframes x dim_fparam.
-            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
-        aparam
-            The atomic parameter
-            The array can be of size :
-            - nframes x natoms x dim_aparam.
-            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
-            - dim_aparam. Then all frames and atoms are provided with the same aparam.
-
-        Returns
-        -------
-        descriptor
-            Descriptors.
-        """
         model = self.dp.model["Default"]
         if not hasattr(model, "forward_embedding"):
             return self._eval_legacy_feature(
@@ -1269,90 +1105,15 @@ class DeepEval(DeepEvalBackend):
                 atom_types,
                 fparam,
                 aparam,
-                enable_hook=model.set_eval_descriptor_hook,
-                read_feature=model.eval_descriptor,
+                enable_hook=getattr(model, f"set_eval_{feature}_hook"),
+                read_feature=getattr(model, f"eval_{feature}"),
+                charge_spin=charge_spin,
                 **kwargs,
             )
-        descriptor, _, _ = self.eval_embedding(
-            coords,
-            cells,
-            atom_types,
-            fparam=fparam,
-            aparam=aparam,
-            dtype="native",
-            **kwargs,
+        outputs = self.eval_embedding(
+            coords, cells, atom_types, fparam, aparam, charge_spin, dtype="native"
         )
-        return descriptor
-
-    def eval_fitting_last_layer(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        """Evaluate fitting before last layer by using this DP.
-
-        .. deprecated::
-            Use :meth:`eval_embedding` instead, which returns this activation as
-            the ``atomic_feature`` output. This method is a thin wrapper kept
-            for compatibility. For models frozen before ``forward_embedding``
-            existed, it falls back to the fitting-last-layer hook baked into
-            that TorchScript module.
-
-        Parameters
-        ----------
-        coords
-            The coordinates of atoms.
-            The array should be of size nframes x natoms x 3
-        cells
-            The cell of the region.
-            If None then non-PBC is assumed, otherwise using PBC.
-            The array should be of size nframes x 9
-        atom_types
-            The atom types
-            The list should contain natoms ints
-        fparam
-            The frame parameter.
-            The array can be of size :
-            - nframes x dim_fparam.
-            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
-        aparam
-            The atomic parameter
-            The array can be of size :
-            - nframes x natoms x dim_aparam.
-            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
-            - dim_aparam. Then all frames and atoms are provided with the same aparam.
-
-        Returns
-        -------
-        fitting
-            Fitting output before last layer.
-        """
-        model = self.dp.model["Default"]
-        if not hasattr(model, "forward_embedding"):
-            return self._eval_legacy_feature(
-                coords,
-                cells,
-                atom_types,
-                fparam,
-                aparam,
-                enable_hook=model.set_eval_fitting_last_layer_hook,
-                read_feature=model.eval_fitting_last_layer,
-                **kwargs,
-            )
-        _, atomic_feature, _ = self.eval_embedding(
-            coords,
-            cells,
-            atom_types,
-            fparam=fparam,
-            aparam=aparam,
-            dtype="native",
-            **kwargs,
-        )
-        return atomic_feature
+        return outputs[0 if feature == "descriptor" else 1]
 
     def _eval_legacy_feature(
         self,
@@ -1398,108 +1159,6 @@ class DeepEval(DeepEvalBackend):
             if not retry:
                 return to_numpy_array(feature)
 
-    def eval_embedding(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
-        charge_spin: np.ndarray | None = None,
-        dtype: str = "fp32",
-        **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Evaluate the descriptor, atomic feature, and structural feature.
-
-        A single forward pass produces all three embeddings without any
-        force or virial autograd. The descriptor is the per-atom
-        local-environment representation; the atomic feature is the activation
-        after the last fitting hidden layer; the structural feature is the
-        masked atom-sum of the atomic feature, a whole-structure summary. For
-        models with a single shared fitting network, projecting the structural
-        feature through the fitting output layer reproduces the (bias-free)
-        total energy. The output precision is selected by ``dtype`` and
-        defaults to float32.
-
-        Parameters
-        ----------
-        coords
-            The coordinates of atoms.
-            The array should be of size nframes x natoms x 3
-        cells
-            The cell of the region.
-            If None then non-PBC is assumed, otherwise using PBC.
-            The array should be of size nframes x 9
-        atom_types
-            The atom types
-            The list should contain natoms ints
-        fparam
-            The frame parameter.
-            The array can be of size :
-            - nframes x dim_fparam.
-            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
-        aparam
-            The atomic parameter
-            The array can be of size :
-            - nframes x natoms x dim_aparam.
-            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
-            - dim_aparam. Then all frames and atoms are provided with the same aparam.
-        charge_spin
-            The frame-level charge and spin conditions.
-            The array should be of size nframes x 2
-        dtype
-            Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``.
-
-        Returns
-        -------
-        descriptor
-            The per-atom descriptor, of size nframes x natoms x dim_descriptor.
-        atomic_feature
-            The per-atom last hidden activation, of size
-            nframes x natoms x dim_hidden.
-        structural_feature
-            The per-structure pooled feature, of size nframes x dim_hidden.
-
-        Raises
-        ------
-        NotImplementedError
-            If the loaded model does not support embedding extraction.
-        """
-        if self._has_spin:
-            raise NotImplementedError(
-                "eval_embedding is not supported for spin models in the "
-                "PyTorch backend."
-            )
-        if dtype not in ("fp32", "fp64", "native"):
-            raise ValueError("dtype must be one of 'fp32', 'fp64', or 'native'.")
-        if not hasattr(self.dp.model["Default"], "forward_embedding"):
-            raise NotImplementedError(
-                "eval_embedding requires a model frozen with forward_embedding "
-                "support. Please re-freeze the model with a newer DeePMD-kit "
-                "version."
-            )
-        atom_types = np.array(atom_types, dtype=np.int32)
-        coords = np.array(coords)
-        if cells is not None:
-            cells = np.array(cells)
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords, atom_types, len(atom_types.shape) > 1
-        )
-        # Normalize shared parameter shorthand before auto batching. Otherwise
-        # a one-dimensional fparam/aparam is passed unchanged to every split,
-        # and _eval_embedding cannot reshape it to the split frame count.
-        fparam, aparam = _standardize_fparam_aparam(
-            fparam,
-            aparam,
-            numb_test,
-            natoms,
-            self.get_dim_fparam(),
-            self.get_dim_aparam(),
-        )
-        return self._eval_func(self._eval_embedding, numb_test, natoms)(
-            coords, cells, atom_types, fparam, aparam, charge_spin, dtype
-        )
-
     def _eval_embedding(
         self,
         coords: np.ndarray,
@@ -1520,7 +1179,7 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 

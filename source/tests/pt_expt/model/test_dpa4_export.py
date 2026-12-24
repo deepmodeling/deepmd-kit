@@ -691,18 +691,17 @@ def test_dpa4_freeze_to_pt2(tmp_path, lower_kind, expected_input_kind) -> None:
     deserialize_to_file(pt2_path, data, lower_kind=lower_kind)
     assert os.path.exists(pt2_path)
 
-    # 2. ZIP layout + metadata sanity. PyTorch's strict layout puts our
-    #    sidecars under ``model/extra/`` (PT2_EXTRA_PREFIX).
+    # JSON metadata and the binary MPI program occupy separate archive directories.
     with zipfile.ZipFile(pt2_path, "r") as zf:
         names = set(zf.namelist())
         meta = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
         if expected_input_kind == "graph":
-            assert "model/extra/forward_lower_with_comm.pt2" in names, (
+            assert "model/data/deepmd/forward_lower_with_comm.pt2" in names, (
                 "graph kind must embed the with-comm sidecar (multi-rank)"
             )
             assert meta["has_comm_artifact"] is True
         else:
-            assert "model/extra/forward_lower_with_comm.pt2" not in names, (
+            assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names, (
                 "nlist kind must stay single-artifact (dense lower is comm-less)"
             )
             assert meta["has_comm_artifact"] is False
@@ -1191,15 +1190,6 @@ def test_virtual_spin_graph_freeze_still_rejected(tmp_path) -> None:
         )
 
 
-# =============================================================================
-# Task 7: DeepEval graph fast path for the NATIVE-spin ``.pt2`` -- the frozen
-# artifact from Task 6 above must be evaluable through the public DeepPot API
-# (``deepmd.pt_expt.infer.deep_eval.DeepEval._eval_model_graph_spin``), NOT
-# just constructible.  Compares against the EAGER pt_expt
-# ``NativeSpinEnergyModel.forward`` on the SAME weights/system (rtol=atol=1e-10,
-# CPU fp64 -- project convention for same-math weight-copied parity).
-# =============================================================================
-
 _SPIN_EVAL_NATOMS = 6
 _SPIN_EVAL_ATYPES = np.array([0, 0, 0, 1, 1, 1], dtype=np.int32)  # Ni,Ni,Ni,O,O,O
 _SPIN_EVAL_COORDS = np.array(
@@ -1234,17 +1224,7 @@ _SPIN_EVAL_SPINS = np.array(
     reason="Set DP_TEST_SPIN_EXPORT=1 to run the native-spin AOTInductor check in CI.",
 )
 def test_deep_eval_graph_spin_parity(tmp_path) -> None:
-    """DeepEval on a graph-kind native-spin ``.pt2`` matches eager ``forward``.
-
-    Exercises ``DeepEval._eval_model_spin``'s ``lower_input_kind == "graph"``
-    branch end to end through the public ``DeepPot`` API: energy, force,
-    force_mag and (global) virial must reproduce the eager
-    ``NativeSpinEnergyModel.forward`` on the identical weights and system.
-    ``mask_mag`` is not exported by the graph ABI; the DeepEval adapter
-    synthesizes it from the artifact's ``use_spin`` metadata and the input
-    atom types (see ``_eval_model_graph_spin``), and this test asserts the
-    exact boolean mask through the public DeepPot API.
-    """
+    """The graph archive exposes eager energies, forces, virials and spin masks."""
     from deepmd.infer import (
         DeepPot,
     )

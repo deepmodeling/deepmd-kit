@@ -24,6 +24,12 @@ import numpy as np
 ATTN_RES_MODES = ("none", "independent", "dependent")
 
 
+def training_kernels_enabled(module: Any) -> bool:
+    """Check whether the backend supports the current training precision."""
+    policy = getattr(module, "_training_kernel_policy", None)
+    return policy is None or policy()
+
+
 def init_trunc_normal_fan_in_out(
     weight: np.ndarray,
     seed: int | list[int] | None,

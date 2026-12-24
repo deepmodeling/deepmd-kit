@@ -29,9 +29,6 @@ from deepmd.infer import (
 from deepmd.main import (
     parse_args,
 )
-from deepmd.pt.optimizer.hybrid_muon import (
-    adam_route_patterns,
-)
 from deepmd.pt_expt.entrypoints.main import (
     change_bias,
     freeze,
@@ -649,7 +646,7 @@ def test_task_increments_take_the_adam_path() -> None:
     """
     models, _ = multitask_models()
     model = models["gas"]
-    patterns = tuple(pattern.lower() for pattern in adam_route_patterns([model]))
+    patterns = tuple(pattern.lower() for pattern in model.adam_route_patterns())
     assert any(pattern.endswith("descriptor.task_weight.") for pattern in patterns)
     assert any(pattern.endswith("fitting_net.task_weight.") for pattern in patterns)
 

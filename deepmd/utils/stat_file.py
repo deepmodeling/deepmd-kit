@@ -715,54 +715,6 @@ def _replace_os_items(
     marker.path.unlink()
 
 
-def run_stat_on_chief(
-    action: Callable[[], None],
-    *,
-    is_chief: bool,
-    synchronize_failure: Callable[[bool], bool] | None,
-    operation: str,
-) -> None:
-    """Execute a statistics action on rank 0 and synchronize its outcome.
-
-    Parameters
-    ----------
-    action
-        Statistics operation executed only by the chief process.
-    is_chief
-        Whether the current process is the chief.
-    synchronize_failure
-        Backend callback that broadcasts the chief failure flag and returns
-        the synchronized value. ``None`` selects single-process execution.
-    operation
-        Human-readable operation name included in peer-rank errors.
-
-    Returns
-    -------
-    None
-
-    Raises
-    ------
-    Exception
-        Re-raises the original exception on the chief process.
-    RuntimeError
-        If the chief reports failure to a peer process.
-    """
-    completed = False
-    try:
-        if is_chief:
-            action()
-        completed = True
-    finally:
-        local_failure = not completed
-        failed = (
-            synchronize_failure(local_failure)
-            if synchronize_failure is not None
-            else local_failure
-        )
-        if failed and not local_failure:
-            raise RuntimeError(f"Rank 0 failed during {operation}; see rank-0 logs.")
-
-
 class _H5StatFile:
     """Own one HDF5 handle for a single statistics initialization scope."""
 

@@ -39,6 +39,10 @@ def make_base_atomic_model(
             """Return atomic-model-relative parameter name patterns for HybridMuon's AdamW path."""
             return []
 
+        def adamw_route_patterns(self) -> list[str]:
+            """Return atomic-model-relative explicit AdamW override patterns for HybridMuon."""
+            return []
+
         @abstractmethod
         def fitting_output_def(self) -> FittingOutputDef:
             """Get the output def of developer implemented atomic models."""

@@ -13,6 +13,12 @@
 #include "DeepPotPTExpt.h"
 #if defined(BUILD_PYTORCH)
 #include "../src/commonPTExpt.h"
+#ifdef DEEPMD_TEST_LMP_KOKKOS
+#include <c10/util/tempfile.h>
+#include <caffe2/serialize/inline_container.h>
+
+#include "../../lmp/pt2_metadata.h"
+#endif
 #endif
 #include "neighbor_list.h"
 #include "test_utils.h"
@@ -145,6 +151,46 @@ TYPED_TEST(TestPtExptReciprocalNlist, AmbiguousImagesRequireOneToOneMatching) {
   const deepmd::ptexpt::ReciprocalEdge reverse[]{{1, 0, 4}, {1, 0, 5}};
   EXPECT_TRUE(
       deepmd::ptexpt::reciprocal_images_match(forward, reverse, 2, coord));
+}
+
+TEST(TestPtExptMetadata, global_count_preserves_the_replay_slot) {
+  const std::string record = R"({
+    "graph_reads_n_global": true,
+    "canonical_slab": {"hops": 2, "node_bytes": 1024, "fixed_bytes": 65536}
+  })";
+#ifdef DEEPMD_TEST_LMP_KOKKOS
+  const auto archive = c10::make_tempfile("deepmd-pt2-");
+  {
+    caffe2::serialize::PyTorchStreamWriter writer(archive.name);
+    writer.writeRecord("extra/metadata.json", record.data(), record.size(),
+                       true);
+  }
+  const auto slab = LAMMPS_NS::detect_canonical_slab(archive.name);
+  EXPECT_EQ(slab.hops, 2);
+  EXPECT_EQ(slab.node_bytes, 1024);
+  EXPECT_EQ(slab.fixed_bytes, 65536);
+#endif
+  auto metadata = deepmd::ptexpt::parse_json(record);
+  auto count = deepmd::ptexpt::read_global_atom_count(metadata, torch::kCPU);
+  ASSERT_NE(count, nullptr);
+  EXPECT_TRUE(count->required({0, 1}));
+
+  metadata.obj_val["graph_neutral_requires_n_global"] =
+      deepmd::ptexpt::parse_json("false");
+  count = deepmd::ptexpt::read_global_atom_count(metadata, torch::kCPU);
+  ASSERT_NE(count, nullptr);
+  EXPECT_FALSE(count->required({0, 1}));
+  EXPECT_TRUE(count->required({1, 1}));
+
+  std::vector<torch::Tensor> inputs;
+  count->append(inputs, torch::tensor({3}, torch::kInt64));
+  const auto batch = torch::tensor({3, 5}, torch::kInt64);
+  count->append(inputs, batch);
+  count->set(8);
+  EXPECT_EQ(inputs.at(0).item<std::int64_t>(), 8);
+  EXPECT_TRUE(inputs.at(1).equal(batch));
+  count->set(0);
+  EXPECT_EQ(inputs.at(0).item<std::int64_t>(), 0);
 }
 
 TEST(TestPtExptMetadata, default_chg_spin_is_optional_when_dim_is_zero) {

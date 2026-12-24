@@ -610,13 +610,10 @@ class TestCellGraphDeviceRouting(unittest.TestCase):
         """The single-frame fused cell builder receives CPU inputs."""
         evaluator = self._make_evaluator()
         expected = mock.sentinel.graph
-        with (
-            mock.patch.object(evaluator, "_model_pair_excl", return_value=None),
-            mock.patch(
-                "deepmd.pt_expt.utils.cell_graph_builder.build_neighbor_graph_fused",
-                return_value=expected,
-            ) as builder,
-        ):
+        with mock.patch(
+            "deepmd.pt_expt.utils.cell_graph_builder.build_neighbor_graph_fused",
+            return_value=expected,
+        ) as builder:
             actual = evaluator._build_eval_graph(
                 np.zeros((1, 6)),
                 np.zeros((1, 2), dtype=np.int64),
@@ -632,13 +629,10 @@ class TestCellGraphDeviceRouting(unittest.TestCase):
         """The batched cell builder receives CPU inputs."""
         evaluator = self._make_evaluator()
         expected = mock.sentinel.graph
-        with (
-            mock.patch.object(evaluator, "_model_pair_excl", return_value=None),
-            mock.patch(
-                "deepmd.pt_expt.utils.cell_graph_builder.build_neighbor_graph_cell",
-                return_value=expected,
-            ) as builder,
-        ):
+        with mock.patch(
+            "deepmd.pt_expt.utils.cell_graph_builder.build_neighbor_graph_cell",
+            return_value=expected,
+        ) as builder:
             actual = evaluator._build_eval_graph(
                 np.zeros((2, 6)),
                 np.zeros((2, 2), dtype=np.int64),
@@ -1217,7 +1211,6 @@ class TestPtExptLoadPtNativeSpinDPA4(unittest.TestCase):
 
         dp = DeepPot(
             self.pt_path,
-            auto_batch_size=False,
             neighbor_graph_method="dense",
         )
         self.assertTrue(dp.has_spin)

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Kokkos domain-decomposition regressions for canonical energy models.
 
-The multi-block cases exchange halo features; the single-block case pads the
-extended graph without exchanging model features.
+Multi-block models exchange halo features. Single-block models can use the
+same partition to return ghost forces without exchanging model features.
 """
 
 import json
@@ -29,8 +29,9 @@ from write_lmp_data import (
 @pytest.mark.parametrize(
     "fixture", ["deeppot_dpa4c_canonical_multiblock", "deeppot_dpa4_canonical"]
 )
+@pytest.mark.parametrize("virtual", [False, True])
 def test_multiblock_halo_survives_neighbor_rebuild(
-    tmp_path: Path, fixture: str
+    tmp_path: Path, fixture: str, virtual: bool
 ) -> None:
     """Owned and ghost rows agree with one rank across rebuild and reuse."""
     if os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
@@ -51,7 +52,14 @@ def test_multiblock_halo_survives_neighbor_rebuild(
     # changing the owned prefix and invalidating the previous halo plan.
     coord[9, 0] = cell[0, 0] / 2 - 0.1
     data = tmp_path / "lattice.lmp"
-    write_lmp_data(box, coord, system["atype"].astype(int) + 1, data)
+    types = system["atype"].astype(int) + 1
+    options = []
+    if virtual:
+        # Interleave omitted owners and ghost images across swaps. Atom 10
+        # remains real and crosses the boundary at the second step.
+        types[::5] = 3
+        options = ["--pair-coeff", "* * O H NULL", "--mass3", "1"]
+    write_lmp_data(box, coord, types, data)
     with data.open("a") as stream:
         stream.write("\nVelocities\n\n")
         for atom in range(1, len(coord) + 1):
@@ -71,11 +79,15 @@ def test_multiblock_halo_survives_neighbor_rebuild(
                 "--neigh-every",
                 "2",
                 "--check-halo-cadence",
+                *options,
             ],
             timeout=600,
         )
         for ranks in (1, 2)
     )
+    if virtual:
+        np.testing.assert_array_equal(parallel["forces"][::5], 0.0)
+        np.testing.assert_array_equal(parallel["virials"][::5], 0.0)
     assert parallel["pe"] == pytest.approx(single["pe"], rel=1e-5, abs=1e-5)
     np.testing.assert_allclose(
         parallel["forces"], single["forces"], rtol=1e-4, atol=1e-5
@@ -88,7 +100,8 @@ def test_multiblock_halo_survives_neighbor_rebuild(
     )
 
 
-def test_single_block_padded_rows(tmp_path: Path) -> None:
+@pytest.mark.parametrize("every", [1, 2])
+def test_single_block_force_return(tmp_path: Path, every: int) -> None:
     if os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
         pytest.skip("requires the CUDA Kokkos plugin")
     model = (
@@ -109,7 +122,7 @@ def test_single_block_padded_rows(tmp_path: Path) -> None:
         model,
         nprocs=2,
         processors="2 1 1",
-        runner_args=["--kokkos", "--neigh-every", "1", "--check-padded-rows"],
+        runner_args=["--kokkos", "--neigh-every", str(every), "--check-domain-rows"],
         capture=True,
         timeout=180,
     )

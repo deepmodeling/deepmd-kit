@@ -129,6 +129,29 @@ if GLOBAL_CONFIG.get("cibuildwheel", "0") == "1" and platform.system() in (
 
 ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
 
+
+_DISPATCH_KEYS: dict[str, str] = {"cpu": "CPU", "cuda": "CUDA"}
+
+
+def has_op(op_name: str, device: str | torch.device = "cpu") -> bool:
+    """Return whether ``deepmd::<op_name>`` has a registered kernel for ``device``."""
+    dispatch_key = _DISPATCH_KEYS.get(torch.device(device).type)
+    if dispatch_key is None:
+        return False
+    ops = getattr(torch.ops, "deepmd", None)
+    packet = getattr(ops, op_name, None) if ops is not None else None
+    if not isinstance(packet, torch._ops.OpOverloadPacket):
+        return False
+    qualified = f"deepmd::{op_name}"
+    return bool(
+        torch._C._dispatch_has_kernel_for_dispatch_key(qualified, dispatch_key)
+        or torch._C._dispatch_has_kernel_for_dispatch_key(
+            qualified, "CompositeImplicitAutograd"
+        )
+    )
+
+
 __all__ = [
     "ENABLE_CUSTOMIZED_OP",
+    "has_op",
 ]

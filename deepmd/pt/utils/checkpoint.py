@@ -194,13 +194,10 @@ def import_training_state(
             lr=wrapper.train_infos["lr"],
             adam_betas=(beta1, beta2),
             flash_muon=False,
-            named_parameters=wrapper.named_parameters(),
-            adam_patterns=[
-                pattern
-                for model in wrapper.model.values()
-                for pattern in model.adam_route_patterns()
-            ],
             **config,
+        )
+        optimizer.set_param_names(
+            wrapper.named_parameters(), task_models=wrapper.model.values()
         )
         state = optimizer.state_dict()
         names = {

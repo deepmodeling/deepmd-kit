@@ -27,6 +27,9 @@ import deepmd.tf.op  # noqa: F401
 from deepmd.common import (
     symlink_prefix_files,
 )
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
 from deepmd.loggers.training import (
     format_training_message,
     format_training_message_per_task,
@@ -103,6 +106,7 @@ def _is_subdir(path: str, directory: str) -> bool:
 
 class DPTrainer:
     def __init__(self, jdata: dict, run_opt: Any, is_compress: bool = False) -> None:
+        validate_training_backend(jdata["training"], "tf")
         self.run_opt = run_opt
         self._init_param(jdata)
         self.is_compress = is_compress

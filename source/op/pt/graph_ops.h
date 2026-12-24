@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "fitting_plan.h"
+#include "fused_fitting.h"
 
 // DPA1 descriptor body (environment matrix, embedding MLP, moment, G^T G).
 // Returns (grrg, rot_mat, gr, edge_order, pair_table, pre2_saved, g_saved);
@@ -113,6 +114,21 @@ std::tuple<torch::Tensor, torch::Tensor> graph_fitting(
     torch::Tensor bias_atom_e,
     int64_t act);
 
+// Tiled energy and descriptor VJP with optional frozen transpose planes.
+torch::Tensor fitting_energy_gradient(torch::Tensor x,
+                                      torch::Tensor atype,
+                                      std::vector<torch::Tensor> ws,
+                                      std::vector<torch::Tensor> bs,
+                                      std::vector<int64_t> resnets,
+                                      torch::Tensor w_head,
+                                      torch::Tensor b_head,
+                                      torch::Tensor bias_atom_e,
+                                      int64_t act,
+                                      torch::Tensor seed,
+                                      int64_t tile,
+                                      const torch::Tensor& packed,
+                                      const std::vector<int64_t>& routes);
+
 // dE/d(x) from dE/d(atom_energy); consumes the saved pre-activations.
 torch::Tensor graph_fitting_backward(torch::Tensor d_e,
                                      torch::Tensor saved,
@@ -131,6 +147,12 @@ torch::Tensor graph_fitting_backward(torch::Tensor d_e,
 // are 16-byte aligned, as every torch allocation is; ``x`` and ``d_x`` may lie
 // at any float boundary. The weights, biases and head weight are contiguous
 // 16-byte aligned fp32 tensors on the current device (check_weights).
+// Propagate one run of nodes forward through the fitting network and head.
+// When ``input_stride`` exceeds ``input_width`` (e.g., 32-byte sector-aligned
+// descriptor rows), every row of ``x`` must be zero-padded over the tail
+// ``[input_width, input_stride)`` because vectorized stagers read full
+// ``float4`` chunks up to ``input_stride`` (matching ``forward_readout_kernel``
+// tail zeroing).
 void fitting_forward_range(cudaStream_t stream,
                            const FittingLayerPlan& plan,
                            const float* x,
@@ -146,9 +168,13 @@ void fitting_forward_range(cudaStream_t stream,
                            long run_nodes,
                            float* saved,
                            float* const activation[2],
-                           double* e);
+                           double* e,
+                           long input_stride = -1);
 
 // Propagate the head cotangent of one run of nodes back to the input.
+// When ``input_stride > input_width``, the tail ``[input_width, input_stride)``
+// of each ``d_x`` row is written as zero (matching the zero-padded first-layer
+// weight rows).
 void fitting_backward_range(cudaStream_t stream,
                             const FittingLayerPlan& plan,
                             const double* d_e,
@@ -161,7 +187,8 @@ void fitting_backward_range(cudaStream_t stream,
                             long run_nodes,
                             float* dh,
                             float* dh_next,
-                            float* d_x);
+                            float* d_x,
+                            long input_stride = -1);
 
 // Whether the fused fitting kernel serves a run of ``run_nodes`` nodes: an
 // input of at least one feature, one to eight hidden layers of one width it is
@@ -216,6 +243,17 @@ void fitting_fused_transpose(cudaStream_t stream,
                              const std::vector<torch::Tensor>& ws,
                              float* wt);
 
+// Check the shared weights once and bind their device addresses. The
+// returned parameter block borrows the weight and transpose storage.
+deepmd::FusedNetwork fitting_parameters(const FittingLayerPlan& plan,
+                                        const std::vector<torch::Tensor>& ws,
+                                        const std::vector<torch::Tensor>& bs,
+                                        const std::vector<int64_t>& resnets,
+                                        const torch::Tensor& w_head,
+                                        const torch::Tensor& b_head,
+                                        const torch::Tensor& bias_atom_e,
+                                        const float* wt);
+
 // Energy and input cotangent of one run of nodes in a single launch: the
 // forward, the head and the backward from the energy cotangent ``d_e``. The
 // results are bitwise those of fitting_forward_range followed by
@@ -226,7 +264,11 @@ void fitting_fused_transpose(cudaStream_t stream,
 // fitting_fused_transpose writes for the same weights, and
 // fitting_fused_serves holds for the network and for a run of ``run_nodes``
 // or more, or ``route`` is a fused route that fitting_route returned for a run
-// of ``run_nodes``. ``d_x`` may alias ``x``.
+// of ``run_nodes``. ``d_x`` may alias ``x``. When ``input_stride`` exceeds
+// ``input_width``, callers must ensure each row of ``x`` is zero-padded over
+// ``[input_width, input_stride)`` (as ``forward_readout_kernel`` writes), so
+// ``FusedInputColumns<S, true>`` and ``InputStager<Tile, true>`` can load full
+// ``float4`` vectors without per-column masking.
 void fitting_energy_gradient_range(cudaStream_t stream,
                                    const FittingLayerPlan& plan,
                                    const float* x,
@@ -245,7 +287,8 @@ void fitting_energy_gradient_range(cudaStream_t stream,
                                    float* saved,
                                    double* e,
                                    float* d_x,
-                                   int64_t route);
+                                   int64_t route,
+                                   long input_stride = -1);
 
 // Source-attributed per-node virial of a canonical graph from stored edge
 // cotangents, atom_virial[node] = sum(src=node) -g_e (x) edge_vec_e. The edge
@@ -263,8 +306,14 @@ torch::Tensor canonical_source_virial(const torch::Tensor& edge_gradient,
 // spans ``[row_ptr[f], row_ptr[f + 1])`` of the node axis.
 torch::Tensor frame_row_pointer(const torch::Tensor& n_node_per_frame);
 
-// Per-frame sum of an fp32 per-node virial with shape (N, 9), accumulated and
-// returned in fp64 with shape (nf, 3, 3).
+// Joint FP64 energy and virial reductions share precomputed frame offsets.
+std::pair<torch::Tensor, torch::Tensor> frame_energy_virial(
+    const torch::Tensor& energy,
+    const torch::Tensor& virial,
+    const torch::Tensor& offsets);
+
+// Per-frame sum of an fp32 or fp64 per-node virial with shape (N, 9),
+// accumulated and returned in fp64 with shape (nf, 3, 3).
 torch::Tensor frame_virial_sum(const torch::Tensor& node_virial,
                                const torch::Tensor& n_node_per_frame);
 

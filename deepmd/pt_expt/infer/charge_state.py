@@ -195,7 +195,7 @@ class ChargeStateFold:
         )
 
         from deepmd.pt_expt.utils.serialization import (
-            PT2_EXTRA_PREFIX,
+            PT2_BINARY_PREFIX,
         )
 
         self._constants = [str(name) for name in metadata["charge_state_constants"]]
@@ -210,7 +210,7 @@ class ChargeStateFold:
             )
         self.width = len(default_chg_spin)
 
-        entry = PT2_EXTRA_PREFIX + "charge_state.pt2"
+        entry = PT2_BINARY_PREFIX + "charge_state.pt2"
         with zipfile.ZipFile(model_file, "r") as zf:
             if entry not in zf.namelist():
                 raise ValueError(
@@ -224,7 +224,11 @@ class ChargeStateFold:
         self._archive = tempfile.NamedTemporaryFile(suffix=".pt2")
         self._archive.write(archive)
         self._archive.flush()
-        self._runner = aoti_load_package(self._archive.name)
+        self._runner = aoti_load_package(
+            self._archive.name,
+            run_single_threaded=True,
+            device_index=device.index if device.index is not None else -1,
+        )
         self._target = target
         self._device = device
         self._applied: tuple[float, ...] | None = None
@@ -263,6 +267,22 @@ class ChargeStateFold:
             return None
         return cls(model_file, metadata, target, device)
 
+    @property
+    def current(self) -> tuple[float, ...] | None:
+        """Return the condition in the active constant buffer."""
+        return self._applied
+
+    def resolve(self, charge_spin: Any) -> tuple[float, ...]:
+        """Reuse the validated state when a frame repeats the active condition."""
+        if self._applied is not None:
+            values = np.asarray(charge_spin, dtype=np.float64)
+            if (
+                values.size == self.width
+                and tuple(values.reshape(-1).tolist()) == self._applied
+            ):
+                return self._applied
+        return single_charge_state(charge_spin, self.width)
+
     def apply(self, charge_spin: tuple[float, ...]) -> None:
         """Rebuild the tables for a condition and write them over the constants.
 
@@ -285,6 +305,18 @@ class ChargeStateFold:
         """
         if charge_spin == self._applied:
             return
+        # AOTI loads constants on the legacy stream. Outstanding replays,
+        # the table rebuild and the next caller may all use other streams.
+        if self._device.type == "cuda":
+            with torch.cuda.device(self._device):
+                torch.cuda.synchronize(self._device)
+                self._replace_tables(charge_spin)
+                torch.cuda.synchronize(self._device)
+        else:
+            self._replace_tables(charge_spin)
+        self._applied = charge_spin
+
+    def _replace_tables(self, charge_spin: tuple[float, ...]) -> None:
         # The rebuild consumes the condition in the (1, width) float32 layout
         # the inference lower would receive.
         tables = self._runner(
@@ -298,8 +330,9 @@ class ChargeStateFold:
             )
         # An unnamed output belongs to a mechanism this model has disabled and
         # has no constant to reach.
+        if self._device.type == "cuda":
+            torch.cuda.synchronize(self._device)
         self._target.load_constants(
             {name: table for name, table in zip(self._constants, tables) if name},
             check_full_update=False,
         )
-        self._applied = charge_spin

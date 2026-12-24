@@ -17,13 +17,15 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.atomic_model.base_atomic_model import (
     BaseAtomicModel,
 )
+from deepmd.dpmodel.atomic_model.dp_atomic_model import (
+    DPAtomicModel,
+)
 from deepmd.dpmodel.model.make_model import make_model as make_model_dp
 from deepmd.dpmodel.output_def import (
     OutputVariableDef,
 )
 from deepmd.dpmodel.utils.neighbor_graph import (
     PME_MESH,
-    compact_nodes,
     expand_node_values,
     flatten_topologies,
     unflatten_topologies,
@@ -33,24 +35,32 @@ from deepmd.pt_expt.common import (
     torch_module,
 )
 from deepmd.pt_expt.kernels.utils import (
+    cuda_train_level,
     fused_energy_force_enabled,
     fused_operators_enabled,
 )
 from deepmd.pt_expt.utils.graph_builder import (
     build_neighbor_graph_for_method,
-    build_ragged_neighbor_graph,
     resolve_neighbor_graph_method,
 )
 from deepmd.pt_expt.utils.graph_csr import (
     validate_graph_csr_for_export,
 )
 
+from .batch_graph import (
+    forward_batch_graph,
+)
 from .edge_transform_output import (
     fit_output_to_model_output_graph,
     releaf_topologies,
 )
 from .transform_output import (
     fit_output_to_model_output,
+)
+from .vacuum import (
+    cached_vacuum_bias,
+    static_vacuum_bias,
+    uses_fp64_vacuum,
 )
 
 if TYPE_CHECKING:
@@ -114,9 +124,18 @@ def fused_atom_bias(atomic_model: Any, learned: Any) -> torch.Tensor:
     torch.Tensor
         Energy bias with shape ``(ntypes,)`` in eV.
     """
-    atom_bias = learned.fitting_net.bias_atom_e[:, 0] + atomic_model.out_bias[0, :, 0]
+    fitting = learned.fitting_net
+    static = uses_fp64_vacuum(learned)
+    bias = cached_vacuum_bias(learned) if static else fitting.bias_atom_e
+    atom_bias = bias[:, 0] + atomic_model.out_bias[0, :, 0]
     if learned is not atomic_model:
         atom_bias = atom_bias + learned.out_bias[0, :, 0]
+    # Tracing and autograd require tensor operations on the live parameters.
+    if not static and fitting.vacuum_ref and fitting.uniform_conditioning():
+        descriptor, site_energy = learned._vacuum_descriptor_and_energy()
+        atom_bias = atom_bias - fitting.vacuum_property(descriptor)[:, 0]
+        if site_energy is not None:
+            atom_bias = atom_bias - site_energy[:, 0].to(atom_bias)
     return atom_bias
 
 
@@ -126,32 +145,26 @@ def _fused_energy_force_graph(
     atype: torch.Tensor,
     do_atomic_virial: bool,
     spin: torch.Tensor | None = None,
+    charge_spin: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor] | None:
-    """End-to-end energy / force / virial via fused inference operators.
+    """Resolve the learned component and optional analytical potential once.
 
-    At ``DP_CUDA_INFER >= 2``, a descriptor that exposes
-    ``fused_energy_force_graph`` (the DPA1 ``se_atten``, attention-free family)
-    emits descriptor, fitting, analytic descriptor-backward, and CSR
-    force/virial custom operators. Force is returned as a value, so the graph
-    carries no autograd tape. The descriptor owns backend eligibility and kernel
-    dispatch (embedding-MLP vs tabulated); this routine only assembles the flat
-    model dict. Returns the same keys as
-    :func:`fit_output_to_model_output_graph`, or ``None`` when no descriptor
-    fused path applies -- the caller then uses the level-1 autograd lower.
-
-    The atomic model answers what the pipeline evaluates
-    (``fused_decomposition``): its learned descriptor-fitting part and, for a
-    bridged composition, the analytical pair potential that the descriptor's
-    edge scan evaluates alongside. Masks and graph preparation stay with the
-    atomic model itself, which owns the exclusions.
+    The descriptor owns the supported layouts and kernel dispatch. Training
+    consumes live weights and returns differentiable physical outputs.
+    Inference uses the atomic model's masks and folded reference bias.
     """
     am = model.atomic_model
     parts = am.fused_decomposition()
-    if parts is None or parts[0].has_long_range():
+    if parts is None or parts[0] is None or parts[0].has_long_range():
         # The descriptor pipelines evaluate no long-range module.
         return None
     learned, pair_potential = parts
     desc, fit = learned.descriptor, learned.fitting_net
+    if model.training:
+        train = getattr(desc, "fused_energy_force_train_graph", None)
+        if train is None:
+            return None
+        return train(model, parts, graph, atype, charge_spin)
     fused = getattr(desc, "fused_energy_force_graph", None)
     if fused is None:
         return None
@@ -161,10 +174,6 @@ def _fused_energy_force_graph(
         return None
     graph, atype, output_mask = am._prepare_graph_inputs(graph, atype)
     atom_bias = fused_atom_bias(am, learned)
-    if fit.vacuum_ref:
-        # The fused operators see the real atoms alone; the vacuum reference
-        # of every type is a constant here and enters through the bias.
-        atom_bias = atom_bias - fit.vacuum_property(learned.vacuum_descriptor())[:, 0]
     pair = {} if pair_potential is None else {"pair_table": pair_potential.pair_table}
     out = fused(
         fit,
@@ -620,6 +629,14 @@ def make_model(
 
     @torch_module
     class CM(DPModel, *T_Bases):
+        def fold_vacuum_reference(self) -> None:
+            """Fold static deployment biases before resolving conditioned tables."""
+            for atomic in self.modules():
+                if isinstance(atomic, DPAtomicModel) and uses_fp64_vacuum(atomic):
+                    atomic.fitting_net.bias_atom_e = static_vacuum_bias(atomic)
+                    atomic.fitting_net.vacuum_ref = False
+            super().fold_vacuum_reference()
+
         @property  # type: ignore[override]
         def min_nbor_dist(self) -> float | None:
             """Minimum neighbor distance, stored as a buffer (survives serialization).
@@ -733,6 +750,7 @@ def make_model(
             spin: torch.Tensor | None = None,
             comm_dict: "dict[str, torch.Tensor] | BorderPlan | None" = None,
             topologies: dict[str, Any] | None = None,
+            n_global: torch.Tensor | None = None,
         ) -> dict[str, torch.Tensor]:
             """Graph-native lower with autograd force/virial (dpa1/se_atten concat-tebd, attention included).
 
@@ -759,6 +777,9 @@ def make_model(
                 (N,) flat local-plus-halo atom types, ``N == sum(n_node)``.
             n_node
                 (nf,) per-frame total node counts, including halo nodes.
+            n_global
+                Optional global owned counts with shape ``(nf,)`` for intensive
+                quantities. These counts never select owned rows.
             n_local
                 (nf,) per-frame owned node counts for multi-rank inference.
                 When given, ghost rows (index ``>= n_local[frame]``) are
@@ -845,8 +866,6 @@ def make_model(
                 NeighborGraph,
             )
 
-            # make edge_vec the autograd leaf for the energy backward
-            edge_vec = edge_vec.detach().requires_grad_(True)
             if topologies:
                 if comm_dict is not None:
                     raise NotImplementedError(
@@ -868,23 +887,29 @@ def make_model(
                 edge_vec=edge_vec,
                 edge_mask=edge_mask,
                 n_local=n_local,
+                n_global=n_global,
                 destination_order=destination_order,
                 destination_row_ptr=destination_row_ptr,
                 source_order=source_order,
                 source_row_ptr=source_row_ptr,
                 destination_sorted=destination_sorted,
             )
-            # Level 2 emits force as a value through the inference-only custom
-            # operator pipeline. Ineligible models use the autograd lower.
-            # The fused pipeline emits the magnetic force as a value for a
-            # descriptor that declares native spin, and returns nothing when it
-            # cannot serve the request at all.
-            if not self.training and fused_energy_force_enabled():
+            if (not self.training and fused_energy_force_enabled()) or (
+                self.training
+                and cuda_train_level() == 2
+                and fparam is None
+                and aparam is None
+                and spin is None
+                and comm_dict is None
+                and not topologies
+                and not do_atomic_virial
+            ):
                 fused = _fused_energy_force_graph(
-                    self, graph, atype, do_atomic_virial, spin
+                    self, graph, atype, do_atomic_virial, spin, charge_spin
                 )
                 if fused is not None:
                     return fused
+            graph.edge_vec = edge_vec.detach().requires_grad_(True)
             atomic_ret = self.atomic_model.forward_common_atomic_graph(
                 graph,
                 atype,
@@ -1037,16 +1062,7 @@ def make_model(
             if method is None:
                 method = resolve_neighbor_graph_method("auto", coord.device)
             pair_excl = getattr(self.atomic_model, "pair_excl", None)
-            graph = build_ragged_neighbor_graph(
-                method,
-                coord,
-                atype,
-                n_node,
-                box,
-                self.get_rcut(),
-                pair_excl,
-            )
-            self.observe_contacts(graph, atype)
+            graph = forward_batch_graph(self, method, coord, atype, box, n_node).graph
             topologies = self.atomic_model.build_topologies(
                 coord.detach(),
                 graph.n_node,
@@ -1141,7 +1157,6 @@ def make_model(
                     "neighbor_graph_method requires a mixed_types descriptor with a "
                     "graph lower (e.g. dpa1 attn_layer=0)"
                 )
-            rcut = self.get_rcut()
             # CSR pre-sort serves the compressed-DPA1 fused kernels only,
             # which run for plain models alone; probe via the atomic model's
             # own descriptor, which a composition does not have.
@@ -1153,21 +1168,11 @@ def make_model(
                 and _desc.get_geo_compress()
             )
             pair_excl = self.atomic_model.pair_excl
-            ng = build_neighbor_graph_for_method(
-                method, cc, atype, bb, rcut, pair_excl, with_csr=with_csr
+            ng, atype_flat, node_index = forward_batch_graph(
+                self, method, cc, atype, bb, None, with_csr=with_csr
             )
             nf, nloc = atype.shape[:2]
             n_padded = nf * nloc
-            atype_flat = atype.reshape(n_padded)
-            # A batch of unequal atom counts arrives padded to a common width
-            # with phantom atoms (atype < 0). The builders leave them out of
-            # every edge, so dropping them from the node axis costs nothing and
-            # spares the network from evaluating them. On a batch of uniform
-            # atom count the mask is all true and this is a renumbering by the
-            # identity.
-            ng, node_index = compact_nodes(ng, atype_flat >= 0)
-            atype_flat = atype_flat[node_index]
-            self.observe_contacts(ng, atype_flat)
             # graph-lower ABI: aparam/spin are FLAT on the node axis, (N, nda)/(N, 3).
             ap_flat = (
                 ap.reshape(n_padded, self.get_dim_aparam())[node_index]
@@ -1248,7 +1253,7 @@ def make_model(
                         charge_spin=charge_spin,
                         method=method,
                         pair_excl=pair_excl,
-                        rcut=rcut,
+                        rcut=self.get_rcut(),
                         create_graph=self.training,
                     )
             return model_predict
@@ -1412,6 +1417,7 @@ def make_model(
             charge_spin: torch.Tensor | None = None,
             destination_sorted: bool = False,
             topologies: dict[str, Any] | None = None,
+            n_global: torch.Tensor | None = None,
             **make_fx_kwargs: Any,
         ) -> torch.nn.Module:
             """make_fx trace of ``forward_common_lower_graph`` with ``edge_vec``
@@ -1450,6 +1456,8 @@ def make_model(
                 :func:`~deepmd.dpmodel.utils.neighbor_graph.flatten_topologies`
                 after ``charge_spin``; a model reading topologies carries no
                 native spin.
+            n_global
+                Optional global owned counts, the last input when present.
             **make_fx_kwargs
                 Extra keyword arguments forwarded to ``make_fx``
                 (e.g. ``tracing_mode="symbolic"``).
@@ -1477,8 +1485,9 @@ def make_model(
             )
             model = self
 
-            if topologies:
-                topology_names = tuple(topologies)
+            if topologies or n_global is not None:
+                topology_names = tuple(topologies or {})
+                reads_global = n_global is not None
 
                 def fn_topologies(
                     atype: torch.Tensor,
@@ -1496,7 +1505,8 @@ def make_model(
                     charge_spin: torch.Tensor | None,
                     *topology_vals: torch.Tensor,
                 ) -> dict[str, torch.Tensor]:
-                    topologies = unflatten_topologies(topology_names, topology_vals)
+                    fields = topology_vals[:-1] if reads_global else topology_vals
+                    topologies = unflatten_topologies(topology_names, fields)
                     if PME_MESH in topologies:
                         # A real FFT on an even grid has one more frequency
                         # than half the grid width. Expose the positive pair
@@ -1525,7 +1535,8 @@ def make_model(
                         fparam=fparam,
                         aparam=aparam,
                         charge_spin=charge_spin,
-                        topologies=topologies,
+                        topologies=topologies or None,
+                        n_global=topology_vals[-1] if reads_global else None,
                     )
 
                 return make_fx(fn_topologies, **make_fx_kwargs)(
@@ -1542,7 +1553,8 @@ def make_model(
                     fparam,
                     aparam,
                     charge_spin,
-                    *flatten_topologies(topologies),
+                    *flatten_topologies(topologies or {}),
+                    *((n_global,) if reads_global else ()),
                 )
 
             def fn(

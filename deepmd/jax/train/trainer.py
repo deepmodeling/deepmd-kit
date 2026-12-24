@@ -77,9 +77,15 @@ from deepmd.dpmodel.train.ema import (
     get_ema_checkpoint_prefix,
     get_ema_validation_log_path,
 )
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
 from deepmd.dpmodel.train.inference import (
     infer_env_defaults,
     scoped_env_defaults,
+)
+from deepmd.dpmodel.train.trainer import (
+    run_on_chief,
 )
 from deepmd.dpmodel.train.validation import (
     resolve_best_checkpoint_dir,
@@ -175,7 +181,6 @@ from deepmd.utils.model_stat import (
 from deepmd.utils.stat_file import (
     StatFileSpec,
     open_stat_file,
-    run_stat_on_chief,
     stat_file_specs_by_task,
 )
 
@@ -215,6 +220,7 @@ class DPTrainer(AbstractTrainer):
         self.shared_links = shared_links
         self.restart_training = restart is not None
         self.training_param = jdata["training"]
+        validate_training_backend(self.training_param, "jax")
         self.optimizer_params = deepcopy(jdata.get("optimizer", {"type": "Adam"}))
         self._portable_training: dict[str, Any] | None = None
         self.validating_param = jdata.get("validating", {}) or {}
@@ -1052,7 +1058,7 @@ class DPTrainer(AbstractTrainer):
         *,
         operation: str,
     ) -> None:
-        """Run one statistics action on rank 0 and propagate failure status."""
+        """Run an action on rank 0 and propagate failure status."""
         synchronize_failure: Callable[[bool], bool] | None = None
         if self.rank_context.world_size > 1:
             from jax.experimental import (
@@ -1071,7 +1077,7 @@ class DPTrainer(AbstractTrainer):
 
             synchronize_failure = broadcast_failure
 
-        run_stat_on_chief(
+        run_on_chief(
             action,
             is_chief=self.rank_context.is_chief,
             synchronize_failure=synchronize_failure,

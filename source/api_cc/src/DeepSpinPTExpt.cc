@@ -250,7 +250,7 @@ void DeepSpinPTExpt::init(const std::string& model,
     try {
       with_comm_tempfile_ = std::make_unique<deepmd::ptexpt::TempFile>(
           deepmd::ptexpt::TempFile::from_zip_entry(
-              model, "extra/forward_lower_with_comm.pt2"));
+              model, "forward_lower_with_comm.pt2"));
       with_comm_loader =
           std::make_unique<torch::inductor::AOTIModelPackageLoader>(
               with_comm_tempfile_->path(), "model", false, 1,

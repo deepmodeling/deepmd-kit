@@ -670,11 +670,8 @@ class TestDpa2GraphLower:
         model = self._make_model().to("cpu")
         model.eval()
 
-        compiled_lower, buf_order = _trace_and_compile_graph(
-            model, None, None, None, None
-        )
+        compiled_lower = _trace_and_compile_graph(model, None, None, None, None)
         assert isinstance(compiled_lower, torch.nn.Module)
-        assert buf_order == ()
 
         sample = build_synthetic_graph_inputs(
             model,
@@ -963,7 +960,7 @@ class TestDpa2GraphLower:
         model = self._make_model(repinit_nsel=10, repformer_nsel=6).to("cpu")
         model.eval()
 
-        compiled_lower, _ = _trace_and_compile_graph(model, None, None, None, None)
+        compiled_lower = _trace_and_compile_graph(model, None, None, None, None)
 
         sample = build_synthetic_graph_inputs(
             model,
@@ -1082,7 +1079,7 @@ class TestDpa2GraphLower:
         )
 
         # (b) compiled-training path (fparam threaded through the compile)
-        compiled_lower, _ = _trace_and_compile_graph(model, fp, None, None, None)
+        compiled_lower = _trace_and_compile_graph(model, fp, None, None, None)
         compiled_out = compiled_lower(
             atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs, None
         )

@@ -468,7 +468,7 @@ def test_pt_expt_distributed_statistics_failure_reaches_peer_rank() -> None:
         ),
         pytest.raises(RuntimeError, match="Rank 0 failed during statistics"),
     ):
-        trainer._run_stat_on_chief(action, operation="statistics initialization")
+        trainer._run_on_chief(action, operation="statistics initialization")
 
     action.assert_not_called()
 

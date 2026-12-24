@@ -234,7 +234,8 @@ class TestDPA4C:
             mapping,
         )
         calls = 0
-        graph_output, rotation = self.descriptor.call_graph(graph, atype_local)
+        features = self.descriptor.call_graph(graph, atype_local)
+        graph_output, rotation = features.invariant, features.rot_mat
         assert calls == 1
         assert rotation is None
         np.testing.assert_allclose(
@@ -865,7 +866,7 @@ class TestDPA4C:
             seed=43,
         )
         graph, atype_local = build_graph(descriptor)
-        reference, _ = descriptor.call_graph(graph, atype_local)
+        reference = descriptor.call_graph(graph, atype_local).invariant
         graph_jax = dataclasses.replace(
             graph,
             n_node=jnp.asarray(graph.n_node),
@@ -877,7 +878,7 @@ class TestDPA4C:
 
         def evaluate_jax(edge_vec: object) -> object:
             current_graph = dataclasses.replace(graph_jax, edge_vec=edge_vec)
-            return descriptor.call_graph(current_graph, atype_jax)[0]
+            return descriptor.call_graph(current_graph, atype_jax).invariant
 
         np.testing.assert_allclose(
             np.asarray(jax.jit(evaluate_jax)(graph_jax.edge_vec)),
@@ -1303,11 +1304,12 @@ def test_native_spin_graph_without_edges(
         edge_vec=np.empty((0, 3), dtype=precision),
         edge_mask=np.empty((0,), dtype=bool),
     )
-    output, rot_mat = descriptor.call_graph(
+    features = descriptor.call_graph(
         graph,
         np.arange(node_count, dtype=np.int64) % 2,
         spin=np.ones((node_count, 3), dtype=precision),
     )
+    output, rot_mat = features.invariant, features.rot_mat
     assert output.shape == (node_count, descriptor.get_dim_out())
     assert output.dtype == graph.edge_vec.dtype
     assert np.isfinite(output).all()
@@ -1427,7 +1429,7 @@ class TestDPA4CSpinGate:
         self.atype = SPIN_ATYPE.reshape(-1)
 
     def evaluate(self, spin: np.ndarray | None) -> np.ndarray:
-        return self.descriptor.call_graph(self.graph, self.atype, spin=spin)[0]
+        return self.descriptor.call_graph(self.graph, self.atype, spin=spin).invariant
 
     def test_fresh_descriptor_starts_spin_free(self) -> None:
         """A freshly built descriptor closes the gate."""
@@ -1500,7 +1502,7 @@ class TestDPA4CSpin:
         self.atype = SPIN_ATYPE.reshape(-1)
 
     def evaluate(self, spin: np.ndarray | None) -> np.ndarray:
-        return self.descriptor.call_graph(self.graph, self.atype, spin=spin)[0]
+        return self.descriptor.call_graph(self.graph, self.atype, spin=spin).invariant
 
     def spin_block(self, descriptor_output: np.ndarray) -> np.ndarray:
         start = self.descriptor.readout.get_dim_out()
@@ -1528,7 +1530,9 @@ class TestDPA4CSpin:
                 (self.spin @ orthogonal.T) * np.linalg.det(orthogonal),
                 self.spin @ orthogonal.T,
             ):
-                output = self.descriptor.call_graph(rotated, self.atype, spin=spin)[0]
+                output = self.descriptor.call_graph(
+                    rotated, self.atype, spin=spin
+                ).invariant
                 np.testing.assert_allclose(output, reference, atol=1e-12)
 
     def test_time_reversal_is_exact(self) -> None:
@@ -1542,19 +1546,21 @@ class TestDPA4CSpin:
     def test_further_block_carries_the_spin_moments(self) -> None:
         multi_block = make_spin_descriptor(rcut=[3.0, 2.5], n_blocks=2)
         np.testing.assert_allclose(
-            multi_block.call_graph(self.graph, self.atype, spin=self.spin)[0],
+            multi_block.call_graph(self.graph, self.atype, spin=self.spin).invariant,
             self.evaluate(self.spin),
             atol=1e-14,
             rtol=0.0,
         )
         randomize_attentions(multi_block)
-        reference = multi_block.call_graph(self.graph, self.atype, spin=self.spin)[0]
+        reference = multi_block.call_graph(
+            self.graph, self.atype, spin=self.spin
+        ).invariant
         assert np.abs(reference - self.evaluate(self.spin)).max() > 1e-3
         # The state reads the spin invariants, which have even spin order, so
         # the multi-block descriptor keeps time reversal and axial O(3) symmetry.
         assert multi_block.attentions[0].descriptor_dim == multi_block.get_dim_out()
         np.testing.assert_array_equal(
-            multi_block.call_graph(self.graph, self.atype, spin=-self.spin)[0],
+            multi_block.call_graph(self.graph, self.atype, spin=-self.spin).invariant,
             reference,
         )
         rng = np.random.default_rng(13)
@@ -1568,7 +1574,7 @@ class TestDPA4CSpin:
                 rotated,
                 self.atype,
                 spin=(self.spin @ orthogonal.T) * np.linalg.det(orthogonal),
-            )[0],
+            ).invariant,
             reference,
             atol=1e-12,
         )
@@ -1734,7 +1740,7 @@ class TestDPA4CSpin:
             self.descriptor.spin.spin_reference,
         )
         np.testing.assert_allclose(
-            restored.call_graph(self.graph, self.atype, spin=self.spin)[0],
+            restored.call_graph(self.graph, self.atype, spin=self.spin).invariant,
             self.evaluate(self.spin),
             atol=1e-14,
         )
@@ -1793,8 +1799,8 @@ def test_permuting_equidistant_moments_moves_the_descriptor() -> None:
 
     assert abs(pseudo_dipolar(spin) - pseudo_dipolar(relabelled)) > 1.0e-2
 
-    reference = descriptor.call_graph(graph, flat_atype, spin=spin)[0]
-    permuted = descriptor.call_graph(graph, flat_atype, spin=relabelled)[0]
+    reference = descriptor.call_graph(graph, flat_atype, spin=spin).invariant
+    permuted = descriptor.call_graph(graph, flat_atype, spin=relabelled).invariant
 
     # The geometry is untouched, so the whole geometric block is unchanged.
     geometry = descriptor.readout.get_dim_out()
@@ -1850,12 +1856,12 @@ def test_periodic_cell_spin_matches_its_supercell() -> None:
         descriptor.get_rcut(),
     )
 
-    reference = descriptor.call_graph(graph, atype.reshape(-1), spin=spin)[0]
+    reference = descriptor.call_graph(graph, atype.reshape(-1), spin=spin).invariant
     doubled = descriptor.call_graph(
         super_graph,
         np.concatenate([atype, atype], axis=1).reshape(-1),
         spin=np.concatenate([spin, spin], axis=0),
-    )[0]
+    ).invariant
     np.testing.assert_allclose(
         doubled,
         np.concatenate([reference, reference], axis=0),
@@ -2061,7 +2067,7 @@ def evaluate_conditioned(
 ) -> np.ndarray:
     """Evaluate a charge-conditioned descriptor on the graph interface."""
     graph, atype_local = build_graph(descriptor, coord, atype)
-    return descriptor.call_graph(graph, atype_local, charge_spin=charge_spin)[0]
+    return descriptor.call_graph(graph, atype_local, charge_spin=charge_spin).invariant
 
 
 def charge_route_heads(descriptor: DescrptDPA4C) -> tuple[np.ndarray, np.ndarray]:
@@ -2400,9 +2406,9 @@ def test_native_spin_modes_preserve_signed_exchange(spin_mode: str) -> None:
         coord, atype, None, descriptor.get_rcut()
     )
     spin = np.array([[0.3, 0.4, 0.5], [0.3, 0.4, 0.5]])
-    parallel = descriptor.call_graph(graph, atype.reshape(-1), spin=spin)[0]
+    parallel = descriptor.call_graph(graph, atype.reshape(-1), spin=spin).invariant
     spin[1] *= -1.0
-    antiparallel = descriptor.call_graph(graph, atype.reshape(-1), spin=spin)[0]
+    antiparallel = descriptor.call_graph(graph, atype.reshape(-1), spin=spin).invariant
     # The first off-diagonal vector Gram is linear in the signed pair exchange.
     exchange_index = descriptor.readout.get_dim_out() + 1
     assert np.max(np.abs(parallel[:, exchange_index])) > 1e-8
@@ -2412,7 +2418,7 @@ def test_native_spin_modes_preserve_signed_exchange(spin_mode: str) -> None:
     restored = DescrptDPA4C.deserialize(descriptor.serialize())
     assert restored.spin_mode == spin_mode
     np.testing.assert_array_equal(
-        restored.call_graph(graph, atype.reshape(-1), spin=spin)[0], antiparallel
+        restored.call_graph(graph, atype.reshape(-1), spin=spin).invariant, antiparallel
     )
 
 
@@ -2425,13 +2431,16 @@ def test_exchange_mode_has_independent_spin_rotations() -> None:
         SPIN_COORD, SPIN_ATYPE, None, descriptor.get_rcut()
     )
     rotation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
-    reference = descriptor.call_graph(graph, SPIN_ATYPE.reshape(-1), spin=spin)[0]
+    reference = descriptor.call_graph(
+        graph, SPIN_ATYPE.reshape(-1), spin=spin
+    ).invariant
     rotated = descriptor.call_graph(
         graph, SPIN_ATYPE.reshape(-1), spin=spin @ rotation.T
-    )[0]
+    ).invariant
     np.testing.assert_allclose(rotated, reference, atol=1e-12)
     np.testing.assert_array_equal(
-        descriptor.call_graph(graph, SPIN_ATYPE.reshape(-1), spin=-spin)[0], reference
+        descriptor.call_graph(graph, SPIN_ATYPE.reshape(-1), spin=-spin).invariant,
+        reference,
     )
     orbit = make_spin_descriptor(spin_mode="orbit")
     assert descriptor.spin.edge_width < orbit.spin.edge_width

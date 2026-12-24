@@ -165,13 +165,20 @@ This frame-share definition intentionally changes older NPY/HDF5 `prob_uniform` 
 
 ### Mixed precision
 
-The section {ref}`mixed_precision <training/mixed_precision>` specifies the mixed precision settings, which will enable the mixed precision training workflow for DeePMD-kit. The keys are explained below:
+For `dp --pt-expt train` on NVIDIA GPUs, set {ref}`enable_amp <training/enable_amp>` to `"bf16"` (compute capability 8.0 or higher) or `"fp16"` (7.0 or higher). FP16 uses automatic loss scaling. On CPU, training keeps full precision.
 
-- {ref}`output_prec <training/mixed_precision/output_prec>` precision used in the output tensors, only `float32` is supported currently.
-- {ref}`compute_prec <training/mixed_precision/compute_prec>` precision used in the computing tensors, only `float16` is supported currently.
-  Note there are several limitations about mixed precision training:
-- Only {ref}`se_e2_a <model[standard]/descriptor[se_e2_a]>` type descriptor is supported by the mixed precision training workflow.
-- The precision of the embedding net and the fitting net are forced to be set to `float32`.
+To use BF16 for the first 90% of training and finish with AMP and TF32 disabled, set the following options in `training`.
+
+```json
+{
+  "enable_amp": "bf16:0.9",
+  "enable_tf32": true
+}
+```
+
+The fraction ranges from 0 to 1 and defaults to 1. Setting `enable_amp` overrides `descriptor.use_amp`. Omitting it or setting it to `null` preserves the descriptor setting. Validation uses the inference precision settings.
+
+For the TensorFlow backend, {ref}`mixed_precision <training/mixed_precision>` supports {ref}`se_e2_a <model[standard]/descriptor[se_e2_a]>` with {ref}`compute_prec <training/mixed_precision/compute_prec>` set to `float16` and {ref}`output_prec <training/mixed_precision/output_prec>` set to `float32`. The embedding and fitting networks use `float32`.
 
 Other keys in the {ref}`training <training>` section are explained below:
 
@@ -200,82 +207,29 @@ An explanation will be provided
 
 **`--init-model model.ckpt`**, initializes the model training with an existing model that is stored in the path prefix of checkpoint files `model.ckpt`, the network architectures should match.
 
-**`--restart model.ckpt`**, continues the training from the checkpoint `model.ckpt`.
-For the PyTorch and PyTorch Exportable backends, when checkpoint retention is
-enabled, writing the next periodic or EMA checkpoint at step `N` removes
-checkpoints from the same family numbered above `N`. This prevents remnants of
-a longer earlier run from displacing the newly written checkpoint from the
-retention window.
+**`--restart model.ckpt`**, continues the training from the checkpoint `model.ckpt`. For the PyTorch and PyTorch Exportable backends, when checkpoint retention is enabled, writing the next periodic or EMA checkpoint at step `N` removes checkpoints from the same family numbered above `N`. This prevents remnants of a longer earlier run from displacing the newly written checkpoint from the retention window.
 
-PyTorch Exportable optimizer checkpoints also retain each rank's per-task
-training-data cursor and task/system selection RNG. With the same immutable
-data at the same locations, batching settings, and number of ranks, a restart
-continues with the next LMDB or directory/HDF5 training batches rather than
-starting their iteration again. Data-source
-progress is compact and restored lazily; checkpoints do not store decoded
-frames or shuffle permutations. Statistics, compilation warmup, and learning
-curve evaluation do not consume this training progression.
-Distributed ranks exchange this compact state at checkpoint boundaries, not
-on every batch; rank-local filtering may legitimately advance their cursors
-by different amounts.
+PyTorch Exportable optimizer checkpoints also retain each rank's per-task training-data cursor and task/system selection RNG. With the same immutable data at the same locations, batching settings, and number of ranks, a restart continues with the next LMDB or directory/HDF5 training batches rather than starting their iteration again. Data-source progress is compact and restored lazily; checkpoints do not store decoded frames or shuffle permutations. Statistics, compilation warmup, and learning curve evaluation do not consume this training progression. Distributed ranks exchange this compact state at checkpoint boundaries, not on every batch; rank-local filtering may legitimately advance their cursors by different amounts.
 
-Restarting with a different number of ranks still restores the model, optimizer,
-and training step, but warns and keeps newly initialized data cursors and
-selection RNG instead of remapping the saved rank-local progress. Data may be
-repeated, and exact data-order continuation is not guaranteed in this case.
-Malformed progress envelopes remain errors; by default, so do incompatible data
-settings at the same world size.
+Restarting with a different number of ranks still restores the model, optimizer, and training step, but warns and keeps newly initialized data cursors and selection RNG instead of remapping the saved rank-local progress. Data may be repeated, and exact data-order continuation is not guaranteed in this case. Malformed progress envelopes remain errors; by default, so do incompatible data settings at the same world size.
 
-PyTorch Exportable initializes rank-local data sampling from `training.seed`
-and the rank before constructing data sources, including directory and HDF5
-sources. Task selection has an independent RNG shared across ranks, so local
-data filtering cannot change the task sequence. Without a configured seed,
-the chief initializes that task RNG and broadcasts its state once at startup.
-Both RNG streams resume from checkpoints. The configured seed is also part of
-the checkpoint's data-progress identity: changing it requires an explicit reset,
-independently of the input format. Earlier experimental progress records without
-seed/task-RNG identity likewise require a reset; checkpoints without data
-progress retain their legacy restart behavior.
+PyTorch Exportable initializes rank-local data sampling from `training.seed` and the rank before constructing data sources, including directory and HDF5 sources. Task selection has an independent RNG shared across ranks, so local data filtering cannot change the task sequence. Without a configured seed, the chief initializes that task RNG and broadcasts its state once at startup. Both RNG streams resume from checkpoints. The configured seed is also part of the checkpoint's data-progress identity: changing it requires an explicit reset, independently of the input format. Earlier experimental progress records without seed/task-RNG identity likewise require a reset; checkpoints without data progress retain their legacy restart behavior.
 
-Grouped inputs also preserve each group's child-selection RNG and every native
-source's cursor, including nested groups combining directory/HDF5 and LMDB data.
-The group topology, assigned probabilities, and uniform-sampling policy must
-remain compatible when restoring progress.
+Grouped inputs also preserve each group's child-selection RNG and every native source's cursor, including nested groups combining directory/HDF5 and LMDB data. The group topology, assigned probabilities, and uniform-sampling policy must remain compatible when restoring progress.
 
-For PyTorch Exportable, set `training.reset_data_progress` to `true` when
-intentionally restarting with relocated data or changed data settings. This
-explicitly keeps newly initialized data cursors and task/system selection RNG
-for **all** training tasks; model weights, optimizer, learning-rate schedule,
-and training step still resume. A warning explains that batches may repeat and
-exact data-order continuation is unavailable. The default is `false`, which
-retains strict data-source compatibility checks. Malformed progress envelopes
-remain errors even when resetting.
+For PyTorch Exportable, set `training.reset_data_progress` to `true` when intentionally restarting with relocated data or changed data settings. This explicitly keeps newly initialized data cursors and task/system selection RNG for **all** training tasks; model weights, optimizer, learning-rate schedule, and training step still resume. A warning explains that batches may repeat and exact data-order continuation is unavailable. The default is `false`, which retains strict data-source compatibility checks. Malformed progress envelopes remain errors even when resetting.
 
-Source paths are identity guards, not content fingerprints: equal frame counts,
-atom types, or LMDB transaction numbers do not prove that two datasets contain
-the same frames. Consequently, copying an unchanged dataset to another location
-requires an explicit data-progress reset; automatic exact continuation after
-relocation is not supported. Directory/HDF5 paths must also retain the same path
-spelling, including the HDF5 group. `reset_data_progress` has no effect on fresh
-training, `--init-model`, finetuning, frozen models, or older checkpoints without
-data progress.
+Source paths are identity guards, not content fingerprints: equal frame counts, atom types, or LMDB transaction numbers do not prove that two datasets contain the same frames. Consequently, copying an unchanged dataset to another location requires an explicit data-progress reset; automatic exact continuation after relocation is not supported. Directory/HDF5 paths must also retain the same path spelling, including the HDF5 group. `reset_data_progress` has no effect on fresh training, `--init-model`, finetuning, frozen models, or older checkpoints without data progress.
 
-Directory/HDF5 batches now shuffle indices into a canonical, unshuffled set.
-For a single-set source, later passes therefore differ from older releases
-that shuffled their already shuffled cache. This also prevents `numb_copy`
-multiplicities from compounding over repeated passes.
+Directory/HDF5 batches now shuffle indices into a canonical, unshuffled set. For a single-set source, later passes therefore differ from older releases that shuffled their already shuffled cache. This also prevents `numb_copy` multiplicities from compounding over repeated passes.
 
-Older checkpoints without data progress retain the previous restart behavior.
-`--init-model`, finetuning, and EMA-only deployment snapshots do not restore data
-progress. This is a data-order guarantee, not a guarantee of bitwise-identical
-training or of restoring every stochastic data transform.
+Older checkpoints without data progress retain the previous restart behavior. `--init-model`, finetuning, and EMA-only deployment snapshots do not restore data progress. This is a data-order guarantee, not a guarantee of bitwise-identical training or of restoring every stochastic data transform.
 
 **`--init-frz-model frozen_model.pb`**, initializes the training with an existing model that is stored in `frozen_model.pb`.
 
 **`--skip-neighbor-stat`** will skip calculating neighbor statistics if one is concerned about performance. Some features will be disabled.
 
-To maximize the performance, one should follow [FAQ: How to control the parallelism of a job](../troubleshooting/howtoset_num_nodes.md) to control the number of threads.
-See [Runtime environment variables](../env.md) for all runtime environment variables.
+To maximize the performance, one should follow [FAQ: How to control the parallelism of a job](../troubleshooting/howtoset_num_nodes.md) to control the number of threads. See [Runtime environment variables](../env.md) for all runtime environment variables.
 
 ## Adjust `sel` of a frozen model {{ tensorflow_icon }}
 

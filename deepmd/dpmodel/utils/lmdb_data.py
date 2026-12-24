@@ -1627,11 +1627,12 @@ def decode_lmdb_batch(
                     f"expected {expected_tail}, got {actual_tail} "
                     f"for frame {original_key}"
                 )
-            result_dtype = np.result_type(destination.dtype, array.dtype)
-            if result_dtype != destination.dtype:
-                destination = _promote_batch_field(
-                    batch, field, layout, row, result_dtype
-                )
+            if array.dtype != destination.dtype:
+                result_dtype = np.result_type(destination.dtype, array.dtype)
+                if result_dtype != destination.dtype:
+                    destination = _promote_batch_field(
+                        batch, field, layout, row, result_dtype
+                    )
             if stride is not None:
                 destination[layout.frame_index(row, field)] = array
             else:
@@ -1683,13 +1684,22 @@ def _decode_lmdb_worker_chunk(
         )
         reader = (environment, environment.begin())
         _WORKER_LMDB_READERS[lmdb_path] = reader
-    return decode_lmdb_batch(
+    batch = decode_lmdb_batch(
         reader[1],
         original_keys,
         frame_format,
         config,
         layout,
     )
+    if config.frame_transform is None:
+        # Both structural tables contain the same per-frame counts. Transfer
+        # a single array at the width of its largest count through the process
+        # pipe. A transform may have supplied two independent tables.
+        counts = batch["natoms"]
+        packed = counts.astype(np.min_scalar_type(int(counts.max())), copy=False)
+        batch["natoms"] = packed
+        batch["real_natoms_vec"] = packed
+    return batch
 
 
 def _merge_lmdb_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1900,6 +1910,7 @@ class LmdbBatchIterator:
         self._pool: _LmdbPoolEntry | None = None
         self._pending: _PendingBatch | None = None
         self._deferred_indices: list[int] | None = None
+        self._decoded: dict[str, Any] | None = None
         self._closed = False
 
     def __iter__(self) -> "LmdbBatchIterator":
@@ -1909,18 +1920,10 @@ class LmdbBatchIterator:
         if self._closed:
             raise RuntimeError("cannot read from a closed LMDB batch iterator")
 
-        if self._pending is not None:
-            pending, self._pending = self._pending, None
-            batch = self._collect(pending)
-        elif self._deferred_indices is not None:
-            indices, self._deferred_indices = self._deferred_indices, None
-            batch = self._decode(indices)
-        else:
-            indices, self._queued_pass_length, self._queued_nframes = (
-                self._next_indices()
-            )
-            batch = self._decode(indices)
-
+        batch = self._decoded
+        self._decoded = None
+        if batch is None:
+            batch = self._read()
         self._last_pass_length = self._queued_pass_length
         self._next_batch_index += 1
         if self._next_batch_index == self._last_pass_length:
@@ -1929,6 +1932,34 @@ class LmdbBatchIterator:
         indices, self._queued_pass_length, self._queued_nframes = self._next_indices()
         self._schedule(indices)
         return batch
+
+    def peek(self) -> dict[str, Any] | None:
+        """Finish an already scheduled decode without drawing or committing a batch.
+
+        A single consumer may offload this call between successive reads. It
+        must join the decode before accessing the iterator again. Transforms
+        can consume randomness and run only on the regular read path.
+        """
+        if self._decoded is not None:
+            return self._decoded
+        if self._reader.decode_config.frame_transform is not None:
+            return None
+        if self._pending is None and self._deferred_indices is None:
+            return None
+        self._decoded = self._read()
+        return self._decoded
+
+    def _read(self) -> dict[str, Any]:
+        if self._pending is not None:
+            pending, self._pending = self._pending, None
+            return self._collect(pending)
+        if self._deferred_indices is not None:
+            indices, self._deferred_indices = self._deferred_indices, None
+        else:
+            indices, self._queued_pass_length, self._queued_nframes = (
+                self._next_indices()
+            )
+        return self._decode(indices)
 
     def _decode(self, indices: list[int]) -> dict[str, Any]:
         """Decode one batch, in the pool when that is worthwhile and possible."""
@@ -1964,9 +1995,13 @@ class LmdbBatchIterator:
         """
         try:
             if self._wait_for_decoder(pending.futures):
-                return _merge_lmdb_chunks(
+                batch = _merge_lmdb_chunks(
                     [future.result() for future in pending.futures]
                 )
+                if self._reader.decode_config.frame_transform is None:
+                    for key in ("natoms", "real_natoms_vec"):
+                        batch[key] = batch[key].astype(np.int64, copy=False)
+                return batch
         except BrokenProcessPool:
             pass
         self._lose_the_pool(pending.futures)
@@ -2063,7 +2098,11 @@ class LmdbBatchIterator:
         nsystems = self._reader.sampling_nsystems
         if not nsystems:
             return 0.0
-        if self._pending is None and self._deferred_indices is None:
+        if (
+            self._decoded is None
+            and self._pending is None
+            and self._deferred_indices is None
+        ):
             (
                 self._deferred_indices,
                 self._queued_pass_length,
@@ -2232,6 +2271,7 @@ class LmdbBatchIterator:
 
     def _discard_prefetch(self) -> None:
         """Discard queued reads while preserving the shared pool's health state."""
+        self._decoded = None
         if self._pending is not None:
             running = [
                 future for future in self._pending.futures if not future.cancel()

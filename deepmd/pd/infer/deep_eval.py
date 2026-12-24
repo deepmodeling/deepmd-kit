@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
-from collections.abc import (
-    Callable,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -16,7 +13,6 @@ from paddle import inference as paddle_inference
 from deepmd.dpmodel.common import PRECISION_DICT as NP_PRECISION_DICT
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
-    OutputVariableCategory,
     OutputVariableDef,
 )
 from deepmd.infer.deep_dipole import (
@@ -28,7 +24,6 @@ from deepmd.infer.deep_dos import (
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
-    _standardize_fparam_aparam,
 )
 from deepmd.infer.deep_polar import (
     DeepGlobalPolar,
@@ -173,12 +168,19 @@ class DeepEval(DeepEvalBackend):
             self.atype_handle = self.predictor.get_input_handle("atype")
             self.box_handle = self.predictor.get_input_handle("box")
 
-            self.atom_energy_handle = self.predictor.get_output_handle("fetch_name_0")
-            self.atom_virial_handle = self.predictor.get_output_handle("fetch_name_1")
-            self.energy_handle = self.predictor.get_output_handle("fetch_name_2")
-            self.force_handle = self.predictor.get_output_handle("fetch_name_3")
-            self.mask_handle = self.predictor.get_output_handle("fetch_name_4")
-            self.virial_handle = self.predictor.get_output_handle("fetch_name_5")
+            # The static energy program fixes the order of its fetch targets.
+            outputs = (
+                "atom_energy",
+                "atom_virial",
+                "energy",
+                "force",
+                "mask",
+                "virial",
+            )
+            self._output_handles = {
+                name: self.predictor.get_output_handle(f"fetch_name_{index}")
+                for index, name in enumerate(outputs)
+            }
             self.static_model = True
         else:
             raise NotImplementedError(
@@ -365,21 +367,8 @@ class DeepEval(DeepEvalBackend):
             The output of the evaluation. The keys are the names of the output
             variables, and the values are the corresponding output arrays.
         """
-        # convert all of the input to numpy array
-        atom_types = np.array(atom_types, dtype=np.int32)
-        coords = np.array(coords)
-        if cells is not None:
-            cells = np.array(cells)
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords, atom_types, len(atom_types.shape) > 1
-        )
-        fparam, aparam = _standardize_fparam_aparam(
-            fparam,
-            aparam,
-            numb_test,
-            natoms,
-            self.get_dim_fparam(),
-            self.get_dim_aparam(),
+        coords, cells, atom_types, fparam, aparam, numb_test, natoms = (
+            self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
         request_defs = self._get_request_defs(atomic)
         if "spin" not in kwargs or kwargs["spin"] is None:
@@ -391,95 +380,12 @@ class DeepEval(DeepEvalBackend):
                 coords,
                 cells,
                 atom_types,
-                np.array(kwargs["spin"]),
+                np.ascontiguousarray(kwargs["spin"]),
                 fparam,
                 aparam,
                 request_defs,
             )
-        return dict(
-            zip(
-                [x.name for x in request_defs],
-                out,
-            )
-        )
-
-    def _get_request_defs(self, atomic: bool) -> list[OutputVariableDef]:
-        """Get the requested output definitions.
-
-        When atomic is True, all output_def are requested.
-        When atomic is False, only energy (tensor), force, and virial
-        are requested.
-
-        Parameters
-        ----------
-        atomic : bool
-            Whether to request the atomic output.
-
-        Returns
-        -------
-        list[OutputVariableDef]
-            The requested output definitions.
-        """
-        if atomic:
-            return list(self.output_def.var_defs.values())
-        else:
-            return [
-                x
-                for x in self.output_def.var_defs.values()
-                if x.category
-                in (
-                    OutputVariableCategory.OUT,
-                    OutputVariableCategory.REDU,
-                    OutputVariableCategory.DERV_R,
-                    OutputVariableCategory.DERV_C_REDU,
-                    OutputVariableCategory.DERV_R_DERV_R,
-                )
-            ]
-
-    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
-        """Wrapper method with auto batch size.
-
-        Parameters
-        ----------
-        inner_func : Callable
-            the method to be wrapped
-        numb_test : int
-            number of tests
-        natoms : int
-            number of atoms
-
-        Returns
-        -------
-        Callable
-            the wrapper
-        """
-        if self.auto_batch_size is not None:
-
-            def eval_func(*args: Any, **kwargs: Any) -> Any:
-                return self.auto_batch_size.execute_all(
-                    inner_func, numb_test, natoms, *args, **kwargs
-                )
-
-        else:
-            eval_func = inner_func
-        return eval_func
-
-    def _get_natoms_and_nframes(
-        self,
-        coords: np.ndarray,
-        atom_types: np.ndarray,
-        mixed_type: bool = False,
-    ) -> tuple[int, int]:
-        if mixed_type:
-            natoms = len(atom_types[0])
-        else:
-            natoms = len(atom_types)
-        if natoms == 0:
-            assert coords.size == 0
-        else:
-            coords = np.reshape(np.array(coords), [-1, natoms * 3])
-        nframes = coords.shape[0]
-        return natoms, nframes
+        return self._named_outputs(request_defs, out)
 
     def _eval_model(
         self,
@@ -497,7 +403,7 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape([nframes, -1])
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
@@ -557,26 +463,15 @@ class DeepEval(DeepEvalBackend):
             else:
                 aparam_input = None
 
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C for x in request_defs
-        )
         if self.static_model:
             self.predictor.run()
-            batch_output = {
-                "atom_energy": self.atom_energy_handle.copy_to_cpu(),
-                "energy": self.energy_handle.copy_to_cpu(),
-                "force": self.force_handle.copy_to_cpu(),
-                "mask": self.mask_handle.copy_to_cpu(),
-                "virial": self.virial_handle.copy_to_cpu(),
-            }
-            if do_atomic_virial:
-                batch_output["atom_virial"] = self.atom_virial_handle.copy_to_cpu()
+            batch_output = self._output_handles
         else:
             batch_output = model(
                 coord_input,
                 type_input,
                 box=box_input,
-                do_atomic_virial=do_atomic_virial,
+                do_atomic_virial=self._needs_atomic_virial(request_defs),
                 fparam=fparam_input,
                 aparam=aparam_input,
             )
@@ -588,10 +483,9 @@ class DeepEval(DeepEvalBackend):
             pd_name = self._OUTDEF_DP2BACKEND[odef.name]
             if pd_name in batch_output:
                 shape = self._get_output_shape(odef, nframes, natoms)
-                out = batch_output[pd_name].reshape(shape)
-                if not self.static_model:
-                    out = out.numpy()
-                results.append(out)
+                value = batch_output[pd_name]
+                out = value.copy_to_cpu() if self.static_model else value.numpy()
+                results.append(out.reshape(shape))
             else:
                 shape = self._get_output_shape(odef, nframes, natoms)
                 results.append(
@@ -614,7 +508,7 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape([nframes, -1])
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
@@ -650,9 +544,7 @@ class DeepEval(DeepEvalBackend):
         else:
             aparam_input = None
 
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C_REDU for x in request_defs
-        )
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
         batch_output = model(
             coord_input,
             type_input,
@@ -684,32 +576,6 @@ class DeepEval(DeepEvalBackend):
                     )
                 )  # this is kinda hacky
         return tuple(results)
-
-    def _get_output_shape(
-        self, odef: OutputVariableDef, nframes: int, natoms: int
-    ) -> list[int]:
-        if odef.category == OutputVariableCategory.DERV_C_REDU:
-            # virial
-            return [nframes, *odef.shape[:-1], 9]
-        elif odef.category == OutputVariableCategory.REDU:
-            # energy
-            return [nframes, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_C:
-            # atom_virial
-            return [nframes, *odef.shape[:-1], natoms, 9]
-        elif odef.category == OutputVariableCategory.DERV_R:
-            # force
-            return [nframes, *odef.shape[:-1], natoms, 3]
-        elif odef.category == OutputVariableCategory.OUT:
-            # atom_energy, atom_tensor
-            # Something wrong here?
-            # return [nframes, *shape, natoms, 1]
-            return [nframes, natoms, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_R_DERV_R:
-            return [nframes, 3 * natoms, 3 * natoms]
-            # return [nframes, *odef.shape, 3 * natoms, 3 * natoms]
-        else:
-            raise RuntimeError("unknown category")
 
     def eval_typeebd(self) -> np.ndarray:
         """Evaluate output of type embedding network by using this model.

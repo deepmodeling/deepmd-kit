@@ -157,43 +157,46 @@ _STACK_FP32_DEFAULT = (_STACK_GEMM_DEFAULT,) * 3
 
 # Runtime registrations, highest lookup precedence.  Populated by the freeze
 # auto-tuner and by manual sweep runs in the same process.
-_RUNTIME: dict[str, dict[tuple[int, int], tuple | None]] = {
+_RUNTIME: dict[str, dict[tuple[int, ...], tuple | None]] = {
     family: {} for family in TILE_CONFIG_FAMILIES
 }
 
 
+def _names_model(device_name: str, model_name: str) -> bool:
+    """Whether a GPU name is ``model_name`` exactly or extends it by a token."""
+    return device_name == model_name or device_name.startswith(f"{model_name} ")
+
+
 def _match_builtin_tables(
     device_name: str,
-) -> dict[str, dict[tuple[int, int], tuple | None]]:
+) -> dict[str, dict[tuple[int, ...], tuple | None]]:
     """Return the exact or longest whole-token-prefix table for a GPU name."""
-    if device_name in BUILTIN_TILE_CONFIGS:
-        return BUILTIN_TILE_CONFIGS[device_name]
-    prefixes = [
+    matches = [
         model_name
         for model_name in BUILTIN_TILE_CONFIGS
-        if device_name.startswith(f"{model_name} ")
+        if _names_model(device_name, model_name)
     ]
-    if not prefixes:
+    if not matches:
         return {}
-    return BUILTIN_TILE_CONFIGS[max(prefixes, key=len)]
+    return BUILTIN_TILE_CONFIGS[max(matches, key=len)]
 
 
 @functools.cache
 def _builtin_tables_for_device(
     device_index: int,
-) -> dict[str, dict[tuple[int, int], tuple | None]]:
+) -> dict[str, dict[tuple[int, ...], tuple | None]]:
     """Resolve and cache the built-in tables for one CUDA device index."""
     return _match_builtin_tables(torch.cuda.get_device_name(device_index))
 
 
-def _builtin_tables() -> dict[str, dict[tuple[int, int], tuple | None]]:
+def _builtin_tables() -> dict[str, dict[tuple[int, ...], tuple | None]]:
     """Return the built-in tables of the running GPU (empty when untuned)."""
     if not torch.cuda.is_available():
         return {}
     return _builtin_tables_for_device(torch.cuda.current_device())
 
 
-def _lookup(family: str, key: tuple[int, int]) -> tuple | None:
+def _lookup(family: str, key: tuple[int, ...]) -> tuple | None:
     """Resolve ``key`` through the runtime and built-in layers.
 
     A ``None`` result folds together an explicit ``None`` entry (the sweep
@@ -206,7 +209,7 @@ def _lookup(family: str, key: tuple[int, int]) -> tuple | None:
     return _builtin_tables().get(family, {}).get(key)
 
 
-def _runtime_tile_configs(family: str) -> dict[tuple[int, int], tuple | None]:
+def _runtime_tile_configs(family: str) -> dict[tuple[int, ...], tuple | None]:
     """Return the mutable runtime table of ``family``.
 
     Internal accessor for the sweep (which must restore pre-sweep entries
@@ -222,7 +225,7 @@ def _runtime_tile_configs(family: str) -> dict[tuple[int, int], tuple | None]:
 
 
 def register_tile_configs(
-    family: str, entries: dict[tuple[int, int], tuple | None]
+    family: str, entries: dict[tuple[int, ...], tuple | None]
 ) -> None:
     """Register swept launch configurations for the current process.
 
@@ -235,7 +238,7 @@ def register_tile_configs(
     ----------
     family : str
         One of :data:`TILE_CONFIG_FAMILIES`.
-    entries : dict[tuple[int, int], tuple or None]
+    entries : dict[tuple[int, ...], tuple or None]
         Shape keys mapped to the winning configuration, or to ``None`` to
         record that the sweep ran and the family default is the measured
         optimum for that key.
@@ -253,7 +256,7 @@ def register_tile_configs(
     _RUNTIME[family].update(entries)
 
 
-def has_tile_config(family: str, key: tuple[int, int]) -> bool:
+def has_tile_config(family: str, key: tuple[int, ...]) -> bool:
     """Return whether ``key`` has been swept on this GPU.
 
     An explicit ``None`` entry counts as swept because it records a measured

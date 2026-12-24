@@ -292,7 +292,9 @@ class TestDPTestDensity(unittest.TestCase):
         set_dir = self.system / "set.000"
         coord = np.load(set_dir / "coord.npy")[:1]
         box = np.load(set_dir / "box.npy")[:1]
-        grid = np.load(set_dir / "grid.npy")[0]  # (ngrid, 3): no frame dim
+        grid = np.load(set_dir / "grid.npy")[
+            0, ::-1
+        ]  # Reversed grid without a frame axis.
         atype = np.loadtxt(self.system / "type.raw", dtype=int)
         out = dp.eval(coord, box, atype, grid=grid)
         self.assertEqual(out.shape, (1, self.ngrid))

@@ -268,7 +268,7 @@ def test_compressed_freeze_compiles_one_cpu_artifact(tmp_path: Path) -> None:
         metadata = json.loads(archive.read("model/extra/metadata.json"))
         assert metadata["has_comm_artifact"] is False
         assert metadata["lower_input_kind"] == "graph"
-        assert "model/extra/forward_lower_with_comm.pt2" not in archive.namelist()
+        assert "model/data/deepmd/forward_lower_with_comm.pt2" not in archive.namelist()
     snapshot = serialization.serialize_from_file(str(output))
     assert "compress" in snapshot["model"]["descriptor"]
 

@@ -179,7 +179,8 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
             ev = graph.edge_vec.detach().clone().requires_grad_(True)
             g = dataclasses.replace(graph, edge_vec=ev)
             tebd = des.type_embedding.call()
-            grrg, rot = des.call_graph(g, atype, type_embedding=tebd)
+            features = des.call_graph(g, atype, type_embedding=tebd)
+            grrg, rot = features.invariant, features.rot_mat
             # A non-uniform cotangent exercises every output channel.
             cot = torch.linspace(0.5, 1.5, grrg.numel(), device=grrg.device).reshape(
                 grrg.shape
@@ -294,7 +295,7 @@ class TestDpa1GraphCudaDescriptor(unittest.TestCase):
         # === Step 1. Values against the dense reference ===
         d_ref = des.call(ec, ea, nl)[0]  # (1, nloc, out), fp64 output
         tebd = des.type_embedding.call()
-        grrg, _rot = des._call_graph_cuda(graph, atype, tebd)
+        grrg = des._call_graph_cuda(graph, atype, tebd).invariant
         torch.testing.assert_close(
             grrg[:nloc].to(torch.float64), d_ref[0], atol=1e-5, rtol=1e-5
         )
@@ -505,7 +506,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         d_ref = des.call(ec, ea, nl)[0]  # (1, nloc, out), fp64 output
         tebd = des.type_embedding.call()
         with _CudaLevel("1"):
-            grrg, _rot = des._call_graph_cuda_compress(graph, atype, tebd)
+            grrg = des._call_graph_cuda_compress(graph, atype, tebd).invariant
         torch.testing.assert_close(
             grrg[:nloc].to(torch.float64), d_ref[0], atol=1e-5, rtol=1e-5
         )
@@ -825,9 +826,9 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
             masked_graph = dataclasses.replace(graph, edge_vec=edge_vec)
             with _CudaLevel(level):
-                descriptor, _ = des.call_graph(
+                descriptor = des.call_graph(
                     masked_graph, atype, type_embedding=type_embedding
-                )
+                ).invariant
             cotangent = torch.linspace(
                 0.5, 1.5, descriptor.numel(), device=descriptor.device
             ).reshape(descriptor.shape)
@@ -887,9 +888,9 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             current_edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
             current_graph = dataclasses.replace(graph, edge_vec=current_edge_vec)
             with _CudaLevel(level):
-                descriptor, _ = des.call_graph(
+                descriptor = des.call_graph(
                     current_graph, atype, type_embedding=type_embedding
-                )
+                ).invariant
             cotangent = torch.linspace(
                 0.5, 1.5, descriptor.numel(), device=descriptor.device
             ).reshape(descriptor.shape)
@@ -915,7 +916,7 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         d_ref = des.call(ec, ea, nl)[0]
         tebd = des.type_embedding.call()
         with _CudaLevel("0"):
-            grrg, _rot = des.call_graph(graph, atype, type_embedding=tebd)
+            grrg = des.call_graph(graph, atype, type_embedding=tebd).invariant
         torch.testing.assert_close(
             grrg[:nloc].to(torch.float64), d_ref[0], atol=1e-5, rtol=1e-5
         )
@@ -952,13 +953,11 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
             source_row_ptr=None,
         )
         with _CudaLevel("0"):
-            descriptor_ref, rotation_ref = des.call_graph(
-                graph, atype, type_embedding=type_embedding
-            )
+            features = des.call_graph(graph, atype, type_embedding=type_embedding)
+            descriptor_ref, rotation_ref = features.invariant, features.rot_mat
         with _CudaLevel("1"):
-            descriptor, rotation = des.call_graph(
-                graph, atype, type_embedding=type_embedding
-            )
+            features = des.call_graph(graph, atype, type_embedding=type_embedding)
+            descriptor, rotation = features.invariant, features.rot_mat
         torch.testing.assert_close(descriptor, descriptor_ref)
         torch.testing.assert_close(rotation, rotation_ref)
 
@@ -991,11 +990,12 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         atype = torch.empty(0, dtype=torch.int64, device=self.device)
 
         with _CudaLevel("1"):
-            descriptor, rotation = des.call_graph(
+            features = des.call_graph(
                 graph,
                 atype,
                 type_embedding=des.type_embedding.call(),
             )
+            descriptor, rotation = features.invariant, features.rot_mat
         self.assertEqual(descriptor.shape, (0, des.get_dim_out()))
         self.assertEqual(rotation.shape, (0, des.se_atten.neuron[-1], 3))
         (gradient,) = torch.autograd.grad(descriptor.sum(), edge_vec)
@@ -1025,11 +1025,12 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
         atype = torch.empty(0, dtype=torch.int64)
 
         with _CudaLevel("1"):
-            descriptor, rotation = des.call_graph(
+            features = des.call_graph(
                 graph,
                 atype,
                 type_embedding=des.type_embedding.call(),
             )
+            descriptor, rotation = features.invariant, features.rot_mat
         self.assertEqual(descriptor.shape, (0, des.get_dim_out()))
         self.assertEqual(rotation.shape, (0, des.se_atten.neuron[-1], 3))
         (gradient,) = torch.autograd.grad(descriptor.sum(), edge_vec)
@@ -1043,9 +1044,9 @@ class TestDpa1GraphCudaCompress(unittest.TestCase):
 
         def objective(edge_vec: torch.Tensor) -> torch.Tensor:
             current_graph = dataclasses.replace(graph, edge_vec=edge_vec)
-            descriptor, _ = des.call_graph(
+            descriptor = des.call_graph(
                 current_graph, atype, type_embedding=type_embedding
-            )
+            ).invariant
             return descriptor.square().sum()
 
         with _CudaLevel("1"):
@@ -1449,7 +1450,7 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
         with _CudaLevel("1"):
             ev = graph.edge_vec.detach().clone().requires_grad_(True)
             g2 = dataclasses.replace(graph, edge_vec=ev)
-            grrg, _rot = des.call_graph(g2, atype, tebd)
+            grrg = des.call_graph(g2, atype, tebd).invariant
             e_atom = fit.call_graph(grrg, atype)[fit.var_name]
             (g_e,) = torch.autograd.grad(e_atom.sum(), ev)
             # The fused operator assembles force / virial in the model compute
@@ -1622,11 +1623,11 @@ class TestDpa1GraphEnergyForce(unittest.TestCase):
         with _CudaLevel("1"):
             edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
             current_graph = dataclasses.replace(graph, edge_vec=edge_vec)
-            descriptor, _ = des.call_graph(
+            descriptor = des.call_graph(
                 current_graph,
                 atype,
                 type_embedding=des.type_embedding.call(),
-            )
+            ).invariant
             atom_energy_raw = fit.call_graph(descriptor, atype)[fit.var_name]
             atom_energy_ref = (atom_energy_raw + output_bias[atype, None]) * ownership[
                 :, None

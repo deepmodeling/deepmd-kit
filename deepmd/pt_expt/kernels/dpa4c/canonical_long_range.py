@@ -37,7 +37,9 @@ def fused_long_range_eligible(long_range: Any) -> bool:
         fitting_eligible,
     )
 
-    return long_range_op_available() and fitting_eligible(long_range.charge_net)
+    return long_range_op_available() and fitting_eligible(
+        long_range.charge_net, gated=False
+    )
 
 
 def dpa4c_canonical_compress_long_range_energy_force(
@@ -168,9 +170,9 @@ def dpa4c_canonical_compress_long_range_energy_force(
             "a border plan serves the further message-passing blocks, but the "
             "descriptor has one block"
         )
-    network = fitting_operator_arguments(fitting)
+    network = fitting_operator_arguments(fitting, gated=False)
     charge_net = long_range.charge_net
-    charges = fitting_operator_arguments(charge_net)
+    charges = fitting_operator_arguments(charge_net, gated=False)
     total_charge, channel = long_range.operator_constraint(graph.n_node.shape[0], coord)
     kernel, coefficient = kernel_operator_arguments(long_range.kernel)
     if communicator is None:
@@ -187,7 +189,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
         *compressed_operator_arguments(descriptor),
         int(descriptor.lmax),
         *descriptor._compression_scalars,
-        network.weights,
+        network.canonical_weights(),
         network.biases,
         network.residuals,
         network.head_weight,
@@ -195,7 +197,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
         atom_bias.to(torch.float64).contiguous(),
         network.activation,
         node_tile(),
-        charges.weights,
+        charges.canonical_weights(),
         charges.biases,
         charges.residuals,
         charges.head_weight,

@@ -16,6 +16,9 @@ from deepmd.pt_expt.kernels import (
 from deepmd.pt_expt.kernels.cuda.dpa4 import (
     edge_radial,
 )
+from deepmd.pt_expt.kernels.utils import (
+    set_dpa4_export_device,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
@@ -100,6 +103,9 @@ def test_cuda_export_folds_on_cpu_before_restoring_deployment_dispatch(
     )
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     model = BaseModel.deserialize(data["model"]).eval()
+    # Geometry follows the target device during tracing. Eager CPU
+    # execution otherwise selects the native radial implementation.
+    set_dpa4_export_device(model, torch.device("cuda"))
     am = model.atomic_model
     descriptor = am.descriptor
     assert descriptor._cuda_radial_fn is not None
@@ -121,11 +127,17 @@ def test_cuda_export_folds_on_cpu_before_restoring_deployment_dispatch(
 
     def fold_on_cpu():
         events.append("fold")
-        assert env.DEVICE.type == "cpu"
         assert not torch.is_grad_enabled()
-        assert am.descriptor is not descriptor
         assert not am.descriptor.training
-        assert am.descriptor._cuda_radial_fn is None
+        if numb_fparam or numb_aparam:
+            assert env.DEVICE.type == "cpu"
+            assert am.descriptor is not descriptor
+            assert am.descriptor._cuda_radial_fn is None
+        else:
+            # Static references evaluate the portable model without touching
+            # either the deployment descriptor or the target device.
+            assert env.DEVICE.type == "cuda"
+            assert am.descriptor is descriptor
         assert all(t.device.type == "cpu" for t in model.parameters())
         assert all(t.device.type == "cpu" for t in model.buffers())
         fold()

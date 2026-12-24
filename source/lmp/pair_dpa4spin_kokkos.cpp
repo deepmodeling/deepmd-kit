@@ -10,6 +10,7 @@
 #include "atom_kokkos.h"
 #include "atom_masks.h"
 #include "comm.h"
+#include "domain.h"
 #include "error.h"
 #include "kokkos.h"
 #include "neigh_list_kokkos.h"
@@ -142,6 +143,21 @@ void PairDPA4SpinKokkos<DeviceType>::unpack_reverse_comm_kokkos(
 }
 
 template <class DeviceType>
+double PairDPA4SpinKokkos<DeviceType>::memory_usage() {
+  double bytes = PairDPA4Spin::memory_usage() + compact_graph.memory_usage() +
+                 ghost_fold.memory_usage() + halo_exchange.memory_usage();
+  bytes +=
+      compact_view_bytes(d_moment) + compact_view_bytes(d_atom_energy) +
+      compact_view_bytes(d_out_force) + compact_view_bytes(d_out_force_mag) +
+      compact_view_bytes(d_atom_virial) + compact_view_bytes(d_graph_virial) +
+      compact_view_bytes(h_graph_virial_) +
+      compact_view_bytes(compact_graph.force_target) +
+      compact_view_bytes(d_magnetic_target_) +
+      step_layout_.capacity() * sizeof(std::int64_t);
+  return bytes;
+}
+
+template <class DeviceType>
 void PairDPA4SpinKokkos<DeviceType>::init_style() {
   // Full neighbor-list request and the shared native-spin contract.
   PairDPA4Spin::init_style();
@@ -212,16 +228,34 @@ void PairDPA4SpinKokkos<DeviceType>::init_style() {
   // The model node set is shared with the graph builder; type_idx_map is
   // populated by the base coeff().
   compact_graph.setup(type_idx_map, multi_rank);
-  // The halo exchange follows the swaps of the communication atom for atom,
-  // which the nodes of an extended node set do only without virtual atoms.
-  if (canonical_halo && multi_rank && compact_graph.has_null_types) {
-    error->all(FLERR,
-               "pair style dpa4spin/kk exchanges the features of ghost atoms "
-               "of a model with further message-passing blocks atom for atom "
-               "across ranks, which atoms of a type mapped to NULL in "
-               "pair_coeff break; map every type to an element, or run on a "
-               "single rank.");
-  }
+}
+
+// The trial and the official path share the same graph, denominator and
+// projected halo. Every rank refreshes these before any empty-rank return.
+template <class DeviceType>
+int PairDPA4SpinKokkos<DeviceType>::build_model_graph(
+    const bool source_csr,
+    const bool defer,
+    const bool rebuild_halo,
+    const DP_HaloExchange*& halo) {
+  auto* device_list = static_cast<NeighListKokkos<DeviceType>*>(list);
+  compact_graph.prepare(
+      device_list,
+      multi_rank && (canonical_halo || global_atoms.needs_membership()));
+  const int rows = compact_graph.materialize(
+      device_list, cutoff, dist_unit_cvt_factor, source_csr,
+      multi_rank && !canonical_halo, defer && !domain->box_change);
+  const bool refreshed = compact_graph.nodes_refreshed_last_build;
+  global_atoms.update(deep_spin, ensemble, atom->natoms,
+                      compact_graph.nloc_model, world, multi_rank, refreshed);
+  halo = canonical_halo && multi_rank
+             ? halo_exchange.plan(
+                   comm, error,
+                   rebuild_halo || (compact_graph.has_null_types && refreshed),
+                   halo_exchange.plan_communicator(neighbor, world), list,
+                   atom->nlocal, atom->nghost, compact_graph.halo_mapping())
+             : nullptr;
+  return rows;
 }
 
 template <class DeviceType>
@@ -257,6 +291,70 @@ void PairDPA4SpinKokkos<DeviceType>::gather_moment_device(int rows) {
 }
 
 template <class DeviceType>
+void PairDPA4SpinKokkos<DeviceType>::bind_magnetic_target() {
+  const auto fm = atomKK->k_fm.template view<DeviceType>();
+  const auto sp = atomKK->k_sp.template view<DeviceType>();
+  const MagneticTarget next{
+      {fm.data(), fm.stride(0), fm.stride(1), compact_graph.nnode_model},
+      sp.data(),
+      sp.stride(0),
+      sp.stride(1)};
+  if (d_magnetic_target_.is_allocated() &&
+      magnetic_target_.fm.data == next.fm.data &&
+      magnetic_target_.fm.nodes == next.fm.nodes &&
+      magnetic_target_.fm.row_stride == next.fm.row_stride &&
+      magnetic_target_.fm.column_stride == next.fm.column_stride &&
+      magnetic_target_.spin == next.spin &&
+      magnetic_target_.row_stride == next.row_stride &&
+      magnetic_target_.column_stride == next.column_stride) {
+    return;
+  }
+  if (!d_magnetic_target_.is_allocated()) {
+    d_magnetic_target_ = decltype(d_magnetic_target_)("dpa4spin/kk:fm_target");
+  }
+  const auto destination = d_magnetic_target_;
+  Kokkos::parallel_for(
+      "dpa4spin/kk:bind_fm", Kokkos::RangePolicy<DeviceType>(0, 1),
+      KOKKOS_LAMBDA(const int) { destination() = next; });
+  magnetic_target_ = next;
+}
+
+template <class DeviceType>
+template <class Force, class MagneticForce>
+void PairDPA4SpinKokkos<DeviceType>::scatter_force(
+    const Force* force, const MagneticForce* force_mag, const bool owned_fm) {
+  const auto* model2loc =
+      compact_graph.has_null_types ? compact_graph.d_model2loc.data() : nullptr;
+  const auto destination = compact_graph.force_target;
+  const auto magnetic = d_magnetic_target_;
+  const double fscale = scale[1][1] * force_unit_cvt_factor;
+  // SPIN uses the energy gradient multiplied by the moment magnitude / hbar.
+  const double fmscale = fscale / kHBar;
+  Kokkos::parallel_for(
+      "dpa4spin/kk:scatter_f",
+      Kokkos::RangePolicy<DeviceType>(compact_graph.step_space(), 0,
+                                      scatter_rows),
+      KOKKOS_LAMBDA(const int m) {
+        const auto f = destination();
+        if (m >= f.nodes) {
+          return;
+        }
+        const int i = model2loc ? model2loc[m] : m;
+        for (int d = 0; d < 3; ++d) {
+          f(i, d) += fscale * force[3 * m + d];
+        }
+        if (!owned_fm) {
+          const auto target = magnetic();
+          const double magnitude =
+              target.spin[i * target.row_stride + 3 * target.column_stride];
+          for (int d = 0; d < 3; ++d) {
+            target.fm(i, d) += fmscale * magnitude * force_mag[3 * m + d];
+          }
+        }
+      });
+}
+
+template <class DeviceType>
 void PairDPA4SpinKokkos<DeviceType>::compute(int eflag, int vflag) {
   ev_init(eflag, vflag);
   if (vflag_atom) {
@@ -269,106 +367,19 @@ void PairDPA4SpinKokkos<DeviceType>::compute(int eflag, int vflag) {
   // The source CSR feeds the source-attributed per-atom virial, and every
   // force assembly of an artifact that groups edges by source.
   const bool source_csr = canonical_source_csr || cvflag_atom;
+  const bool deviation = model_deviation.due();
+  // Ensemble comparisons consume the unscaled model vectors after the
+  // evaluation and must retain their staging buffers.
+  const bool direct = !deviation && compact_canonical_stream(
+                                        typename DeviceType::execution_space());
+  const DP_HaloExchange* halo = nullptr;
   const int rows =
-      compact_graph.build(list, cutoff, dist_unit_cvt_factor, source_csr,
-                          multi_rank && !canonical_halo);
+      build_model_graph(source_csr, direct, neighbor->ago == 0, halo);
+  scatter_rows = rows;
+  const int nloc_m = compact_graph.nloc_model;
   gather_moment_device(rows);
-  const int nloc_m = compact_graph.nloc_model;    // local nodes (energy)
-  const int nnode_m = compact_graph.nnode_model;  // all nodes (force / virial)
 
-  // Energy is per local node; force, magnetic force and virial span the model
-  // node set, which is the local atoms (folded) or local + real ghost atoms
-  // (extended). The two extents grow independently: under domain
-  // decomposition ``nlocal`` and the node count need not move together, so a
-  // shared guard could leave the energy buffer short when ``nlocal`` grows
-  // while the node count does not. Sized by the node set rather than by every
-  // atom, the buffers of a folded run keep their addresses while the ghost
-  // count fluctuates, which lets an unchanged evaluation be replayed.
   const int nall = atom->nlocal + atom->nghost;
-  if ((int)d_atom_energy.extent(0) < nlocal) {
-    d_atom_energy =
-        Kokkos::View<double*, DeviceType>("dpa4spin/kk:atom_energy", nlocal);
-  }
-  if (d_out_force.extent(0) < 3 * static_cast<std::size_t>(rows)) {
-    d_out_force = Kokkos::View<double*, DeviceType>(
-        "dpa4spin/kk:out_force", 3 * static_cast<std::size_t>(rows));
-    d_out_force_mag = Kokkos::View<double*, DeviceType>(
-        "dpa4spin/kk:out_force_mag", 3 * static_cast<std::size_t>(rows));
-    d_atom_virial = Kokkos::View<double*, DeviceType>(
-        "dpa4spin/kk:atom_virial", 9 * static_cast<std::size_t>(rows));
-  }
-  // A model with further message-passing blocks refreshes the features of
-  // the ghost nodes from the ranks that own them, through the communicator
-  // and the swaps of the communication.
-  const DP_HaloExchange* const halo =
-      canonical_halo && multi_rank
-          ? halo_exchange.plan(comm, error, neighbor->ago == 0)
-          : nullptr;
-  void* const model_stream =
-      compact_canonical_stream(typename DeviceType::execution_space());
-
-  // Evaluate ``model`` on the graph and the moment into the output buffers,
-  // with the per-node virial into ``atom_virial`` when it is not null.
-  const auto evaluate = [&](deepmd_compat::DeepSpin& model,
-                            double* const atom_virial) {
-    // The evaluation overwrites every output entry the step reads, so only
-    // its absence leaves outputs to clear.
-    if (nnode_m == 0) {
-      Kokkos::deep_copy(d_out_force, 0.0);
-      Kokkos::deep_copy(d_out_force_mag, 0.0);
-      Kokkos::deep_copy(d_atom_energy, 0.0);
-      Kokkos::deep_copy(d_atom_virial, 0.0);
-      Kokkos::deep_copy(d_graph_virial, 0.0);
-      return;
-    }
-    // Fully device-resident inference: raw device pointers in and out. The
-    // model is enqueued on the Kokkos stream that produces the graph and the
-    // moment and scatters the outputs, so the three stay ordered without a
-    // host synchronization. An execution space without a CUDA stream to
-    // share runs the model on PyTorch's own stream, so its Kokkos work is
-    // fenced before the model reads its inputs.
-    if (model_stream == nullptr) {
-      Kokkos::fence();
-    }
-    const DP_HaloExchange* const model_halo =
-        halo != nullptr && model.canonical_graph_requires_halo() ? halo
-                                                                 : nullptr;
-    void* const world_ptr =
-        model_halo != nullptr ? static_cast<void*>(&world) : nullptr;
-    try {
-      model.compute_canonical_graph_gpu(
-          d_atom_energy.data(), d_out_force.data(), d_out_force_mag.data(),
-          d_graph_virial.data(), atom_virial, compact_graph.d_model_type.data(),
-          compact_graph.d_source.data(), DP_CANONICAL_INDEX32,
-          compact_graph.d_edge_vec.data(),
-          compact_graph.d_destination_row_ptr.data(),
-          source_csr ? compact_graph.d_source_row_ptr.data() : nullptr,
-          source_csr ? compact_graph.d_source_order.data() : nullptr,
-          d_moment.data(), world_ptr, model_halo, nloc_m, rows,
-          compact_graph.storage_count, model_stream);
-    } catch (deepmd_compat::deepmd_exception& e) {
-      error->one(FLERR, e.what());
-    }
-  };
-  evaluate(deep_spin, cvflag_atom ? d_atom_virial.data() : nullptr);
-
-  // === Scatter the model-node forces onto their atoms ===
-  // ``model2loc`` maps a model node back to its LAMMPS atom (the identity when
-  // there are no virtual atoms); virtual atoms receive no contribution. For the
-  // extended multi-domain set the nodes past ``nloc_m`` are ghosts, whose
-  // forces are written to the ghost slots and folded onto their owners by the
-  // reverse communication that the KOKKOS package (which forces 'newton off'
-  // with a full list) would otherwise skip.
-  // The scatter and the fold stay device-resident: the reverse communication
-  // packs and unpacks on the device (CompactCanonicalGhostFold). Only a
-  // communication style other than the Kokkos brick communication calls the
-  // host pack/unpack methods, which synchronize the force DualViews, and the
-  // completed fold is then copied back once.
-  auto model2loc = compact_graph.d_model2loc;
-  const double fscale = scale[1][1] * force_unit_cvt_factor;
-  // The precession convention of the SPIN package: energy gradient times
-  // |m| / hbar.
-  const double fmscale = fscale / kHBar;
   reverse_used_host = false;
   // The KOKKOS package runs 'newton off', so the integrator's force_clear only
   // zeros the local force and magnetic force (indices [0, nlocal)); the ghost
@@ -378,9 +389,8 @@ void PairDPA4SpinKokkos<DeviceType>::compute(int eflag, int vflag) {
   atomKK->sync(execution_space, F_MASK | FM_MASK | SP_MASK);
   auto f = atomKK->k_f.template view<DeviceType>();
   auto fm = atomKK->k_fm.template view<DeviceType>();
-  auto sp = atomKK->k_sp.template view<DeviceType>();
-  auto out_force = d_out_force;
-  auto out_force_mag = d_out_force_mag;
+  compact_graph.bind_force(f);
+  bind_magnetic_target();
   if (multi_rank) {
     Kokkos::parallel_for(
         "dpa4spin/kk:clear_ghost_f",
@@ -394,18 +404,49 @@ void PairDPA4SpinKokkos<DeviceType>::compute(int eflag, int vflag) {
           fm(m, 2) = 0.0;
         });
   }
-  Kokkos::parallel_for(
-      "dpa4spin/kk:scatter_f", Kokkos::RangePolicy<DeviceType>(0, nnode_m),
-      KOKKOS_LAMBDA(const int m) {
-        const int i = model2loc(m);
-        const double moment_factor = sp(i, 3);
-        f(i, 0) += fscale * out_force(3 * m + 0);
-        f(i, 1) += fscale * out_force(3 * m + 1);
-        f(i, 2) += fscale * out_force(3 * m + 2);
-        fm(i, 0) += fmscale * moment_factor * out_force_mag(3 * m + 0);
-        fm(i, 1) += fmscale * moment_factor * out_force_mag(3 * m + 1);
-        fm(i, 2) += fmscale * moment_factor * out_force_mag(3 * m + 2);
-      });
+  DP_CanonicalStep step{};
+  if (direct) {
+    step.context = this;
+    step.bind_stream = [](void* context, void* stream) {
+      static_cast<PairDPA4SpinKokkos*>(context)->compact_graph.bind_stream(
+          stream);
+    };
+    compact_graph.prepare_step(step, step_layout_,
+                               scale[1][1] * force_unit_cvt_factor);
+    compact_graph.append(step_layout_, d_magnetic_target_.data());
+    step.layout = step_layout_.data();
+    step.layout_size = step_layout_.size();
+    if (compact_graph.deferred) {
+      step.fill = [](void* context) {
+        static_cast<PairDPA4SpinKokkos*>(context)->compact_graph.launch_fill();
+      };
+    }
+    step.consume = [](void* context, const DP_DeviceField* fields, int count) {
+      auto* pair = static_cast<PairDPA4SpinKokkos*>(context);
+      if (count != 2) {
+        pair->error->one(FLERR, "dpa4spin/kk requires two force fields.");
+      }
+      const auto scatter = [&](const auto* force) {
+        if (fields[1].item_size == sizeof(float)) {
+          pair->scatter_force(force, static_cast<const float*>(fields[1].data),
+                              false);
+        } else {
+          pair->scatter_force(force, static_cast<const double*>(fields[1].data),
+                              false);
+        }
+      };
+      if (fields[0].item_size == sizeof(float)) {
+        scatter(static_cast<const float*>(fields[0].data));
+      } else {
+        scatter(static_cast<const double*>(fields[0].data));
+      }
+    };
+  }
+  evaluate_model_device(deep_spin, source_csr, halo, cvflag_atom, rows,
+                        direct ? &step : nullptr);
+  if (!direct) {
+    scatter_force(d_out_force.data(), d_out_force_mag.data(), false);
+  }
   atomKK->modified(execution_space, F_MASK | FM_MASK);
   if (multi_rank) {
     ghost_fold.fold(comm, world, this, 6);
@@ -450,10 +491,10 @@ void PairDPA4SpinKokkos<DeviceType>::compute(int eflag, int vflag) {
   // graph and the moment of the first one, once its outputs are consumed,
   // into the same buffers; the rows of the ghost atoms of an extended node set
   // are folded onto their owners.
-  if (model_deviation.due()) {
+  if (deviation) {
     store_outputs(0);
     for (std::size_t kk = 0; kk < ensemble.size(); ++kk) {
-      evaluate(ensemble[kk], nullptr);
+      evaluate_model_device(ensemble[kk], source_csr, halo, false, rows);
       store_outputs(static_cast<int>(kk) + 1);
     }
     if (multi_rank) {
@@ -497,6 +538,88 @@ void PairDPA4SpinKokkos<DeviceType>::store_outputs(const int model) {
   model_deviation.store(model, force, output_virial(), force_mag);
 }
 
+template <class DeviceType>
+void PairDPA4SpinKokkos<DeviceType>::evaluate_model_device(
+    deepmd_compat::DeepSpin& model,
+    const bool source_csr,
+    const DP_HaloExchange* const halo,
+    const bool need_atom_virial,
+    const int rows,
+    const DP_CanonicalStep* const step) {
+  const int nlocal = atom->nlocal;
+  const int nloc_m = compact_graph.nloc_model;
+  const int nnode_m = compact_graph.nnode_model;
+
+  // Domain captures keep their output addresses across thermo steps.
+  const bool staged = step == nullptr;
+  const bool fixed_tallies =
+      staged || canonical_source_csr || (multi_rank && !canonical_halo);
+  const bool energy = fixed_tallies || eflag_global || eflag_atom;
+  const bool global = fixed_tallies || vflag_global;
+  if (energy && static_cast<int>(d_atom_energy.extent(0)) < nlocal) {
+    d_atom_energy =
+        Kokkos::View<double*, DeviceType>("dpa4spin/kk:atom_energy", nlocal);
+  }
+  if (staged && d_out_force.extent(0) < 3 * static_cast<std::size_t>(rows)) {
+    d_out_force = Kokkos::View<double*, DeviceType>(
+        "dpa4spin/kk:out_force", 3 * static_cast<std::size_t>(rows));
+    d_out_force_mag = Kokkos::View<double*, DeviceType>(
+        "dpa4spin/kk:out_force_mag", 3 * static_cast<std::size_t>(rows));
+  }
+  if (need_atom_virial &&
+      d_atom_virial.extent(0) < 9 * static_cast<std::size_t>(rows)) {
+    d_atom_virial = Kokkos::View<double*, DeviceType>(
+        "dpa4spin/kk:atom_virial", 9 * static_cast<std::size_t>(rows));
+  }
+
+  if (nnode_m == 0) {
+    if (staged) {
+      Kokkos::deep_copy(d_out_force, 0.0);
+      Kokkos::deep_copy(d_out_force_mag, 0.0);
+    }
+    if (energy) {
+      Kokkos::deep_copy(d_atom_energy, 0.0);
+    }
+    if (need_atom_virial) {
+      Kokkos::deep_copy(d_atom_virial, 0.0);
+    }
+    if (global) {
+      Kokkos::deep_copy(d_graph_virial, 0.0);
+    }
+    return;
+  }
+
+  void* const model_stream =
+      compact_canonical_stream(typename DeviceType::execution_space());
+  if (model_stream == nullptr) {
+    Kokkos::fence();
+  }
+  const DP_HaloExchange* const model_halo =
+      halo != nullptr && model.canonical_graph_requires_halo() ? halo : nullptr;
+  void* const world_ptr =
+      model_halo != nullptr ? static_cast<void*>(&world) : nullptr;
+  DP_CanonicalStep mapping{};
+  if (staged) {
+    compact_graph.bind_types(mapping);
+  }
+  try {
+    model.compute_canonical_graph_gpu(
+        energy ? d_atom_energy.data() : nullptr,
+        staged ? d_out_force.data() : nullptr,
+        staged ? d_out_force_mag.data() : nullptr,
+        global ? d_graph_virial.data() : nullptr,
+        need_atom_virial ? d_atom_virial.data() : nullptr,
+        compact_graph.d_model_type.data(), compact_graph.d_source.data(),
+        DP_CANONICAL_INDEX32, compact_graph.d_edge_vec.data(),
+        compact_graph.d_destination_row_ptr.data(),
+        source_csr ? compact_graph.d_source_row_ptr.data() : nullptr,
+        source_csr ? compact_graph.d_source_order.data() : nullptr,
+        d_moment.data(), world_ptr, model_halo, nloc_m, rows,
+        compact_graph.storage_count, model_stream, staged ? &mapping : step);
+  } catch (deepmd_compat::deepmd_exception& e) {
+    error->one(FLERR, e.what());
+  }
+}
 namespace LAMMPS_NS {
 template class PairDPA4SpinKokkos<LMPDeviceType>;
 #ifdef LMP_KOKKOS_GPU

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import itertools
 import os
 import unittest
 from unittest import (
@@ -32,15 +33,16 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
     )
     def test_frame_scalar_sum_ignores_padding_and_preserves_autograd(self) -> None:
         """The native frame reduction differentiates only its real node spans."""
-        for counts in ([3], [2, 1]):
-            with self.subTest(counts=counts):
+        devices = ("cpu", "cuda") if env.DEVICE.type == "cuda" else ("cpu",)
+        for device, counts in itertools.product(devices, ([0], [3], [2, 1])):
+            with self.subTest(device=device, counts=counts):
                 node_scalar = torch.arange(
                     5,
                     dtype=torch.float64,
-                    device="cpu",
+                    device=device,
                     requires_grad=True,
                 ).reshape(5, 1)
-                n_node = torch.tensor(counts, dtype=torch.int64, device="cpu")
+                n_node = torch.tensor(counts, dtype=torch.int64, device=device)
                 reduced = frame_scalar_sum(node_scalar, n_node)
 
                 offset = 0

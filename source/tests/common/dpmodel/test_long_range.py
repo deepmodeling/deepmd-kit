@@ -257,6 +257,17 @@ def test_constraint_shifts_one_channel_over_the_charged_atoms() -> None:
     np.testing.assert_array_equal(constrained[~node_mask], 0.0)
     totals = np.bincount(frame_id, weights=constrained[:, 1], minlength=2)
     np.testing.assert_allclose(totals, [1.5, -2.0], rtol=1e-12)
+    # Only relative weights count, including when a frame's sum is below one.
+    weights = np.array([0.1, 0.2, 0.9, 0.3, 0.05, 0.15, 0.4])
+    weighted = long_range._constrain(
+        charge, node_mask, frame_id, n_node, fparam, None, weights
+    )
+    expected = charge.copy()
+    for frame, target in enumerate(fparam[:, 0]):
+        keep = (frame_id == frame) & node_mask
+        error = target - charge[keep, 1].sum()
+        expected[keep, 1] += error * weights[keep] / weights[keep].sum()
+    np.testing.assert_allclose(weighted, expected, rtol=1e-12)
     # A frame without charged atoms is left as it is.
     empty = long_range._constrain(
         charge * 0.0,

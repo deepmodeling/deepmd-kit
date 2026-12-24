@@ -29,10 +29,11 @@ if os.environ.get("DEEPMD_TEST_OP_LIBRARY"):
 else:
     importlib.import_module("deepmd.pt.cxx_op")
 
-# Matches kFittingPerLayer in source/op/pt/graph_ops.h and
-# deepmd.pt_expt.kernels.fitting_routes.PER_LAYER; kept local so isolated
-# DEEPMD_TEST_OP_LIBRARY runs do not require importing deepmd.
+# The isolated operator test uses the C++ activation and route-table codes
+# without importing the Python bindings.
 _PER_LAYER_ROUTE = -1
+_SWIGLU = 2
+_ROUTE_TABLE_MAGIC = 0x52545431
 
 
 def _has_fitting_cuda_kernels():
@@ -374,6 +375,129 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
                 torch.testing.assert_close(
                     actual_gradient.double(), gradient, atol=1e-6, rtol=1e-6
                 )
+
+    def test_swiglu_route_bands(self) -> None:
+        """Each sampled band has one rule among the routes its input admits."""
+        device = self.device.index
+        sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+        width = 256
+        largest = 64 * sms
+        for din, routes in ((144, [1, 2, 32, 64]), (143, [1, 2, 4])):
+            with self.subTest(din=din):
+                weights = [self.x.new_empty((size, 2 * width)) for size in (din, width)]
+                bounds = torch.ops.deepmd.graph_fitting_route_bands(
+                    device, width, din, largest, _SWIGLU
+                )
+                self.assertLessEqual(bounds[-1], largest)
+                low = 1
+                observed: list[int] = []
+                for high in bounds:
+                    self.assertLessEqual(low, high)
+                    rule = torch.ops.deepmd.graph_fitting_route_rule(
+                        weights, high, _SWIGLU
+                    )
+                    self.assertEqual(
+                        rule,
+                        torch.ops.deepmd.graph_fitting_route_rule(
+                            weights, low, _SWIGLU
+                        ),
+                    )
+                    choices = torch.ops.deepmd.graph_fitting_route_choices(
+                        device, width, high, _SWIGLU, din
+                    )
+                    self.assertIn(rule, choices)
+                    if din % 4:
+                        self.assertEqual(choices, routes)
+                    if not observed or observed[-1] != rule:
+                        observed.append(rule)
+                    low = high + 1
+                self.assertEqual(observed, routes)
+
+    def test_swiglu_energy_and_seeded_gradient(self) -> None:
+        """Every SwiGLU schedule preserves the seeded gradient across a short tail."""
+        generator = torch.Generator(device=self.device).manual_seed(109)
+        # A 65-node run contains a full tile and a partial tile of either
+        # height. The last two nodes exercise reuse of the same workspace.
+        tile = 65
+        x = self.x[: tile + 2]
+        types = self.types[: tile + 2]
+        seed = torch.linspace(-1, 1, len(x), device=self.device, dtype=torch.float64)
+        fingerprint = torch.ops.deepmd.graph_fitting_route_fingerprint(
+            self.device.index
+        )
+        bias = self.atomic_bias - 41040.123456789
+        for width in (256, 384, 512, 768, 1024):
+            with self.subTest(width=width):
+                weights = [
+                    torch.randn(
+                        size, 2 * width, device=self.device, generator=generator
+                    )
+                    / size**0.5
+                    for size in (x.shape[1], width)
+                ]
+                biases = [
+                    torch.randn(2 * width, device=self.device, generator=generator)
+                    * 0.1
+                    for _ in weights
+                ]
+                head = (
+                    torch.randn(width, device=self.device, generator=generator)
+                    / width**0.5
+                )
+                ref = x.double().requires_grad_(True)
+                hidden = ref
+                for w, b in zip(weights, biases, strict=True):
+                    value, gate = (hidden @ w.double() + b.double()).chunk(2, dim=1)
+                    hidden = value * torch.nn.functional.silu(gate)
+                expected = hidden @ head.double() + bias[types]
+                (grad,) = torch.autograd.grad(expected, ref, seed)
+                args = (
+                    types,
+                    weights,
+                    biases,
+                    [0, 0],
+                    head,
+                    head.new_empty(0),
+                    bias,
+                    _SWIGLU,
+                )
+                energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
+                separate = torch.ops.deepmd.graph_fitting_backward(
+                    seed, saved, weights, biases, [0, 0], head, _SWIGLU
+                )
+                dx = x.clone()
+                joint = torch.ops.deepmd.graph_fitting_energy_gradient(
+                    dx, *args, seed, 5
+                )
+                torch.testing.assert_close(
+                    energy.flatten(), expected, atol=1e-6, rtol=0
+                )
+                torch.testing.assert_close(
+                    separate.double(), grad, atol=1e-6, rtol=1e-6
+                )
+                torch.testing.assert_close(joint, energy, atol=0, rtol=0)
+                torch.testing.assert_close(dx, separate, atol=0, rtol=0)
+
+                packed = torch.cat([w.mT.flatten() for w in weights])
+                choices = torch.ops.deepmd.graph_fitting_route_choices(
+                    self.device.index, width, tile, _SWIGLU, x.shape[1]
+                )
+                self.assertCountEqual(choices, [1, 2, 4, 32, 64])
+                for rows in choices:
+                    with self.subTest(rows=rows):
+                        table = [_ROUTE_TABLE_MAGIC, *fingerprint, 1, rows]
+                        self.assertEqual(
+                            torch.ops.deepmd.graph_fitting_route_resolve(
+                                weights, tile, table, _SWIGLU
+                            ),
+                            rows,
+                        )
+                        dx = x.clone()
+                        joint = torch.ops.deepmd.graph_fitting_energy_gradient.routed(
+                            dx, *args, seed, tile, packed, table
+                        )
+                        torch.testing.assert_close(joint, energy, atol=0, rtol=0)
+                        torch.testing.assert_close(dx, separate, atol=0, rtol=0)
 
     def test_fused_independent_double_precision_reference(self):
         rep = self._fused_repetitions(19)

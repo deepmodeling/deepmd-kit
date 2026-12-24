@@ -504,6 +504,12 @@ class SpinModel(NativeOP):
             f"backbone_model.{p}" for p in self.backbone_model.adam_route_patterns()
         ]
 
+    def adamw_route_patterns(self) -> list[str]:
+        """Prefix the backbone's explicit AdamW override patterns with its parameter path."""
+        return [
+            f"backbone_model.{p}" for p in self.backbone_model.adamw_route_patterns()
+        ]
+
     def get_type_map(self) -> list[str]:
         """Get the type map."""
         tmap = self.backbone_model.get_type_map()

@@ -24,6 +24,14 @@ int DeepBaseModel::numb_types() const { return dpbase->numb_types(); }
 
 int DeepBaseModel::numb_types_spin() const { return dpbase->numb_types_spin(); }
 
+bool DeepBaseModel::requires_global_natoms() const {
+  return dpbase->requires_global_natoms();
+}
+
+void DeepBaseModel::set_global_natoms(std::int64_t count) {
+  dpbase->set_global_natoms(count);
+}
+
 int DeepBaseModel::dim_fparam() const { return dpbase->dim_fparam(); }
 
 int DeepBaseModel::dim_aparam() const { return dpbase->dim_aparam(); }

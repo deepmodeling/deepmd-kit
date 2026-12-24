@@ -92,7 +92,10 @@ class DPUniMolAtomicModel(DPAtomicModel):
             The three head outputs plus the two norm regularisers.
         """
         del mapping, fparam, aparam, comm_dict, charge_spin
-        backbone = self.descriptor.forward_tokens(extended_coord, extended_atype, nlist)
+        with self._descriptor_amp_context(self.descriptor):
+            backbone = self.descriptor.forward_tokens(
+                extended_coord, extended_atype, nlist
+            )
         return self.fitting_net.call_tokens(backbone)
 
     def apply_out_stat(self, ret: dict[str, Array], atype: Array) -> dict[str, Array]:

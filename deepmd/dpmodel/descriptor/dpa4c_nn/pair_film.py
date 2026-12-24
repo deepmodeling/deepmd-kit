@@ -89,6 +89,8 @@ class OrderedPairFiLM(NativeOP):
     spin_channels
         Number :math:`C_s` of ordered spin scale and shift channels. Zero
         omits the spin tables.
+    periodic_prior
+        Optional fixed attributes for each type, including the zero padding row.
     precision
         Parameter precision.
     trainable
@@ -116,6 +118,7 @@ class OrderedPairFiLM(NativeOP):
         radial_modes: int = 0,
         spin_channels: int = 0,
         *,
+        periodic_prior: np.ndarray | None = None,
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
         seed: int | list[int] | None = None,
@@ -133,8 +136,21 @@ class OrderedPairFiLM(NativeOP):
         self.spin_channels = int(spin_channels)
         self.precision = str(precision)
         self.trainable = bool(trainable)
-        input_dim = 2 * self.channels
-        self.hidden_dim = resolve_swiglu_hidden_width(input_dim)
+        precision_dtype = PRECISION_DICT[self.precision.lower()]
+        if periodic_prior is None:
+            self.periodic_prior = None
+            prior_dim = 0
+        else:
+            prior_arr = np.asarray(periodic_prior, dtype=precision_dtype)
+            if prior_arr.ndim != 2 or prior_arr.shape[1] <= 0:
+                raise ValueError(
+                    f"`periodic_prior` must have shape (T+1, P), got {prior_arr.shape}"
+                )
+            self.periodic_prior = prior_arr
+            prior_dim = int(prior_arr.shape[1])
+        self.prior_dim = prior_dim
+        input_dim = 2 * (self.channels + self.prior_dim)
+        self.hidden_dim = resolve_swiglu_hidden_width(2 * self.channels)
         output_dim = self.channels * (2 + self.radial_modes) + 2 * self.spin_channels
         self.network = SwiGLUMLP(
             [input_dim, self.hidden_dim, output_dim],
@@ -149,7 +165,6 @@ class OrderedPairFiLM(NativeOP):
             self.adam_spin_shift_anchor = None
         else:
             rng = np.random.default_rng(child_seed(seed, 1))
-            precision_dtype = PRECISION_DICT[self.precision.lower()]
             offset = math.atanh(self._SPIN_ANCHOR_MAGNITUDE)
             signs = rng.integers(0, 2, size=(2, self.spin_channels)) * 2.0 - 1.0
             self.adam_spin_scale_anchor = (offset * signs[0]).astype(precision_dtype)
@@ -185,16 +200,27 @@ class OrderedPairFiLM(NativeOP):
         """
         xp = array_api_compat.array_namespace(type_embedding)
         ntypes = type_embedding.shape[0]
-        pair_shape = (ntypes, ntypes, self.channels)
+        if self.periodic_prior is None:
+            node_feat = type_embedding
+        else:
+            prior = xp_asarray_nodetach(
+                xp,
+                self.periodic_prior,
+                dtype=type_embedding.dtype,
+                device=array_api_compat.device(type_embedding),
+            )
+            node_feat = xp.concat([type_embedding, prior], axis=-1)
+        feat_dim = node_feat.shape[-1]
+        pair_shape = (ntypes, ntypes, feat_dim)
         pair_input = xp.reshape(
             xp.concat(
                 [
-                    xp.broadcast_to(type_embedding[:, None, :], pair_shape),
-                    xp.broadcast_to(type_embedding[None, :, :], pair_shape),
+                    xp.broadcast_to(node_feat[:, None, :], pair_shape),
+                    xp.broadcast_to(node_feat[None, :, :], pair_shape),
                 ],
                 axis=-1,
             ),
-            (-1, 2 * self.channels),
+            (-1, 2 * feat_dim),
         )
         return (
             self.network.call_hidden_affine(pair_input),
@@ -324,21 +350,26 @@ class OrderedPairFiLM(NativeOP):
             Versioned configuration, pair-encoder parameters, and the two spin
             anchors, which are present only for a spin-conditioned cache.
         """
+        variables = {}
+        if self.spin_channels:
+            variables["adam_spin_scale_anchor"] = to_numpy_array(
+                self.adam_spin_scale_anchor
+            )
+            variables["adam_spin_shift_anchor"] = to_numpy_array(
+                self.adam_spin_shift_anchor
+            )
+        if self.periodic_prior is not None:
+            variables["periodic_prior"] = to_numpy_array(self.periodic_prior)
         return {
             "@class": "OrderedPairFiLM",
-            "@version": 1,
+            "@version": 1 if self.periodic_prior is None else 3,
             "channels": self.channels,
             "radial_modes": self.radial_modes,
             "spin_channels": self.spin_channels,
             "precision": self.precision,
             "trainable": self.trainable,
             "network": self.network.serialize(),
-            "@variables": {}
-            if self.spin_channels == 0
-            else {
-                "adam_spin_scale_anchor": to_numpy_array(self.adam_spin_scale_anchor),
-                "adam_spin_shift_anchor": to_numpy_array(self.adam_spin_shift_anchor),
-            },
+            "@variables": variables,
         }
 
     @classmethod
@@ -361,12 +392,12 @@ class OrderedPairFiLM(NativeOP):
             If the payload does not describe an :class:`OrderedPairFiLM`.
         """
         data = data.copy()
-        check_version_compatibility(data.pop("@version"), 1, 1)
+        check_version_compatibility(data.pop("@version"), 3, 1)
         if data.pop("@class") != "OrderedPairFiLM":
             raise ValueError("Invalid serialized class for OrderedPairFiLM")
         network = data.pop("network")
-        variables = data.pop("@variables")
-        obj = cls(**data)
+        variables = data.pop("@variables").copy()
+        obj = cls(**data, periodic_prior=variables.pop("periodic_prior", None))
         obj.network = SwiGLUMLP.deserialize(network)
         precision_dtype = PRECISION_DICT[obj.precision.lower()]
         for name, value in variables.items():

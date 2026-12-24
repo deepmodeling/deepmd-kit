@@ -89,23 +89,33 @@ def normalize_spin_use_spin(use_spin: list, type_map: list[str]) -> list[bool]:
     Raises
     ------
     ValueError
-        If a symbol in ``use_spin`` is absent from ``type_map``.
+        If the entries are heterogeneous, unknown or outside the type map.
     """
-    if use_spin and isinstance(use_spin[0], str):
-        type_index = {name: idx for idx, name in enumerate(type_map)}
-        unknown = [name for name in use_spin if name not in type_index]
+    ntypes = len(type_map)
+    if use_spin and all(isinstance(v, (bool, np.bool_)) for v in use_spin):
+        if len(use_spin) != ntypes:
+            raise ValueError(
+                f"spin.use_spin needs {ntypes} booleans, got {len(use_spin)}."
+            )
+        return [bool(v) for v in use_spin]
+    if all(isinstance(v, str) for v in use_spin):
+        unknown = [name for name in use_spin if name not in type_map]
         if unknown:
             raise ValueError(
                 f"spin.use_spin references element(s) {unknown} absent from type_map."
             )
-        use_spin = [type_index[name] for name in use_spin]
-    # ``bool`` is a subclass of ``int``; an already-boolean list is passed
-    # through while an index list is scattered into a per-type mask.
-    if not use_spin or not isinstance(use_spin[0], bool):
-        mask = np.full(len(type_map), False, dtype=bool)
-        mask[use_spin] = True
-        return mask.tolist()
-    return [bool(flag) for flag in use_spin]
+        return [name in use_spin for name in type_map]
+    if not all(
+        isinstance(v, (int, np.integer)) and not isinstance(v, bool) for v in use_spin
+    ):
+        raise ValueError(
+            "spin.use_spin must contain only booleans, type indices or element names."
+        )
+    if any(v < 0 or v >= ntypes for v in use_spin):
+        raise ValueError(
+            f"spin.use_spin indices must be in [0, {ntypes}), got {use_spin}."
+        )
+    return [i in use_spin for i in range(ntypes)]
 
 
 class Spin:

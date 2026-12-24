@@ -808,7 +808,7 @@ class TestZBLBridgingExportAndTraining:
         # ranks, so a bridged composition DOES get a with-comm twin
         assert md["has_comm_artifact"] is True
         with zipfile.ZipFile(model_file) as z:
-            assert "model/extra/forward_lower_with_comm.pt2" in z.namelist()
+            assert "model/data/deepmd/forward_lower_with_comm.pt2" in z.namelist()
 
         dp = DeepPot(str(model_file))
         e, f, v = dp.eval(
@@ -1113,7 +1113,7 @@ def test_native_spin_with_bridging_graph_freeze_and_deep_eval(tmp_path) -> None:
         names = z.namelist()
     assert md["is_spin"] is True
     assert md["has_comm_artifact"] is False
-    assert "model/extra/forward_lower_with_comm.pt2" not in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
     assert md["use_spin"] == [True, False]
 
     dp = DeepPot(str(model_file))

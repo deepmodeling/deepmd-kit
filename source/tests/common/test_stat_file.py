@@ -16,6 +16,9 @@ import pytest
 from deepmd.dpmodel.model.model import (
     get_model,
 )
+from deepmd.dpmodel.train.trainer import (
+    run_on_chief,
+)
 from deepmd.dpmodel.utils.stat import (
     compute_output_stats,
 )
@@ -29,7 +32,6 @@ from deepmd.utils.stat_file import (
     load_required_items,
     open_stat_file,
     replace_paired_items,
-    run_stat_on_chief,
     stat_file_specs_by_task,
 )
 
@@ -602,7 +604,7 @@ def test_chief_failure_is_synchronized_before_reraising() -> None:
         return failed
 
     with pytest.raises(ValueError, match="invalid statistics"):
-        run_stat_on_chief(
+        run_on_chief(
             fail,
             is_chief=True,
             synchronize_failure=synchronize,
@@ -616,7 +618,7 @@ def test_peer_raises_when_chief_reports_failure() -> None:
     action = Mock()
 
     with pytest.raises(RuntimeError, match="Rank 0 failed during statistics"):
-        run_stat_on_chief(
+        run_on_chief(
             action,
             is_chief=False,
             synchronize_failure=lambda _: True,

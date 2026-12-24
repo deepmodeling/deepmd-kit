@@ -548,32 +548,11 @@ class TestDPA2BlockMaskReplicatesMultipleNlist:
         np.testing.assert_array_equal(block_mask, expected)
 
     def test_block_graph_seam_matches_dense_sub_nlist(self) -> None:
-        """Exercise the REAL shipped ``_block_graph`` closure (private,
-        reachable only through ``DescrptDPA2.call_graph``) via the public
-        seam, on a fixture where the repformer block's ``(rc, ns)`` genuinely
-        truncate the outer graph.
+        """The dense adapter and graph lower use the same truncated repformer graph.
 
-        Strategy: run the shipped ``descr.call_graph(...)`` end to end (this
-        is what ``_call_graph_adapter`` calls in production), then
-        independently reconstruct a REFERENCE for "what the repformers block
-        saw" by:
-
-        1. Replaying the repinit stage with the SAME public
-           ``descr.repinit.call_graph`` call the shipped code makes
-           (repinit's own ``nsel`` (200) is >= the outer ``static_nnei``
-           here, so ``_block_graph`` takes its mask-only fast path -- no
-           slicing to replicate, just the dist mask), to get the g1 that
-           feeds into repformers.
-        2. Building a graph PRE-TRUNCATED BY HAND to the dense
-           ``build_multiple_neighbor_list`` sub-nlist (the same width-``ns``
-           sub-nlist ``_call_dense`` itself uses), via
-           ``graph_from_dense_quartet``.
-        3. Calling the repformer BLOCK's own public ``call_graph`` on that
-           pre-truncated graph.
-
-        If ``_block_graph``'s internal slice+mask selected exactly the same
-        edges as the dense sub-nlist, the shipped end-to-end output and this
-        by-hand reference must be bit-identical.
+        The independent block evaluation selects neighbors with the dense
+        sub-list builder. The descriptor must reproduce its node features
+        and the adapter must preserve its per-edge switch.
         """
         import dataclasses
 
@@ -597,10 +576,8 @@ class TestDPA2BlockMaskReplicatesMultipleNlist:
             ext_coord, ext_atype, nlist, mapping
         )
 
-        # 1) the real, shipped, end-to-end code path.
-        g1_full, rot_mat_full, sw_full = descr.call_graph(
-            graph, atype_local, static_nnei=nnei, return_sw=True
-        )
+        features = descr.call_graph(graph, atype_local, static_nnei=nnei)
+        sw_full = descr._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)[4]
 
         # 2) replay repinit via the same public call the shipped code makes
         # (mask-only fast path: repinit's own nsel >= the outer static_nnei).
@@ -633,9 +610,9 @@ class TestDPA2BlockMaskReplicatesMultipleNlist:
 
         # the shipped internal slice+mask must have selected EXACTLY the
         # edges the dense sub-nlist keeps -- bit-identical, not just close.
-        np.testing.assert_allclose(g1_full, g1_ref, rtol=0.0, atol=0.0)
-        np.testing.assert_allclose(rot_mat_full, rot_mat_ref, rtol=0.0, atol=0.0)
-        np.testing.assert_allclose(sw_full, sw_ref, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(features.invariant, g1_ref, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(features.rot_mat, rot_mat_ref, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(sw_full.reshape(-1), sw_ref, rtol=0.0, atol=0.0)
 
 
 class TestDPA2CallRouting:
@@ -1001,7 +978,7 @@ class TestGraphAttentionCutoffContinuityBindingSel:
             coord[0, 1, 0] = 1.0  # fixed neighbor at r = 1
             coord[0, 2, 0] = d  # crossing neighbor at r = 2 -+ eps
             g = build_neighbor_graph(coord, atype, None, descr.get_rcut())
-            out, _ = descr.call_graph(g, atype.reshape(-1), type_embedding=te)
+            out = descr.call_graph(g, atype.reshape(-1), type_embedding=te).invariant
             outs.append(np.asarray(out))
         # anti-vacuity: just inside the cutoff, the center has 2 repformer
         # neighbors (r=1 and r=2-eps) > nsel=1 -- the binding regime where

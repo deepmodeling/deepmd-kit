@@ -101,6 +101,9 @@ from .dpa4c_nn import (
     derive_degree_channels,
     derive_spin_channels,
 )
+from .make_base_descriptor import (
+    GraphFeatures,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -378,7 +381,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         self.n_radial = int(n_radial)
         self.radial_modes = int(radial_modes)
         self.use_amp = bool(use_amp)
-        self.precision = precision
+        self.precision = np.dtype(PRECISION_DICT[str(precision).lower()]).name
         self.trainable = bool(trainable)
         self.type_map = type_map
         self.seed = seed
@@ -552,6 +555,10 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
 
     # === Descriptor evaluation ===
 
+    def get_l1_channels(self) -> int:
+        """Number of Cartesian vector channels on each output node."""
+        return self.degree_channels[1] if self.lmax else 0
+
     def call_graph(
         self,
         graph: Any,
@@ -560,7 +567,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         comm_dict: dict | None = None,
         spin: Array | None = None,
         charge_spin: Array | None = None,
-    ) -> tuple[Array, None]:
+        return_l1: bool = False,
+    ) -> GraphFeatures:
         """Evaluate DPA4C on a flat neighbor graph.
 
         Parameters
@@ -592,14 +600,14 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             ``(nf, 2)``, or a single pair broadcast over the frames. Read
             only when the descriptor is configured with ``add_chg_spin_ebd``,
             which then falls back to ``default_chg_spin`` if this is absent.
+        return_l1
+            Include the degree-one moments before the invariant readout.
 
         Returns
         -------
-        descriptor
-            Rotation- and permutation-invariant node features with shape
-            ``(N, get_dim_out())`` and the same floating dtype as ``edge_vec``.
-        rot_mat
-            ``None``. DPA4C does not expose an equivariant fitting input.
+        GraphFeatures
+            Invariant node features, optional site energies and requested
+            Cartesian vectors. The fitting rotation matrix is absent.
 
         Raises
         ------
@@ -607,7 +615,6 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             If the descriptor is spin conditioned and ``spin`` is absent, or
             charge conditioned with neither ``charge_spin`` nor a default.
         """
-        # === Step 1. Resolve type features and compute precision ===
         if type_embedding is None:
             type_embedding = self.type_embedding.call()
         xp = array_api_compat.array_namespace(graph.edge_vec)
@@ -618,9 +625,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 graph,
                 edge_vec=xp.astype(graph.edge_vec, compute_dtype),
             )
-
-        # === Step 2. Evaluate the graph-native equations ===
-        descriptor, _ = self.evaluate_graph(
+        descriptor, _, site_energy, moments = self._evaluate_graph(
             graph,
             atype,
             type_embedding,
@@ -630,11 +635,17 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             ),
             comm_dict=comm_dict,
         )
-
-        # === Step 3. Restore the graph input dtype ===
+        vectors = None
+        if return_l1:
+            if not self.get_l1_channels():
+                raise ValueError("The final moments have no degree-one channels")
+            block = moments[:, self.degree_offsets[1] : self.degree_offsets[2]]
+            vectors = xp.reshape(block, (moments.shape[0], 3, self.get_l1_channels()))
         if descriptor.dtype != in_dtype:
             descriptor = xp.astype(descriptor, in_dtype)
-        return descriptor, None
+        if site_energy is not None and site_energy.dtype != in_dtype:
+            site_energy = xp.astype(site_energy, in_dtype)
+        return GraphFeatures(descriptor, site_energy=site_energy, l1=vectors)
 
     def require_spin(self, spin: Array | None) -> Array:
         """Return the per-node moment a spin-conditioned descriptor must receive.
@@ -780,7 +791,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         )
 
         # === Step 2. Evaluate the same graph-native equations ===
-        descriptor, envelope = self.evaluate_graph(
+        descriptor, envelope, _, _ = self._evaluate_graph(
             graph,
             atype_local,
             self.type_embedding.call(),
@@ -796,7 +807,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         envelope = xp.reshape(envelope, (nf, nloc, nnei, 1))
         return descriptor, None, None, None, envelope
 
-    def evaluate_graph(
+    def _evaluate_graph(
         self,
         graph: Any,
         atype: Array,
@@ -804,7 +815,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         spin: Array | None = None,
         charge_spin: Array | None = None,
         comm_dict: dict | None = None,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[Array, Array, Array | None, Array]:
         """Evaluate the graph-native descriptor equations.
 
         The pipeline is edge amplitudes, one destination reduction into
@@ -837,6 +848,10 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             Invariant node features with shape ``(N, get_dim_out())``.
         envelope
             Masked per-edge C³ envelope with shape ``(E, 1)``.
+        site_energy
+            Optional additive energy per node.
+        moments
+            Final degree-wise moments before the invariant readout.
 
         Raises
         ------
@@ -940,6 +955,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 divisors,
             ),
             envelope[:, None],
+            None,
+            moments,
         )
 
     def run_further_blocks(
@@ -1906,13 +1923,13 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                         box,
                         self.get_rcut(),
                     )
-                    output, _ = self.call_graph(
+                    features = self.call_graph(
                         graph,
                         xp.reshape(atype, (-1,)),
                         spin=None if spin is None else xp.reshape(spin, (-1, 3)),
                         charge_spin=charge_spin,
                     )
-                    output_np = to_numpy_array(output).reshape(
+                    output_np = to_numpy_array(features.invariant).reshape(
                         -1,
                         self.get_dim_out(),
                     )

@@ -1117,7 +1117,7 @@ class TestJAXTraining(unittest.TestCase):
         self.assertIn("energy_derv_r_derv_r", output_def.keys())
 
     def test_deep_eval_requests_hessian_for_hessian_model(self) -> None:
-        """Non-atomic JAX evaluation should request Hessian outputs."""
+        """A full derivative request includes the Hessian of an enabled model."""
         hlo = object.__new__(HLO)
         hlo._model_output_type = ["energy"]
         hlo._is_spin = False
@@ -1128,7 +1128,7 @@ class TestJAXTraining(unittest.TestCase):
             get_model_def_script=lambda: json.dumps({"hessian_mode": True})
         )
 
-        request_defs = deep_eval._get_request_defs(atomic=False)
+        request_defs = deep_eval._get_request_defs(atomic=True)
 
         self.assertTrue(deep_eval.get_has_hessian())
         self.assertIn(

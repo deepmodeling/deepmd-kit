@@ -100,14 +100,13 @@ struct BlockPanel<128, Lmax, Reverse> : ScanShape<32, 4, 4, Reverse> {};
 /// direction of the scan, and its panel geometry (BlockPanel). ``Reverse``
 /// marks the backward, which reads every entry of a row as the edge the row
 /// emits.
-template <int ChannelCount, int Degree, int Spin, bool Modes, bool Backward>
+template <int ChannelCount, int Degree, bool Modes, bool Backward>
 struct PanelLayout {
   static constexpr int Channels = ChannelCount;
   static constexpr int Lmax = Degree;
-  static constexpr int SpinMode = Spin;
   static constexpr bool HasModes = Modes;
   static constexpr bool Reverse = Backward;
-  using B = BlockProfile<Channels, Lmax, SpinMode>;
+  using B = BlockProfile<Channels, Lmax>;
   using S = BlockPanel<Channels, Lmax, Reverse>;
   static constexpr int Edges = S::Edges;
   static_assert(Edges == kWarpSize || Edges == 2 * kWarpSize,
@@ -635,31 +634,75 @@ struct SaturatedStager : deepmd_gemm::InputStager<NodeTile, Vector> {
   }
 };
 
-/// The accumulators of the node input layer of the tile of a CTA, pre - b,
-/// for the column tile at ``tile.col0``.
-template <int Channels, int Lmax, int SpinMode>
+/// The accumulators of the node input layer of the tile of a CTA, for the
+/// column tile at ``tile.col0``. When ``ComputeNull`` is true, CTA 0 reuses
+/// each saturated descriptor slice in ``smem.a`` to form the two null-mass
+/// dot products without re-reading the descriptor from global memory.
+template <int Channels, int Lmax, bool ComputeNull = false>
 __device__ __forceinline__ void node_input_layer(
     const BlockArguments& block,
     const deepmd_gemm::TileIndex& tile,
     const deepmd_gemm::LaneOrigin& origin,
     deepmd_gemm::GemmStorage<NodeTile>& smem,
-    deepmd_gemm::Accumulators<NodeTile>& acc) {
-  using P = Profile<Channels, Lmax, SpinMode>;
-  using B = BlockProfile<Channels, Lmax, SpinMode>;
-  SaturatedStager<P::OutputWidth % 4 == 0> a(
-      block.descriptor, tile.row0, block.edges.node_count, P::OutputWidth,
-      __ldg(block.record + 1));
+    deepmd_gemm::Accumulators<NodeTile>& acc,
+    float* null_acc_out = nullptr) {
+  using B = BlockProfile<Channels, Lmax>;
+  const int stride = block.descriptor_stride;
+  SaturatedStager<true> a(block.descriptor, tile.row0, block.edges.node_count,
+                          stride, __ldg(block.record + 1));
   deepmd_gemm::WeightStager<NodeTile> b(block.record + B::NodeWeight, tile.col0,
-                                        P::OutputWidth, B::NodeWidth);
-  deepmd_gemm::gemm_mainloop<NodeTile>(smem, a, b, P::OutputWidth, origin, acc);
+                                        stride, B::NodeWidth);
+  if constexpr (!ComputeNull) {
+    deepmd_gemm::gemm_mainloop<NodeTile>(smem, a, b, stride, origin, acc);
+  } else {
+    deepmd_gemm::zero_accumulators<NodeTile>(acc);
+    float null_acc = 0.0f;
+    const bool active_null =
+        tile.col0 == 0 && threadIdx.x < NodeTile::rows * B::Heads;
+    const int null_r = threadIdx.x % NodeTile::rows;
+    const int null_h = threadIdx.x / NodeTile::rows;
+    const float* null_w =
+        block.record + B::null_weight_offset(stride) + null_h * stride;
+    const int slices = (stride + NodeTile::depth - 1) / NodeTile::depth;
+    a.fetch(0);
+    b.fetch(0);
+    a.commit(smem.a[0]);
+    b.commit(smem.b[0]);
+    __syncthreads();
+    for (int s = 0; s < slices; ++s) {
+      const int buf = s & 1;
+      a.fetch((s + 1) * NodeTile::depth);
+      b.fetch((s + 1) * NodeTile::depth);
+      deepmd_gemm::multiply_slice<NodeTile>(smem.a[buf], smem.b[buf], origin,
+                                            acc);
+      if (active_null) {
+        const int k0 = s * NodeTile::depth;
+#pragma unroll
+        for (int q = 0; q < NodeTile::depth; q += 4) {
+          const int k = k0 + q;
+          const float4 w =
+              k < stride ? __ldg(reinterpret_cast<const float4*>(null_w + k))
+                         : deepmd_gemm::zero4();
+          null_acc = fmaf(smem.a[buf][q + 0][null_r], w.x, null_acc);
+          null_acc = fmaf(smem.a[buf][q + 1][null_r], w.y, null_acc);
+          null_acc = fmaf(smem.a[buf][q + 2][null_r], w.z, null_acc);
+          null_acc = fmaf(smem.a[buf][q + 3][null_r], w.w, null_acc);
+        }
+      }
+      a.commit(smem.a[buf ^ 1]);
+      b.commit(smem.b[buf ^ 1]);
+      __syncthreads();
+    }
+    if (null_acc_out != nullptr) {
+      *null_acc_out = null_acc;
+    }
+  }
 }
 
 /// The gate and the value of the state encoder of the nodes of a first column
-/// tile, pre = acc + b, into ``gate`` (rows, 2 StateHidden); the stores
-/// precede a barrier.
+/// tile into ``gate`` (rows, 2 StateHidden); the stores precede a barrier.
 template <class B>
 __device__ __forceinline__ void store_gate(
-    const float* record,
     const deepmd_gemm::LaneOrigin& origin,
     const deepmd_gemm::Accumulators<NodeTile>& acc,
     float (*gate)[B::NodeHidden]) {
@@ -672,8 +715,7 @@ __device__ __forceinline__ void store_gate(
       if (n < B::NodeHidden) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          gate[r][n + j] =
-              acc[i][4 * g + j] + __ldg(record + B::NodeBias + n + j);
+          gate[r][n + j] = acc[i][4 * g + j];
         }
       }
     }
@@ -681,26 +723,28 @@ __device__ __forceinline__ void store_gate(
 }
 
 /// The node maps of the nodes of one tile of the run: the neighbor term of the
-/// edge hidden layer and the null-mass logits from the column tile of the CTA,
-/// and, in the CTA of the first column tile, the encoded state, the saturated
+/// edge hidden layer from the column tile of the CTA, and, in the CTA of the
+/// first column tile, the null-mass logits, the encoded state, the saturated
 /// keys of the moments of block k - 1 and the divisor columns of the
 /// descriptor, which every further block carries.
-template <int Channels, int Lmax, int SpinMode>
+template <int Channels, int Lmax>
 __global__ __launch_bounds__(
     NodeTile::threads,
     NodeTile::min_blocks) void block_maps_kernel(BlockArguments block) {
-  using P = Profile<Channels, Lmax, SpinMode>;
-  using B = BlockProfile<Channels, Lmax, SpinMode>;
+  using B = BlockProfile<Channels, Lmax>;
   const Arguments& args = block.edges;
   const float* record = block.record;
+  const int stride = block.descriptor_stride;
   __shared__ __align__(16) deepmd_gemm::GemmStorage<NodeTile> smem;
   const deepmd_gemm::LaneOrigin origin = deepmd_gemm::lane_origin<NodeTile>();
   const deepmd_gemm::TileIndex tile =
       deepmd_gemm::tile_index<NodeTile>(B::NodeWidth);
   deepmd_gemm::Accumulators<NodeTile> acc;
-  node_input_layer<Channels, Lmax, SpinMode>(block, tile, origin, smem, acc);
+  float null_acc = 0.0f;
+  node_input_layer<Channels, Lmax, true>(block, tile, origin, smem, acc,
+                                         &null_acc);
 
-  // === Hidden-layer term and null-mass logits ===
+  // === Hidden-layer term ===
 #pragma unroll
   for (int i = 0; i < NodeTile::tm; ++i) {
     const long row =
@@ -709,32 +753,36 @@ __global__ __launch_bounds__(
     for (int g = 0; g < NodeTile::tn / 4; ++g) {
       const int n =
           tile.col0 + deepmd_gemm::accumulator_col<NodeTile>(origin, g);
-      if (row >= args.node_count || n < B::NodeHidden ||
-          n >= B::NodeNull + B::Heads) {
+      if (row >= args.node_count || n < B::NodeHidden || n >= B::NodeWidth) {
         continue;
       }
       const long node = args.node_begin + row;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const float value =
-            acc[i][4 * g + j] + __ldg(record + B::NodeBias + n + j);
-        if (n + j < B::NodeNull) {
-          block.sources[node * B::SourceWidth + B::SourceHidden + n + j -
-                        B::NodeHidden] = value;
-        } else if (n + j < B::NodeNull + B::Heads) {
-          block.centers[node * B::Heads + n + j - B::NodeNull] = value;
-        }
-      }
+      deepmd_gemm::store4(block.sources + node * block.source_stride +
+                              B::SourceHidden + n - B::NodeHidden,
+                          deepmd_gemm::accumulator_quad<NodeTile>(acc, i, g));
     }
   }
   if (tile.col0 != 0) {
     return;
   }
 
+  // === Null-mass logits ===
+  if (threadIdx.x < NodeTile::rows * B::Heads) {
+    const int r = threadIdx.x % NodeTile::rows;
+    const int h = threadIdx.x / NodeTile::rows;
+    const long row = tile.row0 + r;
+    if (row < args.node_count) {
+      const long node = args.node_begin + row;
+      block.centers[node * B::Heads + h] =
+          null_acc + __ldg(record + B::null_bias_offset(stride) + h);
+    }
+  }
+
   // === Encoded state ===
   auto* gate = reinterpret_cast<float (*)[B::NodeHidden]>(&smem.a[0][0][0]);
-  store_gate<B>(record, origin, acc, gate);
+  store_gate<B>(origin, acc, gate);
   __syncthreads();
+  const float* state_output = record + B::state_output_offset(stride);
   const int count = static_cast<int>(
       min(static_cast<long>(NodeTile::rows), args.node_count - tile.row0));
   for (int index = threadIdx.x; index < count * Channels;
@@ -745,16 +793,17 @@ __global__ __launch_bounds__(
 #pragma unroll
     for (int q = 0; q < B::StateHidden; ++q) {
       state = fmaf(block_silu(gate[r][q]) * gate[r][B::StateHidden + q],
-                   __ldg(record + B::StateOutput + q * Channels + c), state);
+                   __ldg(state_output + q * Channels + c), state);
     }
     const long node = args.node_begin + tile.row0 + r;
-    block.sources[node * B::SourceWidth + B::SourceState + c] = state;
+    block.sources[node * block.source_stride + B::SourceState + c] = state;
   }
   // === Divisor columns ===
   for (int index = threadIdx.x; index < count * 2; index += NodeTile::threads) {
     const long row = tile.row0 + index / 2;
     block.divisors[(args.node_begin + row) * 2 + index % 2] =
-        block.descriptor[row * P::OutputWidth + P::OutputDivisor + index % 2];
+        block.descriptor[row * stride + block.descriptor_divisor_offset +
+                         index % 2];
   }
   // === Saturated keys of the moments of block k - 1 ===
   const float key_knee = __ldg(record + 2);
@@ -764,7 +813,7 @@ __global__ __launch_bounds__(
     const int degree = 1 + (index / B::Heads) % Lmax;
     const int h = index % B::Heads;
     const long node = args.node_begin + tile.row0 + r;
-    const float* moments = block.previous_state + node * P::StateWidth;
+    const float* moments = block.previous_state + node * block.state_stride;
     const float* projection = record + B::key_offset(degree);
     const int width = B::width_of(degree);
     float key[9];
@@ -779,7 +828,7 @@ __global__ __launch_bounds__(
       norm = fmaf(value, value, norm);
     }
     const float scale = rsqrtf(1.0f + norm / (key_knee * key_knee));
-    float* keys = block.sources + node * B::SourceWidth;
+    float* keys = block.sources + node * block.source_stride;
     for (int m = 0; m < 2 * degree + 1; ++m) {
       keys[(B::harmonic_offset(degree) + m) * B::Heads + h] = key[m] * scale;
     }
@@ -788,31 +837,32 @@ __global__ __launch_bounds__(
 
 /// The first half of the backward of the node maps, over the nodes of one tile
 /// of the run: the cotangent of every column of the node input layer, from the
-/// cotangent of the source features and of the null-mass logits, into
-/// ``map_cotangent``, and the moment gradient of the keys, in the
-/// node-backward layout of block k - 1. The SwiGLU state encoder pulls the
-/// state cotangent back onto its gate and value, which the first column tile
-/// of the layer recomputes; the hidden-layer term and the null-mass logits
-/// pass theirs through.
-template <int Channels, int Lmax, int SpinMode>
+/// cotangent of the source features into ``map_cotangent``, and the moment
+/// gradient of the keys, in the node-backward layout of block k - 1. The
+/// SwiGLU state encoder pulls the state cotangent back onto its gate and
+/// value, which the first column tile of the layer recomputes; the
+/// hidden-layer term passes its cotangent through.
+template <int Channels, int Lmax>
 __global__ __launch_bounds__(
     NodeTile::threads,
     NodeTile::min_blocks) void block_map_cotangent_kernel(BlockArguments
                                                               block) {
-  using P = Profile<Channels, Lmax, SpinMode>;
-  using B = BlockProfile<Channels, Lmax, SpinMode>;
+  using P = Profile<Channels, Lmax, 0>;
+  using B = BlockProfile<Channels, Lmax>;
   const Arguments& args = block.edges;
   const float* record = block.record;
+  const float* state_output =
+      record + B::state_output_offset(block.descriptor_stride);
   __shared__ __align__(16) deepmd_gemm::GemmStorage<NodeTile> smem;
   const deepmd_gemm::LaneOrigin origin = deepmd_gemm::lane_origin<NodeTile>();
   const deepmd_gemm::TileIndex tile =
       deepmd_gemm::tile_index<NodeTile>(NodeTile::cols);
   deepmd_gemm::Accumulators<NodeTile> acc;
-  node_input_layer<Channels, Lmax, SpinMode>(block, tile, origin, smem, acc);
+  node_input_layer<Channels, Lmax, false>(block, tile, origin, smem, acc);
   auto* gate = reinterpret_cast<float (*)[B::NodeHidden]>(&smem.a[0][0][0]);
   auto* d_product = reinterpret_cast<float (*)[B::StateHidden]>(
       &smem.a[0][0][0] + NodeTile::rows * B::NodeHidden);
-  store_gate<B>(record, origin, acc, gate);
+  store_gate<B>(origin, acc, gate);
   const int count = static_cast<int>(
       min(static_cast<long>(NodeTile::rows), args.node_count - tile.row0));
 
@@ -826,7 +876,7 @@ __global__ __launch_bounds__(
     float value = 0.0f;
     for (int c = 0; c < Channels; ++c) {
       value = fmaf(gradient[B::SourceState + c],
-                   __ldg(record + B::StateOutput + q * Channels + c), value);
+                   __ldg(state_output + q * Channels + c), value);
     }
     d_product[r][q] = value;
   }
@@ -847,10 +897,8 @@ __global__ __launch_bounds__(
                   ? d_product[r][q] * gate[r][B::StateHidden + q] *
                         block_silu_slope(pre)
                   : d_product[r][q] * block_silu(pre);
-    } else if (n < B::NodeNull) {
+    } else {
       value = gradient[B::SourceHidden + n - B::NodeHidden];
-    } else if (n < B::NodeNull + B::Heads) {
-      value = block.center_gradient[row * B::Heads + n - B::NodeNull];
     }
     block.map_cotangent[row * B::NodeWidth + n] = value;
   }
@@ -868,14 +916,14 @@ __global__ __launch_bounds__(
   for (int r = warp; r < count; r += Warps) {
     const long row = tile.row0 + r;
     const long node = args.node_begin + row;
-    const float* moments = block.previous_state + node * P::StateWidth;
-    const float angular_norm = moments[P::MomentWidth + 1];
+    const float* moments = block.previous_state + node * block.state_stride;
+    const float angular_norm = moments[block.moment_width + 1];
     const float* gradient = block.source_gradient + row * B::SourceWidth;
-    float* output = block.keys_gradient + row * P::StateWidth;
+    float* output = block.keys_gradient + row * block.state_stride;
     float* key = key_scratch[warp][0];
     float* d_key = key_scratch[warp][1];
     // Only the angular coordinates carry a key gradient.
-    for (int coordinate = lane; coordinate < P::StateWidth;
+    for (int coordinate = lane; coordinate < block.state_stride;
          coordinate += kWarpSize) {
       if (coordinate < P::VectorOffset || coordinate >= B::GeometricWidth) {
         output[coordinate] = 0.0f;
@@ -943,53 +991,77 @@ __global__ __launch_bounds__(
     // dn / dmass = -n^3 / 2.
     mass = warp_sum(mass);
     if (lane == 0) {
-      output[P::MomentWidth + 1] = -0.5f * angular_norm * angular_norm * mass;
+      output[block.moment_width + 1] =
+          -0.5f * angular_norm * angular_norm * mass;
     }
   }
 }
 
 /// The second half of the backward of the node maps, over one tile of the
 /// invariants of the run: their cotangent, the cotangent of the node input
-/// layer contracted with the transpose of the layer, times the slope of the
-/// saturation, into ``descriptor_gradient``, which may take the place of
-/// ``descriptor``.
-template <int Channels, int Lmax, int SpinMode>
+/// layer contracted with the transpose of the layer plus the null-mass term,
+/// times the slope of the saturation, into ``descriptor_gradient``, which may
+/// take the place of ``descriptor``.
+template <int Channels, int Lmax>
 __global__ __launch_bounds__(
     NodeTile::threads,
     NodeTile::min_blocks) void block_map_input_kernel(BlockArguments block) {
-  using P = Profile<Channels, Lmax, SpinMode>;
-  using B = BlockProfile<Channels, Lmax, SpinMode>;
+  using B = BlockProfile<Channels, Lmax>;
   const Arguments& args = block.edges;
+  const int stride = block.descriptor_stride;
+  const int width = block.descriptor_width;
   __shared__ __align__(16) deepmd_gemm::GemmStorage<NodeTile> smem;
   const deepmd_gemm::LaneOrigin origin = deepmd_gemm::lane_origin<NodeTile>();
-  const deepmd_gemm::TileIndex tile =
-      deepmd_gemm::tile_index<NodeTile>(P::OutputWidth);
+  const deepmd_gemm::TileIndex tile = deepmd_gemm::tile_index<NodeTile>(stride);
   deepmd_gemm::Accumulators<NodeTile> acc;
   {
     deepmd_gemm::InputStager<NodeTile, true> a(block.map_cotangent, tile.row0,
                                                args.node_count, B::NodeWidth);
     deepmd_gemm::WeightTransposeStager<NodeTile> b(
-        block.record + B::NodeWeight, tile.col0, B::NodeWidth, P::OutputWidth);
+        block.record + B::NodeWeight, tile.col0, B::NodeWidth, stride);
     deepmd_gemm::gemm_mainloop<NodeTile>(smem, a, b, B::NodeWidth, origin, acc);
   }
   const float knee = __ldg(block.record + 1);
+  const float* null_w = block.record + B::null_weight_offset(stride);
 #pragma unroll
-  for (int i = 0; i < NodeTile::tm; ++i) {
-    const long row =
-        tile.row0 + deepmd_gemm::accumulator_row<NodeTile>(origin, i);
+  for (int g = 0; g < NodeTile::tn / 4; ++g) {
+    const int k = tile.col0 + deepmd_gemm::accumulator_col<NodeTile>(origin, g);
+    const float4 nw0 = k < stride
+                           ? __ldg(reinterpret_cast<const float4*>(null_w + k))
+                           : deepmd_gemm::zero4();
+    const float4 nw1 =
+        k < stride ? __ldg(reinterpret_cast<const float4*>(null_w + stride + k))
+                   : deepmd_gemm::zero4();
 #pragma unroll
-    for (int g = 0; g < NodeTile::tn / 4; ++g) {
-      const int k =
-          tile.col0 + deepmd_gemm::accumulator_col<NodeTile>(origin, g);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        if (row < args.node_count && k + j < P::OutputWidth) {
-          const long index = row * P::OutputWidth + k + j;
-          const float invariant = block.descriptor[index];
-          block.descriptor_gradient[index] =
-              acc[i][4 * g + j] * soft_saturate_slope(invariant, knee);
-        }
+    for (int i = 0; i < NodeTile::tm; ++i) {
+      const long row =
+          tile.row0 + deepmd_gemm::accumulator_row<NodeTile>(origin, i);
+      if (row >= args.node_count || k >= stride) {
+        continue;
       }
+      const float2 cg = __ldg(reinterpret_cast<const float2*>(
+          block.center_gradient + row * B::Heads));
+      const long base = row * stride + k;
+      const float4 inv =
+          __ldcg(reinterpret_cast<const float4*>(block.descriptor + base));
+      float4 out;
+      out.x = k + 0 < width
+                  ? fmaf(cg.y, nw1.x, fmaf(cg.x, nw0.x, acc[i][4 * g + 0])) *
+                        soft_saturate_slope(inv.x, knee)
+                  : 0.0f;
+      out.y = k + 1 < width
+                  ? fmaf(cg.y, nw1.y, fmaf(cg.x, nw0.y, acc[i][4 * g + 1])) *
+                        soft_saturate_slope(inv.y, knee)
+                  : 0.0f;
+      out.z = k + 2 < width
+                  ? fmaf(cg.y, nw1.z, fmaf(cg.x, nw0.z, acc[i][4 * g + 2])) *
+                        soft_saturate_slope(inv.z, knee)
+                  : 0.0f;
+      out.w = k + 3 < width
+                  ? fmaf(cg.y, nw1.w, fmaf(cg.x, nw0.w, acc[i][4 * g + 3])) *
+                        soft_saturate_slope(inv.w, knee)
+                  : 0.0f;
+      deepmd_gemm::store4(block.descriptor_gradient + base, out);
     }
   }
 }
@@ -1000,13 +1072,14 @@ __global__ __launch_bounds__(
 /// cotangents that the edges of block k read, the cotangent of the null-mass
 /// logits, and the moment gradient carried back to the first block. One warp
 /// owns one node.
-template <int Channels, int Lmax, int SpinMode>
+template <int Channels, int Lmax>
 __global__ __launch_bounds__(kBlockThreads) void block_cotangent_kernel(
     BlockArguments block) {
-  using P = Profile<Channels, Lmax, SpinMode>;
-  using B = BlockProfile<Channels, Lmax, SpinMode>;
+  using P = Profile<Channels, Lmax, 0>;
+  using B = BlockProfile<Channels, Lmax>;
   const Arguments& args = block.edges;
-  const float* record = block.record;
+  const float* edge_record =
+      block.record + B::edge_section_offset(block.descriptor_stride);
   const int lane = threadIdx.x % kWarpSize;
   const long row = static_cast<long>(blockIdx.x) * (kBlockThreads / kWarpSize) +
                    threadIdx.x / kWarpSize;
@@ -1014,12 +1087,12 @@ __global__ __launch_bounds__(kBlockThreads) void block_cotangent_kernel(
     return;
   }
   const long node = args.node_begin + row;
-  const float* gradient = block.moment_gradient + row * P::StateWidth;
+  const float* gradient = block.moment_gradient + row * block.state_stride;
   const float angular_norm =
-      block.first_state[node * P::StateWidth + P::MomentWidth + 1];
+      block.first_state[node * block.state_stride + block.moment_width + 1];
   const float* transport = block.transport + row * B::TransportWidth;
-  float* cotangents = block.cotangents + node * B::CotangentWidth;
-  float* carried = block.carried + node * P::StateWidth;
+  float* cotangents = block.cotangents + node * block.cotangent_stride;
+  float* carried = block.carried + node * block.state_stride;
 
   // The transported keys enter the angular moments after the division, so the
   // mass gradient of the node backward, formed against the whole moment,
@@ -1029,7 +1102,7 @@ __global__ __launch_bounds__(kBlockThreads) void block_cotangent_kernel(
        coordinate += kWarpSize) {
     int degree, component, channel;
     decode_angular<B, Lmax>(coordinate, degree, component, channel);
-    const float* output = record + B::output_offset(degree);
+    const float* output = edge_record + B::output_offset(degree);
     const int harmonic = B::harmonic_offset(degree) + component;
     float transported = 0.0f;
 #pragma unroll
@@ -1042,9 +1115,10 @@ __global__ __launch_bounds__(kBlockThreads) void block_cotangent_kernel(
   }
   correction = 0.5f * angular_norm * warp_sum(correction);
 
-  for (int coordinate = lane; coordinate < B::GeometricWidth;
+  for (int coordinate = lane; coordinate < B::CotangentTransport;
        coordinate += kWarpSize) {
-    cotangents[coordinate] = gradient[coordinate];
+    cotangents[coordinate] =
+        coordinate < B::GeometricWidth ? gradient[coordinate] : 0.0f;
   }
   // dE/dT = d / n for an angular coordinate, and T = (R / den) O.
   float null_gradient[B::Heads] = {};
@@ -1056,7 +1130,7 @@ __global__ __launch_bounds__(kBlockThreads) void block_cotangent_kernel(
       ++degree;
     }
     const int component = harmonic - B::harmonic_offset(degree);
-    const float* output = record + B::output_offset(degree);
+    const float* output = edge_record + B::output_offset(degree);
     float value = 0.0f;
     for (int c = 0; c < B::width_of(degree); ++c) {
       value = fmaf(gradient[moment_coordinate<B>(degree, component, c)],
@@ -1083,12 +1157,17 @@ __global__ __launch_bounds__(kBlockThreads) void block_cotangent_kernel(
     block.center_gradient[row * B::Heads + lane] =
         mass_gradient / (1.0f + __expf(-logit));
   }
-  for (int coordinate = lane; coordinate < P::StateWidth;
+  for (int coordinate = lane; coordinate < block.state_stride;
        coordinate += kWarpSize) {
-    const float value = gradient[coordinate] +
-                        (coordinate == P::MomentWidth + 1 ? correction : 0.0f);
-    carried[coordinate] =
-        block.accumulate_carried ? carried[coordinate] + value : value;
+    if (coordinate < block.state_width) {
+      const float value =
+          gradient[coordinate] +
+          (coordinate == block.moment_width + 1 ? correction : 0.0f);
+      carried[coordinate] =
+          block.accumulate_carried ? carried[coordinate] + value : value;
+    } else {
+      carried[coordinate] = 0.0f;
+    }
   }
 }
 
@@ -1605,10 +1684,10 @@ __device__ __forceinline__ void load_panel_edges(
       // entry's node.
       const long source = Reverse ? row_node : entry;
       const long destination = Reverse ? entry : row_node;
-      const float* node_row = Reverse ? block.cotangents +
-                                            entry * B::CotangentWidth +
-                                            B::CotangentTransport
-                                      : block.sources + source * B::SourceWidth;
+      const float* node_row =
+          Reverse ? block.cotangents + entry * block.cotangent_stride +
+                        B::CotangentTransport
+                  : block.sources + source * block.source_stride;
 #pragma unroll
       for (int q = 0; q < Gathered; ++q) {
         copy_async4(gathered + q * GatherStride + e, node_row + q);
@@ -1869,7 +1948,7 @@ __device__ __forceinline__ void load_source_terms(
     const long source = edges.source[e0 + i];
     if (source >= 0) {
       load_floats_cached<L::TC>(
-          block.sources + source * B::SourceWidth + offset + c0, terms[i]);
+          block.sources + source * block.source_stride + offset + c0, terms[i]);
     } else {
 #pragma unroll
       for (int j = 0; j < L::TC; ++j) {
@@ -1885,7 +1964,8 @@ __device__ __forceinline__ void load_source_terms(
 /// the channel tiles of the warp into the partial sum of its channel group,
 /// ``(ChannelGroups, Heads, Edges)``, which close_channel_groups completes.
 template <class L>
-__device__ __forceinline__ void panel_amplitudes(const float* record,
+__device__ __forceinline__ void panel_amplitudes(float knee,
+                                                 const float* edge_record,
                                                  int e0,
                                                  int c0,
                                                  float (&phi)[L::TE][L::TC],
@@ -1893,7 +1973,6 @@ __device__ __forceinline__ void panel_amplitudes(const float* record,
                                                  const PanelTile& tile,
                                                  float* tau_partial) {
   using B = typename L::B;
-  const float knee = __ldg(record + 3);
   load_tile<L>(operand, e0, c0, phi);
 #pragma unroll
   for (int i = 0; i < L::TE; ++i) {
@@ -1905,9 +1984,9 @@ __device__ __forceinline__ void panel_amplitudes(const float* record,
       operand[(B::Fields + c) * L::Stride + e0 + i] = saturated;
 #pragma unroll
       for (int h = 0; h < B::Heads; ++h) {
-        tau[h] =
-            fmaf(saturated, __ldg(record + B::EdgeTransport + c * B::Heads + h),
-                 tau[h]);
+        tau[h] = fmaf(saturated,
+                      __ldg(edge_record + B::EdgeTransport + c * B::Heads + h),
+                      tau[h]);
       }
     }
 #pragma unroll
@@ -1921,18 +2000,18 @@ __device__ __forceinline__ void panel_amplitudes(const float* record,
 }
 
 /// Stage both edge maps of a block record in shared memory: [W_F; W_phi] and
-/// [G; W_O], each (Operand, Channels) and contiguous in the record.
+/// [G; W_O], each (Operand, Channels) and contiguous in the edge section.
 template <class B>
-__device__ __forceinline__ void stage_edge_maps(const float* record,
+__device__ __forceinline__ void stage_edge_maps(const float* edge_record,
                                                 float* hidden,
                                                 float* logit) {
   constexpr int Floats = B::Operand * B::P::C0;
   for (int index = threadIdx.x * 4; index < Floats;
        index += kBlockThreads * 4) {
-    *reinterpret_cast<float4*>(hidden + index) =
-        __ldg(reinterpret_cast<const float4*>(record + B::EdgeField + index));
-    *reinterpret_cast<float4*>(logit + index) =
-        __ldg(reinterpret_cast<const float4*>(record + B::EdgeGain + index));
+    *reinterpret_cast<float4*>(hidden + index) = __ldg(
+        reinterpret_cast<const float4*>(edge_record + B::EdgeField + index));
+    *reinterpret_cast<float4*>(logit + index) = __ldg(
+        reinterpret_cast<const float4*>(edge_record + B::EdgeGain + index));
   }
 }
 
@@ -1959,15 +2038,13 @@ constexpr size_t block_forward_shared_bytes() {
 template <int Channels,
           int Lmax,
           bool HasModes,
-          int SpinMode,
           typename index_t,
           bool Resident>
 __global__ __launch_bounds__(
     kBlockThreads,
     BlockPanel<Channels, Lmax, false>::
         MinBlocks) void block_forward_kernel(BlockArguments block) {
-  using P = Profile<Channels, Lmax, SpinMode>;
-  using L = PanelLayout<Channels, Lmax, SpinMode, HasModes, false>;
+  using L = PanelLayout<Channels, Lmax, HasModes, false>;
   using B = typename L::B;
   using R = RadialPanel<L>;
   constexpr int TE = L::TE;
@@ -1980,6 +2057,9 @@ __global__ __launch_bounds__(
   constexpr int TransportSum = B::GeometricWidth + B::Heads;
   const Arguments& args = block.edges;
   const float* record = block.record;
+  const float* edge_record =
+      record + B::edge_section_offset(block.descriptor_stride);
+  const float amplitude_knee = __ldg(record + 3);
   const float logit_cap = __ldg(record + 4);
   const float null_floor = __ldg(record + 5);
   const PanelTile tile = panel_tile<L>();
@@ -1999,11 +2079,11 @@ __global__ __launch_bounds__(
   float* tau_partial = operand + B::Operand * Stride;
   auto* sums = reinterpret_cast<float (*)[Sums]>(
       tau_partial + L::ChannelGroups * B::Heads * L::Edges);
-  const float* hidden_map = record + B::EdgeField;
-  const float* logit_map = record + B::EdgeGain;
+  const float* hidden_map = edge_record + B::EdgeField;
+  const float* logit_map = edge_record + B::EdgeGain;
   float* const weights = reinterpret_cast<float*>(sums) + kBlockRows * Sums;
   if constexpr (Resident) {
-    stage_edge_maps<B>(record, weights, weights + B::Operand * Channels);
+    stage_edge_maps<B>(edge_record, weights, weights + B::Operand * Channels);
     hidden_map = weights;
     logit_map = weights + B::Operand * Channels;
   }
@@ -2024,7 +2104,8 @@ __global__ __launch_bounds__(
     panel_radial<L>(block, edges, operand, no_slope);
     __syncthreads();
     float phi[TE][TC];
-    panel_amplitudes<L>(record, e0, c0, phi, operand, tile, tau_partial);
+    panel_amplitudes<L>(amplitude_knee, edge_record, e0, c0, phi, operand, tile,
+                        tau_partial);
     __syncthreads();
     close_channel_groups<L>(tau_partial, edges.tau[0], B::Heads);
 
@@ -2115,20 +2196,24 @@ __global__ __launch_bounds__(
   __syncthreads();
 
   // === Moments of the block in the state layout of the first block ===
-  for (int index = threadIdx.x; index < rows * P::StateWidth;
+  for (int index = threadIdx.x; index < rows * block.state_stride;
        index += kBlockThreads) {
-    const int r = index / P::StateWidth;
-    const int coordinate = index % P::StateWidth;
+    const int r = index / block.state_stride;
+    const int coordinate = index % block.state_stride;
     const long row = scan.row[r];
+    if (coordinate >= block.state_width) {
+      block.state_out[row * block.state_stride + coordinate] = 0.0f;
+      continue;
+    }
     const long node = args.node_begin + row;
-    const float* first = block.first_state + node * P::StateWidth;
+    const float* first = block.first_state + node * block.state_stride;
     float value = first[coordinate];
     if (coordinate < Channels) {
-      value = fmaf(sums[r][coordinate], first[P::MomentWidth], value);
+      value = fmaf(sums[r][coordinate], first[block.moment_width], value);
     } else if (coordinate < B::GeometricWidth) {
       int degree, component, channel;
       decode_angular<B, Lmax>(coordinate, degree, component, channel);
-      const float* output = record + B::output_offset(degree);
+      const float* output = edge_record + B::output_offset(degree);
       const int harmonic = B::harmonic_offset(degree) + component;
       float transported = 0.0f;
 #pragma unroll
@@ -2140,10 +2225,10 @@ __global__ __launch_bounds__(
             sums[r][TransportSum + harmonic * B::Heads + h] / denominator,
             __ldg(output + h * B::width_of(degree) + channel), transported);
       }
-      value = fmaf(sums[r][coordinate], first[P::MomentWidth + 1], value) +
+      value = fmaf(sums[r][coordinate], first[block.moment_width + 1], value) +
               transported;
     }
-    block.state_out[row * P::StateWidth + coordinate] = value;
+    block.state_out[row * block.state_stride + coordinate] = value;
   }
   for (int index = threadIdx.x; index < rows * B::TransportWidth;
        index += kBlockThreads) {
@@ -2227,15 +2312,14 @@ constexpr size_t block_backward_shared_bytes() {
 template <int Channels,
           int Lmax,
           bool HasModes,
-          int SpinMode,
           typename index_t,
           bool Resident>
 __global__ __launch_bounds__(
     kBlockThreads,
     BlockPanel<Channels, Lmax, true>::
         MinBlocks) void block_backward_kernel(BlockArguments block) {
-  using P = Profile<Channels, Lmax, SpinMode>;
-  using L = PanelLayout<Channels, Lmax, SpinMode, HasModes, true>;
+  using P = Profile<Channels, Lmax, 0>;
+  using L = PanelLayout<Channels, Lmax, HasModes, true>;
   using B = typename L::B;
   using A = BackwardPanel<L>;
   using R = RadialPanel<L>;
@@ -2250,6 +2334,8 @@ __global__ __launch_bounds__(
   constexpr int VirialSum = B::SourceWidth + 3;
   const Arguments& args = block.edges;
   const float* record = block.record;
+  const float* edge_record =
+      record + B::edge_section_offset(block.descriptor_stride);
   const float amplitude_knee = __ldg(record + 3);
   const float logit_cap = __ldg(record + 4);
   const PanelTile tile = panel_tile<L>();
@@ -2282,10 +2368,10 @@ __global__ __launch_bounds__(
   // The keys of the rows, the sources of every edge of the backward.
   auto* row_keys = reinterpret_cast<float (*)[B::KeyWidth]>(panel + A::Floats);
   auto* sums = reinterpret_cast<float (*)[Sums]>(row_keys + kBlockRows);
-  const float* hidden_map = record + B::EdgeField;
-  const float* logit_map = record + B::EdgeGain;
-  const float* hidden_map_t = record + B::EdgeAmplitudeT;
-  const float* logit_map_t = record + B::EdgeOutputT;
+  const float* hidden_map = edge_record + B::EdgeField;
+  const float* logit_map = edge_record + B::EdgeGain;
+  const float* hidden_map_t = edge_record + B::EdgeAmplitudeT;
+  const float* logit_map_t = edge_record + B::EdgeOutputT;
   // The partial sums of the channel groups, reused for every per-head sum
   // over channels, and those of the octets of the radial cotangents: before
   // the edge maps when they are resident, and in the stage of the streamed
@@ -2304,14 +2390,15 @@ __global__ __launch_bounds__(
   if constexpr (Resident) {
     float* staged = weights;
     float* staged_t = staged + 2 * B::Operand * Channels;
-    stage_edge_maps<B>(record, staged, staged + B::Operand * Channels);
+    stage_edge_maps<B>(edge_record, staged, staged + B::Operand * Channels);
     for (int index = threadIdx.x * 4; index < Channels * Channels;
          index += kBlockThreads * 4) {
-      *reinterpret_cast<float4*>(staged_t + index) = __ldg(
-          reinterpret_cast<const float4*>(record + B::EdgeAmplitudeT + index));
+      *reinterpret_cast<float4*>(staged_t + index) =
+          __ldg(reinterpret_cast<const float4*>(edge_record +
+                                                B::EdgeAmplitudeT + index));
       *reinterpret_cast<float4*>(staged_t + Channels * Channels + index) =
-          __ldg(
-              reinterpret_cast<const float4*>(record + B::EdgeOutputT + index));
+          __ldg(reinterpret_cast<const float4*>(edge_record + B::EdgeOutputT +
+                                                index));
     }
     hidden_map = staged;
     logit_map = staged + B::Operand * Channels;
@@ -2330,7 +2417,8 @@ __global__ __launch_bounds__(
     const int r = index / B::KeyWidth;
     const int q = index % B::KeyWidth;
     row_keys[r][q] =
-        block.sources[(args.node_begin + scan.row[r]) * B::SourceWidth + q];
+        block
+            .sources[(args.node_begin + scan.row[r]) * block.source_stride + q];
   }
 
   for (long panel_begin = 0; panel_begin < edge_end; panel_begin += Edges) {
@@ -2355,7 +2443,8 @@ __global__ __launch_bounds__(
     panel_radial<L>(block, edges, operand, slope);
     __syncthreads();
     float phi[TE][TC];
-    panel_amplitudes<L>(record, e0, c0, phi, operand, tile, group_partial);
+    panel_amplitudes<L>(amplitude_knee, edge_record, e0, c0, phi, operand, tile,
+                        group_partial);
     __syncthreads();
     close_channel_groups<L>(group_partial, edges.tau[0], B::Heads);
     release_stage();
@@ -2405,8 +2494,8 @@ __global__ __launch_bounds__(
     for (int i = 0; i < TE; ++i) {
       const int e = e0 + i;
       const bool active = edges.row[e] >= 0;
-      const float* cotangent =
-          block.cotangents + (active ? edges.node[e] : 0) * B::CotangentWidth;
+      const float* cotangent = block.cotangents + (active ? edges.node[e] : 0) *
+                                                      block.cotangent_stride;
       const float envelope = edges.envelope[e];
       const float block_envelope = edges.block_envelope[e];
       // dE/d(delta_c) of the channels of the tile: the scalar moment and
@@ -2564,9 +2653,10 @@ __global__ __launch_bounds__(
         float d_saturated = acc[i][j];
 #pragma unroll
         for (int h = 0; h < B::Heads; ++h) {
-          d_saturated = fmaf(
-              tau_gradient[h][e],
-              __ldg(record + B::EdgeTransport + c * B::Heads + h), d_saturated);
+          d_saturated =
+              fmaf(tau_gradient[h][e],
+                   __ldg(edge_record + B::EdgeTransport + c * B::Heads + h),
+                   d_saturated);
         }
         acc[i][j] =
             fmaf(d_saturated, soft_saturate_slope(phi[i][j], amplitude_knee),
@@ -2594,7 +2684,7 @@ __global__ __launch_bounds__(
         continue;
       }
       const float* cotangent =
-          block.cotangents + edges.node[e] * B::CotangentWidth;
+          block.cotangents + edges.node[e] * block.cotangent_stride;
       const float envelope = edges.envelope[e];
       const float block_envelope = edges.block_envelope[e];
       float block_total = envelope_total[e];
@@ -2733,7 +2823,7 @@ __global__ __launch_bounds__(
       const float value = sums[r][ForceSum + q];
       check_force_range(value, args.force + node * kForceWords);
       atomicAdd(args.force + node * kForceWords + q, fixed_point(value));
-    } else {
+    } else if (block.source_virial != nullptr) {
       block.source_virial[row * 9 + q - 3] += sums[r][VirialSum + q - 3];
     }
   }
@@ -2921,37 +3011,36 @@ void launch_panel_scan(Kernel kernel,
   }
 }
 
-template <int Channels, int Lmax, bool HasModes, int SpinMode, typename index_t>
+template <int Channels, int Lmax, bool HasModes, typename index_t>
 void launch_block_scan(BlockStage stage,
                        const BlockArguments& arguments,
                        cudaStream_t stream) {
   if (stage == BlockStage::Forward) {
-    using L = PanelLayout<Channels, Lmax, SpinMode, HasModes, false>;
+    using L = PanelLayout<Channels, Lmax, HasModes, false>;
     launch_panel_scan<L::Edges, block_forward_shared_bytes<L, true>(),
                       block_forward_shared_bytes<L, false>()>(
         [](auto resident) {
-          return block_forward_kernel<Channels, Lmax, HasModes, SpinMode,
-                                      index_t, decltype(resident)::value>;
+          return block_forward_kernel<Channels, Lmax, HasModes, index_t,
+                                      decltype(resident)::value>;
         },
         arguments, stream);
   } else {
-    using L = PanelLayout<Channels, Lmax, SpinMode, HasModes, true>;
+    using L = PanelLayout<Channels, Lmax, HasModes, true>;
     launch_panel_scan<L::Edges, block_backward_shared_bytes<L, true>(),
                       block_backward_shared_bytes<L, false>()>(
         [](auto resident) {
-          return block_backward_kernel<Channels, Lmax, HasModes, SpinMode,
-                                       index_t, decltype(resident)::value>;
+          return block_backward_kernel<Channels, Lmax, HasModes, index_t,
+                                       decltype(resident)::value>;
         },
         arguments, stream);
   }
 }
 
-template <int Channels, int Lmax, int SpinMode>
+template <int Channels, int Lmax>
 void launch_block_nodes(BlockStage stage,
                         const BlockArguments& arguments,
                         cudaStream_t stream) {
-  using P = Profile<Channels, Lmax, SpinMode>;
-  using B = BlockProfile<Channels, Lmax, SpinMode>;
+  using B = BlockProfile<Channels, Lmax>;
   const long count = arguments.edges.node_count;
   if (count == 0) {
     return;
@@ -2964,18 +3053,19 @@ void launch_block_nodes(BlockStage stage,
   };
   switch (stage) {
     case BlockStage::Maps:
-      block_maps_kernel<Channels, Lmax, SpinMode>
+      block_maps_kernel<Channels, Lmax>
           <<<tiles(B::NodeWidth), NodeTile::threads, 0, stream>>>(arguments);
       return;
     case BlockStage::MapBackward:
-      block_map_cotangent_kernel<Channels, Lmax, SpinMode>
+      block_map_cotangent_kernel<Channels, Lmax>
           <<<tiles(NodeTile::cols), NodeTile::threads, 0, stream>>>(arguments);
-      block_map_input_kernel<Channels, Lmax, SpinMode>
-          <<<tiles(P::OutputWidth), NodeTile::threads, 0, stream>>>(arguments);
+      block_map_input_kernel<Channels, Lmax>
+          <<<tiles(arguments.descriptor_stride), NodeTile::threads, 0,
+             stream>>>(arguments);
       return;
     case BlockStage::Cotangents: {
       constexpr int Warps = kBlockThreads / kWarpSize;
-      block_cotangent_kernel<Channels, Lmax, SpinMode>
+      block_cotangent_kernel<Channels, Lmax>
           <<<static_cast<int>((count + Warps - 1) / Warps), kBlockThreads, 0,
              stream>>>(arguments);
       return;
@@ -2993,29 +3083,22 @@ void launch_block(BlockStage stage,
   const bool scan =
       stage == BlockStage::Forward || stage == BlockStage::Backward;
   const bool wide = args.index_kind == IndexKind::Bits64;
-  const auto dispatch = [&](auto modes, auto spin) {
+  const auto dispatch = [&](auto modes) {
     constexpr bool HasModes = decltype(modes)::value;
-    constexpr int SpinMode = decltype(spin)::value;
     if (!scan) {
-      launch_block_nodes<Channels, Lmax, SpinMode>(stage, arguments, stream);
+      launch_block_nodes<Channels, Lmax>(stage, arguments, stream);
     } else if (wide) {
-      launch_block_scan<Channels, Lmax, HasModes, SpinMode, long>(
-          stage, arguments, stream);
+      launch_block_scan<Channels, Lmax, HasModes, long>(stage, arguments,
+                                                        stream);
     } else {
-      launch_block_scan<Channels, Lmax, HasModes, SpinMode, std::uint32_t>(
+      launch_block_scan<Channels, Lmax, HasModes, std::uint32_t>(
           stage, arguments, stream);
     }
   };
-  const bool modes = args.radial_modes > 0;
-  if (args.spin_mode == 2) {
-    modes ? dispatch(std::true_type{}, std::integral_constant<int, 2>{})
-          : dispatch(std::false_type{}, std::integral_constant<int, 2>{});
-  } else if (args.spin_mode == 1) {
-    modes ? dispatch(std::true_type{}, std::integral_constant<int, 1>{})
-          : dispatch(std::false_type{}, std::integral_constant<int, 1>{});
+  if (args.radial_modes > 0) {
+    dispatch(std::true_type{});
   } else {
-    modes ? dispatch(std::true_type{}, std::integral_constant<int, 0>{})
-          : dispatch(std::false_type{}, std::integral_constant<int, 0>{});
+    dispatch(std::false_type{});
   }
 }
 

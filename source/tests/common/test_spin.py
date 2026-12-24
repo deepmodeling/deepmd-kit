@@ -81,6 +81,19 @@ class NormalizeUseSpinTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "absent from type_map"):
             normalize_spin_use_spin(["Fe"], self.type_map)
 
+    def test_invalid_masks(self) -> None:
+        for entries in (
+            [-1],
+            [3],
+            [True, False],
+            [1, False],
+            [True, 0, True],
+            ["Ni", 1],
+            [0.5],
+        ):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                normalize_spin_use_spin(entries, self.type_map)
+
     def test_pure_no_input_mutation(self) -> None:
         use_spin = ["Ni"]
         normalize_spin_use_spin(use_spin, self.type_map)

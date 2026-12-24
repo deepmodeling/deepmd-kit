@@ -37,9 +37,17 @@ from deepmd.pt.utils.compile_compat import (
     _torch_release,
     traced_output_keys,
 )
+from deepmd.pt.utils.pt2 import (
+    PT2_BINARY_PREFIX,
+    PT2_EXTRA_PREFIX,
+    pt2_package_path,
+)
 from deepmd.pt_expt.model.graph_lower import (
     canonical_lower_evaluator,
     graph_edge_dtype,
+    graph_neutral_requires_n_global,
+    graph_reads_n_global,
+    prepare_canonical_weights,
 )
 from deepmd.pt_expt.utils.aoti import (
     CUDAFreezeProfile,
@@ -52,25 +60,6 @@ from deepmd.pt_expt.utils.canonical_graph import (
 from deepmd.utils.charge_state import (
     CHARGE_STATE_TABLE_RANGES,
 )
-
-# ---------------------------------------------------------------------------
-# AOTInductor ``.pt2`` archive layout.
-#
-# PyTorch 2.11 tightened the single-model ``.pt2`` convention so that every
-# entry in the ZIP archive must live under the top-level ``model/`` directory.
-# Any stray root-level file makes
-# ``torch.export.pt2_archive._package.load_pt2`` raise ``RuntimeError`` at
-# load time; the upper-level ``torch._inductor.package.package.load_package``
-# then emits a misleading ``Loading outdated pt2 file. Please regenerate
-# your package.`` warning and falls back to the legacy C++ loader.
-#
-# deepmd-kit therefore stores its metadata JSON blobs under ``model/extra/``
-# so that the strict ``load_pt2`` loader accepts the archive without
-# complaint.  The C++ reader (``commonPTExpt.h::read_zip_entry``) resolves
-# this layout transparently because it matches ``entry_name`` as a
-# ``/``-delimited suffix.
-# ---------------------------------------------------------------------------
-PT2_EXTRA_PREFIX = "model/extra/"
 
 # Backend conversion supplies the source artifact's lower ABI. Concrete target
 # schemas pass through unchanged. PT SeZM's ``edge_vec`` identifies an edge-list
@@ -210,11 +199,9 @@ def _canonical_requires_source_csr(model: Any, evaluator: str | None) -> bool:
     per-atom virial, so a caller that declines it may pass two-entry
     placeholders in its place.
 
-    The requirement also selects the edge storage of the Kokkos builder: a
-    reader of the source CSR receives storage that follows the edge count,
-    which the graph forward, computing every storage row, relies on, while
-    the fused DPA4C operators, skipping the rows past the edges, accept
-    storage sized by the candidates of the neighbor list.
+    The Kokkos builder can retain a fixed edge extent across collective
+    steps with either layout. The destination CSR delimits the live edges
+    independently of whether a source ordering is materialized.
 
     Parameters
     ----------
@@ -1686,6 +1673,9 @@ def _collect_metadata(
     # The C++ loader branches on this to build the matching inputs.
     meta["lower_input_kind"] = lower_kind
     meta["graph_edge_dtype"] = graph_edge_dtype(model, lower_kind)
+    if lower_kind in ("graph", CANONICAL_LOWER_KIND) and graph_reads_n_global(model):
+        meta["graph_reads_n_global"] = True
+        meta["graph_neutral_requires_n_global"] = graph_neutral_requires_n_global(model)
     if lower_kind == CANONICAL_LOWER_KIND:
         # What the readers of the program provide beyond the destination-major
         # graph: the source CSR on every call, and the reverse of every edge,
@@ -2271,7 +2261,8 @@ def deserialize_to_file(
             )
 
 
-def _graph_symbolic_shapes(lower_kind: str) -> contextlib.AbstractContextManager:
+@contextlib.contextmanager
+def _graph_symbolic_shapes(lower_kind: str, *, aoti: bool = False) -> Iterator[None]:
     """Trace and lower variable-size graphs without specializing to sample sizes.
 
     A single frame and small node sets are valid deployment inputs. In
@@ -2279,10 +2270,19 @@ def _graph_symbolic_shapes(lower_kind: str) -> contextlib.AbstractContextManager
     not become a lower bound on the number of atoms accepted by the archive.
     """
     if lower_kind not in ("graph", CANONICAL_LOWER_KIND):
-        return contextlib.nullcontext()
+        yield
+        return
     from torch.fx.experimental import _config as symbolic_config
 
-    return symbolic_config.patch(backed_size_oblivious=True)
+    from deepmd.pt.utils.compile_compat import (
+        aoti_graph_layout_guards,
+    )
+
+    with (
+        aoti_graph_layout_guards() if aoti else contextlib.nullcontext(),
+        symbolic_config.patch(backed_size_oblivious=True),
+    ):
+        yield
 
 
 @dataclasses.dataclass
@@ -2299,6 +2299,7 @@ def _trace_and_export(
     do_atomic_virial: bool = False,
     lower_kind: str = "nlist",
     aoti: bool = False,
+    checkpointed: bool = False,
 ) -> _TracedLower:
     """Trace and export under the kernel levels of the deployment target."""
     import deepmd.pt_expt.utils.env as _env
@@ -2315,6 +2316,7 @@ def _trace_and_export(
             lower_kind=lower_kind,
             target_device=target_device,
             aoti=aoti,
+            checkpointed=checkpointed,
         )
 
 
@@ -2324,13 +2326,15 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
 
     Deployment descriptors bind accelerator operators at construction, before
     they move to CPU for fake tracing. Changing their device or the kernel
-    environment cannot unbind those operators. Rebuild only descriptors whose
-    fittings still need a reference, leaving the folded bias and non-persistent
-    vacuum table on the original fitting. Restore the deployment descriptors
-    before tracing so their optimized bindings remain intact.
+    environment cannot unbind those operators. Static FP64 biases use the
+    portable atomic model directly. Other references need an eager CPU
+    descriptor while folding. Tracing retains the deployment bindings.
     """
     from deepmd.dpmodel.atomic_model.dp_atomic_model import (
         DPAtomicModel,
+    )
+    from deepmd.pt_expt.model.vacuum import (
+        uses_fp64_vacuum,
     )
     from deepmd.pt_expt.utils import (
         env,
@@ -2341,6 +2345,7 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
         for module in model.modules()
         if isinstance(module, DPAtomicModel)
         and module.fitting_net.needs_vacuum_descriptor()
+        and not uses_fp64_vacuum(module)
     ]
     if not atomic_models:
         yield
@@ -2357,7 +2362,7 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
     )
     saved_levels = {name: os.environ.get(name) for name in levels}
     saved_device = env.DEVICE
-    descriptors = []
+    originals = []
     try:
         env.DEVICE = torch.device("cpu")
         os.environ.update(dict.fromkeys(levels, "0"))
@@ -2368,11 +2373,11 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
             # choice is deliberately absent from the portable descriptor.
             if not descriptor.uses_graph_lower() and reference.uses_graph_lower():
                 reference.disable_graph_lower()
-            descriptors.append((atomic_model, descriptor))
+            originals.append((atomic_model, descriptor))
             atomic_model.descriptor = reference
         yield
     finally:
-        for atomic_model, descriptor in descriptors:
+        for atomic_model, descriptor in originals:
             atomic_model.descriptor = descriptor
         env.DEVICE = saved_device
         for name, value in saved_levels.items():
@@ -2390,6 +2395,7 @@ def _trace_and_export_impl(
     lower_kind: str = "nlist",
     target_device: torch.device,
     aoti: bool = False,
+    checkpointed: bool = False,
 ) -> _TracedLower:
     """Common logic: build model, trace, export.
 
@@ -2419,6 +2425,8 @@ def _trace_and_export_impl(
         Device for which the exported program is compiled after CPU tracing.
     aoti
         Apply descriptor deployment transforms for an AOTInductor package.
+    checkpointed
+        Recompute local activations in the joint energy and force trace.
 
     Returns
     -------
@@ -2513,13 +2521,19 @@ def _trace_and_export_impl(
         run_autotune,
     )
 
-    run_autotune(model, target_device, lower_kind)
-
-    # Pack after checkpoint deserialization. The non-persistent buffers become
-    # constants in the CPU trace and move with the exported graph to the
-    # requested AOTI target. The helper leaves every non-DPA4 or reference path
-    # untouched and avoids importing the SeZM Triton implementation for it.
-    _prepare_dpa4_triton_value_path_weights(model, data["model"])
+    evaluator = (
+        canonical_lower_evaluator(model)
+        if aoti and target_device.type == "cuda" and lower_kind == CANONICAL_LOWER_KIND
+        else None
+    )
+    if evaluator is not None:
+        prepare_canonical_weights(model, evaluator, torch.device("cpu"))
+    # A compact CSR can also feed the ordinary graph forward. Its kernel
+    # families follow the evaluator, independently of the input schema.
+    kernel_kind = "graph" if evaluator == "graph" else lower_kind
+    run_autotune(model, target_device, kernel_kind)
+    if kernel_kind != CANONICAL_LOWER_KIND:
+        _prepare_dpa4_triton_value_path_weights(model, data["model"])
 
     # 2. Collect metadata
     metadata = _collect_metadata(
@@ -2527,6 +2541,18 @@ def _trace_and_export_impl(
         spin_scheme=spin_scheme,
         lower_kind=lower_kind,
     )
+
+    if cuda_profile is not None and metadata.get("canonical_evaluator") == "graph":
+        # The private tracing copy selects its own schedule regardless of
+        # the eager policy of the process that requested the freeze.
+        units = [
+            module
+            for module in model.modules()
+            if hasattr(module, "set_export_checkpointing")
+        ]
+        for unit in units:
+            unit.set_export_checkpointing(checkpointed)
+        metadata["checkpoint_units"] = len(units)
 
     # Graph-form exports use a dynamic edge axis and an energy-model contract.
     if graph_lower:
@@ -2643,6 +2669,16 @@ def _trace_and_export_impl(
             ),
             next_safe_prime(3, _forbidden | {nframes_sample, nloc_sample}),
         )
+        # The global count is an independent device input. Use a distinct
+        # sample so tracing cannot alias it with local or halo-inclusive counts.
+        count_inputs = {}
+        if metadata.get("graph_reads_n_global"):
+            count_inputs["n_global"] = torch.full(
+                (1 if with_comm_dict else nframes_sample,),
+                nloc_sample + 1,
+                dtype=torch.int64,
+                device="cpu",
+            )
         if canonical:
             # The compact lower of a model with a long-range module reads the
             # node positions and the cells, from which its operator evaluates
@@ -2652,6 +2688,14 @@ def _trace_and_export_impl(
             # The compact lower of a model with further message-passing blocks
             # reads the border plan of a decomposed frame.
             want_border = bool(model.atomic_model.has_message_passing_across_ranks())
+            if want_border:
+                # Register the border-exchange operator's fake and autograd
+                # metadata before the canonical trace reaches it.
+                from deepmd.pt_expt.utils.comm import (
+                    ensure_comm_registered,
+                )
+
+                ensure_comm_registered()
             # The compact lower of a model that reads its charge/spin
             # condition as an input takes it after the graph and the moment.
             want_charge_spin = model.get_dim_chg_spin() > 0
@@ -2681,6 +2725,7 @@ def _trace_and_export_impl(
                 *sample_inputs[:graph_count],
                 **dict(zip(names, sample_inputs[graph_count:], strict=True)),
                 do_atomic_virial=do_atomic_virial,
+                **count_inputs,
                 tracing_mode="symbolic",
                 _allow_non_fake_inputs=True,
             )
@@ -2733,6 +2778,7 @@ def _trace_and_export_impl(
             traced = model.forward_lower_graph_exportable_with_comm(
                 *sample_inputs,
                 do_atomic_virial=do_atomic_virial,
+                **count_inputs,
                 tracing_mode="symbolic",
                 _allow_non_fake_inputs=True,
             )
@@ -2802,6 +2848,7 @@ def _trace_and_export_impl(
                     **border,
                     do_atomic_virial=do_atomic_virial,
                     destination_sorted=True,
+                    **count_inputs,
                     tracing_mode="symbolic",
                     _allow_non_fake_inputs=True,
                 )
@@ -2814,6 +2861,7 @@ def _trace_and_export_impl(
                     charge_spin=sample_inputs[12],
                     destination_sorted=True,
                     topologies=topologies,
+                    **count_inputs,
                     tracing_mode="symbolic",
                     _allow_non_fake_inputs=True,
                 )
@@ -2824,6 +2872,9 @@ def _trace_and_export_impl(
                 topology_names=tuple(topologies),
             )
             sample_inputs = (*sample_inputs, *flatten_topologies(topologies))
+        if count_inputs:
+            sample_inputs = (*sample_inputs, count_inputs["n_global"])
+            dynamic_shapes = (*dynamic_shapes, dynamic_shapes[1])
         metadata["output_keys"] = traced_output_keys(traced)
         exported = torch.export.export(
             traced,
@@ -3215,11 +3266,8 @@ def _match_charge_state_constants(
 ) -> list[str]:
     """Name, per fold output, the constant of ``exported`` it replaces.
 
-    A compressed charge-conditioned descriptor carries its frame condition in
-    four of its frozen tables, which reach a compiled lower as lifted
-    constants. A deployment can therefore serve any charge state by rebuilding
-    those four once, when the state becomes known, and writing them over the
-    corresponding constants.
+    A compressed descriptor folds the frame condition into four type and
+    pair tables. Deployment rebuilds these constants for the requested state.
 
     The result is positional: entry ``i`` names the constant that output ``i``
     of the fold replaces, so a consumer writes the outputs back without
@@ -3233,10 +3281,10 @@ def _match_charge_state_constants(
     descriptor's own artifacts, and an artifact matching anything other than
     exactly one constant is an error rather than a guess.
 
-    Each exported lower lifts its constants independently, so the names hold
-    only for the lower they were resolved against. Only a compressed DPA4C
-    descriptor folds a charge state, and that family never carries message
-    passing across ranks, so an archive with a fold holds exactly one lower.
+    The constant names belong to the exported lower. Compressed DPA4C
+    models use one lower for both local and distributed graphs. A model
+    with further interaction blocks reads the border plan through that
+    same interface.
 
     Parameters
     ----------
@@ -3370,6 +3418,65 @@ def _compile_charge_state_fold(
             return archive.read()
 
 
+def _canonical_workspace(
+    path: str, inputs: tuple[torch.Tensor, ...]
+) -> tuple[int, int]:
+    """Estimate bytes per node and edge from the compiled CUDA schedule.
+
+    Both samples keep the exporter's node set, conditioning and single-domain
+    border plan. The sparse sample has just the two masked guard slots. The
+    difference to the physical graph estimates the edge contribution. The
+    peak includes outputs and operator scratch, but excludes caller-owned
+    inputs and the constants of the warmed runner.
+    """
+    import math
+
+    from torch._inductor import (
+        aoti_load_package,
+    )
+
+    runner = aoti_load_package(path, run_single_threaded=True)
+    device = inputs[0].device
+    source, vector, dst_ptr, src_ptr, order = inputs[3:8]
+    sparse = (
+        *inputs[:3],
+        torch.zeros_like(source[:2]),
+        torch.zeros_like(vector[:2]),
+        torch.zeros_like(dst_ptr),
+        torch.zeros_like(src_ptr),
+        torch.arange(2, dtype=order.dtype, device=device),
+        *inputs[8:],
+    )
+
+    def peak(sample: tuple[torch.Tensor, ...]) -> int:
+        torch.cuda.reset_peak_memory_stats(device)
+        baseline = torch.cuda.memory_allocated(device)
+        runner(*sample)
+        return torch.cuda.max_memory_allocated(device) - baseline
+
+    runner(*sparse)
+    node_peak = peak(sparse)
+    edge_peak = peak(inputs) - node_peak
+    # Include headroom for allocator rounding and shape-dependent workspace.
+    return (
+        math.ceil(1.1 * node_peak / inputs[0].shape[0]),
+        math.ceil(1.1 * max(edge_peak, 0) / (source.shape[0] - 2)),
+    )
+
+
+def _halo_schedule(program: torch.export.ExportedProgram) -> list[str]:
+    """Return the ordered forward and reverse halo calls of the joint trace."""
+    exchanges = {
+        "deepmd.border_exchange.default",
+        "deepmd.border_exchange_backward.default",
+    }
+    return [
+        str(node.target)
+        for node in program.graph.nodes
+        if node.op == "call_function" and str(node.target) in exchanges
+    ]
+
+
 def _deserialize_to_file_pt2(
     model_file: str,
     data: dict,
@@ -3379,32 +3486,13 @@ def _deserialize_to_file_pt2(
     *,
     with_comm: bool = True,
 ) -> None:
-    """Deserialize a dictionary to a .pt2 model file (AOTInductor).
+    """Compile the primary AOTInductor program and embed its deployment metadata.
 
-    Uses torch._inductor.aoti_compile_and_package to compile the exported
-    program into a .pt2 package (ZIP archive with compiled shared libraries),
-    then embeds metadata into the archive.
-
-    For models whose descriptor reports
-    ``has_message_passing_across_ranks() == True`` (DPA2, DPA3 with
-    ``use_loc_mapping=False``, or hybrids wrapping such children),
-    compiles a SECOND ``with-comm`` artifact when ``with_comm`` is True and
-    packs it alongside the regular one. The ``with-comm`` variant accepts
-    comm-dict tensors as additional positional inputs and drives MPI
-    ghost-atom exchange via ``deepmd_export::border_op``. The C++
-    ``DeepPotPTExpt`` loader picks the artifact based on the LAMMPS rank
-    count at runtime.
-
-    Layout inside the .pt2 ZIP (PyTorch 2.11 strict layout):
-        regular   →  artifact at ``model/`` (AOTInductor's own layout)
-        with-comm →  ``model/extra/forward_lower_with_comm.pt2`` (nested ZIP)
-        metadata  →  ``model/extra/metadata.json`` with
-                     ``has_comm_artifact`` flag. The C++ reader matches
-                     by ``/``-delimited suffix so the legacy root-level
-                     ``extra/`` layout still loads.
-
-    Old .pt2 files (pre-this-change) lack ``has_comm_artifact`` so the
-    C++ loader must default to ``False`` when the field is missing.
+    A model with message passing between ranks can carry a second program
+    that exchanges ghost features through the MPI border operator. A canonical
+    model with checkpointable units can carry a lower with local activation
+    recomputation. The two memory schedules share their inputs, outputs and
+    halo calls. The planner chooses between them by their measured workspace.
     """
     import os
     import tempfile
@@ -3456,14 +3544,17 @@ def _deserialize_to_file_pt2(
         build_inductor_compile_options,
         patch_aoti_int_array_cache,
         patch_inductor_force_int64_indexing,
+        patch_inductor_reduction_reloads,
         patch_inductor_stable_sort_fallback,
     )
 
     # Force int64 tensor indexing so the flattened index of a large
     # data-dependent tensor never wraps past 2**31 into an illegal address,
-    # and keep the compact edge counts of per-block cutoffs unbounded.
+    # synchronize cross-warp reduction reloads, and keep the compact edge
+    # counts of per-block cutoffs unbounded.
     patch_aoti_int_array_cache()
     patch_inductor_force_int64_indexing()
+    patch_inductor_reduction_reloads()
     patch_inductor_stable_sort_fallback()
     # The AOTInductor freeze must use the same Inductor lockdown as the
     # pt-backend compile -- most importantly ``triton.max_tiles = 1``, which
@@ -3493,6 +3584,15 @@ def _deserialize_to_file_pt2(
         lower_configs["cpp.simdlen"] = 1
     if metadata.get("canonical_evaluator") in ("dpa1", "dpa4c"):
         lower_configs["aot_inductor.use_runtime_constant_folding"] = True
+    if (
+        metadata.get("checkpoint_units", 0) > 1
+        and lower.cuda_profile == CUDAFreezeProfile()
+    ):
+        # In the default profile, keep a frame-condition load and cast
+        # together. Materializing the cast makes Inductor's stride analysis
+        # infer at least two frames for a column selection. A descriptor's
+        # explicit realization budget takes precedence to bound edge storage.
+        lower_configs["realize_opcount_threshold"] = 2
     if charge_state_descriptor is not None:
         long_range = _charge_state_long_range(data, metadata)
         metadata["charge_state_constants"] = _match_charge_state_constants(
@@ -3503,8 +3603,55 @@ def _deserialize_to_file_pt2(
         "typically several minutes)...",
         _env.DEVICE,
     )
-    with _graph_symbolic_shapes(lower_kind):
-        compile_lower_package(lower.program, model_file, lower_configs)
+    with (
+        pt2_package_path(model_file) as package,
+        _graph_symbolic_shapes(lower_kind, aoti=True),
+    ):
+        compile_lower_package(lower.program, package, lower_configs)
+
+    checkpoint_bytes: bytes | None = None
+    if metadata.pop("checkpoint_units", 0) > 1 and charge_state_descriptor is None:
+        checkpoint = _trace_and_export(
+            data,
+            do_atomic_virial=do_atomic_virial,
+            lower_kind=lower_kind,
+            aoti=True,
+            checkpointed=True,
+        )
+        if (
+            checkpoint.program.graph_signature.user_inputs
+            != lower.program.graph_signature.user_inputs
+            or checkpoint.metadata["output_keys"] != metadata["output_keys"]
+            or _halo_schedule(checkpoint.program) != _halo_schedule(lower.program)
+        ):
+            raise RuntimeError(
+                "activation recomputation changed the canonical inputs, outputs "
+                "or halo exchange schedule"
+            )
+        # Inductor's freezing pass merges repeated operations. The scheduler's
+        # dead-code pass drops the lifetime records of unused auxiliary outputs
+        # even though a multi-output custom operator always allocates them.
+        # Retaining those records emits an immediate release in the C++ wrapper.
+        # FX dead-code elimination still removes unused computations.
+        options = {**lower_configs, "freezing": False, "use_dce": False}
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _graph_symbolic_shapes(lower_kind, aoti=True),
+        ):
+            path = os.path.join(td, "model.pt2")
+            compile_lower_package(checkpoint.program, path, options)
+            inputs = lower.program.example_inputs[0]
+            standard_node, standard_edge = _canonical_workspace(model_file, inputs)
+            checkpoint_node, checkpoint_edge = _canonical_workspace(path, inputs)
+            if checkpoint_node < standard_node or checkpoint_edge < standard_edge:
+                metadata["canonical_checkpoint"] = {
+                    "standard_bytes_per_node": standard_node,
+                    "standard_bytes_per_edge": standard_edge,
+                    "checkpoint_bytes_per_node": checkpoint_node,
+                    "checkpoint_bytes_per_edge": checkpoint_edge,
+                }
+                with open(path, "rb") as archive:
+                    checkpoint_bytes = archive.read()
 
     # Charge-state fold. Present only for a compressed charge-conditioned
     # descriptor, whose frozen tables the deployment rebuilds once when the
@@ -3536,21 +3683,15 @@ def _deserialize_to_file_pt2(
                 "with-comm artifact output keys diverge from regular: "
                 f"regular={metadata['output_keys']} vs with_comm={comm_lower.metadata['output_keys']}"
             )
-        with tempfile.TemporaryDirectory() as td, _graph_symbolic_shapes(lower_kind):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _graph_symbolic_shapes(lower_kind, aoti=True),
+        ):
             wc_path = os.path.join(td, "forward_lower_with_comm.pt2")
             compile_lower_package(comm_lower.program, wc_path, aoti_configs)
             with open(wc_path, "rb") as f:
                 with_comm_bytes = f.read()
 
-    # Embed metadata + supplementary files into the .pt2 ZIP archive.
-    # Entries are placed under ``model/extra/`` so the strict PyTorch
-    # 2.11 ``load_pt2`` loader accepts the archive without emitting the
-    # "outdated pt2 file" fallback warning.  See the module-level
-    # comment on ``PT2_EXTRA_PREFIX`` for the rationale.  The C++ reader
-    # (``commonPTExpt.h::read_zip_entry``) accepts both the legacy
-    # root-level ``extra/`` layout and the new ``model/extra/`` layout
-    # via suffix matching, so the with-comm artifact moves with the
-    # rest.
     model_def_script = data.get("model_def_script") or {}
     with zipfile.ZipFile(model_file, "a") as zf:
         zf.writestr(PT2_EXTRA_PREFIX + "metadata.json", json.dumps(metadata))
@@ -3564,7 +3705,11 @@ def _deserialize_to_file_pt2(
         )
         if with_comm_bytes is not None:
             zf.writestr(
-                PT2_EXTRA_PREFIX + "forward_lower_with_comm.pt2", with_comm_bytes
+                PT2_BINARY_PREFIX + "forward_lower_with_comm.pt2", with_comm_bytes
+            )
+        if checkpoint_bytes is not None:
+            zf.writestr(
+                PT2_BINARY_PREFIX + "forward_lower_checkpointed.pt2", checkpoint_bytes
             )
         if charge_state_bytes is not None:
-            zf.writestr(PT2_EXTRA_PREFIX + "charge_state.pt2", charge_state_bytes)
+            zf.writestr(PT2_BINARY_PREFIX + "charge_state.pt2", charge_state_bytes)

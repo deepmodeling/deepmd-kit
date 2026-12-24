@@ -165,6 +165,8 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         Requires ``periodic=True``.
     """
 
+    charge_fitting_cls = LatentChargeFitting
+
     def __init__(
         self,
         charge_net: LatentChargeFitting,
@@ -314,6 +316,31 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         fitting_seed
             The seed of the energy fitting.
         """
+        charge_net, kernel, _ = cls._build_components(
+            config, descriptor, fitting, fitting_seed
+        )
+        return cls(
+            charge_net,
+            kernel,
+            config.get("charge_constraint"),
+            periodic=config.get("periodic", False),
+            kspace_tolerance=config.get("kspace_tolerance", 1e-8),
+            k_grid_mode=config.get("k_grid_mode"),
+            k_grid_bounds=config.get("k_grid_bounds"),
+            decouple_k_grid=config.get("decouple_k_grid", False),
+            pme_spacing=config.get("pme_spacing"),
+            pme_order=config.get("pme_order"),
+        )
+
+    @classmethod
+    def _build_components(
+        cls,
+        config: dict,
+        descriptor: Any,
+        fitting: Any,
+        fitting_seed: int | list[int] | None,
+    ) -> tuple[LatentChargeFitting, BaseInteractionKernel, int | list[int] | None]:
+        """Match the charge network conditioning to the energy fitting."""
         charge_net_config = {
             "neuron": CHARGE_NET_NEURON,
             "activation_function": fitting.activation_function,
@@ -328,7 +355,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             **config.get("kernel", {}),
         }
         kernel_cls = BaseInteractionKernel.get_class_by_type(kernel_config.pop("type"))
-        charge_net = LatentChargeFitting(
+        charge_net = cls.charge_fitting_cls(
             var_name="latent_charge",
             ntypes=descriptor.get_ntypes(),
             dim_descrpt=descriptor.get_dim_out(),
@@ -342,18 +369,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             type_map=fitting.get_type_map(),
             **charge_net_config,
         )
-        return cls(
-            charge_net,
-            kernel_cls(**kernel_config),
-            config.get("charge_constraint"),
-            periodic=config.get("periodic", False),
-            kspace_tolerance=config.get("kspace_tolerance", 1e-8),
-            k_grid_mode=config.get("k_grid_mode"),
-            k_grid_bounds=config.get("k_grid_bounds"),
-            decouple_k_grid=config.get("decouple_k_grid", False),
-            pme_spacing=config.get("pme_spacing"),
-            pme_order=config.get("pme_order"),
-        )
+        return charge_net, kernel_cls(**kernel_config), charge_net_config["seed"]
 
     def _k_max(self) -> float:
         """The wave-number cutoff selecting the k points of a periodic batch.
@@ -476,23 +492,23 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         fparam: Array | None = None,
         aparam: Array | None = None,
         charge_spin: Array | None = None,
+        l1: Array | None = None,
     ) -> Array:
         xp = array_api_compat.array_namespace(descriptor)
         n = descriptor.shape[0]
         pairs = topologies[ALL_PAIRS]
         frame_id = frame_id_from_n_node(n_node, n_total=n)
-        fparam_node = None if fparam is None else xp.take(fparam, frame_id, axis=0)
-        charge = self.charge_net.call_graph(
-            descriptor, atype, fparam=fparam_node, aparam=aparam
-        )["latent_charge"]
-        # The pair sum cancels between charges of opposite sign, so it runs in
-        # the precision of the geometry.
-        charge = xp.astype(charge, pairs.vec.dtype)
-        charge = xp.where(node_mask[:, None], charge, xp.zeros_like(charge))
-        if self.charge_constraint is not None:
-            charge = self._constrain(
-                charge, node_mask, frame_id, n_node, fparam, charge_spin
-            )
+        charge = self._initial_charge(
+            descriptor,
+            atype,
+            node_mask,
+            frame_id,
+            n_node,
+            fparam,
+            aparam,
+            charge_spin,
+            pairs.vec.dtype,
+        )
         energy = self._pair_branch(charge, pairs, n)
         if self.periodic:
             # The lattice sum of a periodic frame and its self term cancel to
@@ -512,6 +528,34 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             energy = energy + xp.astype(reciprocal, energy.dtype)
         return xp.reshape(energy, (n, 1))
 
+    def _initial_charge(
+        self,
+        descriptor: Array,
+        atype: Array,
+        node_mask: Array,
+        frame_id: Array,
+        n_node: Array,
+        fparam: Array | None,
+        aparam: Array | None,
+        charge_spin: Array | None,
+        dtype: Any,
+    ) -> Array:
+        """Read the local charge, mask virtual sites and impose the frame total."""
+        xp = array_api_compat.array_namespace(descriptor)
+        fparam_node = None if fparam is None else xp.take(fparam, frame_id, axis=0)
+        charge = self.charge_net.call_graph(
+            descriptor, atype, fparam=fparam_node, aparam=aparam
+        )["latent_charge"]
+        # The pair sum cancels between charges of opposite sign, so it runs in
+        # the precision of the geometry.
+        charge = xp.astype(charge, dtype)
+        charge = xp.where(node_mask[:, None], charge, xp.zeros_like(charge))
+        if self.charge_constraint is not None:
+            charge = self._constrain(
+                charge, node_mask, frame_id, n_node, fparam, charge_spin
+            )
+        return charge
+
     def _pair_branch(self, charge: Array, pairs: Any, n: int) -> Array:
         """Direct pair sum over the non-periodic frames, per atom."""
         xp = array_api_compat.array_namespace(charge)
@@ -521,33 +565,12 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             xp.take(charge, src, axis=0) * xp.take(charge, dst, axis=0), axis=-1
         )
         r_sq = xp.sum(pairs.vec * pairs.vec, axis=-1)
-        pair_energy = pair_charge * self._pair_kernel(r_sq, src, n)
+        coefficients = self.kernel.pair_coefficients(r_sq, src, n)
+        pair_energy = pair_charge * self.kernel.evaluate(r_sq, coefficients)
         half_energy = (0.5 * COULOMB_CONSTANT) * xp.where(
             pairs.mask, pair_energy, xp.zeros_like(r_sq)
         )
         return segment_sum(half_energy, src, n) + segment_sum(half_energy, dst, n)
-
-    def _pair_kernel(self, r_sq: Array, src: Array, n: int) -> Array:
-        """Kernel values of the pairs.
-
-        The pairs are located on the node axis for a backend that brings the
-        kernel coefficients to the pairs through it.
-
-        Parameters
-        ----------
-        r_sq
-            Squared pair distances with shape ``(P,)``, in Å².
-        src
-            First node of every pair with shape ``(P,)``.
-        n
-            The number of nodes.
-
-        Returns
-        -------
-        Array
-            The kernel values with shape ``(P,)``, in Å⁻¹.
-        """
-        return self.kernel(r_sq)
 
     def _constrain(
         self,
@@ -557,6 +580,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         n_node: Array,
         fparam: Array | None,
         charge_spin: Array | None,
+        weights: Array | None = None,
     ) -> Array:
         """Shift the constrained channel so that it sums to the frame total charge."""
         xp = array_api_compat.array_namespace(charge)
@@ -564,10 +588,13 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         channel = self.charge_constraint["channel"]
         target = self._total_charge(nf, charge, fparam, charge_spin)
         weight = xp.astype(node_mask, charge.dtype)
+        if weights is not None:
+            weight = weight * weights
         count = segment_sum(weight, frame_id, nf)
         total = segment_sum(charge[:, channel], frame_id, nf)
-        # A frame without a charged atom has nothing to shift.
-        shift = (total - target) / xp.maximum(count, xp.ones_like(count))
+        # Positive redistribution weights need not sum to at least one.
+        denominator = xp.where(count > 0, count, xp.ones_like(count))
+        shift = (total - target) / denominator
         constrained = charge[:, channel] - xp.take(shift, frame_id, axis=0) * weight
         return xp.concat(
             [charge[:, :channel], constrained[:, None], charge[:, channel + 1 :]],
@@ -707,7 +734,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         data = data.copy()
         check_version_compatibility(data.pop("@version"), 1, 1)
         obj = cls(
-            LatentChargeFitting.deserialize(data["charge_net"]),
+            cls.charge_fitting_cls.deserialize(data["charge_net"]),
             BaseInteractionKernel.deserialize(data["kernel"]),
             data["charge_constraint"],
             periodic=data.get("periodic", False),

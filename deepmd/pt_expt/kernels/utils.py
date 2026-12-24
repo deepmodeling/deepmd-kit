@@ -35,7 +35,7 @@ from deepmd.dpmodel.train.inference import (
     infer_amp_enabled,
 )
 
-_INFER_TRUE = ("1", "true", "yes", "on")
+_TRUE_VALUES = ("1", "true", "yes", "on")
 
 TRITON_INFER_LEVELS = (0, 1, 2, 3)
 
@@ -154,20 +154,33 @@ def triton_train_level() -> int:
     return level
 
 
-def cuda_train_enabled() -> bool:
-    """Return whether ``DP_CUDA_TRAIN`` selects the fused CUDA training path.
-
-    Read at model construction time. When enabled, every supported
-    ``SO2Convolution`` binds the fused CUDA value path (one kernel for the
-    whole value stream, analytic first and second order in the CUDA library)
-    and the value-stream dispatch prefers it over the Triton composition of
-    that stream; the attention span downstream is independent and follows
-    ``DP_TRITON_TRAIN``. The production operating point enables both.
-    """
-    return os.environ.get("DP_CUDA_TRAIN", "0").strip().lower() in _INFER_TRUE
-
-
+CUDA_TRAIN_LEVELS = (0, 1, 2)
 CUDA_INFER_LEVELS = (0, 1, 2)
+
+
+def cuda_train_level() -> int:
+    """Return the CUDA training level selected by ``DP_CUDA_TRAIN``.
+
+    Level zero disables CUDA training kernels. Level one selects individual
+    operators and accepts the Boolean spellings of the training switch.
+    Level two also selects the complete energy and force computation
+    for eligible models.
+    """
+    raw = os.environ.get("DP_CUDA_TRAIN", "0").strip().lower()
+    if raw in _TRUE_VALUES:
+        return 1
+    if raw in ("0", "false", "no", "off"):
+        return 0
+    if raw == "2":
+        return 2
+    raise ValueError(
+        f"DP_CUDA_TRAIN must be one of {CUDA_TRAIN_LEVELS} or a Boolean, got {raw!r}"
+    )
+
+
+def cuda_train_enabled() -> bool:
+    """Return whether CUDA training operators are enabled."""
+    return cuda_train_level() >= 1
 
 
 def cuda_infer_level() -> int:
@@ -259,6 +272,8 @@ def set_dpa4_export_device(model: torch.nn.Module, device: torch.device) -> None
             module._force_block_diag_matmul = device.type != "cpu"
         if hasattr(module, "_force_fused_scatter"):
             module._force_fused_scatter = device.type == "cuda"
+        if hasattr(module, "_force_fused_geometry"):
+            module._force_fused_geometry = device.type == "cuda"
         if (grid_pair := getattr(module, "_grid_pair_fn", None)) is not None:
             module._grid_pair_fn = partial(grid_pair, target_device=device)
 
@@ -346,6 +361,22 @@ def operator_available(name: str) -> bool:
     return torch._C._dispatch_has_kernel_for_dispatch_key(f"deepmd::{name}", key)
 
 
+def ensure_exported_kernels() -> None:
+    """Register the custom operators a frozen archive may record.
+
+    ``torch.library.triton_op`` registers the ``sezm_triton::*`` schemas when
+    the kernel package is imported. An archive frozen with the Triton
+    inference path records those targets in its exported program, so
+    deserialization fails until the schemas exist in the loading process.
+    Importing the package is inert where the kernels are unavailable.
+    """
+    from deepmd.pt_expt.kernels.triton import (
+        sezm,
+    )
+
+    del sezm
+
+
 def use_cute_infer() -> bool:
     """Return whether the opt-in CuTe inference operator is enabled.
 
@@ -359,7 +390,7 @@ def use_cute_infer() -> bool:
     bool
         ``True`` when ``DP_CUTE_INFER`` is set to a truthy value.
     """
-    return os.environ.get("DP_CUTE_INFER", "0").strip().lower() in _INFER_TRUE
+    return os.environ.get("DP_CUTE_INFER", "0").strip().lower() in _TRUE_VALUES
 
 
 def use_cutile_infer() -> bool:
@@ -381,7 +412,7 @@ def use_cutile_infer() -> bool:
     bool
         ``True`` when ``DP_CUTILE_INFER`` is set to a truthy value.
     """
-    return os.environ.get("DP_CUTILE_INFER", "0").strip().lower() in _INFER_TRUE
+    return os.environ.get("DP_CUTILE_INFER", "0").strip().lower() in _TRUE_VALUES
 
 
 def use_amp_infer() -> bool:

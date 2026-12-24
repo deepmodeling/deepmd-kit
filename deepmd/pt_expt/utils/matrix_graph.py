@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Packed full neighbor matrices as a source of graph inputs."""
+
+from __future__ import (
+    annotations,
+)
+
+from typing import (
+    TYPE_CHECKING,
+)
+
+import torch
+
+from deepmd.dpmodel.utils.neighbor_graph import (
+    NeighborGraph,
+)
+from deepmd.pt_expt.utils.canonical_graph import (
+    CanonicalGraph,
+    canonical_index_bytes,
+    canonical_index_dtype,
+)
+
+if TYPE_CHECKING:
+    from deepmd.nvalchemi.adapter import (
+        GraphBatch,
+    )
+    from deepmd.pt_expt.infer.graph_session import (
+        GraphSession,
+    )
+
+
+class MatrixGraph:
+    """Stage mutable matrix fields at fixed addresses for a graph submission."""
+
+    def __init__(
+        self,
+        batch: GraphBatch,
+        cutoff: float,
+        keep: torch.Tensor | None,
+        session: GraphSession | None = None,
+    ) -> None:
+        def stage(name: str, value: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+            if session is None:
+                return value.to(dtype).contiguous()
+            return session.upload(name, value, dtype=dtype)
+
+        self.types = session.stage_device_types(batch.types) if session else batch.types
+        self.positions = stage("positions", batch.positions, torch.float64)
+        self.count = stage("n_local", batch.ptr.diff(), torch.long)
+        cell = (
+            stage("cell", batch.cell, torch.float64) if batch.cell is not None else None
+        )
+        # The toolkit owns the matrix through submission. Its neighbor hook
+        # updates these contiguous buffers in place. Replacing or resizing one
+        # changes the replay key before any captured address can be reused.
+        matrix = batch.matrix.int().contiguous()
+        shifts = (
+            batch.shifts.int().contiguous()
+            if cell is not None and batch.shifts is not None
+            else None
+        )
+        pbc = (
+            batch.pbc.bool().contiguous()
+            if cell is not None and batch.pbc is not None
+            else None
+        )
+        self.args = (
+            self.positions,
+            batch.batch_idx.int().contiguous(),
+            matrix,
+            batch.counts.int().contiguous(),
+            shifts,
+            cell,
+            pbc,
+            self.types,
+            keep,
+            cutoff,
+        )
+        self.capacity = max(2, matrix.numel())
+        self.generation = tuple(
+            (t.data_ptr(), t.shape) if t is not None else None
+            for t in (self.count, *self.args[:-1])
+        )
+
+    def live_count(self) -> int:
+        return self.capacity
+
+    def compact(
+        self,
+        with_source_csr: bool,
+        *,
+        canonical: bool,
+        dtype: torch.dtype,
+        capacity: int,
+        count_out: torch.Tensor | None = None,
+    ) -> CanonicalGraph | NeighborGraph:
+        """Pack both CSR orders and the guard suffix in the graph ABI."""
+        n = len(self.types)
+        device = self.types.device
+        row = self.types.new_empty(n + 1)
+        total = self.types.new_empty(())
+        vectors = torch.empty((capacity, 3), device=device, dtype=dtype)
+        src_row = torch.empty_like(row) if with_source_csr else None
+        order = self.types.new_empty(capacity) if with_source_csr else None
+        if canonical:
+            source = torch.empty(
+                capacity, dtype=canonical_index_dtype(n), device=device
+            )
+            mask = dst = None
+        else:
+            endpoints = self.types.new_empty((2, capacity))
+            source, dst = endpoints.unbind()
+            mask = torch.empty(capacity, dtype=torch.bool, device=device)
+        torch.ops.deepmd.nv_matrix_to_canonical_into(
+            *self.args,
+            row,
+            canonical_index_bytes(source) if canonical else source,
+            vectors,
+            total,
+            dst,
+            mask,
+            src_row,
+            order,
+        )
+        if capacity < self.capacity:
+            assert count_out is not None
+            count_out.copy_(total, non_blocking=True)
+        if canonical:
+            if not with_source_csr:
+                src_row = order = self.types.new_zeros(2)
+            return CanonicalGraph(
+                self.count, self.count, source, vectors, row, src_row, order
+            )
+        ordinal = torch.arange(capacity, dtype=torch.int64, device=device)
+        return NeighborGraph(
+            n_node=self.count,
+            n_local=self.count,
+            edge_index=endpoints,
+            edge_vec=vectors,
+            edge_mask=mask,
+            destination_order=ordinal,
+            destination_row_ptr=row,
+            source_order=order if with_source_csr else ordinal,
+            source_row_ptr=src_row if with_source_csr else torch.zeros_like(row),
+            destination_sorted=True,
+        )

@@ -27,6 +27,9 @@ if TYPE_CHECKING:
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
     )
+    from deepmd.nvalchemi import (
+        NValchemiAdapter,
+    )
     from deepmd.utils.neighbor_stat import (
         NeighborStat,
     )
@@ -141,6 +144,8 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
         """Support neighbor statistics."""
         IO = auto()
         """Support IO hook."""
+        NVALCHEMI = auto()
+        """Support graph inference with NVIDIA ALCHEMI."""
 
     name: ClassVar[str] = "Unknown"
     """The formal name of the backend.
@@ -195,6 +200,15 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
             The Deep Eval backend of the backend.
         """
         pass
+
+    @property
+    def nvalchemi_adapter(self) -> type["NValchemiAdapter"]:
+        """Return the tensor adapter for the nvalchemi dynamics engine."""
+        raise NotImplementedError(
+            f"The {self.name} backend does not support nvalchemi. "
+            "Use dp convert-backend to produce a graph-native PT-expt model, "
+            "or use ASE or LAMMPS."
+        )
 
     @property
     @abstractmethod

@@ -152,9 +152,9 @@ class TestDpa1DescriptorCallGraph:
             # for excluded-pair edges by checking call_graph sw channel
             graph = from_dense_quartet(ext_coord, nlist, mapping, compact=False)
             atype_local = self.atype.reshape(-1)
-            grrg_g, rot_mat_g = dd.call_graph(
+            grrg_g = dd.call_graph(
                 graph, atype_local, type_embedding=dd.type_embedding.call()
-            )
+            ).invariant
             # no nan/inf in output with exclusions applied
             assert not np.any(np.isnan(grrg_g))
             assert not np.any(np.isinf(grrg_g))
@@ -269,9 +269,10 @@ class TestDpa1DescriptorCallGraph:
         )
         graph = from_dense_quartet(ext_coord, nlist, mapping, compact=True)
         atype_local = self.atype.reshape(-1)
-        grrg, rot_mat = dd.call_graph(
+        features = dd.call_graph(
             graph, atype_local, type_embedding=dd.type_embedding.call()
         )
+        grrg, rot_mat = features.invariant, features.rot_mat
         n = atype_local.shape[0]
         assert grrg.shape[0] == n and grrg.ndim == 2
         assert rot_mat.shape[0] == n and rot_mat.ndim == 3

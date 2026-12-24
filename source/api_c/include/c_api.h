@@ -15,7 +15,7 @@ extern "C" {
 /** C API version. Bumped whenever the API is changed.
  * @since API version 22
  */
-#define DP_C_API_VERSION 32
+#define DP_C_API_VERSION 33
 
 /**
  * @brief Neighbor list.
@@ -552,6 +552,43 @@ extern void DP_DPA4ComputeCanonicalGraphGPU2(
     int64_t nall_nodes,
     int64_t edge_storage,
     void* stream);
+
+/**
+ * @brief Evaluate the canonical graph with stream-ordered engine callbacks.
+ *
+ * Unlike DP_DPA4ComputeCanonicalGraphGPU2, which reads only the seven
+ * original swap fields, this entry point takes a fully initialized halo
+ * plan. A non-null step replaces the force target and permits null energy
+ * and virial targets. The step and its context live through this call.
+ * The consumer borrows the outputs and enqueues its reads on the bound
+ * execution stream before returning. A short-range engine step explicitly
+ * bound to a collective force return can supply a halo even for a local
+ * model. The consumer then reads only the owned rows. A per-atom virial
+ * requires the caller to fold the ghost contributions instead.
+ * @since API version 33
+ */
+extern void DP_DPA4ComputeCanonicalGraphGPUStep(
+    DP_DeepPot* dp,
+    double* d_atom_energy,
+    double* d_force,
+    double* d_virial,
+    double* d_atom_virial,
+    const int64_t* d_atype,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
+    const float* d_edge_vec,
+    const int64_t* d_destination_row_ptr,
+    const int64_t* d_source_row_ptr,
+    const int64_t* d_source_order,
+    const double* d_coord,
+    void* world,
+    const DP_HaloExchange* halo,
+    const double* box,
+    int64_t nloc,
+    int64_t nall_nodes,
+    int64_t edge_storage,
+    void* stream,
+    const DP_CanonicalStep* step);
 
 /**
  * @brief API 31 canonical GPU evaluation without a halo exchange plan.
@@ -1473,6 +1510,39 @@ extern void DP_DPA4SpinComputeCanonicalGraphGPU2(
     int64_t nall_nodes,
     int64_t edge_storage,
     void* stream);
+
+/**
+ * @brief Evaluate a canonical graph with spatial and magnetic force fields.
+ *
+ * The consumer receives both fields on the execution stream in that order.
+ * The plan, callbacks and optional targets follow the ordinary step API.
+ * A step with only mapped types populated uses the supplied force buffers
+ * and retains the same species layout for trial evaluations.
+ * @see DP_DPA4ComputeCanonicalGraphGPUStep
+ * @since API version 33
+ */
+extern void DP_DPA4SpinComputeCanonicalGraphGPUStep(
+    DP_DeepSpin* dp,
+    double* d_atom_energy,
+    double* d_force,
+    double* d_force_mag,
+    double* d_virial,
+    double* d_atom_virial,
+    const int64_t* d_atype,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
+    const float* d_edge_vec,
+    const int64_t* d_destination_row_ptr,
+    const int64_t* d_source_row_ptr,
+    const int64_t* d_source_order,
+    const float* d_spin,
+    void* world,
+    const DP_HaloExchange* halo,
+    int64_t nloc,
+    int64_t nall_nodes,
+    int64_t edge_storage,
+    void* stream,
+    const DP_CanonicalStep* step);
 
 /**
  * @brief API 31 canonical GPU evaluation without a halo exchange plan.
@@ -2704,6 +2774,17 @@ bool DP_DeepBaseModelIsAParamNAll(DP_DeepBaseModel* dpbase);
  */
 bool DP_DeepBaseModelHasDefaultFParam(DP_DeepBaseModel* dpbase);
 
+/** Whether the current condition requires a global model-atom count.
+ * @since API version 33
+ */
+bool DP_DeepBaseModelRequiresGlobalNatoms(DP_DeepBaseModel* dpbase);
+
+/** Set the number of model atoms in the global frame, excluding ghosts and
+ * virtual types. A nonpositive value restores the per-frame fallback.
+ * @since API version 33
+ */
+void DP_DeepBaseModelSetGlobalNatoms(DP_DeepBaseModel* dpbase, int64_t count);
+
 /**
  * @brief Get the type map of a DP.
  * @param[in] dpbase The DP to use.
@@ -2998,6 +3079,16 @@ int DP_DeepSpinGetNumbTypes(DP_DeepSpin* dp);
  * @since API version 24
  */
 int DP_DeepSpinGetNumbTypesSpin(DP_DeepSpin* dp);
+
+/**
+ * @brief Copy the magnetic-type flags in model type order.
+ * @param[in] dp The spin model.
+ * @param[out] flags Array of at least capacity integers. Each flag is 0 or 1.
+ * @param[in] capacity Number of elements available in flags.
+ * @return Number of flags, zero for absent metadata, or -1 on error.
+ * @since API version 33
+ */
+int DP_DeepSpinGetUseSpin(DP_DeepSpin* dp, int* flags, int capacity);
 
 /**
  * @brief Get the dimension of frame parameters of a DP Spin Model.

@@ -130,6 +130,7 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
                 "of four, without resnet_dt), or the loaded library lacks it"
             )
     from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+        cuda_shape_available,
         mega_eligible,
     )
     from deepmd.pt_expt.kernels.graph_fitting import (
@@ -138,7 +139,19 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
 
     if not mega_eligible(descriptor):
         return "the fused kernels are not compiled for the descriptor profile"
-    if not fitting_eligible(fitting):
+    if not cuda_shape_available(descriptor):
+        spin = getattr(descriptor, "spin", None)
+        spin_desc = (
+            "none" if spin is None else str(getattr(descriptor, "spin_mode", "orbit"))
+        )
+        return (
+            "the loaded CUDA library was built with "
+            "DEEPMD_ENABLE_DPA4_ALL_SHAPES=OFF (official presets only) and "
+            f"omits channels={descriptor.channels}, lmax={descriptor.lmax}, "
+            f"n_blocks={descriptor.n_blocks}, spin={spin_desc}; "
+            "rebuild with -DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON for custom shapes"
+        )
+    if not fitting_eligible(fitting, gated=False):
         return (
             "the energy fitting is not one the fused fitting kernels reproduce "
             "(float32 with tanh or silu hidden layers whose widths are "
@@ -479,10 +492,17 @@ def _cpu_energy_force(
     ws, bs, resnets, w_head, b_head, bias_atom_e, act, _tile, pair_table = args[
         _DESCRIPTOR_TAIL_COUNT : _DESCRIPTOR_TAIL_COUNT + 9
     ]
-    _routes, blocks, halo_send, halo_swaps, communicator = (
-        *args[_DESCRIPTOR_TAIL_COUNT + 9 :],
-        *(None,) * 5,
-    )[:5]
+    # The CPU reference consumes only the forward matrices.
+    if len(ws) == len(bs) + 1:
+        ws = ws[:-1]
+    (
+        _routes,
+        blocks,
+        halo_send,
+        halo_swaps,
+        communicator,
+        _block_rcut,
+    ) = (*args[_DESCRIPTOR_TAIL_COUNT + 9 :], *(None,) * 6)[:6]
     further = {
         "blocks_record": blocks,
         "exchange": _self_swap_exchange(
@@ -943,7 +963,7 @@ def dpa4c_canonical_compress_energy_force(
             "descriptor has one block"
         )
 
-    network = fitting_operator_arguments(fitting)
+    network = fitting_operator_arguments(fitting, gated=False)
     return torch.ops.deepmd.dpa4c_canonical_compress_energy_force(
         graph.edge_vec,
         graph.source,
@@ -956,7 +976,7 @@ def dpa4c_canonical_compress_energy_force(
         *compressed_operator_arguments(descriptor, spin),
         int(descriptor.lmax),
         *descriptor._compression_scalars,
-        network.weights,
+        network.canonical_weights(),
         network.biases,
         network.residuals,
         network.head_weight,

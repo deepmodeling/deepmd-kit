@@ -230,7 +230,7 @@ def test_cuda_train_gate_binds_the_value_stream(monkeypatch) -> None:
 
 
 def test_cuda_triton_train_reuses_packed_wigner_runs(monkeypatch) -> None:
-    """The composed training path does not construct dense Wigner matrices."""
+    """Packed Wigner runs follow the device of a bound convolution."""
     if not cuda_value_available():
         pytest.skip("the DPA4 CUDA training operators are unavailable")
     if not SO2_VALUE_PATH_TRITON_AVAILABLE:
@@ -240,14 +240,19 @@ def test_cuda_triton_train_reuses_packed_wigner_runs(monkeypatch) -> None:
     monkeypatch.setenv("DP_TRITON_TRAIN", "1")
 
     descriptor = _make_descriptor(2, [20], 4.0).train()
-    assert descriptor._packed_wigner_train
-    assert not descriptor._build_full_wigner()
-
     for block in descriptor.blocks:
         conv = block.so2_conv
         assert conv._cuda_value_train is not None
         assert conv._flash_atten_fn is not None
         assert conv._flash_atten_trains
+
+    descriptor.cpu()
+    assert not descriptor._packed_wigner_train
+    assert descriptor._build_full_wigner()
+    if torch.cuda.is_available():
+        descriptor.cuda()
+        assert descriptor._packed_wigner_train
+        assert not descriptor._build_full_wigner()
 
 
 @pytest.mark.parametrize("gate_name", ["DP_TRITON_TRAIN", "DP_TRITON_INFER"])

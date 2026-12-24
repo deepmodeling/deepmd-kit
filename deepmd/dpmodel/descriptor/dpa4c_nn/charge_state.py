@@ -126,6 +126,7 @@ class ChargeStateEmbedding(NativeOP):
         channels: int,
         pair_hidden_width: int,
         *,
+        swiglu_width_multiple: int = 8,
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
         seed: int | list[int] | None = None,
@@ -138,6 +139,7 @@ class ChargeStateEmbedding(NativeOP):
             )
         self.channels = int(channels)
         self.pair_hidden_width = int(pair_hidden_width)
+        self.swiglu_width_multiple = int(swiglu_width_multiple)
         self.precision = str(precision)
         self.trainable = bool(trainable)
 
@@ -157,7 +159,9 @@ class ChargeStateEmbedding(NativeOP):
             trainable=self.trainable,
             padding=False,
         )
-        hidden_width = resolve_swiglu_hidden_width(self.channels)
+        hidden_width = resolve_swiglu_hidden_width(
+            self.channels, multiple=self.swiglu_width_multiple
+        )
         output_width = self.channels + self.pair_hidden_width
         self.network = SwiGLUMLP(
             [2 * self.channels, hidden_width, output_width],
@@ -209,9 +213,9 @@ class ChargeStateEmbedding(NativeOP):
         dict[str, Any]
             Versioned configuration and the nested embedding tables and trunk.
         """
-        return {
+        data = {
             "@class": "ChargeStateEmbedding",
-            "@version": 1,
+            "@version": 2 if self.swiglu_width_multiple != 8 else 1,
             "channels": self.channels,
             "pair_hidden_width": self.pair_hidden_width,
             "precision": self.precision,
@@ -220,6 +224,9 @@ class ChargeStateEmbedding(NativeOP):
             "spin_embedding": self.spin_embedding.serialize(),
             "network": self.network.serialize(),
         }
+        if self.swiglu_width_multiple != 8:
+            data["swiglu_width_multiple"] = self.swiglu_width_multiple
+        return data
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> ChargeStateEmbedding:
@@ -241,7 +248,7 @@ class ChargeStateEmbedding(NativeOP):
             If the payload does not describe a :class:`ChargeStateEmbedding`.
         """
         data = data.copy()
-        check_version_compatibility(data.pop("@version"), 1, 1)
+        check_version_compatibility(data.pop("@version"), 2, 1)
         if data.pop("@class") != "ChargeStateEmbedding":
             raise ValueError("Invalid serialized class for ChargeStateEmbedding")
         charge_embedding = data.pop("charge_embedding")

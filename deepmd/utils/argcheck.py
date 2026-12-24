@@ -238,6 +238,9 @@ def spin_args() -> list[Argument]:
         "calculations, or `native:nonsoc` if it was not. "
         "`native:soc` is equivalent to `native` and `native:orbit`; "
         "`native:nonsoc` is equivalent to `native:exchange`. "
+        "The non-SOC scheme preserves invariance under independent global spin "
+        "rotations. Native schemes derive the magnetic force from the negative "
+        "spin gradient of the energy without virtual atoms. "
         "Other models use the default `deepspin` virtual-atom representation."
     )
     doc_allow_missing_label = (
@@ -931,7 +934,14 @@ def descrpt_se_zm_args() -> list[Argument]:
         "`4 * channels` without GLU, `(8 / 3) * channels` with GLU, "
         "then round up to a multiple of 32."
     )
-    doc_ffn_blocks = "Number of FFN sublayers per interaction block."
+    doc_ffn_blocks = (
+        "Number of FFN sublayers per interaction block. An integer applies to "
+        "every block; a list (JAX and PyTorch Exportable backends) gives one "
+        "value per block, e.g. `[1, 1, 2, 2]` with `l_schedule: [2, 3, 4, 4]` "
+        "to deepen the higher-degree blocks, whose many-body terms carry the "
+        "largest angular content. Every value must be at least 1. The hidden "
+        "width of every sublayer is set independently by `ffn_neurons`."
+    )
     doc_sandwich_norm = (
         "Pre/post-norm switches for residual branches. Use [so2_pre, so2_post, ffn_pre, ffn_post] to "
         "enable pre-norm before and post-norm after SO(2) and FFN operations."
@@ -1316,8 +1326,24 @@ def descrpt_se_zm_args() -> list[Argument]:
             doc=supported_backends("pt", "jax", "pt_expt") + doc_grid_branch,
         ),
         Argument(
-            "ffn_blocks",
+            "env_seed_embed_dim",
             int,
+            optional=True,
+            doc=supported_backends("pt_expt")
+            + "Internal width of the initial environment embedding. Zero uses "
+            "the node width capped at 128 (default).",
+        ),
+        Argument(
+            "use_element_prior",
+            bool,
+            optional=True,
+            doc=supported_backends("pt_expt")
+            + "Condition the type embeddings on standardized periodic-table "
+            "properties of the elements in `type_map` (default False).",
+        ),
+        Argument(
+            "ffn_blocks",
+            [int, list[int]],
             optional=True,
             default=1,
             doc=supported_backends("pt", "jax", "pt_expt") + doc_ffn_blocks,
@@ -3889,6 +3915,26 @@ def interaction_kernel_sog() -> list[Argument]:
     ]
 
 
+def interaction_kernel_arg() -> Argument:
+    return Argument(
+        "kernel",
+        dict,
+        [],
+        [
+            Variant(
+                "type",
+                interaction_kernel_args_plugin.get_all_argument(),
+                optional=True,
+                default_tag="les",
+                doc="The type of the kernel.",
+            )
+        ],
+        optional=True,
+        default={"type": "les"},
+        doc="The pair interaction kernel in Å^-1.",
+    )
+
+
 def latent_charge_net_args() -> list[Argument]:
     doc_neuron = "The number of neurons in each hidden layer of the charge network."
     doc_activation_function = f"The activation function in the charge network. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Defaults to the activation function of the energy fitting."
@@ -3914,7 +3960,7 @@ def latent_charge_net_args() -> list[Argument]:
     ]
 
 
-def charge_constraint_args() -> list[Argument]:
+def charge_target_args() -> list[Argument]:
     doc_source = (
         "The source of the total charge of a frame: `neutral` for zero, "
         "`charge_spin` for the charge of the frame charge/spin condition, which "
@@ -3922,7 +3968,6 @@ def charge_constraint_args() -> list[Argument]:
         "parameter at `fparam_index`."
     )
     doc_fparam_index = "The column of the frame parameters holding the total charge, used when `source` is `fparam`."
-    doc_channel = "The latent charge channel that is constrained to the total charge; the other channels stay unconstrained."
     return [
         Argument(
             "source",
@@ -3934,7 +3979,6 @@ def charge_constraint_args() -> list[Argument]:
             extra_check_errmsg="must be one of 'neutral', 'charge_spin' or 'fparam'",
         ),
         Argument("fparam_index", int, optional=True, default=0, doc=doc_fparam_index),
-        Argument("channel", int, optional=True, default=0, doc=doc_channel),
     ]
 
 
@@ -3954,7 +3998,6 @@ def long_range_latent_charge() -> list[Argument]:
         "charge, from the descriptor; it takes the frame and atomic parameters "
         "of the energy fitting."
     )
-    doc_kernel = "The pair interaction kernel of the latent charges, in Å^-1."
     doc_charge_constraint = (
         "Shift one latent charge channel uniformly over the atoms of every frame "
         "so that it sums to the total charge of the frame. Unconstrained if not "
@@ -4018,27 +4061,20 @@ def long_range_latent_charge() -> list[Argument]:
             optional=True,
             doc=doc_charge_net,
         ),
-        Argument(
-            "kernel",
-            dict,
-            [],
-            [
-                Variant(
-                    "type",
-                    interaction_kernel_args_plugin.get_all_argument(),
-                    optional=True,
-                    default_tag="les",
-                    doc="The type of the kernel.",
-                )
-            ],
-            optional=True,
-            default={"type": "les"},
-            doc=doc_kernel,
-        ),
+        interaction_kernel_arg(),
         Argument(
             "charge_constraint",
             dict,
-            charge_constraint_args(),
+            [
+                *charge_target_args(),
+                Argument(
+                    "channel",
+                    int,
+                    optional=True,
+                    default=0,
+                    doc="The latent charge channel constrained to the total charge.",
+                ),
+            ],
             optional=True,
             default=None,
             doc=doc_charge_constraint,
@@ -6684,6 +6720,16 @@ def mixed_precision_args() -> list[Argument]:  # ! added by Denghui.
     )
 
 
+def _check_enable_amp(spec: str | None, *, backend: str | None = None) -> bool:
+    if spec is not None:
+        from deepmd.dpmodel.train.amp import (
+            AmpSchedule,
+        )
+
+        AmpSchedule.parse(spec, backend=backend)
+    return True
+
+
 def training_args(
     multi_task: bool = False,
 ) -> list[Argument]:  # ! modified by Ziyao: data configuration isolated.
@@ -7105,6 +7151,18 @@ def training_args(
             "The first training step will be slower due to one-time compilation.",
         ),
         Argument(
+            "enable_amp",
+            [str, None],
+            optional=True,
+            default=None,
+            extra_check=_check_enable_amp,
+            doc=supported_backends("pt_expt")
+            + "Use 'bf16' or 'fp16' for mixed-precision training on NVIDIA GPUs. "
+            "Append a fraction in [0, 1], such as 'bf16:0.9', to disable AMP and TF32 "
+            "for the remaining steps. The default fraction is 1. "
+            "A null value preserves the descriptor's use_amp setting.",
+        ),
+        Argument(
             "enable_tf32",
             bool,
             optional=True,
@@ -7333,9 +7391,8 @@ def validating_args() -> Argument:
         "(including regular validation and full validation). When `true`, this "
         "flag is translated into `DP_AMP_INFER=1` at trainer startup before any "
         "model is constructed. A manually exported `DP_AMP_INFER` takes "
-        "precedence over this option. This controls SeZM/DPA4 inference "
-        "independently of `descriptor.use_amp`; training AMP remains controlled "
-        "by `descriptor.use_amp`."
+        "precedence over this option. Validation precision is independent of "
+        "`training.enable_amp` and `descriptor.use_amp`."
     )
     args = [
         Argument(
@@ -7819,6 +7876,7 @@ def normalize(
 ) -> dict[str, Any]:
     """Normalize config values and optionally run strict schema checks."""
     training = data.get("training", {})
+    _check_enable_amp(training.get("enable_amp"), backend=backend)
     if "model_prob_policy" in training:
         from deepmd.dpmodel.train.task_sampling import (
             validate_model_prob_policy_backend,

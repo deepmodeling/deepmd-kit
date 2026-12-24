@@ -45,6 +45,9 @@ from ..dpa4_nn.mlp import (
 from .geometry import (
     degree_offsets,
 )
+from .utils import (
+    soft_saturate,
+)
 
 #: Single sub-layers of a block, serialized by name.
 _SINGLE_LAYERS = (
@@ -57,35 +60,6 @@ _SINGLE_LAYERS = (
 )
 #: Per-degree sub-layer lists of a block, serialized by name.
 _LAYER_LISTS = ("key_projections", "transport_outputs")
-
-
-def soft_saturate(value: Any, knee: float) -> Any:
-    r"""Map every entry through :math:`x/\sqrt{1+(x/x_0)^2}`.
-
-    The map is the identity to first order and bounds its output by the knee
-    :math:`x_0`; its slope decays as :math:`|x|^{-3}` far beyond it.
-    """
-    xp = array_api_compat.array_namespace(value)
-    knee_scalar = xp.full(
-        (), knee, dtype=value.dtype, device=array_api_compat.device(value)
-    )
-    # Rescale by max(|x|, x_0) so squaring stays finite in half precision.
-    # Selecting the sign branches directly with ``where`` avoids ``abs`` and
-    # ``maximum``, whose symbolic first derivative in PyTorch (``aten.sgn``)
-    # queries concrete tensor sizes during second-order backward and
-    # specializes dynamic node and edge axes.
-    scale = xp.where(
-        value >= knee_scalar,
-        value,
-        xp.where(value <= -knee_scalar, -value, knee_scalar),
-    )
-    scaled_value = value / scale
-    scaled_knee = knee_scalar / scale
-    return (
-        knee_scalar
-        * scaled_value
-        / xp.sqrt(scaled_value * scaled_value + scaled_knee * scaled_knee)
-    )
 
 
 class BlockAttention(NativeOP):

@@ -64,7 +64,11 @@ the failing layer is identified.
 
 A source compiler toolkit and a framework wheel runtime are related but not
 identical. Treat a major-version incompatibility as a hard failure; use the
-official compatibility guidance for minor-version combinations.
+official compatibility guidance for minor-version combinations. NVIDIA Warp
+(`warp-lang`) follows the host driver's CUDA major version independently of
+PyTorch, so a CUDA 12 driver paired with a default CUDA 13 Warp wheel reports no
+Warp GPU even when PyTorch CUDA succeeds; match Warp to the host driver as
+documented.
 
 ## Source ref or build identity is wrong
 

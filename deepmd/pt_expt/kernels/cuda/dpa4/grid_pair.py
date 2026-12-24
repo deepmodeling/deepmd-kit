@@ -45,7 +45,25 @@ SUPPORTED_SLOTS = frozenset(
 )
 # SO(3) layouts whose CUDA scalar readout uses quadrature when a grid is
 # underintegrated, with the number of even slots for a parity projection.
-_SCALAR_QUADRATURE_EVEN_SLOTS = {9: 6, 12: 3, 27: 18, 48: 18, 75: 45, 108: 45, 147: 84}
+_SCALAR_QUADRATURE_EVEN_SLOTS = {
+    4: 1,
+    9: 6,
+    12: 3,
+    16: 6,
+    25: 15,
+    27: 18,
+    36: 15,
+    48: 18,
+    49: 28,
+    75: 45,
+    108: 45,
+    147: 84,
+}
+# Layouts whose underintegrated quadrature and Haar products are known to agree
+# with the full projection. The scalar readout falls back to the unfused path
+# for every other layout; the parity table above covers strictly more layouts
+# because the halved sphere only changes how the integral is evaluated.
+_SCALAR_FULL_READOUT_SLOTS = {9: 6, 12: 3, 27: 18, 48: 18, 75: 45, 108: 45, 147: 84}
 SUPPORTED_PARITY_SLOTS = frozenset(_SCALAR_QUADRATURE_EVEN_SLOTS.items())
 
 
@@ -74,7 +92,7 @@ def bind_grid_pair(module: Any, even_count: int = 0) -> None:
     elif projector.lebedev_precision < 2 * projector.lmax:
         # Underintegration gives different quadrature and Haar products,
         # including at channel widths that evaluate the quadrature unfused.
-        even_slots = _SCALAR_QUADRATURE_EVEN_SLOTS.get(slots)
+        even_slots = _SCALAR_FULL_READOUT_SLOTS.get(slots)
         module._full_grid_scalar = even_slots is not None and (
             even_count == 0 or even_count == even_slots
         )

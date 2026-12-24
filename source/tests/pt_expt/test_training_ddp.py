@@ -806,16 +806,41 @@ def _worker_zero_stage_muon(rank, world_size, port, data_dir, run_dir, result_di
     old_cwd = os.getcwd()
     try:
         os.chdir(run_dir)
-        config = _make_config(data_dir, numb_steps=1)
+        config = _make_config(data_dir)
         config["training"]["zero_stage"] = 1
-        config["training"]["save_freq"] = 1
+        config["training"]["training_data"]["systems"] = data_dir
+        config["training"].pop("validation_data")
         config["optimizer"] = {"type": "HybridMuon"}
-        get_trainer(normalize(update_deepmd_input(config, warning=False))).run()
-
+        config = normalize(update_deepmd_input(config, warning=False))
+        trainer = get_trainer(deepcopy(config))
+        trainer.on_train_begin(trainer.training_tasks)
+        if DEVICE.type == "cuda":
+            assert trainer.wrapper.gradient_as_bucket_view
+            assert trainer.optimizer.parameters_as_bucket_view
+            assert trainer._prefetch is not None
+            trainer._prefetch.submit()
+        task = next(iter(trainer.training_tasks))
+        trainer.train_step(task, 0)
+        trainer.save_checkpoint(1)
+        if trainer._prefetch is not None:
+            trainer._prefetch.close()
+        dist.barrier()
+        path = os.path.join(run_dir, "model.ckpt-1.pt")
+        resumed = get_trainer(config, restart_model=path)
+        # Identical next gradients isolate optimizer restoration from the sampler.
+        for run in (trainer, resumed):
+            for param in run.wrapper.parameters():
+                if param.requires_grad:
+                    param.grad = torch.ones_like(param)
+            run.optimizer.step()
+        for a, b in zip(
+            trainer.wrapper.parameters(), resumed.wrapper.parameters(), strict=True
+        ):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
         if rank != 0:
             result_dict[rank] = {}
             return
-        state = torch.load(os.path.join(run_dir, "model.ckpt-1.pt"), weights_only=False)
+        state = torch.load(path, map_location="cpu", weights_only=True)
         result_dict[rank] = {
             "group_keys": sorted(state["optimizer"]["param_groups"][0]),
             "tensor_valued_keys": sorted(
@@ -905,15 +930,21 @@ class TestDDPZeroStage(unittest.TestCase):
         # or each checkpoint would carry a second copy of the model.
         port = _find_free_port()
         result_dict = mp.Manager().dict()
+        from .test_lmdb_training import (
+            _create_test_lmdb,
+        )
+
         run_dir = tempfile.mkdtemp(prefix="ddp_zero1_muon_")
         try:
+            data = os.path.join(run_dir, "train.lmdb")
+            _create_test_lmdb(data, nframes=8, natoms=6)
             mp.spawn(
                 launch_worker,
                 args=(
                     "_worker_zero_stage_muon",
                     2,
                     port,
-                    self.data_dir,
+                    data,
                     run_dir,
                     result_dict,
                 ),

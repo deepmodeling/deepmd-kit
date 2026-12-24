@@ -831,7 +831,9 @@ def channel_basis_grad(
         x_block = x_local[:, coeff0 : coeff0 + num_l, :]  # (E, i, C)
         g_block = grad_out[:, coeff0 : coeff0 + num_l, :]  # (E, o, C)
         weighted = torch.einsum("eior,eoc->reic", kernel, g_block)  # (R, E, i, C)
-        term = (weighted * x_block.unsqueeze(0)).sum(dim=(1, 2), dtype=torch.float32)
+        term = (weighted * x_block.unsqueeze(0)).sum(
+            dim=(1, 2), dtype=torch.promote_types(weighted.dtype, torch.float32)
+        )
         grad_basis = term if grad_basis is None else grad_basis + term
     return grad_basis.to(compact.dtype)
 

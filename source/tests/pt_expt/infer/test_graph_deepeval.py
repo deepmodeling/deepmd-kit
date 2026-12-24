@@ -209,7 +209,7 @@ def test_graph_pt2_deepeval_parity(graph_pt2, pbc, system) -> None:
         "carry-all graph and sel-capped dense reference would diverge"
     )
 
-    dp = DeepPot(pt2_path)
+    dp = DeepPot(pt2_path, neighbor_skin=1.0)
     assert dp.deep_eval.metadata["lower_input_kind"] == "graph"
 
     e, f, v, ae, av = dp.eval(coords, box, atype, atomic=True)
@@ -251,25 +251,21 @@ def test_graph_pt2_deepeval_parity(graph_pt2, pbc, system) -> None:
 @pytest.mark.skipif(not is_vesin_torch_available(), reason="vesin[torch] not installed")
 @pytest.mark.parametrize("pbc", [True, False])  # periodic vs non-periodic
 def test_graph_pt2_deepeval_vesin_matches_dense(graph_pt2, pbc) -> None:
-    """Selecting neighbor_graph_method='vesin' at DeepEval yields identical
-    energy/force/virial to the default 'dense' builder on the SAME graph ``.pt2``
-    (the builder is a pure perf choice; neighbor sets are equal).
-    """
+    """A cached shell matches a fresh dense graph as the positions change."""
     pt2_path, _ = graph_pt2
     coords, cells, atype = _build_system(**_SYSTEMS["small_8"])
     box = cells if pbc else None
     max_nn = _max_neighbors(coords, box, atype)
     assert max_nn < SEL, "test system must be non-binding for carry-all parity"
 
-    dp_dense = DeepPot(pt2_path)  # default neighbor_graph_method == "dense"
-    dp_vesin = DeepPot(pt2_path, neighbor_graph_method="vesin")
-    assert dp_vesin.deep_eval._neighbor_graph_method == "vesin"
-
-    e_d, f_d, v_d = dp_dense.eval(coords, box, atype)
-    e_v, f_v, v_v = dp_vesin.eval(coords, box, atype)
-    np.testing.assert_allclose(e_v, e_d, rtol=1e-10, atol=1e-10, err_msg="energy")
-    np.testing.assert_allclose(f_v, f_d, rtol=1e-10, atol=1e-10, err_msg="force")
-    np.testing.assert_allclose(v_v, v_d, rtol=1e-10, atol=1e-10, err_msg="virial")
+    dp_dense = DeepPot(pt2_path, neighbor_graph_method="dense")
+    dp_vesin = DeepPot(pt2_path, neighbor_graph_method="vesin", neighbor_skin=1.0)
+    for _ in range(3):
+        coords[0, 0] += 0.015
+        expected = dp_dense.eval(coords, box, atype)
+        actual = dp_vesin.eval(coords, box, atype)
+        for left, right in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(left, right, rtol=1e-10, atol=1e-10)
 
 
 def test_graph_pt2_single_atom_no_edges(graph_pt2) -> None:
@@ -323,13 +319,15 @@ def test_graph_pt2_deepeval_aparam(tmp_path) -> None:
     natoms = atype.shape[0]
     aparam = np.linspace(0.1, 0.9, natoms).reshape(1, natoms, 1)
 
-    dp = DeepPot(pt2_path)
+    dp = DeepPot(pt2_path, neighbor_skin=1.0)
     assert dp.deep_eval.metadata["lower_input_kind"] == "graph"
     e, f, v = dp.eval(coords, cells, atype, atomic=False, aparam=aparam)[:3]
 
     # aparam must genuinely reach the fitting through the flat node axis
     e_bump = dp.eval(coords, cells, atype, atomic=False, aparam=aparam + 1.0)[0]
     assert not np.allclose(e_bump, e), "aparam bump must change the energy"
+    restored = dp.eval(coords, cells, atype, aparam=aparam)[0]
+    np.testing.assert_allclose(restored, e, rtol=1e-10, atol=1e-10)
 
     # parity vs the eager dense (sel-capped, non-binding) reference
     coord_t = torch.tensor(

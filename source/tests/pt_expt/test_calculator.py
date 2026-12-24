@@ -316,6 +316,7 @@ def test_graph_neighbor_options_reach_evaluator(
         DP(checkpoint, neighbor_graph_method="vesin", **options)
     deep_pot.assert_called_once_with(
         str(checkpoint.resolve()),
+        auto_batch_size=False,
         neighbor_list=None,
         head=None,
         nlist_backend="auto",
@@ -420,6 +421,31 @@ def test_cached_neighbors_and_types_match_fresh_evaluation(
             np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
 
 
+def test_calculator_input_snapshot(tmp_path: Path) -> None:
+    """In-place edits invalidate physical inputs and leave unrelated fields alone."""
+    path = _write_checkpoint(tmp_path / "model.pt", "dpa4")
+    calc = DP(path)
+    atoms = Atoms("OH", positions=[[0, 0, 0], [1, 0, 0]], cell=[8] * 3, pbc=True)
+    atoms.calc = calc
+    atoms.get_forces()
+    atoms.set_initial_charges([1.0, -1.0])
+    atoms.set_initial_magnetic_moments([1.0, 0.0])
+    atoms.positions[1, 0] += 1e-12
+    assert not calc.check_state(atoms, tol=1e-10)
+    assert calc.check_state(atoms) == ["positions"]
+    atoms.get_forces()
+    assert np.array_equal(calc.get_atoms().positions, atoms.positions)
+    calc.calculate()
+    for key in ("fparam", "aparam", "charge_spin"):
+        atoms.info[key] = np.array([1.0, 2.0])
+        assert calc.check_state(atoms) == [key]
+        del atoms.info[key]
+    calc.atoms.info["charge_spin"] = np.array([0.0, 1.0])
+    other = calc.get_atoms()
+    other.info["charge_spin"][0] += 1
+    assert calc.check_state(other) == ["charge_spin"]
+
+
 @pytest.mark.parametrize("kind", ["pt", "pt-dpa4", "dpa4", "dpa4c", "dpa1", "dpa2"])
 def test_checkpoint_default_warns_without_export(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str
@@ -517,6 +543,7 @@ def test_automatic_freeze_reuses_kernel_policy(
     assert (tmp_path / private.name).read_bytes() == b"export"
     deep_pot.assert_called_with(
         str(private),
+        auto_batch_size=False,
         neighbor_list=None,
         nlist_backend="auto",
         neighbor_graph_method="vesin",
@@ -690,7 +717,9 @@ def test_automatic_freeze_single_artifact_matches_eager(
             auto_neighbor_list,
         )
 
-        monkeypatch.setattr(auto_neighbor_list, "is_nv_available", lambda: False)
+        monkeypatch.setattr(
+            auto_neighbor_list, "is_nv_available", lambda *_args, **_kwargs: False
+        )
         monkeypatch.setattr(
             auto_neighbor_list, "is_vesin_torch_available", lambda: False
         )
@@ -713,7 +742,7 @@ def test_automatic_freeze_single_artifact_matches_eager(
     with zipfile.ZipFile(frozen) as archive:
         metadata = json.loads(archive.read("model/extra/metadata.json"))
         assert metadata["has_comm_artifact"] is False
-        assert "model/extra/forward_lower_with_comm.pt2" not in archive.namelist()
+        assert "model/data/deepmd/forward_lower_with_comm.pt2" not in archive.namelist()
     actual = (atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress())
     assert np.max(np.abs(expected[1])) > 1e-8
     fp32 = inference_device == "cuda" or kind == "dpa4c"

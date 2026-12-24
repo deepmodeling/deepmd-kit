@@ -1843,6 +1843,21 @@ void DP_DPA4ComputeCanonicalGraphGPU(DP_DeepPot* dp,
       edge_storage, stream);
 }
 
+// API 32 accepts only the original seven swap fields.
+static DP_HaloExchange original_halo(const DP_HaloExchange* halo) {
+  DP_HaloExchange swaps{};
+  if (halo) {
+    swaps.nswap = halo->nswap;
+    swaps.sendproc = halo->sendproc;
+    swaps.recvproc = halo->recvproc;
+    swaps.sendnum = halo->sendnum;
+    swaps.recvnum = halo->recvnum;
+    swaps.firstrecv = halo->firstrecv;
+    swaps.d_sendlist = halo->d_sendlist;
+  }
+  return swaps;
+}
+
 void DP_DPA4ComputeCanonicalGraphGPU2(DP_DeepPot* dp,
                                       double* d_atom_energy,
                                       double* d_force,
@@ -1863,12 +1878,41 @@ void DP_DPA4ComputeCanonicalGraphGPU2(DP_DeepPot* dp,
                                       const int64_t nall_nodes,
                                       const int64_t edge_storage,
                                       void* stream) {
+  auto swaps = original_halo(halo);
+  DP_DPA4ComputeCanonicalGraphGPUStep(
+      dp, d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
+      index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
+      d_source_order, d_coord, world, halo ? &swaps : nullptr, box, nloc,
+      nall_nodes, edge_storage, stream, nullptr);
+}
+
+void DP_DPA4ComputeCanonicalGraphGPUStep(DP_DeepPot* dp,
+                                         double* d_atom_energy,
+                                         double* d_force,
+                                         double* d_virial,
+                                         double* d_atom_virial,
+                                         const int64_t* d_atype,
+                                         const void* d_source,
+                                         DP_CanonicalIndexWidth index_width,
+                                         const float* d_edge_vec,
+                                         const int64_t* d_destination_row_ptr,
+                                         const int64_t* d_source_row_ptr,
+                                         const int64_t* d_source_order,
+                                         const double* d_coord,
+                                         void* world,
+                                         const DP_HaloExchange* halo,
+                                         const double* box,
+                                         const int64_t nloc,
+                                         const int64_t nall_nodes,
+                                         const int64_t edge_storage,
+                                         void* stream,
+                                         const DP_CanonicalStep* step) {
   DP_REQUIRES_OK(
       dp, dp->dp.compute_canonical_graph_gpu(
               d_atom_energy, d_force, d_virial, d_atom_virial, d_atype,
               d_source, index_width, d_edge_vec, d_destination_row_ptr,
               d_source_row_ptr, d_source_order, d_coord, world, halo, box, nloc,
-              nall_nodes, edge_storage, stream));
+              nall_nodes, edge_storage, stream, step));
 }
 
 bool DP_DeepPotSupportsDeviceEdgeInference(DP_DeepPot* dp) {
@@ -2312,12 +2356,42 @@ void DP_DPA4SpinComputeCanonicalGraphGPU2(DP_DeepSpin* dp,
                                           const int64_t nall_nodes,
                                           const int64_t edge_storage,
                                           void* stream) {
+  auto swaps = original_halo(halo);
+  DP_DPA4SpinComputeCanonicalGraphGPUStep(
+      dp, d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial, d_atype,
+      d_source, index_width, d_edge_vec, d_destination_row_ptr,
+      d_source_row_ptr, d_source_order, d_spin, world, halo ? &swaps : nullptr,
+      nloc, nall_nodes, edge_storage, stream, nullptr);
+}
+
+void DP_DPA4SpinComputeCanonicalGraphGPUStep(
+    DP_DeepSpin* dp,
+    double* d_atom_energy,
+    double* d_force,
+    double* d_force_mag,
+    double* d_virial,
+    double* d_atom_virial,
+    const int64_t* d_atype,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
+    const float* d_edge_vec,
+    const int64_t* d_destination_row_ptr,
+    const int64_t* d_source_row_ptr,
+    const int64_t* d_source_order,
+    const float* d_spin,
+    void* world,
+    const DP_HaloExchange* halo,
+    const int64_t nloc,
+    const int64_t nall_nodes,
+    const int64_t edge_storage,
+    void* stream,
+    const DP_CanonicalStep* step) {
   DP_REQUIRES_OK(
       dp, dp->dp.compute_canonical_graph_gpu(
               d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial,
               d_atype, d_source, index_width, d_edge_vec, d_destination_row_ptr,
               d_source_row_ptr, d_source_order, d_spin, world, halo, nloc,
-              nall_nodes, edge_storage, stream));
+              nall_nodes, edge_storage, stream, step));
 }
 
 bool DP_DeepSpinUsesCanonicalGraphInference(DP_DeepSpin* dp) {
@@ -2837,6 +2911,14 @@ bool DP_DeepBaseModelHasDefaultFParam(DP_DeepBaseModel* dpbase) {
   return dpbase->has_default_fparam;
 }
 
+bool DP_DeepBaseModelRequiresGlobalNatoms(DP_DeepBaseModel* dpbase) {
+  return dpbase->dpbase.requires_global_natoms();
+}
+
+void DP_DeepBaseModelSetGlobalNatoms(DP_DeepBaseModel* dpbase, int64_t count) {
+  DP_REQUIRES_OK(dpbase, dpbase->dpbase.set_global_natoms(count));
+}
+
 const char* DP_DeepBaseModelCheckOK(DP_DeepBaseModel* dpbase) {
   return string_to_char(dpbase->exception);
 }
@@ -3004,6 +3086,22 @@ int DP_DeepSpinGetNumbTypes(DP_DeepSpin* dp) {
 
 int DP_DeepSpinGetNumbTypesSpin(DP_DeepSpin* dp) {
   return DP_DeepBaseModelGetNumbTypesSpin(static_cast<DP_DeepBaseModel*>(dp));
+}
+
+int DP_DeepSpinGetUseSpin(DP_DeepSpin* dp, int* flags, int capacity) {
+  try {
+    const auto values = dp->dp.get_use_spin();
+    if (capacity < 0 || values.size() > static_cast<size_t>(capacity) ||
+        (!flags && !values.empty())) {
+      throw deepmd::deepmd_exception(
+          "Output buffer too short for magnetic-type flags");
+    }
+    std::copy(values.begin(), values.end(), flags);
+    return static_cast<int>(values.size());
+  } catch (const deepmd::deepmd_exception& ex) {
+    dp->exception = ex.what();
+    return -1;
+  }
 }
 
 int DP_DeepSpinGetDimFParam(DP_DeepSpin* dp) {

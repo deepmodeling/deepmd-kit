@@ -10,8 +10,11 @@ import pytest
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Linear as DPSO2Linear
+from deepmd.pt_expt.common import (
+    promote_trainable_tree,
+)
 from deepmd.pt_expt.descriptor.dpa4 import (
-    _promote_trainable_tree,
+    _TRAINABLE_ATTRS,
 )
 from deepmd.pt_expt.descriptor.dpa4_nn.grid_net import (
     S2GridNet,
@@ -139,8 +142,12 @@ def test_grid_inversion_projection_matches_group_average(
         precision="float64",
         **projection,
     )
-    unrestricted = _promote_trainable_tree(GridNet(**kwargs, parity=False).cpu())
-    projected = _promote_trainable_tree(GridNet(**kwargs, parity=True).cpu())
+    unrestricted = promote_trainable_tree(
+        GridNet(**kwargs, parity=False).cpu(), _TRAINABLE_ATTRS
+    )
+    projected = promote_trainable_tree(
+        GridNet(**kwargs, parity=True).cpu(), _TRAINABLE_ATTRS
+    )
     projected.load_state_dict(unrestricted.state_dict(), strict=True)
     generator = torch.Generator().manual_seed(163)
     inputs = [

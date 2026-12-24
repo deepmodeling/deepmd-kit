@@ -4076,7 +4076,7 @@ class TestDescriptorParity:
         graph, atype_local = _graph_from_padded_nlist(
             inp["coord"], inp["atype_ext"], inp["nlist"], inp["mapping"]
         )
-        out_dp, _ = dp_mod.call_graph(graph, atype_local)
+        out_dp = dp_mod.call_graph(graph, atype_local).invariant
         out_pt, _, _ = pt_mod.forward_with_edges(
             extended_coord=to_pt(inp["coord"][:, : self.nloc]),
             extended_atype=to_pt(atype_local.reshape(self.nf, self.nloc)),
@@ -4090,7 +4090,7 @@ class TestDescriptorParity:
             rtol=1e-10,
             atol=1e-12,
         )
-        out_plain, _ = plain_mod.call_graph(graph, atype_local)
+        out_plain = plain_mod.call_graph(graph, atype_local).invariant
         assert np.max(np.abs(np.asarray(out_dp) - np.asarray(out_plain))) > 1e-8
 
     def test_descriptor_extra_node_l(self) -> None:

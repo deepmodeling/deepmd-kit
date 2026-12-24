@@ -8,7 +8,6 @@ from deepmd.pt.optimizer.hybrid_muon import (
     MAGMA_MIN_SCALE,
     TRITON_AVAILABLE,
     HybridMuonOptimizer,
-    _batched_newton_schulz_orth,
     _GramNewtonSchulzOrthogonalizer,
     _newton_schulz_orth,
 )
@@ -114,11 +113,16 @@ class TestHybridMuonOptimizer(unittest.TestCase):
         """Test Muon for 2D params, Adam for 1D params."""
         torch.manual_seed(42)
         model = torch.nn.Linear(10, 10, device=self.device)
-        optimizer = HybridMuonOptimizer(model.parameters(), lr=0.02)
+        empty = torch.nn.Parameter(model.weight.new_empty(0, 8))
+        optimizer = HybridMuonOptimizer(
+            [{"params": []}, {"params": [*model.parameters(), empty]}], lr=0.02
+        )
 
         x = torch.randn(4, 10, device=self.device)
         model(x).sum().backward()
+        empty.grad = torch.empty_like(empty)
         optimizer.step()
+        self.assertNotIn(empty, optimizer.state)
 
         # 2D weight uses Muon (momentum_buffer)
         self.assertIn("momentum_buffer", optimizer.state[model.weight])
@@ -311,6 +315,37 @@ class TestHybridMuonOptimizer(unittest.TestCase):
         self.assertIn("momentum_buffer", optimizer.state[model.bias_proj.weight])
         self.assertNotIn("exp_avg", optimizer.state[model.bias_proj.weight])
 
+    def test_task_local_patterns_follow_shared_parameters(self) -> None:
+        """Task-relative declarations affect aliases but leave independent copies alone."""
+
+        class Task(torch.nn.Module):
+            def __init__(self, sparse: bool) -> None:
+                super().__init__()
+                self.sparse = sparse
+                self.input_map = torch.nn.Linear(4, 4, bias=False, device="cpu")
+                self.shared = torch.nn.Linear(4, 4, bias=False, device="cpu")
+
+            def adam_route_patterns(self) -> list[str]:
+                return ["input_map.weight"] if self.sparse else []
+
+            def adamw_route_patterns(self) -> list[str]:
+                return ["shared.weight"] if self.sparse else []
+
+        dense, sparse = Task(False), Task(True)
+        sparse.shared = dense.shared
+        tasks = torch.nn.ModuleList([dense, sparse])
+        optimizer = HybridMuonOptimizer(tasks.parameters(), lr=1e-3)
+        optimizer.set_param_names(tasks.named_parameters(), task_models=tasks)
+        optimizer._build_param_routing()
+        routes = optimizer._routing[0]
+        self.assertEqual(
+            [p["name"] for p in routes["muon_params"]], ["0.input_map.weight"]
+        )
+        self.assertCountEqual(
+            [p["name"] for p in routes["adam_decay"]],
+            ["0.shared.weight", "1.input_map.weight"],
+        )
+
     def test_adam_patterns_route_matrices_to_adamw(self) -> None:
         """Matrices whose name contains an ``adam_patterns`` entry leave Muon."""
         torch.manual_seed(42)
@@ -348,6 +383,82 @@ class TestHybridMuonOptimizer(unittest.TestCase):
         # A matrix outside the patterns stays on Muon.
         self.assertIn("momentum_buffer", optimizer.state[model.descriptor.weight])
         self.assertNotIn("exp_avg", optimizer.state[model.descriptor.weight])
+
+    def test_adamw_patterns_override_adam_prefix_but_keep_biases_undecayed(
+        self,
+    ) -> None:
+        """Explicit ``adamw_patterns`` route ``adam_`` tables to AdamW while leaving biases undecayed."""
+
+        class ToyModel(torch.nn.Module):
+            def __init__(self, device: torch.device) -> None:
+                super().__init__()
+                self.type_embedding = torch.nn.Module()
+                self.type_embedding.adam_type_embedding = torch.nn.Parameter(
+                    torch.randn(4, 6, device=device)
+                )
+                self.adam_scale = torch.nn.Parameter(torch.ones(6, device=device))
+                self.bias = torch.nn.Parameter(torch.zeros(6, device=device))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return (self.type_embedding.adam_type_embedding @ x).sum()
+
+        model = ToyModel(self.device)
+        optimizer = HybridMuonOptimizer(
+            model.parameters(),
+            lr=0.02,
+            weight_decay=0.01,
+            named_parameters=tuple(model.named_parameters()),
+            adamw_patterns=["type_embedding.adam_type_embedding", "bias"],
+        )
+        optimizer._build_param_routing()
+        routes = optimizer._routing[0]
+        self.assertTrue(
+            any(
+                e["param"] is model.type_embedding.adam_type_embedding
+                for e in routes["adam_decay"]
+            )
+        )
+        self.assertTrue(
+            any(e["param"] is model.adam_scale for e in routes["adam_no_decay"])
+        )
+        self.assertTrue(any(e["param"] is model.bias for e in routes["adam_no_decay"]))
+
+    def test_adam_pattern_routes_singleton_matrix_to_adamw(self) -> None:
+        """A declared pattern keeps decoupled decay on a ``(ntypes, 1)`` table."""
+        torch.manual_seed(42)
+
+        class ToyModel(torch.nn.Module):
+            def __init__(self, device: torch.device) -> None:
+                super().__init__()
+                self.descriptor = torch.nn.Linear(4, 6, bias=False, device=device)
+                self.condition_table = torch.nn.Parameter(
+                    torch.randn(6, 1, device=device)
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                table = self.condition_table.reshape(6)
+                return (self.descriptor(x) * table).sum()
+
+        model = ToyModel(self.device)
+        optimizer = HybridMuonOptimizer(
+            model.parameters(),
+            lr=0.02,
+            weight_decay=0.01,
+            named_parameters=tuple(model.named_parameters()),
+            adam_patterns=["condition_table"],
+        )
+        model(torch.randn(4, 4, device=self.device)).backward()
+        optimizer.step()
+
+        # The effective rank is one, but the stored shape is a matrix and the
+        # name is declared, so the parameter keeps its decoupled decay.
+        routes = optimizer._routing[0]
+        self.assertTrue(
+            any(e["param"] is model.condition_table for e in routes["adam_decay"])
+        )
+        self.assertFalse(
+            any(e["param"] is model.condition_table for e in routes["adam_no_decay"])
+        )
 
     def test_2d_mode_routes_3d_weight_to_adam(self) -> None:
         """Test muon_mode='2d' routes 3D matrix weights to Adam."""
@@ -525,16 +636,38 @@ class TestHybridMuonOptimizerStateDict(unittest.TestCase):
         optimizer2 = HybridMuonOptimizer(model.parameters(), lr=0.02)
         optimizer2.load_state_dict(state_dict)
 
-        # Verify state matches by param id, not iteration order
         for p in model.parameters():
-            s1 = optimizer.state.get(p, {})
-            s2 = optimizer2.state.get(p, {})
-            self.assertEqual(len(s1), len(s2))
-            for key in s1:
-                if isinstance(s1[key], torch.Tensor):
-                    self.assertTrue(torch.allclose(s1[key], s2[key]))
-                else:
-                    self.assertEqual(s1[key], s2[key])
+            torch.testing.assert_close(
+                optimizer.state[p], optimizer2.state[p], rtol=0, atol=0
+            )
+            for name, value in optimizer.state[p].items():
+                self.assertNotEqual(
+                    value.data_ptr(), optimizer2.state[p][name].data_ptr()
+                )
+
+        # State layout and accumulation precision survive a change of parameter dtype.
+        weight, bias = state_dict["param_groups"][0]["params"]
+        state_dict["state"][weight]["momentum_buffer"] = optimizer.state[model.weight][
+            "momentum_buffer"
+        ].T
+        low = torch.nn.Linear(10, 10, dtype=torch.bfloat16, device=self.device)
+        restored = HybridMuonOptimizer(low.parameters())
+        restored.load_state_dict(state_dict)
+        momentum = restored.state[low.weight]["momentum_buffer"]
+        self.assertTrue(momentum.is_contiguous())
+        torch.testing.assert_close(
+            momentum, state_dict["state"][weight]["momentum_buffer"].bfloat16()
+        )
+        torch.testing.assert_close(
+            restored.state[low.bias], state_dict["state"][bias], rtol=0, atol=0
+        )
+        for name, value in restored.state[low.bias].items():
+            self.assertNotEqual(
+                value.data_ptr(), state_dict["state"][bias][name].data_ptr()
+            )
+        state_dict["state"][weight]["momentum_buffer"] = momentum[:2]
+        with self.assertRaisesRegex(ValueError, "momentum_buffer"):
+            restored.load_state_dict(state_dict)
 
 
 @unittest.skipIf(not BF16_SUPPORTED, "bf16 matmul not supported on this device")
@@ -618,122 +751,30 @@ class TestFlashMuon(unittest.TestCase):
 
 
 @unittest.skipIf(not BF16_SUPPORTED, "bf16 matmul not supported on this device")
-class TestColumnPadMergeEquivalence(unittest.TestCase):
-    """Verify column-pad merge produces numerically identical NS orth results.
-
-    The column-pad merge optimization zero-pads the column (large) dimension
-    of rectangular matrices so that matrices with the same min_dim can share
-    a single Gram NS call.  These tests verify the mathematical invariant:
-
-        R_pad = [X | 0] @ [X | 0]^T = X @ X^T = R
-
-    which guarantees the NS iteration is identical, and truncating the output
-    to the original column count exactly recovers the unpadded result.
-    """
+class TestMatrixBatches(unittest.TestCase):
+    """Different widths share square products while retaining their own columns."""
 
     def setUp(self) -> None:
         self.device = env.DEVICE
 
-    @unittest.skipIf(
-        not FP16_SUPPORTED,
-        "float16 matmul not supported on this device",
-    )
-    def test_gram_ns_column_pad_exact_equivalence(self) -> None:
-        """Gram NS orth on X vs [X|0] must agree in the first n columns."""
-        torch.manual_seed(123)
-        gram_orth = _GramNewtonSchulzOrthogonalizer()
-
-        for m, n, pad in [(16, 32, 32), (64, 128, 256), (64, 192, 192)]:
-            with self.subTest(m=m, n=n, pad=pad):
-                X = torch.randn(1, m, n, dtype=torch.float32, device=self.device)
-                X_padded = torch.nn.functional.pad(X, (0, pad))  # (1, m, n+pad)
-
-                # Call the uncompiled implementation directly so the two
-                # invocations share an identical numerical path.
-                out_orig = gram_orth._orthogonalize_impl(X)
-                out_padded = gram_orth._orthogonalize_impl(X_padded)
-
-                # Truncate padded output to original column count
-                out_padded_trunc = out_padded[:, :, :n]
-                # Padded columns must be zero
-                out_padded_tail = out_padded[:, :, n:]
-
-                self.assertTrue(
-                    torch.allclose(out_orig, out_padded_trunc, atol=1e-3, rtol=1e-3),
-                    f"shape ({m},{n}) pad {pad}: max diff = {(out_orig - out_padded_trunc).abs().max().item():.6f}",
-                )
-                self.assertTrue(
-                    torch.allclose(
-                        out_padded_tail,
-                        torch.zeros_like(out_padded_tail),
-                        atol=1e-3,
-                    ),
-                    f"shape ({m},{n}) pad {pad}: padded tail not zero, max = {out_padded_tail.abs().max().item():.6f}",
-                )
-
-    def test_standard_ns_column_pad_exact_equivalence(self) -> None:
-        """Standard (quintic) NS orth on X vs [X|0] must agree."""
-        torch.manual_seed(456)
-
-        for m, n, pad in [(16, 32, 32), (32, 64, 64)]:
-            with self.subTest(m=m, n=n, pad=pad):
-                X = torch.randn(1, m, n, dtype=torch.float32, device=self.device)
-                X_padded = torch.nn.functional.pad(X, (0, pad))
-
-                out_orig = _batched_newton_schulz_orth(X)
-                out_padded = _batched_newton_schulz_orth(X_padded)
-                out_padded_trunc = out_padded[:, :, :n]
-
-                self.assertTrue(
-                    torch.allclose(out_orig, out_padded_trunc, atol=1e-3, rtol=1e-3),
-                    f"shape ({m},{n}) pad {pad}: max diff = {(out_orig - out_padded_trunc).abs().max().item():.6f}",
-                )
-
-    @unittest.skipIf(
-        not FP16_SUPPORTED,
-        "float16 matmul not supported on this device",
-    )
-    def test_gram_ns_batch_pad_equivalence(self) -> None:
-        """Batched column-padded Gram NS must agree with per-matrix Gram NS."""
+    @unittest.skipIf(not FP16_SUPPORTED, "float16 matmul not supported on this device")
+    def test_shared_gram(self) -> None:
         torch.manual_seed(789)
-        gram_orth = _GramNewtonSchulzOrthogonalizer()
-        min_dim = 64
+        gram = _GramNewtonSchulzOrthogonalizer()
+        blocks = [
+            torch.randn(b, 32, n, device=self.device)
+            for b, n in ((2, 65), (1, 96), (3, 191))
+        ]
+        normalized = [
+            (x / (x.norm(dim=(-2, -1), keepdim=True) + gram.ns_epsilon)).half()
+            for x in blocks
+        ]
+        for x, y in zip(blocks, gram.iterate(normalized), strict=True):
+            torch.testing.assert_close(y.float(), gram(x), atol=1e-3, rtol=1e-3)
 
-        # Simulate two different max_dims in the same super-bucket
-        shapes = [(min_dim, 128), (min_dim, 192), (min_dim, 384)]
-        padded_max = max(s[1] for s in shapes)
-
-        per_matrix_results = []
-        padded_batch = []
-        for m, n in shapes:
-            X = torch.randn(1, m, n, dtype=torch.float32, device=self.device)
-            per_matrix_results.append(gram_orth._orthogonalize_impl(X))
-            padded_batch.append(torch.nn.functional.pad(X, (0, padded_max - n)))
-
-        # Run Gram NS on the batched padded tensor
-        stacked = torch.cat(padded_batch, dim=0)  # (3, 64, 384)
-        batched_out = gram_orth._orthogonalize_impl(stacked)
-
-        for i, (m, n) in enumerate(shapes):
-            expected = per_matrix_results[i]
-            actual = batched_out[i : i + 1, :, :n]
-            self.assertTrue(
-                torch.allclose(expected, actual, atol=1e-3, rtol=1e-3),
-                f"shape ({m},{n}): batched-pad max diff = {(expected - actual).abs().max().item():.6f}",
-            )
-
-    @unittest.skipIf(
-        not FP16_SUPPORTED,
-        "float16 matmul not supported on this device",
-    )
-    def test_optimizer_step_column_pad_merge_e2e(self) -> None:
-        """End-to-end: optimizer with mixed rectangular shapes runs correctly.
-
-        Constructs a model with multiple rectangular weight matrices of
-        different shapes (same min_dim) that trigger the column-pad merge
-        path, then verifies all parameters are updated and the model produces
-        finite outputs.
-        """
+    @unittest.skipIf(not FP16_SUPPORTED, "float16 matmul not supported on this device")
+    def test_mixed_matrix_updates(self) -> None:
+        """Both orientations, square weights and a bias train in one step."""
         torch.manual_seed(42)
 
         class MixedRectModel(torch.nn.Module):
@@ -741,7 +782,7 @@ class TestColumnPadMergeEquivalence(unittest.TestCase):
 
             def __init__(self, device: torch.device) -> None:
                 super().__init__()
-                # 3 rectangular weights: min_dim=8, max_dim varies
+                # The short axis is shared across both matrix orientations.
                 self.w1 = torch.nn.Parameter(torch.randn(8, 16, device=device))
                 self.w2 = torch.nn.Parameter(torch.randn(8, 32, device=device))
                 self.w3 = torch.nn.Parameter(torch.randn(24, 8, device=device))
@@ -849,7 +890,7 @@ class _AlternatingHeadModel(torch.nn.Module):
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA graph capture needs CUDA")
 class TestHybridMuonCudaGraph(unittest.TestCase):
-    """The whole-step CUDA graph must be an exact execution detail.
+    """Captured and uncaptured matrix iterations follow the same trajectory.
 
     Every test runs a coupled trajectory -- the gradients of each step
     depend on every earlier update -- with a per-step learning-rate
@@ -874,8 +915,8 @@ class TestHybridMuonCudaGraph(unittest.TestCase):
             lr=0.02,
             weight_decay=0.01,
             named_parameters=list(model.named_parameters()),
+            use_cuda_graph=graph_on,
         )
-        optimizer._graph_enabled = graph_on
         return model, optimizer
 
     def _make_alternating(
@@ -888,8 +929,8 @@ class TestHybridMuonCudaGraph(unittest.TestCase):
             lr=0.02,
             weight_decay=0.01,
             named_parameters=list(model.named_parameters()),
+            use_cuda_graph=graph_on,
         )
-        optimizer._graph_enabled = graph_on
         return model, optimizer
 
     def _run(
@@ -931,13 +972,57 @@ class TestHybridMuonCudaGraph(unittest.TestCase):
         eager = self._run(*self._make(graph_on=False), self.N_STEPS)
         graph_model, graph_opt = self._make(graph_on=True)
         graph = self._run(graph_model, graph_opt, self.N_STEPS)
-        self.assertEqual(len(graph_opt._graphs), 1, "graph was never captured")
-        # The replay re-executes the captured kernel sequence on the same
-        # operands, so on a deterministic model the trajectories are
-        # bitwise identical; any tolerance would hide a replay-frozen
-        # scalar or state tensor.
+        self.assertEqual(len(graph_opt._graphs), int(TRITON_AVAILABLE))
         for pe, pg in zip(eager, graph, strict=True):
             torch.testing.assert_close(pe, pg, rtol=0.0, atol=0.0)
+
+    @unittest.skipUnless(TRITON_AVAILABLE, "Requires the Triton optimizer")
+    def test_deferred_clipping(self) -> None:
+        """Changing gradients and clipping scales reach both stages and the checkpoint."""
+        from unittest.mock import (
+            patch,
+        )
+
+        model, fused = self._make(graph_on=True)
+        eager, explicit = self._make(graph_on=False)
+        other, reference = self._make(graph_on=False)
+        for step in range(5):
+            for p, q in zip(model.parameters(), other.parameters(), strict=True):
+                p.grad = torch.randn_like(p)
+                q.grad = p.grad.clone()
+            scale = torch.tensor(
+                1.0 / (step + 2), dtype=torch.float64, device=self.device
+            )
+            if step != 4:
+                fused.set_next_grad_scale(scale)
+                torch._foreach_mul_([p.grad for p in other.parameters()], scale)
+            for a, b in zip(eager.parameters(), other.parameters(), strict=True):
+                a.grad = b.grad.clone()
+            explicit.step()
+            with patch("deepmd.pt.optimizer.hybrid_muon.TRITON_AVAILABLE", False):
+                reference.step()
+            fused.step()
+            for p, q, r in zip(
+                model.parameters(), other.parameters(), eager.parameters(), strict=True
+            ):
+                torch.testing.assert_close(p, r, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    fused.state[p], explicit.state[r], rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    fused.state[p], reference.state[q], atol=2e-7, rtol=2e-6
+                )
+                if "momentum_buffer" in fused.state[p]:
+                    # A one-ULP norm difference can change the FP16 input to
+                    # the polynomial. Bound the parameter error in the
+                    # iteration dtype independently of the FP32 state.
+                    dtype = torch.float16 if p.size(0) != p.size(1) else torch.bfloat16
+                    self.assertLessEqual(
+                        (p - q).norm(), torch.finfo(dtype).eps * q.norm()
+                    )
+                else:
+                    torch.testing.assert_close(p, q, atol=2e-7, rtol=2e-6)
+        self.assertEqual(len(fused._graphs), 1)
 
     def test_lr_schedule_reaches_replays(self) -> None:
         """The device learning rate follows the host schedule across replays.
@@ -955,7 +1040,7 @@ class TestHybridMuonCudaGraph(unittest.TestCase):
         )
         self.assertGreater(max_diff, 1e-5)
 
-    def test_uniform_bias_clock_advances_inside_graph(self) -> None:
+    def test_uniform_bias_clock_advances_on_replay(self) -> None:
         """A fixed owner set retains the group-clock fast path."""
         model, optimizer = self._make(graph_on=True)
         self._run(model, optimizer, self.N_STEPS)
@@ -1033,7 +1118,7 @@ class TestHybridMuonCudaGraph(unittest.TestCase):
             first = torch.nn.Parameter(torch.zeros(4, device=self.device))
             late = torch.nn.Parameter(torch.zeros(4, device=self.device))
             optimizer = HybridMuonOptimizer(
-                [first, late],
+                [{"params": [first, late]}, {"params": []}],
                 lr=0.1,
                 weight_decay=0.0,
                 use_foreach=use_foreach,
@@ -1072,15 +1157,11 @@ class TestHybridMuonCudaGraph(unittest.TestCase):
         graph_model, graph_opt = self._make_alternating(graph_on=True)
         graph = self._run_alternating(graph_model, graph_opt, 0, n_steps)
 
-        self.assertEqual(len(graph_opt._graphs), 2)
+        self.assertEqual(len(graph_opt._graphs), 2 if TRITON_AVAILABLE else 0)
         self.assertFalse(graph_opt._graph_warmups)
         self.assertTrue(graph_opt._per_parameter_adam_clock)
-        self.assertEqual(
-            sum(buffer is not None for buffer in graph_opt._static_grad_buffers),
-            len(tuple(graph_model.parameters())),
-        )
-        for entry in graph_opt._graphs.values():
-            self.assertEqual(entry.graph.pool(), graph_opt._graph_pool)
+        for capture in graph_opt._graphs.values():
+            self.assertEqual(capture.pool(), graph_opt._graph_pool)
         for eager_param, graph_param in zip(eager, graph, strict=True):
             torch.testing.assert_close(eager_param, graph_param, rtol=0.0, atol=0.0)
 

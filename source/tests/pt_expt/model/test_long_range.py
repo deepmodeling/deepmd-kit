@@ -521,6 +521,52 @@ def test_les_kernel_derivatives_down_to_contact(dtype: torch.dtype) -> None:
             err_msg=str(order),
         )
 
+    # The curvature and its derivatives involve higher-order cancellation
+    # than the scalar interaction. Check both sides of each series boundary.
+    t = _tensor(np.array([0.0624, 0.0625, 0.066, 0.999, 1.0, 1.001]), dtype)
+    r_sq = (t / alpha**2).requires_grad_()
+    _, _, curvature = kernel.evaluate_multipole(r_sq, kernel.coefficients(r_sq))
+
+    def radial(s: mpmath.mpf) -> mpmath.mpf:
+        return les(mpmath.sqrt(s))
+
+    with mpmath.workdps(40):
+        for order in (2, 3, 4):
+            if order > 2:
+                (curvature,) = torch.autograd.grad(
+                    curvature.sum(), r_sq, create_graph=True
+                )
+            expected = np.array(
+                [
+                    float(4 * mpmath.diff(radial, mpmath.mpf(float(s)), order))
+                    for s in r_sq.detach().cpu()
+                ]
+            )
+            np.testing.assert_allclose(
+                curvature.detach().cpu().numpy(), expected, rtol=rtol, atol=rtol
+            )
+
+
+@pytest.mark.parametrize("kernel", ["les", "sog"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_radial_coefficients_at_contact(kernel: str, dtype: torch.dtype) -> None:
+    """The Cartesian gradient and Hessian coefficients stay finite at contact."""
+    interaction = _model(kernel).atomic_model.long_range.kernel
+    radii = np.r_[0.0, np.geomspace(1e-5, 6.0, 80)]
+    r_sq = _tensor(radii**2, dtype).requires_grad_()
+    k, a, c = interaction.evaluate_multipole(r_sq, interaction.coefficients(r_sq))
+    # Differentiating the scalar closed form twice in float32 loses
+    # precision near the boundary of its shorter series.
+    reference_sq = r_sq.detach().double().requires_grad_()
+    expected = interaction(reference_sq)
+    da = 2 * torch.autograd.grad(expected.sum(), reference_sq, create_graph=True)[0]
+    dc = 2 * torch.autograd.grad(da.sum(), reference_sq)[0]
+    rtol = 2e-5 if dtype == torch.float32 else 1e-11
+    torch.testing.assert_close(k, expected.to(dtype))
+    torch.testing.assert_close(a, da.to(dtype), rtol=rtol, atol=rtol)
+    torch.testing.assert_close(c, dc.to(dtype), rtol=rtol, atol=rtol)
+    assert torch.isfinite(torch.autograd.grad(c.sum(), r_sq)[0]).all()
+
 
 def test_owned_frames_across_domains() -> None:
     """Halo nodes are rejected on a single domain and kept across domains."""
@@ -1266,7 +1312,7 @@ def _two_block_config(
         config["type_map"] = ["O", "H"]
         config["bridging_method"] = "ZBL"
     config["descriptor"].update(
-        n_radial=8, precision="float32", n_blocks=2, rcut=[3.0, 2.5]
+        channels=32, n_radial=8, precision="float32", n_blocks=2, rcut=[3.0, 2.5]
     )
     config["fitting_net"].update(
         neuron=[width, width], activation_function="silu", resnet_dt=False

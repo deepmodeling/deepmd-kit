@@ -195,6 +195,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         box: torch.Tensor | None = None,
         halo_send: torch.Tensor | None = None,
         halo_swaps: torch.Tensor | None = None,
+        n_global: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate a compact canonical deployment graph.
 
@@ -253,6 +254,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             complete non-periodic frame, and ``None`` non-periodic frames.
             The halo nodes of a periodic frame are images of its owned
             nodes.
+        n_global
+            Optional global owned counts with shape ``(nf,)`` for intensive
+            quantities, passed after the border plan when present.
         halo_send, halo_swaps
             For a model with further message-passing blocks, the send list and
             the swap table of the border plan of a single frame (see
@@ -294,6 +298,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         graph = CanonicalGraph(
             n_node=n_node,
             n_local=n_local,
+            n_global=n_global,
             source=source,
             edge_vec=edge_vec,
             destination_row_ptr=destination_row_ptr,
@@ -330,6 +335,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 charge_spin=charge_spin,
                 spin=spin,
                 comm_dict=border,
+                n_global=view.n_global,
             )
             return self._translate_eager_call(
                 model_ret, atype, do_atomic_virial=do_atomic_virial
@@ -493,6 +499,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         box: torch.Tensor | None = None,
         halo_send: torch.Tensor | None = None,
         halo_swaps: torch.Tensor | None = None,
+        n_global: torch.Tensor | None = None,
         *,
         do_atomic_virial: bool,
         **make_fx_kwargs: Any,
@@ -501,7 +508,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
 
         The traced module takes the eight graph tensors, then the inputs that
         the model reads in the order ``charge_spin``, ``coord``,
-        ``communicator``, ``box``, ``halo_send``, ``halo_swaps``.
+        ``communicator``, ``box``, ``halo_send``, ``halo_swaps``, ``n_global``.
 
         Parameters
         ----------
@@ -518,6 +525,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             shape ``(N, 3)``, float64, a sample communicator, an int64 CPU
             tensor of one element, and sample cells with shape ``(nf, 9)``,
             float64 on the CPU; ``None`` otherwise.
+        n_global
+            Optional global owned counts with shape ``(nf,)`` for intensive
+            quantities, passed after the border plan when present.
         halo_send, halo_swaps
             For a model with further message-passing blocks, a sample border
             plan, with the sample ``communicator``, which a model that has a
@@ -570,6 +580,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             "box": box,
             "halo_send": halo_send,
             "halo_swaps": halo_swaps,
+            "n_global": n_global,
         }
         return trace_named_lower(
             lower,
@@ -863,6 +874,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         charge_spin: torch.Tensor | None = None,
         destination_sorted: bool = False,
         topologies: dict[str, Any] | None = None,
+        n_global: torch.Tensor | None = None,
         **make_fx_kwargs: Any,
     ) -> torch.nn.Module:
         """Trace ``forward_common_lower_graph`` into an exportable module with
@@ -901,6 +913,8 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             their fields follow ``charge_spin`` as further inputs, in the
             layout of
             :func:`~deepmd.dpmodel.utils.neighbor_graph.flatten_topologies`.
+        n_global
+            Optional global owned counts, the last input when present.
         **make_fx_kwargs
             Extra keyword arguments forwarded to ``make_fx``
             (e.g. ``tracing_mode="symbolic"``).
@@ -936,6 +950,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             do_atomic_virial=do_atomic_virial,
             destination_sorted=destination_sorted,
             topologies=topologies,
+            n_global=n_global,
             **make_fx_kwargs,
         )
 
@@ -944,7 +959,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         do_grad_r = self.do_grad_r("energy")
         do_grad_c = self.do_grad_c("energy")
 
-        if topologies:
+        if topologies or n_global is not None:
             # The topology inputs follow ``charge_spin``, their fields in the
             # layout of flatten_topologies.
 
@@ -1002,7 +1017,8 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 fparam,
                 aparam,
                 charge_spin,
-                *flatten_topologies(topologies),
+                *flatten_topologies(topologies or {}),
+                *((n_global,) if n_global is not None else ()),
             )
 
         def fn(
@@ -1083,6 +1099,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         nlocal: torch.Tensor,
         nghost: torch.Tensor,
         do_atomic_virial: bool = False,
+        n_global: torch.Tensor | None = None,
         **make_fx_kwargs: Any,
     ) -> torch.nn.Module:
         """Trace ``forward_common_lower_graph`` with comm_dict tensors as
@@ -1153,6 +1170,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             tensor; the two inputs exist precisely to separate the
             device-compute role from the host-MPI-control role.
 
+        n_global
+            Optional global owned counts, the last input when present.
+
         **make_fx_kwargs
             Extra keyword arguments forwarded to ``make_fx``
             (e.g. ``tracing_mode="symbolic"``).
@@ -1195,6 +1215,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             communicator: torch.Tensor,
             nlocal: torch.Tensor,
             nghost: torch.Tensor,
+            *global_counts: torch.Tensor,
         ) -> dict[str, torch.Tensor]:
             comm_dict = {
                 "send_list": send_list,
@@ -1226,6 +1247,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 aparam=aparam,
                 charge_spin=charge_spin,
                 comm_dict=comm_dict,
+                n_global=global_counts[0] if global_counts else None,
             )
             return _translate_energy_keys(
                 model_ret,
@@ -1257,4 +1279,5 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             communicator,
             nlocal,
             nghost,
+            *((n_global,) if n_global is not None else ()),
         )

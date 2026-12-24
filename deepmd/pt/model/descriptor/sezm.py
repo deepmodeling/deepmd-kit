@@ -127,27 +127,29 @@ if TYPE_CHECKING:
 
 
 def _reject_exportable_options(options: dict[str, Any]) -> None:
-    """
-    Refuse the descriptor options that only the exportable backend implements.
+    """Reject DPA4 options implemented by the pt_expt backend only.
 
-    Parameters
-    ----------
-    options : dict[str, Any]
-        Descriptor options, as constructor keywords or as the input section.
+    The PyTorch backend implements the base DPA4 architecture
+    (``dpa4-*-v20260911``). Options specific to PyTorch Exportable are accepted
+    at their neutral defaults so normalized configs load cleanly, and rejected
+    explicitly when enabled.
 
     Raises
     ------
     NotImplementedError
-        If a per-block ``rcut`` or ``mixing_layers`` list, a ``density_floor``,
-        ``readout_norm``, a ``readout_kmax``, ``parity`` without native spin,
-        or a mixture of experts (``moe``) is requested.
+        If any exportable-only option is requested.
     """
+    from deepmd.dpmodel.descriptor.dpa4 import (
+        unsupported_pt_expt_only_dpa4_options,
+    )
+
     layers = options.get("so2_layers")
     if layers is None:
         layers = options.get("mixing_layers")
     requested = {
         "rcut": isinstance(options.get("rcut"), (list, tuple)),
         "mixing_layers": isinstance(layers, (list, tuple)),
+        "ffn_blocks": isinstance(options.get("ffn_blocks"), (list, tuple)),
         "density_floor": options.get("density_floor") is not None,
         "readout_norm": bool(options.get("readout_norm")),
         "parity": bool(options.get("parity")) and options.get("use_spin") is None,
@@ -155,6 +157,7 @@ def _reject_exportable_options(options: dict[str, Any]) -> None:
         "moe": options.get("moe") is not None,
     }
     refused = [name for name, value in requested.items() if value]
+    refused.extend(unsupported_pt_expt_only_dpa4_options(options))
     if refused:
         raise NotImplementedError(
             f"The DPA4 options {refused} are implemented by the pt_expt backend "
@@ -570,19 +573,31 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
         readout_kmax: int | None = None,
         parity: bool = False,
         moe: dict[str, Any] | None = None,
+        **exportable_options: Any,
     ) -> None:
         super().__init__()
+        from deepmd.dpmodel.descriptor.dpa4 import (
+            PT_EXPT_ONLY_DPA4_DEFAULTS,
+        )
+
+        unknown = set(exportable_options) - PT_EXPT_ONLY_DPA4_DEFAULTS.keys()
+        if unknown:
+            raise TypeError(
+                f"DescrptSeZM.__init__() got unexpected keyword argument(s): {sorted(unknown)}"
+            )
         _reject_exportable_options(
             {
                 "rcut": rcut,
                 "mixing_layers": mixing_layers,
                 "so2_layers": so2_layers,
+                "ffn_blocks": ffn_blocks,
                 "density_floor": density_floor,
                 "readout_norm": readout_norm,
                 "readout_kmax": readout_kmax,
                 "parity": parity,
                 "use_spin": use_spin,
                 "moe": moe,
+                **exportable_options,
             }
         )
 

@@ -159,16 +159,14 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
         halo_swaps: torch.Tensor | None = None,
         do_atomic_virial: bool = False,
         destination_sorted: bool = False,
+        n_global: torch.Tensor | None = None,
         **make_fx_kwargs: Any,
     ) -> torch.nn.Module:
         """Trace the graph-spin lower into an exportable module.
 
-        THIS METHOD OWNS the positional ``.pt2`` ABI for graph-spin models
-        (mirrored verbatim by the C++ / serialization seams): ``spin`` sits
-        at index 10, right after the shared ``NeighborGraph`` CSR block and
-        before the conditional ``fparam``/``aparam`` tail; the conditional
-        ``charge_spin`` tail follows at index 13 (combined native-spin +
-        charge-spin FiLM models, review 3638047227; ``None`` otherwise).
+        The graph ABI places the spin tensor at position 10 after the
+        neighbor graph and the optional electronic condition at position 13
+        after the frame and atomic parameters.
         A model with further message-passing blocks takes the communicator
         and the border plan of a decomposed frame last, as the compact
         canonical lower does, so that one program evaluates a frame held
@@ -231,6 +229,8 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
         destination_sorted
             Static export-time assertion that the payload is
             destination-major and ``destination_order`` is identity.
+        n_global
+            Optional global atom counts with shape ``(nf,)``, passed last.
         **make_fx_kwargs
             Extra keyword arguments forwarded to ``make_fx`` (e.g.
             ``tracing_mode="symbolic"``).
@@ -282,10 +282,9 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
             fparam: torch.Tensor | None,
             aparam: torch.Tensor | None,
             charge_spin: torch.Tensor | None,
-            *plan: torch.Tensor,
+            *tail: torch.Tensor,
         ) -> dict[str, torch.Tensor]:
-            # ``plan`` holds the communicator, the send list and the swap
-            # table of a model with further message-passing blocks.
+            # A global count follows the optional three-tensor border plan.
             model_ret = model.forward_common_lower_graph(
                 atype,
                 n_node,
@@ -303,9 +302,10 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
                 aparam=aparam,
                 charge_spin=charge_spin,
                 spin=spin,
+                n_global=tail[-1] if n_global is not None else None,
                 comm_dict=(
-                    BorderPlan(send_nodes=plan[1], swaps=plan[2], communicator=plan[0])
-                    if plan
+                    BorderPlan(send_nodes=tail[1], swaps=tail[2], communicator=tail[0])
+                    if reads_border
                     else None
                 ),
             )
@@ -331,6 +331,7 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
             aparam,
             charge_spin,
             *(border if reads_border else ()),
+            *((n_global,) if n_global is not None else ()),
         )
 
     def forward_lower_canonical_graph_exportable(
@@ -350,6 +351,7 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
         halo_swaps: torch.Tensor | None = None,
         *,
         do_atomic_virial: bool,
+        n_global: torch.Tensor | None = None,
         **make_fx_kwargs: Any,
     ) -> torch.nn.Module:
         """Trace the compact canonical spin lower into an exportable module.
@@ -386,6 +388,8 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
             communicator and border plan, given together; ``None`` otherwise.
         do_atomic_virial
             Whether the traced output includes per-node virial.
+        n_global
+            Optional global atom counts with shape ``(nf,)``, passed last.
         **make_fx_kwargs
             Additional arguments passed to :func:`make_fx`.
 
@@ -429,6 +433,7 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
             "communicator": communicator,
             "halo_send": halo_send,
             "halo_swaps": halo_swaps,
+            "n_global": n_global,
         }
         return trace_named_lower(
             lower,

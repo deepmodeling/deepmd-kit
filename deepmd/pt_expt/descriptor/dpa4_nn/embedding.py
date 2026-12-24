@@ -17,6 +17,9 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
     GeometricInitialEmbedding as GeometricInitialEmbeddingDP,
 )
+from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
+    SeZMTypeEmbedding as SeZMTypeEmbeddingDP,
+)
 from deepmd.pt_expt.common import (
     torch_module,
 )
@@ -27,6 +30,16 @@ from deepmd.pt_expt.kernels.utils import (
 from .edge_cache import (
     cached_edge_csr,
 )
+
+
+@torch_module
+class SeZMTypeEmbedding(SeZMTypeEmbeddingDP):
+    """Type embedding whose folded element-prior buffer clears on return to training."""
+
+    def train(self, mode: bool = True) -> SeZMTypeEmbedding:
+        if mode:
+            self._folded_table = None
+        return super().train(mode)
 
 
 @torch_module

@@ -10,6 +10,8 @@ from deepmd.dpmodel.fitting.dpa4_ener import (
     SeZMEnergyFittingNet as SeZMEnergyFittingNetDP,
 )
 from deepmd.pt_expt.fitting.dpa4_ener import (
+    CaseFiLMConditioner,
+    GLUFittingNet,
     SeZMEnergyFittingNet,
 )
 from deepmd.pt_expt.utils import (
@@ -24,6 +26,53 @@ from ...seed import (
 )
 
 DIM_DESCRPT = 12
+
+
+def test_shared_descriptor_projection() -> None:
+    """Sharing the first projection preserves values and gradients for both inputs."""
+    net = GLUFittingNet(
+        10, 2, [8, 8], precision="float64", descriptor_dim=7, seed=19
+    ).to(env.DEVICE)
+    rng = np.random.default_rng(5)
+    static, left, right = (
+        torch.tensor(rng.normal(size=(4, width)), device=env.DEVICE, requires_grad=True)
+        for width in (7, 3, 3)
+    )
+    inputs = (static, left, right, *net.parameters())
+    expected = sum(net(torch.cat([static, x], dim=-1)) for x in (left, right))
+    projection = net.project_descriptor(static)
+    actual = sum(
+        net.call_last(net.call_until_last(x, projection=projection))
+        for x in (left, right)
+    )
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.square().sum(), inputs),
+        torch.autograd.grad(expected.square().sum(), inputs),
+    )
+
+
+def test_case_film_preserves_small_gain_under_autocast() -> None:
+    """A sub-half-ULP case gain still modulates the FP32 fitting state."""
+    film = CaseFiLMConditioner(
+        dim_case_embd=1,
+        dim_descrpt=1,
+        target_dims=[1],
+        activation_function="silu",
+        precision="float32",
+        seed=7,
+        trainable=True,
+    ).cpu()
+    with torch.no_grad():
+        film.projectors[0][0, 0] = 0.1
+    code = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    state = torch.ones(2, 3, 1, dtype=torch.float32)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        gain = (code @ film.projectors[0])[:, :1].tanh() * 0.01
+        actual = film.apply(state, code, 0)
+    assert 0 < gain.item() < 2**-9
+    torch.testing.assert_close(1 + gain, torch.ones_like(gain), atol=0, rtol=0)
+    torch.testing.assert_close(actual, state + gain.float(), atol=0, rtol=0)
 
 
 class TestSeZMEnergyFittingNet(TestCaseSingleFrameWithNlist):

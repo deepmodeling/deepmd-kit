@@ -240,7 +240,7 @@ void forward_scan(const Arguments& arguments,
       }
     }
 
-    float* state = arguments.state + node * (layout.moment_width + 2);
+    float* state = arguments.state + node * layout.state_stride;
     state[0] = scalar_divisor;
     state[1] = angular_divisor;
     std::memcpy(state + 2, moments, sizeof(float) * layout.moment_width);
@@ -268,7 +268,7 @@ void backward_scan(const Arguments& arguments,
   float divisor_cotangent[2];
 
   for (int64_t node = node_begin; node < node_end; ++node) {
-    const float* state = arguments.state + node * (layout.moment_width + 2);
+    const float* state = arguments.state + node * layout.state_stride;
     const float scalar_divisor = state[0];
     const float angular_divisor = state[1];
     const float* gradient = arguments.descriptor_gradient + node * layout.output_width;
@@ -321,7 +321,7 @@ void backward_scan(const Arguments& arguments,
       float pair_radial = 0.0f;
       if (present && has_pair) {
         const float* row = arguments.pair_table + kPairRow * geometry.pair;
-        const auto term = deepmd_dpa4c::pair_term<1>(
+        const auto term = deepmd::pair_term<1>(
             row, 0, geometry.squared_distance);
         pair_energy += 0.5f * term.energy;
         pair_radial = pair_weight * (term.gradient_scale * geometry.radius);

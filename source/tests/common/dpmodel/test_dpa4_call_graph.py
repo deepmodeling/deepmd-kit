@@ -147,7 +147,8 @@ def _run_graph(dd, coord, atype, nlist, permute_seed=None):
             edge_vec=graph.edge_vec[perm],
             edge_mask=graph.edge_mask[perm],
         )
-    out, rot_mat = dd.call_graph(graph, atype.reshape(-1))
+    features = dd.call_graph(graph, atype.reshape(-1))
+    out, rot_mat = features.invariant, features.rot_mat
     assert rot_mat is None
     return np.asarray(out)
 
@@ -202,8 +203,8 @@ def test_call_graph_spin_sensitivity() -> None:
     atype_flat = atype.reshape(-1)
     rng = np.random.default_rng(3)
     spin = rng.normal(size=(atype_flat.shape[0], 3))
-    out0, _ = dd.call_graph(graph, atype_flat)
-    out1, _ = dd.call_graph(graph, atype_flat, spin=spin)
+    out0 = dd.call_graph(graph, atype_flat).invariant
+    out1 = dd.call_graph(graph, atype_flat, spin=spin).invariant
     assert not np.allclose(np.asarray(out0), np.asarray(out1))
 
 
@@ -218,7 +219,7 @@ def test_call_graph_spin_matches_dense_adapter() -> None:
         coord.reshape(nf, -1), atype, nlist, spin=spin.reshape(nf, nloc, 3)
     )
     graph, atype_flat = _graph_from_padded_nlist(coord, atype, nlist, None)
-    out, _ = dd.call_graph(graph, atype_flat, spin=spin)
+    out = dd.call_graph(graph, atype_flat, spin=spin).invariant
     np.testing.assert_allclose(
         np.asarray(out).reshape(nf, nloc, -1),
         np.asarray(ref),
@@ -267,8 +268,8 @@ def test_call_graph_charge_spin_sensitivity() -> None:
     nf = atype.shape[0]
     cs0 = np.tile(np.array([[0.0, 1.0]]), (nf, 1))
     cs1 = np.tile(np.array([[1.0, 1.0]]), (nf, 1))
-    out0, _ = dd.call_graph(graph, atype_flat, charge_spin=cs0)
-    out1, _ = dd.call_graph(graph, atype_flat, charge_spin=cs1)
+    out0 = dd.call_graph(graph, atype_flat, charge_spin=cs0).invariant
+    out1 = dd.call_graph(graph, atype_flat, charge_spin=cs1).invariant
     assert not np.allclose(np.asarray(out0), np.asarray(out1))
 
 
@@ -286,7 +287,7 @@ def test_call_graph_charge_spin_matches_dense_adapter() -> None:
     cs = np.array([[0.3, -0.7], [1.0, 0.2]])
     ref, *_ = dd.call(coord.reshape(nf, -1), atype, nlist, charge_spin=cs)
     graph, atype_flat = _graph_from_padded_nlist(coord, atype, nlist, None)
-    out, _ = dd.call_graph(graph, atype_flat, charge_spin=cs)
+    out = dd.call_graph(graph, atype_flat, charge_spin=cs).invariant
     np.testing.assert_allclose(
         np.asarray(out).reshape(nf, nloc, -1),
         np.asarray(ref),
@@ -352,8 +353,8 @@ def test_message_sensitive_fixture_is_edge_dependent() -> None:
     graph_no_edges = dataclasses.replace(
         graph, edge_mask=np.zeros_like(graph.edge_mask)
     )
-    out_with_edges, _ = dd.call_graph(graph, atype.reshape(-1))
-    out_no_edges, _ = dd.call_graph(graph_no_edges, atype.reshape(-1))
+    out_with_edges = dd.call_graph(graph, atype.reshape(-1)).invariant
+    out_no_edges = dd.call_graph(graph_no_edges, atype.reshape(-1)).invariant
     out_with_edges = np.asarray(out_with_edges)
     out_no_edges = np.asarray(out_no_edges)
     assert np.max(np.abs(out_with_edges - out_no_edges)) > 1e-6
@@ -538,7 +539,7 @@ def _closing_pair_descriptor_outputs(
     atype = np.tile(np.array([[0, 1, 0]], dtype=np.int64), (n_points, 1))
     nlist = build_neighbor_list_np(coord, dd.get_rcut(), nnei=4)
     graph = make_graph_from_nlist(coord, nlist)
-    out, _ = dd.call_graph(graph, atype.reshape(-1))
+    out = dd.call_graph(graph, atype.reshape(-1)).invariant
     return np.asarray(out).reshape(n_points, 3, -1)
 
 
@@ -564,7 +565,9 @@ def test_call_graph_clamp_freezes_every_descriptor_below_the_freeze() -> None:
     def descriptor_at(separation: float) -> np.ndarray:
         edge_vec = np.asarray(graph.edge_vec).copy()
         edge_vec[pair] *= separation / edge
-        out, _ = dd.call_graph(dataclasses.replace(graph, edge_vec=edge_vec), atype)
+        out = dd.call_graph(
+            dataclasses.replace(graph, edge_vec=edge_vec), atype
+        ).invariant
         return np.asarray(out)
 
     frozen = [descriptor_at(f * edge) for f in (0.2, 0.4, 0.6, 0.75)]
@@ -595,10 +598,7 @@ def test_call_graph_clamp_is_the_identity_above_the_edge() -> None:
 
 
 def test_charge_spin_model_routes_through_graph_lower() -> None:
-    """A native charge_spin DPA4 model must reach ``call_graph`` (not the old
-    ``cs -> dense`` gate) when a graph ``neighbor_graph_method`` is requested,
-    and the output must still be charge_spin-sensitive.
-    """
+    """The graph lower evaluates DPA4 once and responds to the frame charge."""
     from unittest.mock import (
         patch,
     )
@@ -652,7 +652,7 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
         out0 = model.call_common(
             coord, atype, box, charge_spin=cs0, neighbor_graph_method="dense"
         )
-        assert spy.call_count >= 1, (
+        assert spy.call_count == 1, (
             "charge_spin must not force the model back onto the dense lower"
         )
     out1 = model.call_common(

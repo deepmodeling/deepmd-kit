@@ -16,6 +16,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <torch/library.h>
 #include <torch/types.h>
@@ -413,9 +414,23 @@ assemble_force_virial(long node_count,
   return {force, atom_virial, virial, magnetic_force};
 }
 
+__global__ void single_frame_offsets(const long* count, long* offsets) {
+  offsets[0] = 0;
+  offsets[1] = count[0];
+}
+
 }  // namespace
 
 torch::Tensor frame_row_pointer(const torch::Tensor& n_node_per_frame) {
+  if (n_node_per_frame.is_cuda() && n_node_per_frame.numel() == 1 &&
+      n_node_per_frame.scalar_type() == torch::kInt64) {
+    const c10::cuda::CUDAGuard guard(n_node_per_frame.device());
+    auto offsets = torch::empty({2}, n_node_per_frame.options());
+    single_frame_offsets<<<1, 1, 0, at::cuda::getCurrentCUDAStream()>>>(
+        n_node_per_frame.data_ptr<long>(), offsets.data_ptr<long>());
+    FORCE_CHECK_LAUNCH("single frame offsets");
+    return offsets;
+  }
   return torch::cat({torch::zeros({1}, n_node_per_frame.options()),
                      torch::cumsum(n_node_per_frame, 0)})
       .to(torch::kInt64)
@@ -618,13 +633,40 @@ torch::Tensor canonical_source_virial(const torch::Tensor& edge_gradient,
   return atom_virial;
 }
 
+// A caller that already owns the offsets reuses them and one partial
+// buffer for both reductions. The reduction order matches the separate
+// scalar and virial paths, including the last incomplete segment.
+std::pair<torch::Tensor, torch::Tensor> frame_energy_virial(
+    const torch::Tensor& energy,
+    const torch::Tensor& virial,
+    const torch::Tensor& offsets) {
+  const long nodes = energy.size(0), frames = offsets.numel() - 1;
+  auto e = torch::empty({frames, 1}, energy.options());
+  auto v = torch::empty({frames, 9}, virial.options());
+  if (!nodes || !frames) {
+    return {e.zero_(), v.zero_()};
+  }
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  auto partial = torch::empty(
+      {frames * 9, frame_segment_partials(nodes, frames)}, energy.options());
+  launch_frame_segment_sum<double, 1>(nodes, frames, offsets,
+                                      energy.data_ptr<double>(), partial,
+                                      e.data_ptr<double>(), stream);
+  launch_frame_segment_sum<double, 9>(nodes, frames, offsets,
+                                      virial.data_ptr<double>(), partial,
+                                      v.data_ptr<double>(), stream);
+  return {e, v};
+}
+
 torch::Tensor frame_virial_sum(const torch::Tensor& node_virial,
                                const torch::Tensor& n_node_per_frame) {
-  TORCH_CHECK(node_virial.scalar_type() == torch::kFloat32 &&
-                  node_virial.is_contiguous() && node_virial.dim() == 2 &&
-                  node_virial.size(1) == 9,
-              "frame_virial_sum: node_virial must be contiguous fp32 with "
-              "shape (N, 9)");
+  TORCH_CHECK(
+      (node_virial.scalar_type() == torch::kFloat32 ||
+       node_virial.scalar_type() == torch::kFloat64) &&
+          node_virial.is_contiguous() && node_virial.dim() == 2 &&
+          node_virial.size(1) == 9,
+      "frame_virial_sum: node_virial must be contiguous fp32 or fp64 with "
+      "shape (N, 9)");
   TORCH_CHECK(node_virial.is_cuda() && n_node_per_frame.is_cuda() &&
                   node_virial.device() == n_node_per_frame.device() &&
                   n_node_per_frame.dim() == 1,
@@ -641,9 +683,13 @@ torch::Tensor frame_virial_sum(const torch::Tensor& node_virial,
   const int partial_count = frame_segment_partials(node_count, frame_count);
   auto partial =
       torch::empty({frame_count * 9, partial_count}, virial.options());
-  launch_frame_segment_sum<float, 9, double>(
-      node_count, frame_count, frame_row_ptr, node_virial.data_ptr<float>(),
-      partial, virial.data_ptr<double>(), at::cuda::getCurrentCUDAStream());
+  AT_DISPATCH_FLOATING_TYPES(
+      node_virial.scalar_type(), "frame_virial_sum", [&] {
+        launch_frame_segment_sum<scalar_t, 9, double>(
+            node_count, frame_count, frame_row_ptr,
+            node_virial.data_ptr<scalar_t>(), partial,
+            virial.data_ptr<double>(), at::cuda::getCurrentCUDAStream());
+      });
   return virial;
 }
 

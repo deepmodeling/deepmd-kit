@@ -496,7 +496,36 @@ void PairDPA4Spin::coeff(int narg, char** arg) {
   }
 }
 
+int PairDPA4Spin::update_model_count(const std::vector<int>& types,
+                                     int nlocal) {
+  const bool distributed = comm->nprocs > 1;
+  int owned = nlocal;
+  int ago = neighbor->ago;
+  if (global_atoms.needs_membership()) {
+    int changed = model_membership.size() != types.size();
+    model_membership.resize(types.size());
+    owned = 0;
+    for (std::size_t i = 0; i < types.size(); ++i) {
+      const bool member = types[i] >= 0;
+      changed |= member != (model_membership[i] != 0);
+      model_membership[i] = member ? 1 : 0;
+      owned += member && i < static_cast<std::size_t>(nlocal);
+    }
+    if (distributed && ago != 0) {
+      MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_MAX, world);
+    }
+    if (changed) {
+      ago = 0;
+    }
+  }
+  global_atoms.update(deep_spin, ensemble, atom->natoms, owned, world,
+                      distributed, ago == 0);
+  return ago;
+}
+
 void PairDPA4Spin::init_style() {
+  global_atoms.setup(type_idx_map, deep_spin, ensemble);
+  model_membership.clear();
   if (strcmp(update->unit_style, "metal") != 0) {
     error->all(FLERR, "Pair style dpa4spin requires units metal");
   }
@@ -575,6 +604,12 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   } else if (!aparam.empty()) {
     make_uniform_aparam(atomic_params, aparam, nlocal);
   }
+  std::vector<int> dtype(nall);
+  const int* type = atom->type;
+  for (int ii = 0; ii < nall; ++ii) {
+    dtype[ii] = type_idx_map[type[ii] - 1];
+  }
+  const int ago = update_model_count(dtype, nlocal);
   if (nall == 0) {
     // A rank holding no atom at all contributes nothing to any output; at a
     // step that writes the model deviation it takes part in its reductions
@@ -592,21 +627,18 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   double** f = atom->f;
   double** sp = atom->sp;
   double** fm = atom->fm;
-  const int* type = atom->type;
 
   // === Step 1. Marshal the model inputs ===
   // Coordinates are referred to the box origin, and the moment is the LAMMPS
   // unit direction scaled by its magnitude.
   std::vector<double> dcoord(static_cast<size_t>(nall) * 3);
   std::vector<double> dspin(static_cast<size_t>(nall) * 3);
-  std::vector<int> dtype(nall);
   for (int ii = 0; ii < nall; ++ii) {
     for (int dd = 0; dd < 3; ++dd) {
       dcoord[ii * 3 + dd] =
           (x[ii][dd] - domain->boxlo[dd]) / dist_unit_cvt_factor;
       dspin[ii * 3 + dd] = sp[ii][dd] * sp[ii][3];
     }
-    dtype[ii] = type_idx_map[type[ii] - 1];
   }
 
   std::vector<double> dbox(9, 0.0);
@@ -641,11 +673,11 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   try {
     if (eflag_atom || cvflag_atom) {
       deep_spin.compute(dener, dforce, dforce_mag, dvirial, deatom, dvatom,
-                        dcoord, dspin, dtype, dbox, nghost, lmp_list,
-                        neighbor->ago, fparam, atomic_params);
+                        dcoord, dspin, dtype, dbox, nghost, lmp_list, ago,
+                        fparam, atomic_params);
     } else {
       deep_spin.compute(dener, dforce, dforce_mag, dvirial, dcoord, dspin,
-                        dtype, dbox, nghost, lmp_list, neighbor->ago, fparam,
+                        dtype, dbox, nghost, lmp_list, ago, fparam,
                         atomic_params);
     }
   } catch (deepmd_compat::deepmd_exception& e) {

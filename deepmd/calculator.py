@@ -3,21 +3,11 @@
 
 import logging
 import math
-import weakref
-from contextlib import (
-    ExitStack,
-)
 from functools import (
     partial,
 )
 from pathlib import (
     Path,
-)
-from shutil import (
-    copyfile,
-)
-from tempfile import (
-    TemporaryDirectory,
 )
 from typing import (
     TYPE_CHECKING,
@@ -32,6 +22,7 @@ from ase.calculators.calculator import (
     Calculator,
     PropertyNotImplementedError,
     all_changes,
+    equal,
 )
 
 try:
@@ -45,6 +36,10 @@ except ModuleNotFoundError as exc:
 
 from deepmd.infer import (
     DeepPot,
+)
+from deepmd.infer.deep_eval import (
+    freeze_single_artifact,
+    warn_unfrozen_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -66,36 +61,6 @@ if TYPE_CHECKING:
 __all__ = ["DP", "SpinFilter"]
 
 log = logging.getLogger(__name__)
-
-
-def _compress_dpa4c_for_ase(model: Any) -> bool:
-    """Select supported DPA4C compression without changing other model families."""
-    from deepmd.pt_expt.descriptor.dpa4c import (
-        DescrptDPA4C,
-    )
-    from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
-        compression_ineligibility_reason,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        compressed_export_unsupported_reason,
-    )
-
-    parts = model.atomic_model.fused_decomposition()
-    if (
-        parts is None
-        or parts[0] is None
-        or not isinstance(parts[0].descriptor, DescrptDPA4C)
-    ):
-        return False
-    reason = compression_ineligibility_reason(parts[0].descriptor)
-    if reason is None:
-        reason = compressed_export_unsupported_reason(model)
-    if reason is None:
-        return True
-    log.warning(
-        "DPA4C compression is unavailable: %s Freezing without compression.", reason
-    )
-    return False
 
 
 def _checkpoint_freezer(
@@ -120,27 +85,8 @@ def _checkpoint_freezer(
             head=head if evaluator.multi_task else None,
             with_comm=False,
         )
-    if (
-        isinstance(evaluator, PTExptDeepEval)
-        and evaluator.metadata["lower_input_kind"] == "graph"
-    ):
-        from deepmd.pt_expt.entrypoints.main import (
-            freeze,
-        )
-
-        # Reuse eager selection: the original argument may be an alias, a
-        # case-insensitive name, or None resolved through a Default alias.
-        return partial(
-            freeze,
-            head=evaluator._selected_head,
-            lower_kind="graph",
-            with_comm=False,
-            compress=(
-                _compress_dpa4c_for_ase(evaluator._dpmodel)
-                if freeze_requested
-                else False
-            ),
-        )
+    if isinstance(evaluator, PTExptDeepEval):
+        return evaluator.graph_freezer(freeze_requested)
     return None
 
 
@@ -244,6 +190,7 @@ class DP(Calculator):
         model_path = Path(model).resolve()
         self.dp = DeepPot(
             str(model_path),
+            auto_batch_size=False,
             neighbor_list=neighbor_list,
             head=head,
             nlist_backend=nlist_backend,
@@ -261,35 +208,23 @@ class DP(Calculator):
             self.dp.close()
             del self.dp
             log.info("Freezing ASE checkpoint %s to %s", model_path, output)
-            with ExitStack() as cleanup:
-                temporary = TemporaryDirectory(
-                    prefix=f".{model_path.stem}-ase-", dir=model_path.parent
-                )
-                cleanup.callback(temporary.cleanup)
-                private = Path(temporary.name) / output.name
-                freezer(str(model_path), str(private))
-                self.dp = DeepPot(
-                    str(private),
+            self.dp = freeze_single_artifact(
+                str(model_path),
+                freezer,
+                lambda path: DeepPot(
+                    path,
+                    auto_batch_size=False,
                     neighbor_list=neighbor_list,
                     nlist_backend=nlist_backend,
                     neighbor_graph_method=neighbor_graph_method,
                     neighbor_skin=neighbor_skin,
-                )
-                # A separate inode keeps later writes to the public artifact
-                # from changing the file reopened by evaluator serialization.
-                publication = Path(temporary.name) / "publish.pt2"
-                copyfile(private, publication)
-                publication.replace(output)
-                weakref.finalize(self.dp.deep_eval, temporary.cleanup)
-                cleanup.pop_all()
-        elif freezer is not None:
-            log.warning(
-                "ASE inference directly from a .pt checkpoint can be SUBSTANTIALLY "
-                "slower than a frozen .pt2 model. Use DP(..., freeze=True), or "
-                "freeze the checkpoint manually and load the .pt2 file. "
-                "freeze=False is intended for debugging and similar short runs "
-                "that avoid the upfront compilation overhead."
+                ),
+                owner=lambda dp: dp.deep_eval,
+                publish_path=output,
+                prefix=f".{model_path.stem}-ase-",
             )
+        elif freezer is not None:
+            warn_unfrozen_checkpoint(log, "ASE", "DP(..., freeze=True)")
         if self.dp.has_spin:
             self.implemented_properties = [
                 *self.implemented_properties,
@@ -302,9 +237,95 @@ class DP(Calculator):
             self.type_dict = dict(
                 zip(self.dp.get_type_map(), range(self.dp.get_ntypes()), strict=True)
             )
+        self.ignored_changes = {"initial_charges"}
+        if not self.dp.has_spin:
+            self.ignored_changes.add("initial_magmoms")
+        self._snapshot: Atoms | None = None
+        self._cell: np.ndarray | None = None
+        self._inverse_volume = 0.0
         self._cached_numbers: np.ndarray | None = None
         self._cached_types: np.ndarray | None = None
         self._cached_type_dict: dict[str, int] = {}
+
+    def check_state(self, atoms: "Atoms", tol: float = 1e-15) -> list[str]:
+        """Compare the physical inputs, including frame and atomic parameters."""
+        previous = self.atoms
+        if previous is None:
+            return all_changes.copy()
+        changes = []
+        for name in all_changes:
+            if name in self.ignored_changes:
+                continue
+            if name in ("pbc", "cell"):
+                old, new = getattr(previous, name), getattr(atoms, name)
+            else:
+                old, new = previous.arrays.get(name), atoms.arrays.get(name)
+            if old is new or np.array_equal(old, new):
+                continue
+            if (
+                old is None
+                or new is None
+                or old.shape != new.shape
+                or (
+                    np.size(old)
+                    and abs(
+                        float(np.asarray(old).flat[0]) - float(np.asarray(new).flat[0])
+                    )
+                    > tol
+                )
+                or not equal(old, new, atol=tol)
+            ):
+                changes.append(name)
+        if self.type_dict != self._cached_type_dict and "numbers" not in changes:
+            changes.append("numbers")
+        if not atoms.info and not previous.info:
+            return changes
+        for name in ("charge_spin", "fparam", "aparam"):
+            old, new = previous.info.get(name), atoms.info.get(name)
+            if old is not new and not np.array_equal(old, new):
+                changes.append(name)
+        return changes
+
+    def _store_atoms(self, atoms: "Atoms") -> None:
+        """Keep an independent ASE snapshot when get_property clears self.atoms."""
+        saved = self._snapshot
+        if (
+            saved is None
+            or type(saved) is not type(atoms)
+            or len(saved) != len(atoms)
+            or atoms.constraints
+            or saved.constraints
+        ):
+            saved = atoms.copy()
+            self._snapshot = saved
+        elif saved is not atoms:
+            saved.cell[:] = atoms.cell
+            saved.pbc = atoms.pbc
+            saved.set_celldisp(atoms.get_celldisp())
+            saved.info = atoms.info.copy()
+            for key in saved.arrays.keys() - atoms.arrays.keys():
+                del saved.arrays[key]
+            for key, value in atoms.arrays.items():
+                buf = saved.arrays.get(key)
+                if buf is None or buf.shape != value.shape or buf.dtype != value.dtype:
+                    saved.arrays[key] = value.copy()
+                else:
+                    np.copyto(buf, value)
+        self._copy_parameters(saved)
+        self.atoms = saved
+
+    @staticmethod
+    def _copy_parameters(atoms: "Atoms") -> None:
+        # Atoms.copy shares the values of its info dictionary.
+        for name in ("charge_spin", "fparam", "aparam"):
+            if atoms.info.get(name) is not None:
+                atoms.info[name] = np.array(atoms.info[name], copy=True)
+
+    def get_atoms(self) -> "Atoms":
+        """Return an independent copy including all physical frame parameters."""
+        atoms = super().get_atoms()
+        self._copy_parameters(atoms)
+        return atoms
 
     def calculate(
         self,
@@ -325,13 +346,15 @@ class DP(Calculator):
             unused, only for function signature compatibility, by default all_changes
         """
         if atoms is not None:
-            self.atoms = atoms.copy()
+            self._store_atoms(atoms)
 
-        coord = self.atoms.get_positions().reshape([1, -1])
-        if sum(self.atoms.get_pbc()) > 0:
-            cell = self.atoms.get_cell().reshape([1, -1])
-        else:
-            cell = None
+        coord = self.atoms.positions.reshape(1, -1)
+        if not self.atoms.pbc.any():
+            self._cell = None
+        elif self._cell is None or not np.array_equal(self._cell, self.atoms.cell):
+            self._inverse_volume = 1.0 / self.atoms.get_volume()
+            self._cell = self.atoms.cell.array.copy()
+        cell = self._cell
         numbers = self.atoms.numbers
         if (
             not np.array_equal(numbers, self._cached_numbers)
@@ -367,6 +390,8 @@ class DP(Calculator):
             fparam=fparam,
             aparam=aparam,
             charge_spin=charge_spin,
+            # Replacing either snapshot establishes a new input version.
+            _input_versions=(atype, cell),
             **spin_inputs,
         )
         e, f, v = outputs[:3]
@@ -388,7 +413,7 @@ class DP(Calculator):
             # ASE represents Cauchy stress as a symmetric tensor.  Reshape the
             # flat model output before transposing; ``.T`` on the original
             # one-dimensional virial array would otherwise be a no-op.
-            stress = -0.5 * (virial + virial.T) / atoms.get_volume()
+            stress = -0.5 * (virial + virial.T) * self._inverse_volume
             # Voigt notation
             self.results["stress"] = stress.flat[[0, 4, 8, 5, 2, 1]]
         elif "stress" in properties:

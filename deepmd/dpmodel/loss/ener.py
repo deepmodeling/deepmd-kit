@@ -450,10 +450,10 @@ class EnergyLoss(Loss):
                             per_frame * inv**norm_exp, frame_mask
                         )
                     else:
-                        inv_col = xp.reshape(inv, (_nf, 1))  # [nf, 1]
+                        inv2d = xp.reshape(inv, (_nf, 1))
                         l_huber_loss = custom_huber_loss(
-                            inv_col * energy,
-                            inv_col * energy_hat,
+                            inv2d * xp.reshape(energy, (_nf, -1)),
+                            inv2d * xp.reshape(energy_hat, (_nf, -1)),
                             delta=self._huber_delta_energy,
                             frame_mask=frame_mask,
                         )

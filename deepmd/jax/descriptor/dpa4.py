@@ -384,7 +384,12 @@ register_dpmodel_mapping(
 @flax_module
 class DescrptDPA4(DescrptDPA4DP):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        from deepmd.dpmodel.descriptor.dpa4 import (
+            reject_pt_expt_only_dpa4_options,
+        )
+
         reject_moe(kwargs, "DPA4 descriptor")
+        reject_pt_expt_only_dpa4_options(kwargs)
         super().__init__(*args, **kwargs)
         self.deterministic = True
         rng_seed = int(np.random.SeedSequence(self.seed).generate_state(1)[0])

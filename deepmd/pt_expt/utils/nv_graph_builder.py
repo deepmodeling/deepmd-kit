@@ -43,7 +43,7 @@ from deepmd.dpmodel.utils.neighbor_graph import (
 from deepmd.pt.utils.nv_nlist import (
     _input_device_context,
     choose_nv_nlist_method,
-    is_nv_available,
+    require_nv_available,
 )
 from deepmd.pt.utils.region import (
     normalize_coord,
@@ -286,12 +286,7 @@ def build_neighbor_graph_nv(
     ImportError
         if ``nvalchemi-toolkit-ops`` (CUDA) is not installed.
     """
-    if not is_nv_available():
-        raise ImportError(
-            "build_neighbor_graph_nv requires nvalchemi-toolkit-ops (CUDA); "
-            "install with `pip install nvalchemi-toolkit-ops` or use "
-            "neighbor_graph_method='dense'."
-        )
+    require_nv_available(coord.device, "build_neighbor_graph_nv")
     from nvalchemiops.neighbors.neighbor_utils import (
         estimate_max_neighbors,
     )

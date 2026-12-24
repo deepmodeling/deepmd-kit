@@ -85,6 +85,9 @@ from .descriptor import (
     DescriptorBlock,
     extend_descrpt_stat,
 )
+from .make_base_descriptor import (
+    GraphFeatures,
+)
 
 _DEGREE_GAIN_INIT_STD = 0.1
 
@@ -852,7 +855,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         graph, atype_local = graph_from_dense_quartet(
             coord_ext, atype_ext, nlist, mapping
         )
-        grrg_flat, rot_mat_flat = self.call_graph(
+        features = self.call_graph(
             graph,
             atype_local,
             type_embedding=self.type_embedding.call(),
@@ -862,6 +865,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         )
         # call_graph returns flat (N, ...) node axis; reshape to (nf, nloc, ...)
         # for the dense 5-tuple ABI -- this reshape is LOCAL to the adapter shim.
+        grrg_flat, rot_mat_flat = features.invariant, features.rot_mat
         grrg = xp.reshape(grrg_flat, (nf, nloc, *grrg_flat.shape[1:]))
         rot_mat = xp.reshape(rot_mat_flat, (nf, nloc, *rot_mat_flat.shape[1:]))
         # reconstruct the dense-shaped sw the dense way (env_mat switch masked
@@ -952,7 +956,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         type_embedding: Array | None = None,
         static_nnei: int | None = None,
         comm_dict: dict | None = None,
-    ) -> tuple[Array, Array]:
+    ) -> GraphFeatures:
         """Descriptor-level graph-native forward.
 
         Wraps the block kernel
@@ -997,11 +1001,9 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
 
         Returns
         -------
-        grrg : Array
-            (N, ng * axis_neuron [+ tebd_dim]) descriptor, flat node axis.
-        rot_mat : Array
-            (N, ng, 3) equivariant single-particle representation, flat node
-            axis.
+        GraphFeatures
+            Invariants with shape (N, dim_out) and the fitting rotation
+            matrix with shape (N, ng, 3).
         """
         import dataclasses
 
@@ -1032,7 +1034,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         if in_dtype != prec:
             grrg = xp.astype(grrg, in_dtype)
             rot_mat = xp.astype(rot_mat, in_dtype)
-        return grrg, rot_mat
+        return GraphFeatures(grrg, rot_mat)
 
     def enable_compression(
         self,

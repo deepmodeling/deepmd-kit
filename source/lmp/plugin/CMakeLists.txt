@@ -121,6 +121,37 @@ if(DEFINED LAMMPS_SOURCE_ROOT OR DEFINED LAMMPS_VERSION)
   if(DEEPMD_LAMMPS_KOKKOS)
     find_package(Kokkos CONFIG REQUIRED)
     target_compile_definitions(${libname} PRIVATE LMP_KOKKOS)
+
+    if(TARGET runUnitTests_cc AND ENABLE_PYTORCH)
+      set(_metadata "${CMAKE_CURRENT_SOURCE_DIR}/../pt2_metadata.cpp")
+      target_sources(runUnitTests_cc PRIVATE "${_metadata}")
+      set_source_files_properties(
+        "${_metadata}" TARGET_DIRECTORY runUnitTests_cc
+        PROPERTIES COMPILE_DEFINITIONS LMP_KOKKOS
+                   INCLUDE_DIRECTORIES "${LAMMPS_HEADER_DIR}"
+                   SKIP_PRECOMPILE_HEADERS ON)
+      target_compile_definitions(runUnitTests_cc PRIVATE DEEPMD_TEST_LMP_KOKKOS)
+    endif()
+
+    # The scoped row bound only exchanges a pointer and an integer. Linking the
+    # file keeps the C plugin independent of the core C++ ABI. A C-only
+    # installation without the binding uses the full CSR bound.
+    if(TARGET ${LIB_DEEPMD})
+      set(_binding_library "$<TARGET_LINKER_FILE:${LIB_DEEPMD}>")
+      target_include_directories(
+        ${libname} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../lib/include")
+    elseif(EXISTS "${DEEPMD_INCLUDE_C_DIR}/deepmd/canonical_binding.h")
+      find_library(
+        _binding_library
+        NAMES deepmd
+        PATHS "${DEEPMD_C_ROOT}"
+        PATH_SUFFIXES lib lib64
+        NO_DEFAULT_PATH NO_CACHE)
+    endif()
+    if(_binding_library)
+      target_link_libraries(${libname} PRIVATE "${_binding_library}")
+      target_compile_definitions(${libname} PRIVATE DEEPMD_CANONICAL_BINDING)
+    endif()
     target_include_directories(${libname} PRIVATE ${LAMMPS_HEADER_DIR}/KOKKOS)
 
     # A runtime LAMMPS plugin must use the Kokkos runtime already linked into

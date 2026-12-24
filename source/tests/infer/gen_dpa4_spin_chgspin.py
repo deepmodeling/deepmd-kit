@@ -222,7 +222,7 @@ def _check_metadata(pt2_path: str) -> None:
     # further blocks in its main program, so the archive holds no with-comm
     # artifact for multi-rank runs.
     assert md["has_comm_artifact"] is False
-    assert "model/extra/forward_lower_with_comm.pt2" not in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
     assert md["has_message_passing"] is True
     assert md["use_spin"] == [True, False]
     for key in ("atom_energy", "energy", "force", "force_mag", "virial"):

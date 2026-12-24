@@ -57,6 +57,19 @@ def _clear_leaked_device_context():
 
 
 @pytest.fixture
+def deterministic_reductions(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Fix the reference reduction order for numerical comparisons."""
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn)
+
+
+@pytest.fixture
 def tf32_disabled() -> Iterator[None]:
     """Use IEEE float32 for cuBLAS and cuDNN and restore both backend flags."""
     # The flags are dynamic attributes, not entries in the modules' dictionaries.

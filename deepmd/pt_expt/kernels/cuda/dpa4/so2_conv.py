@@ -228,6 +228,12 @@ def op_available() -> bool:
     return isinstance(op, torch._ops.OpOverloadPacket)
 
 
+def runs_op_available() -> bool:
+    """Whether the packed-run operators ``deepmd::dpa4_wigner_runs`` are loaded."""
+    op = getattr(torch.ops.deepmd, "dpa4_wigner_runs", None)
+    return isinstance(op, torch._ops.OpOverloadPacket)
+
+
 def _runs_fake(
     quat: torch.Tensor,
     mono_coeff: torch.Tensor,
@@ -568,6 +574,77 @@ def pack_conv_weight(weight: torch.Tensor) -> torch.Tensor:
     return torch.stack((plane(weight), plane(weight.mT)))
 
 
+class WignerRuns:
+    """Packed block-diagonal Wigner runs of one degree, built once per cache.
+
+    Every consumer of the rotation reads only the three structural rows of a
+    degree block, so one packed run of ``3 D - 2`` entries per edge carries the
+    whole rotation in both directions (see
+    :mod:`deepmd.pt_expt.kernels.triton.sezm.wigner_packed`). The run is a
+    differentiable function of the edge quaternions: ``deepmd::dpa4_wigner_runs``
+    evaluates it from fitted monomial tables, and its registered backward
+    contracts the run cotangent accumulated over all consumers back onto the
+    quaternions in one pass. Building it is cheaper than the dense pair it
+    replaces by the ratio of the widths, and it is the operand both the fused
+    CUDA convolution and the Triton value path read.
+
+    The run is cached on the edge cache beside the CSR views, keyed by degree,
+    so the interaction blocks and the initial embedding of one step share a
+    single build and a single gradient buffer.
+
+    Parameters
+    ----------
+    lmax : int
+        Maximum spherical-harmonic degree of the run.
+    """
+
+    def __init__(self, lmax: int) -> None:
+        self.lmax = int(lmax)
+        # Polynomial tables, fitted once per degree and materialized on the
+        # compute device at the first call.
+        self._tables_cpu = wigner_run_tables(self.lmax)
+        self._tables: tuple[torch.Tensor, ...] | None = None
+
+    def tables(self, device: torch.device) -> tuple[torch.Tensor, ...]:
+        """The packed-run polynomial tables on the compute device."""
+        if self._tables is None or self._tables[0].device != device:
+            self._tables = tuple(t.to(device) for t in self._tables_cpu)
+        return self._tables
+
+    def edge_runs(self, edge_cache: Any) -> torch.Tensor:
+        """
+        Packed runs of every edge, built once per cache.
+
+        Parameters
+        ----------
+        edge_cache : Any
+            The step's edge feature cache, holding the edge quaternions and the
+            per-step tensor store.
+
+        Returns
+        -------
+        torch.Tensor
+            The packed runs with shape (E, 3 D - 2). Entries ``l ** 2`` to
+            ``(l + 1) ** 2`` of a row are the ``m = 0`` Wigner row of degree
+            ``l``, which is also the zonal coupling the initial embedding needs.
+        """
+        ensure_registered()
+        store = getattr(edge_cache, "csr_cache", None)
+        if store is None:
+            # A cache-less caller pays for its own build, as the CSR views do.
+            store = {}
+        key = f"runs:{self.lmax}"
+        runs = store.get(key)
+        if runs is None:
+            quat = edge_cache.edge_quat.contiguous()
+            tables = self.tables(quat.device)
+            runs = torch.ops.deepmd.dpa4_wigner_runs(
+                quat, tables[0], tables[2], self.lmax
+            )
+            store[key] = runs
+        return runs
+
+
 class SO2ConvCuda:
     """Per-convolution entry driving the fused CUDA value path.
 
@@ -582,54 +659,20 @@ class SO2ConvCuda:
         mixer = conv.radial_degree_mixer
         self._rank = 0 if mixer is None else int(mixer.rank)
         self._compete = bool(conv.focus_compete and conv.n_focus > 1)
-        # Packed-run polynomial tables, fitted once per degree and materialized
-        # on the compute device at the first call.
-        self._tables_cpu = wigner_run_tables(conv.lmax)
-        self._tables: tuple[torch.Tensor, ...] | None = None
+        # The packed runs this operator consumes, shared with every other
+        # consumer of the same edge cache and degree.
+        self._runs = WignerRuns(conv.lmax)
 
     def run_tables(self, device: torch.device) -> tuple[torch.Tensor, ...]:
         """The packed-run tables on the compute device."""
-        if self._tables is None or self._tables[0].device != device:
-            self._tables = tuple(t.to(device) for t in self._tables_cpu)
-        return self._tables
+        return self._runs.tables(device)
 
     def edge_runs(self, edge_cache: Any) -> torch.Tensor:
-        """
-        Packed block-diagonal Wigner runs of every edge, built once per cache.
-
-        The interaction blocks that read one edge cache share its edge set and
-        degree, so the runs are cached on it next to the CSR views; autograd
-        accumulates the run cotangents of all consumers before the single
-        contraction back onto the quaternions.
-
-        Parameters
-        ----------
-        edge_cache : Any
-            The step's edge feature cache, holding the edge quaternions and the
-            per-step tensor store.
-
-        Returns
-        -------
-        torch.Tensor
-            The packed runs with shape (E, NW). Entries ``l ** 2`` to
-            ``(l + 1) ** 2`` of a row are the ``m = 0`` Wigner row of degree
-            ``l``, which is also the zonal coupling the initial embedding needs.
-        """
-        ensure_registered()
-        store = edge_cache.csr_cache if edge_cache.csr_cache is not None else {}
-        key = f"runs:{self._conv.lmax}"
-        runs = store.get(key)
-        if runs is None:
-            quat = edge_cache.edge_quat.contiguous()
-            tables = self.run_tables(quat.device)
-            runs = torch.ops.deepmd.dpa4_wigner_runs(
-                quat, tables[0], tables[2], self._conv.lmax
-            )
-            store[key] = runs
-        return runs
+        """Packed runs of every edge with shape (E, 3 D - 2)."""
+        return self._runs.edge_runs(edge_cache)
 
     def radial_features(self, radial_feat: torch.Tensor) -> torch.Tensor:
-        """Project the per-edge radial features, as the reference path does."""
+        """Project the per-edge radial features as in the reference path."""
         conv = self._conv
         if conv.radial_hidden_proj is not None:
             return conv.radial_hidden_proj(radial_feat)
@@ -916,7 +959,18 @@ def _profitable(conv: Any) -> bool:
     m1 = 2 * conv.lmax * cf
     order_fma = m1 * m1 // 2 if conv.parity else m1 * m1
     per_layer = m0 * m0 + order_fma + cf * conv.lmax * cf
-    budget = _MAX_PROFITABLE_LAYER_FMA * _device_ridge_scale()
+    ridge_scale = _device_ridge_scale()
+    budget = _MAX_PROFITABLE_LAYER_FMA * ridge_scale
+    if (
+        getattr(conv, "_triton_value_path", None) is not None
+        and conv.parity
+        and len(conv.so2_linears) == 2
+        and ridge_scale < 0.2
+    ):
+        # On low-ridge GPUs (low FP32 SIMT throughput per byte of DRAM
+        # bandwidth), the tuned two-layer parity Triton stack is faster than
+        # the SIMT CUDA kernel at L=1, Cf=32 with one focus.
+        budget = min(budget, 7 * 32**2 - 1)
     return per_layer * conv.n_focus <= budget
 
 

@@ -45,7 +45,7 @@ def is_vesin_torch_available() -> bool:
     """Whether the device-capable ``vesin_torch`` neighbor list is importable."""
     try:
         from vesin_torch import NeighborList  # noqa: F401
-    except ImportError:
+    except (ImportError, OSError, RuntimeError):
         return False
     return True
 
@@ -59,8 +59,10 @@ class VesinNeighborList(NeighborList):
     namespace and device of the input coordinates.
     """
 
-    def __init__(self, skin: float = 0.0) -> None:
-        self._search = VesinNeighborSearch(skin=skin)
+    def __init__(
+        self, skin: float = 0.0, *, search: VesinNeighborSearch | None = None
+    ) -> None:
+        self._search = search or VesinNeighborSearch(skin=skin)
 
     def build(
         self,

@@ -100,6 +100,9 @@ class CanonicalGraph:
         Per-frame total node counts with shape ``(nf,)``, int64.
     n_local
         Per-frame owned node counts with shape ``(nf,)``, int64.
+    n_global
+        Optional int64 counts of owned atoms across all ranks, with shape
+        ``(nf,)``. Non-positive values select the local count.
     source
         Source-node index for each edge storage slot with shape ``(S,)``,
         uint32 or int64, selected from the node extent.
@@ -123,6 +126,7 @@ class CanonicalGraph:
     destination_row_ptr: torch.Tensor
     source_row_ptr: torch.Tensor
     source_order: torch.Tensor
+    n_global: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -356,6 +360,15 @@ def validate_canonical_graph_shapes(
         raise ValueError(
             "canonical graph source must be uint32, int64 or exported bytes"
         )
+    if graph.n_global is not None and (
+        graph.n_global.dtype != torch.int64
+        or graph.n_global.shape != graph.n_node.shape
+        or graph.n_global.device != graph.n_node.device
+        or not graph.n_global.is_contiguous()
+    ):
+        raise ValueError(
+            "canonical n_global must be contiguous int64 with the shape and device of n_node"
+        )
     if graph.source_order.dtype != torch.int64:
         raise ValueError("canonical graph source_order must be int64")
     if graph.edge_vec.dtype != torch.float32:
@@ -474,6 +487,7 @@ def canonical_graph_from_neighbor_graph(
     result = CanonicalGraph(
         n_node=graph.n_node.contiguous(),
         n_local=graph.n_local.contiguous(),
+        n_global=None if graph.n_global is None else graph.n_global.contiguous(),
         source=source,
         edge_vec=edge_vec,
         destination_row_ptr=graph.destination_row_ptr.contiguous(),
@@ -528,6 +542,7 @@ def neighbor_graph_from_canonical(
         edge_vec=graph.edge_vec,
         edge_mask=physical,
         n_local=graph.n_local,
+        n_global=graph.n_global,
         destination_order=slot,
         destination_row_ptr=graph.destination_row_ptr,
         source_order=graph.source_order,

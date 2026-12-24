@@ -2208,6 +2208,8 @@ def _has_so2_value_path_interface(module: torch.nn.Module) -> bool:
 
 def collect_model_shape_keys(
     model: torch.nn.Module,
+    *,
+    active_only: bool = False,
 ) -> list[tuple[int, int, int, int, bool]]:
     """Collect the shape keys of every fused-value-path convolution in ``model``.
 
@@ -2216,6 +2218,8 @@ def collect_model_shape_keys(
     model : torch.nn.Module
         A constructed SeZM model (weights need not be loaded; the shapes are
         fixed by the hyperparameters).
+    active_only
+        Limit tuning to convolutions that use the fused Triton path.
 
     Returns
     -------
@@ -2236,6 +2240,12 @@ def collect_model_shape_keys(
         conv: Any = module
         if not _is_supported(conv):
             continue
+        if active_only:
+            if getattr(conv, "_triton_value_path", None) is None:
+                continue
+            cuda_fn = getattr(conv, "_cuda_conv_fn", None)
+            if cuda_fn is not None and not getattr(cuda_fn, "_compete", False):
+                continue
         n_head = conv.n_atten_head if conv.n_atten_head > 0 else 1
         key = (
             conv.so2_focus_dim,

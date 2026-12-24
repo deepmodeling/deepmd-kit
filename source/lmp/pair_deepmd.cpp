@@ -131,6 +131,35 @@ PairDeepMD::~PairDeepMD() {
   // Ensure base class destructor is called
 }
 
+// A type edit can change the model's node set while the physical
+// neighbor list remains valid. Refresh its compact indices on every rank
+// before evaluating the shared condition, including on an empty rank.
+int PairDeepMD::update_model_count(const std::vector<int>& types, int nlocal) {
+  const bool distributed = comm->nprocs > 1;
+  int owned = nlocal;
+  int ago = neighbor->ago;
+  if (global_atoms.needs_membership()) {
+    int changed = model_membership.size() != types.size();
+    model_membership.resize(types.size());
+    owned = 0;
+    for (std::size_t i = 0; i < types.size(); ++i) {
+      const bool member = types[i] >= 0;
+      changed |= member != model_membership[i];
+      model_membership[i] = member;
+      owned += member && i < static_cast<std::size_t>(nlocal);
+    }
+    if (distributed && ago != 0) {
+      MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_MAX, world);
+    }
+    if (changed) {
+      ago = 0;
+    }
+  }
+  global_atoms.update(deep_pot, ensemble, atom->natoms, owned, world,
+                      distributed, ago == 0);
+  return ago;
+}
+
 double PairDeepMD::eval_energy_with_fparam(
     const std::vector<double>& fparam_override) {
   if (!ensemble.empty()) {
@@ -214,7 +243,7 @@ double PairDeepMD::eval_energy_with_fparam(
     }
 #endif
   }
-  int ago = neighbor->ago;
+  const int ago = update_model_count(dtype, nlocal);
 
   if (do_ghost) {
     if (!list) {
@@ -340,7 +369,7 @@ void PairDeepMD::compute(int eflag, int vflag) {
     make_fparam_from_fix(fparam);
   }
 
-  int ago = neighbor->ago;
+  const int ago = update_model_count(dtype, nlocal);
   if (do_ghost) {
     auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
         comm, error, &world, list);
@@ -733,6 +762,7 @@ void PairDeepMD::settings(int narg, char** arg) {
 
 void PairDeepMD::init_style() {
   PairDeepBaseModel::init_style();
+  global_atoms.setup(type_idx_map, deep_pot, ensemble);
   // A long-range module sums over every pair of atoms of a non-periodic
   // system, or over the images of the cell of a system periodic in every
   // dimension; the atoms of the other ranks reach it through the

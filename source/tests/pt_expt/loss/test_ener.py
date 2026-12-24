@@ -142,3 +142,86 @@ class TestEnergyLoss:
             atol=atol,
             err_msg="pt_expt vs dpmodel",
         )
+
+
+def _energy_only_options(loss_func: str) -> dict:
+    """Return the loss options of a pure energy term with unit prefactors."""
+    return {
+        "starter_learning_rate": 1e-3,
+        "start_pref_e": 1.0,
+        "limit_pref_e": 1.0,
+        "start_pref_f": 0.0,
+        "limit_pref_f": 0.0,
+        "start_pref_v": 0.0,
+        "limit_pref_v": 0.0,
+        "start_pref_ae": 0.0,
+        "limit_pref_ae": 0.0,
+        "start_pref_pf": 0.0,
+        "limit_pref_pf": 0.0,
+        "start_pref_gf": 0.0,
+        "limit_pref_gf": 0.0,
+        "loss_func": loss_func,
+    }
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_huber_intensive_reduces_to_squared_term(masked: bool) -> None:
+    """A Huber energy term equals half the squared term in its quadratic branch."""
+    rng = np.random.default_rng(GLOBAL_SEED)
+    nframes, natoms = 6, 8
+    dtype = PRECISION_DICT["float64"]
+    device = env.DEVICE
+    pred, label = _make_data(rng, nframes, natoms, dtype, device)
+    pred["energy"] = label["energy"] + 1e-3 * torch.tensor(
+        rng.standard_normal(nframes), dtype=dtype, device=device
+    )
+    if masked:
+        pred["mask"] = torch.ones((nframes, natoms), dtype=dtype, device=device)
+        pred["mask"][1, natoms // 2 :] = 0.0
+    options = {**_energy_only_options("mse"), "intensive_ener_virial": True}
+    squared, _ = EnergyLoss(**options)(1e-3, natoms, pred, label)
+    huber, _ = EnergyLoss(**options, use_huber=True, huber_delta=1e3)(
+        1e-3, natoms, pred, label
+    )
+    np.testing.assert_allclose(
+        huber.detach().cpu().numpy(),
+        0.5 * squared.detach().cpu().numpy(),
+        rtol=1e-10,
+        atol=0.0,
+    )
+
+
+@pytest.mark.parametrize("intensive", [False, True])
+@pytest.mark.parametrize("loss_func", ["mse", "mae"])
+def test_masked_statistics_match_unmasked_path(intensive: bool, loss_func: str) -> None:
+    """A uniform mask and its absence report the same loss and energy statistics."""
+    import re
+
+    rng = np.random.default_rng(GLOBAL_SEED)
+    nframes, natoms = 5, 7
+    dtype = PRECISION_DICT["float64"]
+    device = env.DEVICE
+    pred, label = _make_data(rng, nframes, natoms, dtype, device)
+    masked = dict(pred)
+    masked["mask"] = torch.ones((nframes, natoms), dtype=dtype, device=device)
+    options = _energy_only_options(loss_func)
+    options["intensive_ener_virial"] = intensive
+    loss = EnergyLoss(**options)
+    offset = 1e-3 * torch.tensor(
+        rng.standard_normal(nframes), dtype=dtype, device=device
+    )
+    pred["energy"] = label["energy"] + offset
+    masked["energy"] = label["energy"] + offset
+    _, plain_metrics = loss(1e-3, natoms, pred, label)
+    _, masked_metrics = loss(1e-3, natoms, masked, label)
+    reference = plain_metrics if plain_metrics else masked_metrics
+    for name in reference:
+        if not re.fullmatch(r"(rmse|mae)_e(_all)?", name):
+            continue
+        np.testing.assert_allclose(
+            masked_metrics[name].detach().cpu().numpy(),
+            plain_metrics[name].detach().cpu().numpy(),
+            rtol=1e-12,
+            atol=0.0,
+            err_msg=name,
+        )

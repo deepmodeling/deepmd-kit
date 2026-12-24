@@ -5,6 +5,8 @@ from typing import (
     Any,
 )
 
+import torch
+
 from deepmd.pt_expt.utils.canonical_graph import (
     CANONICAL_LOWER_KIND,
 )
@@ -78,6 +80,41 @@ def model_uses_graph_lower(model: Any) -> bool:
     if atomic_model is None:
         return False
     return bool(atomic_model.uses_graph_lower())
+
+
+def graph_reads_n_global(model: Any) -> bool:
+    """Return whether a graph consumer normalizes by a global frame count."""
+    return any(
+        getattr(module, "requires_global_count", False) for module in model.modules()
+    )
+
+
+def graph_neutral_requires_n_global(model: Any) -> bool:
+    """Check the isolated-atom reference tables once when freezing a graph.
+
+    A neutral singlet has zero intensive charge and spin. Its deviation
+    from a charged or open-shell element reference still scales as 1/N.
+    """
+    for module in model.modules():
+        if not getattr(module, "requires_global_count", False):
+            continue
+        reference = getattr(module, "reference_charge_spin", None)
+        if (
+            reference is not None
+            and ((reference[:, 0] != 0) | (reference[:, 1] != 1)).any()
+        ):
+            return True
+    return False
+
+
+def prepare_canonical_weights(model: Any, evaluator: str, device: torch.device) -> None:
+    """Pack only the immutable weights consumed by the selected lower."""
+    if evaluator == "dpa4c":
+        from deepmd.pt_expt.kernels.fitting_routes import (
+            prepare_fitting_weights,
+        )
+
+        prepare_fitting_weights(model)
 
 
 def canonical_lower_evaluator(model: Any) -> str | None:

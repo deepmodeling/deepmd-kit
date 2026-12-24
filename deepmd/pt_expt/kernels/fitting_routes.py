@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Freeze-time measurement of the fitting route of compressed DPA4C.
+"""Freeze-time measurement of compact energy fitting routes.
 
-The fused energy-force operator of compressed DPA4C evaluates its fitting
+The compact energy-force operator of compressed DPA4C evaluates its fitting
 network over runs of nodes, either through the fused kernel, in one of the
 shapes compiled for the hidden width, or through the per-layer kernels. Every
 route evaluates the same contractions in the same order and so returns the
@@ -18,7 +18,12 @@ two agree. The table is passed to the operator as a literal of the frozen
 program (:func:`fitting_routes`), which falls back to the rules on a device of
 another fingerprint.
 
-The run sizes are divided into bands between which no compared route changes
+For two-layer SwiGLU networks, a CTA computes one, two or four complete
+rows or one output tile of a 32- or 64-row panel. The measurement compares
+these schedules on identical descriptor inputs and selects the route through
+the same fingerprint and replay protocol.
+
+For compressed descriptors the run sizes are divided into bands between which no compared route changes
 its number of waves and no rule changes its route
 (``graph_fitting_route_bands``). A route is fastest over a whole band only if
 the fill of its last wave does not decide; the measurement therefore times both
@@ -75,6 +80,7 @@ import math
 import statistics
 import time
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -86,6 +92,11 @@ from deepmd.pt_expt.kernels.autotune import (
 from deepmd.pt_expt.utils.canonical_graph import (
     CANONICAL_LOWER_KIND,
 )
+
+if TYPE_CHECKING:
+    from deepmd.pt_expt.kernels.graph_fitting import (
+        FittingArguments,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -185,7 +196,9 @@ def network_key(fitting: Any) -> tuple | None:
     if not fitting_eligible(fitting):
         return None
     network = fitting_operator_arguments(fitting)
-    widths = tuple(int(w.shape[1]) for w in network.weights)
+    widths = tuple(
+        int(w.shape[1]) // network.columns_per_channel for w in network.weights
+    )
     return (
         int(network.weights[0].shape[0]),
         widths,
@@ -286,14 +299,10 @@ def _bulk_graph(rcut: float, node_count: int, device: torch.device) -> Any:
     )
 
 
-class _Bench:
+class _RouteBench:
     """Times the fused operator of one model on synthetic bulk systems.
 
-    The operator is that without a long-range module, with the first
-    message-passing block of the descriptor of the model and the network
-    ``fitting`` with its atomic bias ``atom_bias``, the energy fitting or a
-    charge network, in place of the energy fitting.
-    The bench keeps four counters, which :func:`_tune_network` logs:
+    The benchmark keeps four counters.
 
     - ``samples``, the samples of run sizes that it times, those of the
       bisections of bands included;
@@ -316,30 +325,17 @@ class _Bench:
     ) -> None:
         import copy
 
-        learned, pair_potential = model.atomic_model.fused_decomposition()
-        # A copy of the descriptor without its further blocks, which the
-        # operator evaluates as one block.
-        self.descriptor = copy.deepcopy(learned.descriptor).to(device).eval()
-        self.descriptor.attentions = torch.nn.ModuleList()
+        learned, _ = model.atomic_model.fused_decomposition()
         self.fitting = copy.deepcopy(fitting).to(device).eval()
         self.atom_bias = atom_bias.to(device)
-        self.pair_table = (
-            None if pair_potential is None else pair_potential.pair_table.to(device)
-        )
         self.device = device
-        self.rcut = float(self.descriptor.get_rcut())
-        generator = torch.Generator(device=device).manual_seed(SEED)
-        self.types = min(SYNTHETIC_TYPES, int(self.descriptor.get_ntypes()))
+        self.rcut = float(learned.descriptor.get_rcut())
+        self.generator = torch.Generator(device=device).manual_seed(SEED)
+        self.types = min(SYNTHETIC_TYPES, int(learned.descriptor.get_ntypes()))
         self.atype = torch.randint(
-            0, self.types, (largest,), device=device, generator=generator
+            0, self.types, (largest,), device=device, generator=self.generator
         )
         self.one_type = torch.zeros_like(self.atype)
-        self.spin = None
-        if getattr(self.descriptor, "spin", None) is not None:
-            moments = torch.randn(largest, 3, device=device, generator=generator)
-            self.spin = moments / torch.linalg.vector_norm(
-                moments, dim=-1, keepdim=True
-            )
         self.fingerprint = _fingerprint(device)
         self.samples = 0
         self.checked = 0
@@ -350,22 +346,14 @@ class _Bench:
         """Return the table that names ``choice`` for every run size."""
         return [ROUTE_TABLE_MAGIC, *self.fingerprint, 1, choice]
 
-    def _inputs(self, node_count: int) -> tuple[Any, torch.Tensor, Any]:
-        """Return the graph, the types and the moments of one run size."""
-        graph = _bulk_graph(self.rcut, node_count, self.device)
-        spin = None if self.spin is None else self.spin[:node_count]
-        return graph, self.atype[:node_count], spin
+    def _inputs(self, node_count: int) -> tuple:
+        raise NotImplementedError
+
+    def _evaluate(self, inputs: tuple, table: list[int]) -> Any:
+        raise NotImplementedError
 
     def _compositions(self, inputs: tuple) -> list[tuple]:
-        """Return the compositions of the trains of a sample.
-
-        The trains run the graph of the sample with every node of the first
-        node type and with the node types of the sample; for a model of one
-        node type the two coincide, and the trains run it once.
-        """
-        graph, atype, spin = inputs
-        one_type = (graph, self.one_type[: atype.shape[0]], spin)
-        return [one_type] if self.types == 1 else [one_type, inputs]
+        return [inputs]
 
     def _capture(
         self, inputs: tuple, choices: list[int], rotation: int
@@ -376,11 +364,6 @@ class _Bench:
         ``rotation``, so that over the captures of a sample no route keeps one
         place in the shared memory pool.
         """
-        from deepmd.pt_expt.kernels.dpa4c.canonical import (
-            dpa4c_canonical_compress_energy_force,
-        )
-
-        graph, atype, spin = inputs
         stream = torch.cuda.Stream(self.device)
         graphs: dict[int, Any] = {}
         # The graphs of one sample share one memory pool; they replay one at a
@@ -391,16 +374,7 @@ class _Bench:
             table = self.single(choice)
 
             def call(table: list[int] = table) -> Any:
-                return dpa4c_canonical_compress_energy_force(
-                    self.descriptor,
-                    self.fitting,
-                    graph,
-                    atype,
-                    self.atom_bias,
-                    spin,
-                    self.pair_table,
-                    fitting_routes=table,
-                )
+                return self._evaluate(inputs, table)
 
             stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(stream):
@@ -604,6 +578,108 @@ class _Bench:
         return start.elapsed_time(stop)
 
 
+class _Bench(_RouteBench):
+    """Measure the fitting in the first block of a compressed DPA4C model."""
+
+    def __init__(
+        self,
+        model: Any,
+        device: torch.device,
+        largest: int,
+        fitting: Any,
+        atom_bias: torch.Tensor,
+    ) -> None:
+        import copy
+
+        super().__init__(model, device, largest, fitting, atom_bias)
+        learned, pair_potential = model.atomic_model.fused_decomposition()
+        self.descriptor = copy.deepcopy(learned.descriptor).to(device).eval()
+        self.descriptor.n_blocks = 1
+        self.descriptor.attentions = torch.nn.ModuleList()
+        self.pair_table = (
+            None if pair_potential is None else pair_potential.pair_table.to(device)
+        )
+        self.spin = None
+        if getattr(self.descriptor, "spin", None) is not None:
+            moments = torch.randn(largest, 3, device=device, generator=self.generator)
+            self.spin = moments / torch.linalg.vector_norm(
+                moments, dim=-1, keepdim=True
+            )
+
+    def _inputs(self, node_count: int) -> tuple[Any, torch.Tensor, Any]:
+        """Return the graph, the types and the moments of one run size."""
+        graph = _bulk_graph(self.rcut, node_count, self.device)
+        spin = None if self.spin is None else self.spin[:node_count]
+        return graph, self.atype[:node_count], spin
+
+    def _compositions(self, inputs: tuple) -> list[tuple]:
+        """Return the compositions of the trains of a sample.
+
+        The trains run the graph of the sample with every node of the first
+        node type and with the node types of the sample; for a model of one
+        node type the two coincide, and the trains run it once.
+        """
+        graph, atype, spin = inputs
+        one_type = (graph, self.one_type[: atype.shape[0]], spin)
+        return [one_type] if self.types == 1 else [one_type, inputs]
+
+    def _evaluate(self, inputs: tuple, table: list[int]) -> Any:
+        from deepmd.pt_expt.kernels.dpa4c.canonical import (
+            dpa4c_canonical_compress_energy_force,
+        )
+
+        graph, atype, spin = inputs
+        return dpa4c_canonical_compress_energy_force(
+            self.descriptor,
+            self.fitting,
+            graph,
+            atype,
+            self.atom_bias,
+            spin,
+            self.pair_table,
+            fitting_routes=table,
+        )
+
+
+class _GatedBench(_RouteBench):
+    """Measure gated panels on identical input rows for every graph replay."""
+
+    def _inputs(self, node_count: int) -> tuple:
+        from deepmd.pt_expt.kernels.graph_fitting import (
+            fitting_operator_arguments,
+        )
+
+        net = fitting_operator_arguments(self.fitting)
+        generator = torch.Generator(device=self.device).manual_seed(SEED)
+        x = torch.randn(
+            node_count,
+            net.weights[0].shape[0],
+            device=self.device,
+            generator=generator,
+            dtype=torch.float32,
+        )
+        seed = torch.ones(node_count, dtype=torch.float64, device=self.device)
+        return x, self.atype[:node_count], seed, net
+
+    def _evaluate(self, inputs: tuple, table: list[int]) -> Any:
+        x, types, seed, net = inputs
+        return torch.ops.deepmd.graph_fitting_energy_gradient.routed(
+            x.clone(),
+            types,
+            net.weights,
+            net.biases,
+            net.residuals,
+            net.head_weight,
+            net.head_bias,
+            self.atom_bias.double(),
+            net.activation,
+            seed,
+            x.shape[0],
+            net.transposed,
+            table,
+        )
+
+
 def _bound(gains: list[float]) -> float:
     """Return the median gain that a route must exceed in the alternating replays.
 
@@ -613,20 +689,21 @@ def _bound(gains: list[float]) -> float:
     return max(TIE, 0.5 * (max(gains) - min(gains)))
 
 
-def _choices(device: torch.device, width: int, node_count: int) -> list[int]:
-    return [
-        PER_LAYER,
-        *(
-            int(k)
-            for k in torch.ops.deepmd.graph_fitting_route_choices(
-                device.index or 0, width, node_count
-            )
-        ),
-    ]
+def _choices(
+    device: torch.device, width: int, node_count: int, activation: int = 0, din: int = 0
+) -> list[int]:
+    from deepmd.pt_expt.kernels.graph_fitting import (
+        SWIGLU,
+    )
+
+    fused = torch.ops.deepmd.graph_fitting_route_choices(
+        device.index or 0, width, node_count, activation, din
+    )
+    return fused if activation == SWIGLU else [PER_LAYER, *fused]
 
 
 def _measure(
-    bench: _Bench, ws: list[torch.Tensor], largest: int
+    bench: _RouteBench, network: FittingArguments, largest: int
 ) -> tuple[list[int], list[int]]:
     """Return the inclusive upper bounds and the choices of the measured intervals.
 
@@ -634,27 +711,25 @@ def _measure(
     beyond it.
     """
     device = bench.device
-    width = int(ws[0].shape[1])
-    din = int(ws[0].shape[0])
-    bounds = [
-        int(b)
-        for b in torch.ops.deepmd.graph_fitting_route_bands(
-            device.index or 0, width, din, largest
-        )
-    ]
+    din, columns = network.weights[0].shape
+    width = columns // network.columns_per_channel
+    bounds = torch.ops.deepmd.graph_fitting_route_bands(
+        device.index or 0, width, din, largest, network.activation
+    )
     intervals: list[tuple[int, int, int]] = []
     low = 1
     for high in bounds:
-        rule = int(torch.ops.deepmd.graph_fitting_route_rule(ws, high))
-        choices = _choices(device, width, high)
+        rule = torch.ops.deepmd.graph_fitting_route_rule(
+            network.weights, high, network.activation
+        )
+        choices = _choices(device, width, high, network.activation, din)
         if rule not in choices:
             choices.append(rule)
         first = bench.winner(low, rule, choices)
         last = first if high == low else bench.winner(high, rule, choices)
-        # Every route keeps the grids of its kernels over a block of run sizes
-        # (32 k, 32 k + 32], since its panels and tiles hold 32 or 64 nodes; a
-        # band whose two ends lie in one block has one winner, the rules' if
-        # they take one of the two.
+        # The bisection resolves the crossover to a 32-node block. Tiled
+        # grids stay fixed within each block. Whole-row SwiGLU panels can
+        # change there, so a tie between endpoints favors the rules.
         lo, hi = math.ceil(low / BLOCK), math.ceil(high / BLOCK)
         if first != last and lo == hi:
             first = last = rule if rule in (first, last) else last
@@ -709,6 +784,29 @@ def _measured_networks(model: torch.nn.Module) -> list[tuple[Any, torch.Tensor]]
     return networks
 
 
+@torch.no_grad()
+def prepare_fitting_weights(model: torch.nn.Module) -> None:
+    """Pack the immutable weight transposes of the fused canonical networks.
+
+    Each layer occupies one row-major sheet with shape (dout, pitch).
+    The backward streams float4 quads, so its row pitch rounds din up to
+    four elements, including on a descriptor with an unaligned width.
+    """
+    from deepmd.pt_expt.kernels.graph_fitting import (
+        fitting_operator_arguments,
+    )
+
+    for fitting, _ in _measured_networks(model):
+        weights = fitting_operator_arguments(fitting).weights
+        planes = [
+            torch.nn.functional.pad(w.mT, (0, -w.shape[0] % 4)).flatten()
+            for w in weights
+        ]
+        fitting.register_buffer(
+            "_fitting_transposed", torch.cat(planes), persistent=False
+        )
+
+
 def _tune_network(
     model: torch.nn.Module, fitting: Any, atom_bias: torch.Tensor, device: torch.device
 ) -> None:
@@ -718,6 +816,7 @@ def _tune_network(
     process, and for a width of which no fused shape runs on the device.
     """
     from deepmd.pt_expt.kernels.graph_fitting import (
+        SWIGLU,
         fitting_operator_arguments,
         node_tile,
     )
@@ -728,12 +827,15 @@ def _tune_network(
     fingerprint = _fingerprint(device)
     if (fingerprint, key) in _ROUTE_TABLES:
         return
-    width = key[1][0]
+    din, widths, _, activation = key
+    width = widths[0]
     # The frozen operator evaluates runs of at most its node tile, which the
     # freeze reads as this process does.
     largest = node_tile() or MAX_RUN_NODES
     if not any(
-        torch.ops.deepmd.graph_fitting_route_choices(device.index or 0, width, nodes)
+        torch.ops.deepmd.graph_fitting_route_choices(
+            device.index or 0, width, nodes, activation, din
+        )
         for nodes in (1, largest)
     ):
         # No fused shape of the width runs on the device, so the per-layer
@@ -745,9 +847,10 @@ def _tune_network(
     # of the freeze current; the search launched on another device than that
     # of its positions would read them out of bounds.
     with torch.cuda.device(device), torch.no_grad():
-        bench = _Bench(model, device, largest, fitting, atom_bias)
+        benchmark = _GatedBench if activation == SWIGLU else _Bench
+        bench = benchmark(model, device, largest, fitting, atom_bias)
         network = fitting_operator_arguments(bench.fitting)
-        bounds, choices = _measure(bench, list(network.weights), largest)
+        bounds, choices = _measure(bench, network, largest)
     table = (ROUTE_TABLE_MAGIC, *fingerprint, len(choices), *bounds, *choices)
     _ROUTE_TABLES[(fingerprint, key)] = table
     log.info(
@@ -770,12 +873,12 @@ def _tune_network(
 def tune_fitting_routes(
     model: torch.nn.Module, level: int, device: torch.device
 ) -> None:
-    """Measure the fitting routes of a compressed DPA4C model on ``device``.
+    """Measure the fitting routes of a compact energy model on ``device``.
 
     The routes of the energy fitting and, for a long-range module that the
     fused long-range operator evaluates, of its charge network are measured
     one network at a time. A no-op for a model that does not take the fused
-    energy-force operator of compressed DPA4C.
+    energy-force operator.
 
     Parameters
     ----------
@@ -787,19 +890,18 @@ def tune_fitting_routes(
         The CUDA device the frozen model is compiled for.
     """
     del level
-    from deepmd.pt_expt.kernels.dpa4c.canonical import (
-        canonical_model_eligible,
-        op_available,
+    from deepmd.pt_expt.model.graph_lower import (
+        canonical_lower_evaluator,
     )
 
-    if not op_available() or not canonical_model_eligible(model):
+    if canonical_lower_evaluator(model) != "dpa4c":
         return
     for fitting, atom_bias in _measured_networks(model):
         _tune_network(model, fitting, atom_bias, device)
 
 
 register_autotuner(
-    "dpa4c_fitting_routes",
+    "graph_fitting_routes",
     tune_fitting_routes,
     min_level=0,
     lower_kinds=(CANONICAL_LOWER_KIND,),

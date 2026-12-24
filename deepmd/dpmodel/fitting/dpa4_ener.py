@@ -131,7 +131,7 @@ class CaseFiLMConditioner(NativeOP):
         beta = xp.reshape(film[..., dim:], shape)
         scale = xp.exp(self.adam_case_film_scale_strength_log[target_idx])
         shift = xp.exp(self.adam_case_film_shift_strength_log[target_idx])
-        return xx * (1.0 + scale * xp.tanh(gamma)) + shift * xp.tanh(beta)
+        return xx + xx * (scale * xp.tanh(gamma)) + shift * xp.tanh(beta)
 
     def variables(self) -> dict[str, np.ndarray]:
         """Return weights under the PyTorch conditioner state-dict keys."""
@@ -332,12 +332,31 @@ class GLUFittingNet(ExpertContainer, NativeOP):
     def _expert_members(self) -> list[str]:
         return ["hidden_layers", "output_layer"]
 
+    def project_descriptor(self, descriptor: Array) -> tuple[Array, Array]:
+        """Split a plain GLU's first affine map into static and dynamic parts.
+
+        Returns the descriptor projection including the bias and the weights
+        of the remaining columns. Both stay in the current autograd graph.
+        """
+        if self.case_film_embd or self.experts is not None or not self.hidden_layers:
+            raise ValueError("Descriptor projection requires a plain GLU hidden layer")
+        first = self.hidden_layers[0]
+        weights = first.w
+        static = xp_matmul(descriptor, weights[: self.descriptor_dim]) + first.b
+        return static, weights[self.descriptor_dim :]
+
     def call_until_last(
-        self, xx: Array, case_embd: Array | None = None, route: Any = None
+        self,
+        xx: Array,
+        case_embd: Array | None = None,
+        route: Any = None,
+        *,
+        projection: tuple[Array, Array] | None = None,
     ) -> Array:
         """Return activations before the output projection.
 
         ``route`` holds the rows of ``xx`` for a network with ``experts``.
+        With :meth:`project_descriptor`, ``xx`` contains only the dynamic columns.
         """
         case_code = None
         if self.case_film_embd:
@@ -352,7 +371,11 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         for index, (hidden_dim, layer) in enumerate(
             zip(self.neuron, self.hidden_layers, strict=True)
         ):
-            yy = layer(xx, *map_args(route, index))
+            if index == 0 and projection is not None:
+                static, weight = projection
+                yy = static + xp_matmul(xx, weight)
+            else:
+                yy = layer(xx, *map_args(route, index))
             val, gate = yy[..., :hidden_dim], yy[..., hidden_dim:]
             xx = val * act(gate)
             if case_code is not None:
@@ -525,6 +548,60 @@ class SeZMNetworkCollection:
         idx = self._convert_key(key)
         self._networks[idx] = network
 
+    def fold_case_embedding(self, case_embd: Array) -> None:
+        """Absorb a deployed case into the GLU affine maps.
+
+        A fixed FiLM target is an affine map of its features. For a following
+        linear layer, ``(x * scale + shift) @ W + b`` equals
+        ``x @ (scale[:, None] * W) + shift @ W + b``. Input FiLM modifies
+        only descriptor columns, leaving frame and atomic parameters intact.
+        """
+        case = to_numpy_array(case_embd)
+        for index in range(self.ntypes**self.ndim):
+            net = self[index]
+            layers = [*net.hidden_layers, net.output_layer]
+            if net.case_film_embd:
+                conditioner = net.case_film
+                code = to_numpy_array(conditioner.encode(case_embd))
+                scale_strength = np.exp(
+                    to_numpy_array(conditioner.adam_case_film_scale_strength_log)
+                )
+                shift_strength = np.exp(
+                    to_numpy_array(conditioner.adam_case_film_shift_strength_log)
+                )
+                for target_idx, layer in enumerate(layers):
+                    width = conditioner.target_dims[target_idx]
+                    film = code @ to_numpy_array(conditioner.projectors[target_idx])
+                    scale = 1.0 + scale_strength[target_idx] * np.tanh(film[0, :width])
+                    shift = shift_strength[target_idx] * np.tanh(film[0, width:])
+                    weight = to_numpy_array(layer.w).copy()
+                    bias = (
+                        np.zeros(weight.shape[1], dtype=weight.dtype)
+                        if layer.b is None
+                        else to_numpy_array(layer.b).copy()
+                    )
+                    bias += shift @ weight[:width]
+                    weight[:width] *= scale[:, None]
+                    layer["matrix"], layer["bias"] = weight, bias
+                net.case_film = None
+                net.case_film_embd = False
+                net.bias_out = True
+            else:
+                layer = layers[0]
+                weight = to_numpy_array(layer.w)
+                kept = weight.shape[0] - net.dim_case_embd
+                bias = (
+                    np.zeros(weight.shape[1], dtype=weight.dtype)
+                    if layer.b is None
+                    else to_numpy_array(layer.b)
+                )
+                layer["matrix"] = weight[:kept].copy()
+                layer["bias"] = bias + case @ weight[kept:]
+                net.in_dim = kept
+                if not net.hidden_layers:
+                    net.bias_out = True
+            net.dim_case_embd = 0
+
     def serialize(self) -> dict[str, Any]:
         """Serialize the networks to a dict."""
         network_type_map_inv = {v: k for k, v in self.NETWORK_TYPE_MAP.items()}
@@ -610,6 +687,8 @@ class SeZMEnergyFittingNet(InvarFitting):
     combined with ``all``, matching the PyTorch whole-network freeze contract.
     """
 
+    _network_collection = SeZMNetworkCollection
+
     def __init__(
         self,
         ntypes: int,
@@ -639,6 +718,8 @@ class SeZMEnergyFittingNet(InvarFitting):
             case_film_embd=case_film_embd,
             use_aparam_as_mask=bool(kwargs.get("use_aparam_as_mask", False)),
         )
+        self.bias_out = bool(bias_out)
+        self.case_film_embd = bool(case_film_embd and dim_case_embd > 0)
         super().__init__(
             "energy",
             ntypes,
@@ -658,25 +739,14 @@ class SeZMEnergyFittingNet(InvarFitting):
             default_fparam=default_fparam,
             **kwargs,
         )
-        self.seed = seed
-        self.bias_out = bool(bias_out)
-        self.case_film_embd = bool(case_film_embd and self.dim_case_embd > 0)
-        self._build_glu_fitting_layers()
 
-    def _build_glu_fitting_layers(self) -> None:
-        # === Step 1. Derive input/output dimensions ===
-        case_dim = 0 if self.case_film_embd else self.dim_case_embd
-        in_dim = (
-            self.dim_descrpt
-            + self.numb_fparam
-            + (0 if self.use_aparam_as_mask else self.numb_aparam)
-            + case_dim
-        )
-        net_dim_out = self._net_out_dim()
-        n_networks = self.ntypes if not self.mixed_types else 1
-
-        # === Step 2. Build GLU fitting networks ===
-        self.nets = SeZMNetworkCollection(
+    def _make_networks(
+        self, in_dim: int, net_dim_out: int, seed: int | list[int] | None
+    ) -> SeZMNetworkCollection:
+        # FiLM modulates the hidden states instead of adding input columns.
+        if self.case_film_embd:
+            in_dim -= self.dim_case_embd
+        return self._network_collection(
             1 if not self.mixed_types else 0,
             self.ntypes,
             network_type="sezm_fitting_network",
@@ -689,17 +759,16 @@ class SeZMEnergyFittingNet(InvarFitting):
                     resnet_dt=self.resnet_dt,
                     precision=self.precision,
                     bias_out=self.bias_out,
-                    seed=child_seed(self.seed, idx),
+                    seed=child_seed(seed, idx),
                     trainable=self.trainable,
                     descriptor_dim=self.dim_descrpt,
                     dim_case_embd=self.dim_case_embd,
                     case_film_embd=self.case_film_embd,
                     experts=self._expert_counts(),
                 )
-                for idx in range(n_networks)
+                for idx in range(1 if self.mixed_types else self.ntypes)
             ],
         )
-        self._init_experts(self.seed)
 
     def _call_common(
         self,
@@ -808,63 +877,13 @@ class SeZMEnergyFittingNet(InvarFitting):
         return self.nets[()](xx_vac, self.case_embd)
 
     def fold_case_embedding(self) -> None:
-        """Absorb a deployed case into the GLU affine maps.
-
-        A fixed FiLM target is an affine map of its features. For a following
-        linear layer, ``(x * scale + shift) @ W + b`` equals
-        ``x @ (scale[:, None] * W) + shift @ W + b``. Input FiLM modifies
-        only descriptor columns, leaving frame and atomic parameters intact.
-        """
+        """Absorb a deployed case into the GLU affine maps."""
         if not self.dim_case_embd:
             return
         if self.case_film_embd and self.eval_return_middle_output:
             return
-        case = to_numpy_array(self.case_embd)
+        self.nets.fold_case_embedding(self.case_embd)
         n_networks = self.ntypes if not self.mixed_types else 1
-        for index in range(n_networks):
-            net = self.nets[index]
-            layers = [*net.hidden_layers, net.output_layer]
-            if self.case_film_embd:
-                conditioner = net.case_film
-                code = to_numpy_array(conditioner.encode(self.case_embd))
-                scale_strength = np.exp(
-                    to_numpy_array(conditioner.adam_case_film_scale_strength_log)
-                )
-                shift_strength = np.exp(
-                    to_numpy_array(conditioner.adam_case_film_shift_strength_log)
-                )
-                for target_idx, layer in enumerate(layers):
-                    width = conditioner.target_dims[target_idx]
-                    film = code @ to_numpy_array(conditioner.projectors[target_idx])
-                    scale = 1.0 + scale_strength[target_idx] * np.tanh(film[0, :width])
-                    shift = shift_strength[target_idx] * np.tanh(film[0, width:])
-                    weight = to_numpy_array(layer.w).copy()
-                    bias = (
-                        np.zeros(weight.shape[1], dtype=weight.dtype)
-                        if layer.b is None
-                        else to_numpy_array(layer.b).copy()
-                    )
-                    bias += shift @ weight[:width]
-                    weight[:width] *= scale[:, None]
-                    layer["matrix"], layer["bias"] = weight, bias
-                net.case_film = None
-                net.case_film_embd = False
-                net.bias_out = True
-            else:
-                layer = layers[0]
-                weight = to_numpy_array(layer.w)
-                kept = weight.shape[0] - self.dim_case_embd
-                bias = (
-                    np.zeros(weight.shape[1], dtype=weight.dtype)
-                    if layer.b is None
-                    else to_numpy_array(layer.b)
-                )
-                layer["matrix"] = weight[:kept].copy()
-                layer["bias"] = bias + case @ weight[kept:]
-                net.in_dim = kept
-                if not net.hidden_layers:
-                    net.bias_out = True
-            net.dim_case_embd = 0
         self.bias_out = all(self.nets[index].bias_out for index in range(n_networks))
         self.case_film_embd = False
         self.dim_case_embd = 0
@@ -873,21 +892,12 @@ class SeZMEnergyFittingNet(InvarFitting):
     @classmethod
     def deserialize(cls, data: dict) -> "SeZMEnergyFittingNet":
         data = data.copy()
-        variables = data.pop("@variables")
-        nets = data.pop("nets")
-        check_version_compatibility(data.pop("@version", 1), 5, 1)
-        data.pop("@class", None)
-        data.pop("type", None)
         data.pop("var_name")
         data.pop("dim_out")
-        obj = cls(**data)
-        obj.nets = SeZMNetworkCollection.deserialize(
-            _with_default_trainable(nets, obj.trainable)
+        data["nets"] = _with_default_trainable(
+            data["nets"], data.get("trainable", True)
         )
-        variables = obj._load_task_and_router(variables)
-        for kk in variables.keys():
-            obj[kk] = variables[kk]
-        return obj
+        return super().deserialize(data)
 
     def serialize(self) -> dict:
         """Serialize the fitting to dict."""

@@ -159,6 +159,10 @@ class LmdbDataSystem:
         del sys_idx
         return next(self._batch_iterator)
 
+    def peek_batch(self) -> dict[str, Any] | None:
+        """Decode queued frames without consuming them or invoking transforms."""
+        return self._batch_iterator.peek()
+
     def state_dict(self) -> dict[str, Any]:
         """Return the next training-batch cursor, excluding statistical reads."""
         return self._batch_iterator.state_dict()

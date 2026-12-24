@@ -13,7 +13,7 @@ Routing is controlled by parameter dimensionality, parameter names, and
   The final effective segment means the last non-numeric segment in the full
   parameter path (split by ``"."``), so trailing ParameterList indices are
   ignored.
-- 1D parameters (biases, norms, scales): Adam (no weight decay).
+- Unmarked parameters of effective rank below two use Adam without decay.
 - ``muon_mode="2d"``:
   - Matrix parameters with effective rank 2 (after dropping singleton dims)
     use Muon.
@@ -68,7 +68,7 @@ For Muon-routed parameters, the update is:
     4. Parameter update: theta -= lr * scale * orth(update)
 
 For Adam-routed parameters, standard Adam moments are used.
-AdamW behavior (decoupled weight decay) is applied only on >=2D Adam paths.
+Explicit AdamW routes apply decoupled weight decay regardless of rank.
 
 Dtype Behavior
 --------------
@@ -125,10 +125,25 @@ from torch.optim.optimizer import (
     Optimizer,
 )
 
-DYNAMO_CACHE_SIZE_LIMIT = 64
-_dynamo_config.cache_size_limit = max(
-    int(_dynamo_config.cache_size_limit),
-    DYNAMO_CACHE_SIZE_LIMIT,
+from .utils.magma import MAGMA_MIN_SCALE as MAGMA_MIN_SCALE
+from .utils.magma import (
+    damping,
+)
+from .utils.newton_schulz import (
+    FLASH_MIN_DIM,
+    _batched_newton_schulz_orth,
+    _flash_newton_schulz_orth,
+    _GramNewtonSchulzOrthogonalizer,
+)
+from .utils.newton_schulz import _newton_schulz_orth as _newton_schulz_orth
+from .utils.newton_schulz import (
+    flash_iteration,
+    standard_iteration,
+)
+from .utils.triton_runtime import (
+    TRITON_AVAILABLE,
+    dense_cuda,
+    device_table,
 )
 
 if TYPE_CHECKING:
@@ -138,533 +153,39 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-# ============================================================================
-# Triton availability detection
-# ============================================================================
-
-# Two-stage probe:
-#   1. ``import triton`` succeeds (package is installed).
-#   2. ``triton.runtime.driver.active`` resolves to a usable backend driver.
-#
-# Stage 2 is required because ``@triton.autotune(...)`` eagerly calls
-# ``driver.active.get_benchmarker()`` inside ``Autotuner.__init__``; on
-# CPU-only / driver-less hosts this raises ``RuntimeError: 0 active drivers``
-# at *module import time*, breaking non-training entry points.
-TRITON_AVAILABLE = False
-try:
-    import triton
-    import triton.language as tl
-
-    try:
-        # Touching ``driver.active`` forces the lazy proxy to initialize the
-        # backend driver. ``get_current_target`` is the lightest public call
-        # that exercises the same path as ``Autotuner.__init__``.
-        triton.runtime.driver.active.get_current_target()
-        TRITON_AVAILABLE = True
-    except Exception:
-        # No usable runtime driver (no CUDA/ROCm/XPU, or a mis-configured
-        # one): fall back to the pure-PyTorch Newton-Schulz path.
-        TRITON_AVAILABLE = False
-except ImportError:
-    pass
-
-# ============================================================================
-# Constants
-# ============================================================================
-
-# --- Newton-Schulz two-stage iteration schedule (DeepSeek-V4 §2.4) ---
-# Fast stage drives singular values close to 1 rapidly; polish stage uses
-# exact Newton iteration (a=2, b=-1.5, c=0.5) to stabilize sigma precisely at 1.
-# Only the Standard / Flash NS paths use this schedule. The Gram (Polar-
-# Express) path is a different orthogonalization recipe and keeps its own
-# pre-calibrated 5-step schedule in POLAR_EXPRESS_COEFFICIENTS below.
-NS_STEPS_FAST: int = 8
-NS_STEPS_POLISH: int = 2
-NS_COEFF_FAST: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
-NS_COEFF_POLISH: tuple[float, float, float] = (2.0, -1.5, 0.5)
-
-# --- Numerical stability epsilons ---
-# NS_EPS: guards Frobenius-norm clamp so X_0 = G / ||G||_F stays finite.
-#   Normal gradients satisfy ||G||_F >> 1e-7, so this never bites in practice.
-# ADAM_EPS: Adam denominator ε in ``sqrt(v_hat) + ε``. DeepSeek-V4 uses
-#   ε=1e-20 so the Adam update is driven by the second-moment estimate rather
-#   than the floor ε. For MLIP training (SeZM) this matters for ``adam_``
-#   parameters whose gradient scale spans many orders of magnitude across
-#   training (e.g. ``adam_ffn_layer_scales`` starting at 1e-3 vs
-#   ``adam_type_embedding`` at O(1)).
-NS_EPS: float = 1e-7
-ADAM_EPS: float = 1e-20
-# Polar Express coefficients with the safety scaling used in the reference repo
-_GRAM_NS_UNMODIFIED_POLAR_EXPRESS_COEFFICIENTS: tuple[
-    tuple[float, float, float], ...
-] = (
-    (8.28721201814563, -23.595886519098837, 17.300387312530933),
-    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
-    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
-    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
-    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
-)
-GRAM_NS_SAFETY_FACTOR: float = 1.05
-POLAR_EXPRESS_COEFFICIENTS: tuple[tuple[float, float, float], ...] = tuple(
-    (
-        a / GRAM_NS_SAFETY_FACTOR,
-        b / GRAM_NS_SAFETY_FACTOR**3,
-        c / GRAM_NS_SAFETY_FACTOR**5,
+    from .hybrid_muon_cuda import (
+        AdamBatch,
+        MuonBatch,
     )
-    for a, b, c in _GRAM_NS_UNMODIFIED_POLAR_EXPRESS_COEFFICIENTS
+
+DYNAMO_CACHE_SIZE_LIMIT = 64
+_dynamo_config.cache_size_limit = max(
+    int(_dynamo_config.cache_size_limit),
+    DYNAMO_CACHE_SIZE_LIMIT,
 )
-# Minimum matrix dimension for flash path to be beneficial.
-# Below this threshold, triton kernel launch overhead dominates over compute,
-# and cuBLAS (via torch.mm/addmm) is faster for small matrices.
-FLASH_MIN_DIM: int = 1024
-# Magma-lite constants (Muon path update damping only)
-MAGMA_TAU: float = 2.0
-MAGMA_EMA_DECAY: float = 0.9
-MAGMA_MIN_SCALE: float = 0.1
-MAGMA_EPS: float = 1e-12
-MAGMA_SIGMOID_MIN: float = 1.0 / (1.0 + math.exp(1.0 / MAGMA_TAU))
-MAGMA_SIGMOID_MAX: float = 1.0 / (1.0 + math.exp(-1.0 / MAGMA_TAU))
-CUDA_GRAPH_WARMUP_STEPS: int = 2
 
 
+ADAM_EPS = 1e-20
+CUDA_GRAPH_WARMUP_STEPS = 2
 _GradientSignature = tuple[int, ...]
 
 
 @dataclass(slots=True)
-class _CudaGraphStep:
-    """Captured optimizer step for one gradient-owner signature."""
-
-    graph: torch.cuda.CUDAGraph
-    static_grads: tuple[torch.Tensor, ...]
-
-
-# ============================================================================
-# Triton-accelerated symmetric matmul kernel (from flash-muon [4])
-# ============================================================================
-
-if TRITON_AVAILABLE:
-
-    def _get_autotune_config():  # noqa: ANN202
-        return [
-            triton.Config(
-                {
-                    "BLOCK_SIZE_M": blk_m,
-                    "BLOCK_SIZE_K": blk_k,
-                    "GROUP_SIZE_M": 8,
-                },
-                num_stages=n_stages,
-                num_warps=n_warps,
-            )
-            for blk_m in [32, 64, 128]
-            for blk_k in [32, 64]
-            for n_stages in [3, 4, 5]
-            for n_warps in [4, 8]
-        ]
-
-    @triton.autotune(configs=_get_autotune_config(), key=["M", "K"])
-    @triton.jit
-    def _mmt_kernel(
-        x,  # noqa: ANN001
-        y,  # noqa: ANN001
-        M,  # noqa: ANN001
-        K,  # noqa: ANN001
-        stride_xm,  # noqa: ANN001
-        stride_xk,  # noqa: ANN001
-        stride_ym,  # noqa: ANN001
-        stride_yn,  # noqa: ANN001
-        BLOCK_SIZE_M: tl.constexpr,
-        BLOCK_SIZE_K: tl.constexpr,
-        GROUP_SIZE_M: tl.constexpr,
-    ) -> None:
-        """Compute y = x @ x.T, exploiting symmetry (upper triangle only)."""
-        pid = tl.program_id(axis=0)
-        num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
-        num_pid_n = tl.cdiv(M, BLOCK_SIZE_M)
-        num_pid_in_group = GROUP_SIZE_M * num_pid_n
-        group_id = pid // num_pid_in_group
-        first_pid_m = group_id * GROUP_SIZE_M
-        group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
-        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-        pid_n = (pid % num_pid_in_group) // group_size_m
-        # Skip lower triangle — mirror from upper triangle instead
-        if pid_m > pid_n:
-            return
-
-        offs_xm = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-        offs_xn = (pid_n * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-        offs_k = tl.arange(0, BLOCK_SIZE_K)
-        a_ptrs = x + (offs_xm[:, None] * stride_xm + offs_k[None, :] * stride_xk)
-        b_ptrs = x + (offs_xn[:, None] * stride_xm + offs_k[None, :] * stride_xk)
-
-        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_M), dtype=tl.float32)
-        for k in range(tl.cdiv(K, BLOCK_SIZE_K)):
-            a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
-            b = tl.load(b_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
-            accumulator = tl.dot(a, tl.permute(b, (1, 0)), accumulator)
-            a_ptrs += BLOCK_SIZE_K * stride_xk
-            b_ptrs += BLOCK_SIZE_K * stride_xk
-
-        c = accumulator.to(x.dtype.element_ty)
-        offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-        offs_cn = pid_n * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-        c_ptrs = y + stride_ym * offs_cm[:, None] + stride_yn * offs_cn[None, :]
-        c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < M)
-        tl.store(c_ptrs, c, mask=c_mask)
-
-        # Transpose-and-copy: mirror upper triangle to lower
-        if pid_m < pid_n:
-            ct_ptrs = y + stride_ym * offs_cn[:, None] + stride_yn * offs_cm[None, :]
-            ct_mask = (offs_cn[:, None] < M) & (offs_cm[None, :] < M)
-            tl.store(ct_ptrs, tl.permute(c, (1, 0)), mask=ct_mask)
-
-    def _matmul_transpose_assign(d_in: torch.Tensor, d_out: torch.Tensor) -> None:
-        """Compute d_out = d_in @ d_in.T using triton symmetric matmul kernel."""
-        d_in = d_in.contiguous()
-        M, K = d_in.shape
-        grid = lambda META: (  # noqa: E731
-            triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(M, META["BLOCK_SIZE_M"]),
-        )
-        with torch.cuda.device(d_in.device.index):
-            _mmt_kernel[grid](
-                d_in,
-                d_out,
-                M,
-                K,
-                d_in.stride(0),
-                d_in.stride(1),
-                d_out.stride(0),
-                d_out.stride(1),
-            )
-
-
-# ============================================================================
-# Flash Newton-Schulz orthogonalization (triton-accelerated)
-# ============================================================================
-
-
-def _flash_newton_schulz_orth(
-    G: torch.Tensor,
-    buf1: torch.Tensor,
-    buf2: torch.Tensor,
-) -> torch.Tensor:
-    """
-    Orthogonalize a 2D matrix via two-stage Newton-Schulz with triton-accelerated
-    symmetric matmul. Mathematically equivalent to ``_newton_schulz_orth``
-    (same DeepSeek-V4 hybrid schedule: ``NS_STEPS_FAST`` fast iters followed
-    by ``NS_STEPS_POLISH`` polish iters).
-
-    Parameters
-    ----------
-    G : torch.Tensor
-        Input 2D gradient/update matrix with shape (m, n).
-    buf1 : torch.Tensor
-        Pre-allocated buffer with shape (M, M) where M = min(m, n), in bfloat16.
-    buf2 : torch.Tensor
-        Pre-allocated buffer with shape (M, M) where M = min(m, n), in bfloat16.
-
-    Returns
-    -------
-    torch.Tensor
-        Orthogonalized matrix in bfloat16 with shape (m, n).
-    """
-    # === Step 1. Cast to bf16 and transpose tall matrices ===
-    X = G.to(dtype=torch.bfloat16)
-    transposed = X.size(-2) > X.size(-1)
-    if transposed:
-        X = X.transpose(-2, -1)
-
-    # === Step 2. Normalize Frobenius norm to at most 1 ===
-    X = X / X.norm(dim=(-2, -1), keepdim=True).clamp(min=NS_EPS)
-
-    # === Step 3. Fast stage: drive sigma close to 1 ===
-    fast_a, fast_b, fast_c = NS_COEFF_FAST
-    for _ in range(NS_STEPS_FAST):
-        _matmul_transpose_assign(X, buf1)  # buf1 = X @ X.T = A
-        _matmul_transpose_assign(buf1, buf2)  # buf2 = A @ A.T = A² (A symmetric)
-        B = fast_b * buf1 + fast_c * buf2
-        X = fast_a * X + B @ X
-
-    # === Step 4. Polish stage: exact Newton iteration around sigma=1 ===
-    polish_a, polish_b, polish_c = NS_COEFF_POLISH
-    for _ in range(NS_STEPS_POLISH):
-        _matmul_transpose_assign(X, buf1)
-        _matmul_transpose_assign(buf1, buf2)
-        B = polish_b * buf1 + polish_c * buf2
-        X = polish_a * X + B @ X
-
-    # === Step 5. Transpose back if needed ===
-    if transposed:
-        X = X.transpose(-2, -1)
-
-    return X
-
-
-def _newton_schulz_orth(
-    G: torch.Tensor,
-) -> torch.Tensor:
-    """
-    Orthogonalize a 2D matrix via two-stage Newton-Schulz iteration.
-
-    Mathematical formulation:
-        X_0 = G / ||G||_F
-        X_{k+1} = a*X_k + (b*A_k + c*A_k^2) @ X_k,  where A_k = X_k @ X_k^T
-
-    Two-stage schedule (DeepSeek-V4 §2.4):
-        * Fast stage (``NS_STEPS_FAST`` iters, ``NS_COEFF_FAST``):
-          a=3.4445, b=-4.7750, c=2.0315 — rapid convergence to sigma ≈ 1.
-        * Polish stage (``NS_STEPS_POLISH`` iters, ``NS_COEFF_POLISH``):
-          a=2, b=-1.5, c=0.5 — exact Newton iteration pinning sigma to 1.
-    """
-    # === Step 1. Cast to bf16 and transpose tall matrices ===
-    X = G.to(dtype=torch.bfloat16)
-    transposed = X.size(-2) > X.size(-1)
-    if transposed:
-        X = X.transpose(-2, -1)
-
-    # === Step 2. Normalize Frobenius norm to at most 1 ===
-    X = X / X.norm(dim=(-2, -1), keepdim=True).clamp(min=NS_EPS)
-
-    # === Step 3. Fast stage: drive sigma close to 1 ===
-    fast_a, fast_b, fast_c = NS_COEFF_FAST
-    for _ in range(NS_STEPS_FAST):
-        A = torch.mm(X, X.transpose(-2, -1))
-        gram_update = torch.addmm(A, A, A, beta=fast_b, alpha=fast_c)
-        X = torch.addmm(X, gram_update, X, beta=fast_a, alpha=1.0)
-
-    # === Step 4. Polish stage: exact Newton iteration around sigma=1 ===
-    polish_a, polish_b, polish_c = NS_COEFF_POLISH
-    for _ in range(NS_STEPS_POLISH):
-        A = torch.mm(X, X.transpose(-2, -1))
-        gram_update = torch.addmm(A, A, A, beta=polish_b, alpha=polish_c)
-        X = torch.addmm(X, gram_update, X, beta=polish_a, alpha=1.0)
-
-    # === Step 5. Transpose back if needed ===
-    if transposed:
-        X = X.transpose(-2, -1)
-
-    return X
-
-
-def _batched_newton_schulz_orth(
-    G: torch.Tensor,
-) -> torch.Tensor:
-    """
-    Orthogonalize a batch of matrices via two-stage Newton-Schulz iteration.
-
-    Uses the same DeepSeek-V4 hybrid schedule as ``_newton_schulz_orth``:
-    ``NS_STEPS_FAST`` fast iters with ``NS_COEFF_FAST`` followed by
-    ``NS_STEPS_POLISH`` polish iters with ``NS_COEFF_POLISH``.
-
-    Runs as plain eager launches: the whole optimizer step is captured into
-    one CUDA graph, which absorbs the launch overhead of every iteration.
-
-    Parameters
-    ----------
-    G : torch.Tensor
-        Input tensor with shape (B, m, n), where B is batch size.
-
-    Returns
-    -------
-    torch.Tensor
-        Orthogonalized tensor in bfloat16 with shape (B, m, n).
-    """
-    # === Step 1. Validate and prepare matrix orientation ===
-    if G.ndim != 3:
-        raise ValueError("Batched Newton-Schulz expects a 3D tensor (B, m, n).")
-
-    X = G.to(dtype=torch.bfloat16)
-    transposed = X.size(-2) > X.size(-1)
-    if transposed:
-        X = X.transpose(-2, -1)
-
-    # === Step 2. Normalize each slice by Frobenius norm ===
-    X = X / X.norm(dim=(-2, -1), keepdim=True).clamp(min=NS_EPS)
-
-    # === Step 3. Fast stage: drive sigma close to 1 ===
-    fast_a, fast_b, fast_c = NS_COEFF_FAST
-    for _ in range(NS_STEPS_FAST):
-        A = torch.bmm(X, X.transpose(-2, -1))
-        gram_update = torch.baddbmm(A, A, A, beta=fast_b, alpha=fast_c)
-        X = torch.baddbmm(X, gram_update, X, beta=fast_a, alpha=1.0)
-
-    # === Step 4. Polish stage: exact Newton iteration around sigma=1 ===
-    polish_a, polish_b, polish_c = NS_COEFF_POLISH
-    for _ in range(NS_STEPS_POLISH):
-        A = torch.bmm(X, X.transpose(-2, -1))
-        gram_update = torch.baddbmm(A, A, A, beta=polish_b, alpha=polish_c)
-        X = torch.baddbmm(X, gram_update, X, beta=polish_a, alpha=1.0)
-
-    # === Step 5. Restore original orientation ===
-    if transposed:
-        X = X.transpose(-2, -1)
-
-    return X
-
-
-class _GramNewtonSchulzOrthogonalizer:
-    """
-    Orthogonalize rectangular matrices with the fixed Gram Newton-Schulz setup
-    used by HybridMuon.
-    """
-
-    def __init__(self) -> None:
-        # Gram path uses NS_EPS (same numerical role as Standard NS norm clamp).
-        # It intentionally does NOT share the smaller ADAM_EPS, because the
-        # Polar-Express recipe normalizes before its first iteration and a
-        # looser floor is safer under fp32→fp16 cast.
-        self.ns_epsilon = float(NS_EPS)
-        self.ns_coefficients = tuple(
-            (float(a), float(b), float(c)) for a, b, c in POLAR_EXPRESS_COEFFICIENTS
-        )
-        self._restart_iteration_set = frozenset((2,))
-
-    def __call__(self, X: torch.Tensor) -> torch.Tensor:
-        """
-        Orthogonalize a tensor of rectangular matrices.
-
-        Runs as plain eager launches: the whole optimizer step is captured
-        into one CUDA graph, which absorbs the launch overhead of every
-        iteration and forbids nested graph or compiler regions inside.
-
-        Parameters
-        ----------
-        X : torch.Tensor
-            Input tensor with shape ``(m, n)``, ``(batch, m, n)``, or any tensor
-            whose last two dimensions are matrix dimensions.
-
-        Returns
-        -------
-        torch.Tensor
-            Orthogonalized tensor with the same shape and dtype as ``X``.
-        """
-        return self._orthogonalize_impl(X)
-
-    def _orthogonalize_impl(self, X: torch.Tensor) -> torch.Tensor:
-        # === Step 1. Canonicalize leading batch dimensions ===
-        original_shape = X.shape
-        if X.ndim == 2:
-            X = X.unsqueeze(0)
-        elif X.ndim > 3:
-            X = X.reshape(-1, *X.shape[-2:])
-
-        # === Step 2. Normalize in float32 before Gram iteration ===
-        original_dtype = X.dtype
-        X = X.to(torch.float32)
-
-        # === Step 3. Work on the wide-matrix orientation ===
-        should_transpose = X.size(-2) > X.size(-1)
-        if should_transpose:
-            X = X.mT
-
-        # === Step 4. Run Gram Newton-Schulz in float16 ===
-        X = X / (X.norm(dim=(-2, -1), keepdim=True) + self.ns_epsilon)
-        X = X.to(torch.float16)
-        X = self._gram_newton_schulz(X)
-
-        # === Step 5. Restore original orientation and dtype ===
-        if should_transpose:
-            X = X.mT
-
-        return X.to(original_dtype).reshape(original_shape)
-
-    def _gram_newton_schulz(self, X: torch.Tensor) -> torch.Tensor:
-        # === Step 1. Initialize R_0 = X_0 @ X_0^T and the batch identity ===
-        gram_matrix = torch.bmm(X, X.mT)
-        batch_size = gram_matrix.size(0)
-        identity = (
-            torch.eye(
-                gram_matrix.size(-1),
-                device=X.device,
-                dtype=X.dtype,
-            )
-            .unsqueeze(0)
-            .expand(batch_size, -1, -1)
-            .contiguous()
-        )
-        transform = None
-
-        for idx, (coef_a, coef_b, coef_c) in enumerate(self.ns_coefficients):
-            # === Step 2. Apply the configured restart boundary ===
-            if idx in self._restart_iteration_set and idx != 0:
-                X = torch.bmm(transform, X)
-                gram_matrix = torch.bmm(X, X.mT)
-                transform = None
-
-            # === Step 3. Build Z_k = b * R_k + c * R_k^2 ===
-            poly = torch.baddbmm(
-                gram_matrix,
-                gram_matrix,
-                gram_matrix,
-                beta=coef_b,
-                alpha=coef_c,
-            )
-            # === Step 4. Accumulate Q_k ===
-            if idx == 0 or idx in self._restart_iteration_set:
-                # Q_k = Z_k + a * I
-                transform = poly + coef_a * identity
-            else:
-                # Q_k = Q_{k-1} @ (Z_k + a * I) = a * Q_{k-1} + Q_{k-1} @ Z_k
-                transform = torch.baddbmm(
-                    transform,
-                    transform,
-                    poly,
-                    beta=coef_a,
-                    alpha=1.0,
-                )
-
-            if (
-                idx < len(self.ns_coefficients) - 1
-                and idx + 1 not in self._restart_iteration_set
-            ):
-                # RZ_k = a * R_k + R_k @ Z_k
-                gram_poly = torch.baddbmm(
-                    gram_matrix,
-                    gram_matrix,
-                    poly,
-                    beta=coef_a,
-                    alpha=1.0,
-                )
-                # R_{k+1} = a * RZ_k + Z_k @ RZ_k
-                gram_matrix = torch.baddbmm(
-                    gram_poly,
-                    poly,
-                    gram_poly,
-                    beta=coef_a,
-                    alpha=1.0,
-                )
-
-        # === Step 5. Apply the accumulated Q_last to the current X ===
-        return torch.bmm(transform, X)
-
-
-def _reshape_update_to_matrix_batch(
-    update_tensor: torch.Tensor,
-    batch_size: int,
-    rows: int,
-    cols: int,
-) -> torch.Tensor:
-    """
-    View one update tensor as a batch of matrices.
-
-    Parameters
-    ----------
-    update_tensor : torch.Tensor
-        Update tensor for a single parameter.
-    batch_size : int
-        Number of matrix slices represented by the parameter.
-    rows : int
-        Matrix row count for each slice.
-    cols : int
-        Matrix column count for each slice.
-
-    Returns
-    -------
-    torch.Tensor
-        Tensor with shape ``(batch_size, rows, cols)``.
-    """
-    if update_tensor.is_contiguous():
-        return update_tensor.view(batch_size, rows, cols)
-    return update_tensor.reshape(batch_size, rows, cols).contiguous()
+class _ActiveGroup:
+    """Live parameter routes and optimizer clocks for one gradient signature."""
+
+    group: dict[str, Any]
+    adam: list[torch.Tensor]
+    decay: list[torch.Tensor]
+    muon: list[dict[str, Any]]
+    corrections: tuple[list[torch.Tensor], list[torch.Tensor]]
+    adam_batch: AdamBatch | None = None
+    muon_batches: tuple[MuonBatch, ...] = ()
+
+    @property
+    def adam_factor(self) -> float:
+        adjust = self.group["lr_adjust"]
+        return 1.0 if adjust <= 0 else 1.0 / adjust
 
 
 def _compute_muon_nesterov_updates(
@@ -707,23 +228,13 @@ def _compute_muon_nesterov_updates(
     ]
 
 
-def adam_route_patterns(models: Iterable[Any]) -> list[str]:
-    """
-    Collect the AdamW name patterns declared by the task models.
-
-    Parameters
-    ----------
-    models : Iterable[Any]
-        The task models, each declaring ``adam_route_patterns``.
-
-    Returns
-    -------
-    list[str]
-        Sorted union of the declared patterns.
-    """
-    return sorted(
-        {pattern for model in models for pattern in model.adam_route_patterns()}
-    )
+def _effective_leaf_name(param_name: str) -> str:
+    """Return the lowercased final non-numeric segment of a parameter name."""
+    name_segments = param_name.lower().split(".")
+    leaf_name_idx = len(name_segments) - 1
+    while leaf_name_idx > 0 and name_segments[leaf_name_idx].isdigit():
+        leaf_name_idx -= 1
+    return name_segments[leaf_name_idx]
 
 
 def get_adam_route(
@@ -760,12 +271,7 @@ def get_adam_route(
     """
     if param_name is None:
         return "muon"
-    param_name_lower = param_name.lower()
-    name_segments = param_name_lower.split(".")
-    leaf_name_idx = len(name_segments) - 1
-    while leaf_name_idx > 0 and name_segments[leaf_name_idx].isdigit():
-        leaf_name_idx -= 1
-    leaf_name = name_segments[leaf_name_idx]
+    leaf_name = _effective_leaf_name(param_name)
     if leaf_name == "b" or "bias" in leaf_name:
         return "adam"
     if leaf_name.startswith("adam_"):
@@ -851,7 +357,7 @@ class HybridMuonOptimizer(Optimizer):
       (case-insensitive): Adam with decoupled weight decay (AdamW-style).
     - Matrix parameters whose full name contains one of ``adam_patterns``:
       Adam with decoupled weight decay instead of Muon.
-    - 1D parameters: standard Adam update.
+    - Remaining parameters of effective rank below two use standard Adam.
     - Parameters are routed by effective shape (singleton dimensions removed).
     - ``muon_mode="2d"``:
       - effective rank 2 parameters use Muon.
@@ -886,8 +392,8 @@ class HybridMuonOptimizer(Optimizer):
         5. Parameter update: theta -= lr * scale * orth
 
     Adam:
-        Standard Adam with bias correction, all computations in float32.
-        Decoupled weight decay is applied only to >=2D Adam-routed parameters.
+        Standard Adam with bias correction and float32 moments.
+        The AdamW group also applies decoupled weight decay.
 
     Parameters
     ----------
@@ -899,17 +405,19 @@ class HybridMuonOptimizer(Optimizer):
         Momentum coefficient for Muon with default 0.95.
     weight_decay : float
         Weight decay coefficient with default 0.001.
-        Applied to Muon-routed parameters and >=2D Adam-routed parameters
-        with AdamW-style decoupled decay. Not applied to 1D Adam parameters.
+        Applied to the Muon and AdamW groups, including explicitly routed
+        vectors and singleton tables.
     adam_betas : tuple[float, float]
         Adam beta coefficients with default (0.9, 0.95).
     adam_patterns : Sequence[str]
         Case-insensitive substrings of full parameter names. Matrix parameters
         whose name contains one of them take the AdamW path (decoupled weight
-        decay) instead of Muon; vector parameters are on Adam regardless.
-        The trainer fills this from the model's ``adam_route_patterns`` — the
-        tensors that only a small part of the data constrains, such as the
-        layers reading a descriptor's radial basis or the fitting network.
+        decay) instead of Muon; vector parameters and ``adam_``-prefixed
+        parameters stay on undecayed Adam.
+    adamw_patterns : Sequence[str]
+        Case-insensitive substrings of full parameter names forced onto the
+        AdamW path (decoupled weight decay), taking precedence over the
+        ``adam_`` leaf-name convention while leaving biases undecayed.
     lr_adjust : float
         Learning rate adjustment mode for Muon scaling and Adam learning rate.
         - If lr_adjust <= 0: use match-RMS scaling for Muon,
@@ -937,9 +445,8 @@ class HybridMuonOptimizer(Optimizer):
         Adam (no weight decay). Parameters starting with ``adamw_`` are forced
         to AdamW-style decoupled decay path.
     enable_gram : bool
-        Enable the compiled Gram Newton-Schulz path for rectangular Muon
-        matrices. Square matrices continue to use the current standard
-        Newton-Schulz implementation. Default is True.
+        Use Gram Newton-Schulz for rectangular matrices and the standard
+        iteration for square matrices. Default is True.
     flash_muon : bool
         Enable triton-accelerated Newton-Schulz orthogonalization.
         Requires triton and CUDA. Falls back to PyTorch implementation
@@ -953,6 +460,8 @@ class HybridMuonOptimizer(Optimizer):
         Adam/AdamW paths are unchanged. Empirically beneficial for
         MLIP / SeZM training under heavy-tailed gradient noise from
         conservative-force (second-order) autograd.
+    use_cuda_graph : bool
+        Capture and replay the matrix iteration on CUDA after warmup.
 
     Examples
     --------
@@ -979,6 +488,8 @@ class HybridMuonOptimizer(Optimizer):
         magma_muon: bool = True,
         use_foreach: bool | None = None,
         adam_patterns: Sequence[str] = (),
+        adamw_patterns: Sequence[str] = (),
+        use_cuda_graph: bool = True,
     ) -> None:
         # === Step 1. Validate routing mode ===
         muon_mode = str(muon_mode).lower()
@@ -1005,7 +516,11 @@ class HybridMuonOptimizer(Optimizer):
         # Name patterns, like the names themselves, are routing configuration
         # of this run and stay out of ``defaults`` and the optimizer state.
         self._adam_patterns = tuple(str(p).lower() for p in adam_patterns)
+        self._adamw_patterns = tuple(str(p).lower() for p in adamw_patterns)
+        self._multiple_tasks = False
         self._param_name_map: dict[int, str] = {}
+        self._adam_matches: set[int] = set()
+        self._adamw_matches: set[int] = set()
         if named_parameters is not None:
             self.set_param_names(named_parameters)
 
@@ -1029,22 +544,17 @@ class HybridMuonOptimizer(Optimizer):
         # ops lack DTensor sharding propagation on older PyTorch builds.
         self._use_foreach = self._resolve_foreach(use_foreach)
 
-        # === Step 6. Whole-step CUDA graphs ===
-        # The optimizer update is host-bound, so each gradient-owner signature
-        # is captured after its own eager warmup and replayed thereafter.
-        # Signatures share one graph memory pool and one static gradient buffer
-        # per parameter: task-specific graphs are mutually exclusive and run on
-        # the same stream, so their temporary allocations may safely alias.
-        # A fixed Adam owner set uses one clock per parameter group. The first
-        # owner-set change materializes equivalent per-parameter clocks, which
-        # preserve eager semantics without slowing the common single-task path.
-        # Parameters that are not plain CUDA tensors execute the same update
-        # eagerly.
-        self._graph_enabled = True
-        self._graphs: dict[_GradientSignature, _CudaGraphStep] = {}
+        # Captured iterations consume a fixed wide workspace. A signature
+        # selects the active heads without taking ownership of live gradients.
+        self._graph_enabled = use_cuda_graph
+        self._graphs: dict[_GradientSignature, torch.cuda.CUDAGraph] = {}
+        self._plans: dict[_GradientSignature, list[_ActiveGroup]] = {}
+        self._workspaces: dict[int, torch.Tensor] = {}
+        self._plan_key: tuple[Any, ...] = ()
+        self._next_grad_scale: torch.Tensor | None = None
+        self._skip_update: torch.Tensor | None = None
         self._graph_warmups: dict[_GradientSignature, int] = {}
         self._graph_params: tuple[torch.Tensor, ...] = ()
-        self._static_grad_buffers: list[torch.Tensor | None] = []
         self._graph_pool: Any | None = None
         self._graph_capture_stream: torch.cuda.Stream | None = None
         self._adam_ones: dict[torch.device, torch.Tensor] = {}
@@ -1053,27 +563,44 @@ class HybridMuonOptimizer(Optimizer):
         self._per_parameter_adam_clock = False
         self._bias_corrections_migrated = False
 
-    def _matches_adam_pattern(self, param_name: str | None) -> bool:
-        """Return whether the full parameter name contains one of ``adam_patterns``."""
-        if param_name is None or not self._adam_patterns:
-            return False
-        lowered = param_name.lower()
-        return any(pattern in lowered for pattern in self._adam_patterns)
-
     def set_param_names(
-        self, named_parameters: Iterable[tuple[str, torch.Tensor]]
+        self,
+        named_parameters: Iterable[tuple[str, torch.Tensor]],
+        *,
+        task_models: Iterable[torch.nn.Module] = (),
     ) -> None:
-        """
-        Set runtime-only parameter names used for name-based routing.
+        """Resolve global and task-local routes by parameter identity.
 
-        The mapping intentionally stays outside optimizer defaults and
-        ``param_groups`` so optimizer checkpoints do not persist full
-        ``(name, Parameter)`` tuples. Under ZeRO-1 this avoids gathering a
-        duplicate model-sized object graph during ``consolidate_state_dict``.
+        The wrapper supplies a unique name for each optimizer parameter.
+        Each task declares patterns relative to its own root. A shared
+        parameter inherits the declarations of every task that owns it.
+        Only names and identities are retained, outside optimizer defaults
+        and checkpoint state.
         """
-        self._param_name_map = {
-            id(param): str(name) for name, param in named_parameters
-        }
+        self._param_name_map = {}
+        self._adam_matches.clear()
+        self._adamw_matches.clear()
+
+        def register(
+            key: int, name: str, adam: Sequence[str], adamw: Sequence[str]
+        ) -> None:
+            lowered = name.lower()
+            if any(pattern in lowered for pattern in adam):
+                self._adam_matches.add(key)
+            if any(pattern in lowered for pattern in adamw):
+                self._adamw_matches.add(key)
+
+        for name, param in named_parameters:
+            self._param_name_map[id(param)] = str(name)
+            register(id(param), str(name), self._adam_patterns, self._adamw_patterns)
+        tasks = tuple(task_models)
+        self._multiple_tasks = len(tasks) > 1
+        for model in tasks:
+            adam = tuple(p.lower() for p in model.adam_route_patterns())
+            adamw = tuple(p.lower() for p in model.adamw_route_patterns())
+            if adam or adamw:
+                for name, param in model.named_parameters():
+                    register(id(param), name, adam, adamw)
         self._routing_built = False
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -1086,16 +613,47 @@ class HybridMuonOptimizer(Optimizer):
             Optimizer state returned by :meth:`state_dict`.
         """
         super().load_state_dict(state_dict)
+        # The base loader casts floating state to the parameter dtype.
+        # Only Muon momentum follows the parameter. The other slots preserve
+        # the FP32 checkpoint values even for lower-precision parameters.
+        for group, saved in zip(
+            self.param_groups, state_dict["param_groups"], strict=True
+        ):
+            group.setdefault("enable_gram", True)
+            group.setdefault("magma_muon", True)
+            for p, key in zip(group["params"], saved["params"], strict=True):
+                for name, value in self.state.get(p, {}).items():
+                    if not isinstance(value, torch.Tensor):
+                        continue
+                    if (
+                        name in ("exp_avg", "exp_avg_sq", "momentum_buffer")
+                        and value.shape != p.shape
+                    ):
+                        raise ValueError(
+                            f"HybridMuon {name} shape {value.shape} differs from parameter shape {p.shape}"
+                        )
+                    source = state_dict["state"][key][name]
+                    dtype = p.dtype if name == "momentum_buffer" else torch.float32
+                    # Same-device loads can retain the caller's live state tensor.
+                    if value is source or value.dtype != dtype:
+                        value = source.to(device=p.device, dtype=dtype, copy=True)
+                    self.state[p][name] = value.contiguous()
+        self._routing_built = False
         self._adam_signature = None
         self._per_parameter_adam_clock = False
         self._bias_corrections_migrated = False
+        self._next_grad_scale = None
+        self._skip_update = None
         self._clear_cuda_graphs()
 
     def _clear_cuda_graphs(self) -> None:
         """Discard captures whose tensor addresses or routing may be stale."""
         self._graphs.clear()
         self._graph_warmups.clear()
-        self._static_grad_buffers = [None] * len(self._graph_params)
+        self._ns_buffers.clear()
+        self._plans.clear()
+        self._workspaces.clear()
+        self._plan_key = ()
         self._graph_pool = None
         self._graph_capture_stream = None
 
@@ -1112,310 +670,6 @@ class HybridMuonOptimizer(Optimizer):
         if use_foreach is not None:
             return bool(use_foreach)
         return True
-
-    def _compute_magma_scales_merged(
-        self,
-        bucket_entries: list[
-            tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]
-        ],
-        rows: int,
-        cols: int,
-    ) -> list[torch.Tensor]:
-        """Compute Magma-lite scales for a merged bucket with variable batch_sizes.
-
-        Like ``_compute_magma_scales_for_bucket`` but handles entries whose
-        ``batch_size`` may differ (produced by the merged-bucket strategy that
-        keys on ``(rows, cols)`` instead of ``(batch_size, rows, cols)``).
-        """
-        n = len(bucket_entries)
-        if n == 0:
-            return []
-        if n == 1:
-            entry, _, grad, momentum_buffer = bucket_entries[0]
-            return [
-                self._compute_magma_scale(
-                    param=entry["param"],
-                    grad=grad,
-                    momentum_buffer=momentum_buffer,
-                    batch_size=entry["batch_size"],
-                    rows=rows,
-                    cols=cols,
-                )
-            ]
-
-        flat_dim = rows * cols
-        grad_views: list[torch.Tensor] = []
-        momentum_views: list[torch.Tensor] = []
-        entry_batch_sizes: list[int] = []
-        for entry, _, grad, momentum_buffer in bucket_entries:
-            bs = entry["batch_size"]
-            grad_views.append(grad.reshape(bs, flat_dim).to(dtype=torch.float32))
-            momentum_views.append(
-                momentum_buffer.reshape(bs, flat_dim).to(dtype=torch.float32)
-            )
-            entry_batch_sizes.append(bs)
-
-        grad_cat = torch.cat(grad_views, dim=0)
-        momentum_cat = torch.cat(momentum_views, dim=0)
-
-        dot = (momentum_cat * grad_cat).sum(dim=1)
-        denom = (momentum_cat.norm(dim=1) * grad_cat.norm(dim=1)).clamp(min=MAGMA_EPS)
-        cosine = (dot / denom).clamp(-1.0, 1.0)
-        raw_sigmoid = torch.sigmoid(cosine / MAGMA_TAU)
-        raw_scores = (
-            (raw_sigmoid - MAGMA_SIGMOID_MIN) / (MAGMA_SIGMOID_MAX - MAGMA_SIGMOID_MIN)
-        ).clamp(0.0, 1.0)
-
-        scales: list[torch.Tensor] = []
-        offset = 0
-        for idx, (entry, _, _, _) in enumerate(bucket_entries):
-            bs = entry_batch_sizes[idx]
-            param = entry["param"]
-            state = self.state[param]
-            magma_score = state.get("magma_score")
-            if (
-                magma_score is None
-                or magma_score.ndim != 1
-                or magma_score.numel() != bs
-                or magma_score.device != param.device
-            ):
-                magma_score = torch.full(
-                    (bs,), 0.5, dtype=torch.float32, device=param.device
-                )
-                state["magma_score"] = magma_score
-            elif magma_score.dtype != torch.float32:
-                magma_score = magma_score.to(dtype=torch.float32, device=param.device)
-                state["magma_score"] = magma_score
-            magma_score.mul_(MAGMA_EMA_DECAY).add_(
-                raw_scores[offset : offset + bs], alpha=(1.0 - MAGMA_EMA_DECAY)
-            )
-            scales.append(MAGMA_MIN_SCALE + (1.0 - MAGMA_MIN_SCALE) * magma_score)
-            offset += bs
-
-        return scales
-
-    def _compute_magma_scale(
-        self,
-        param: torch.Tensor,
-        grad: torch.Tensor,
-        momentum_buffer: torch.Tensor,
-        batch_size: int,
-        rows: int,
-        cols: int,
-    ) -> torch.Tensor:
-        """
-        Compute Magma-lite Muon damping scales from momentum-gradient alignment.
-
-        Implements a stabilized version of Magma (Momentum-Aligned Gradient Masking)
-        adapted for MLIP force-field training. Computes block-wise alignment scores
-        between Muon momentum and current gradients, applies EMA smoothing, and
-        rescales Muon updates to improve stability under heavy-tailed gradient noise.
-
-        Notes
-        -----
-        For each Muon block b:
-
-        1. Compute cosine similarity between momentum and gradient:
-
-           cos(b) = <μ_t^(b), g_t^(b)> / (||μ_t^(b)|| * ||g_t^(b)||)
-
-        2. Apply sigmoid with range stretching to [0, 1]:
-
-           s_raw^(b) = (sigmoid(cos(b) / τ) - s_min) / (s_max - s_min)
-
-           where τ=2.0, s_min=sigmoid(-1/τ), s_max=sigmoid(1/τ).
-           This stretches the narrow sigmoid range [0.38, 0.62] to [0, 1].
-
-        3. Apply EMA smoothing:
-
-           s̃_t^(b) = a * s̃_{t-1}^(b) + (1-a) * s_raw^(b)
-
-           where a=0.9 (MAGMA_EMA_DECAY).
-
-        4. Map to damping scale in [s_min_scale, 1.0]:
-
-           scale^(b) = s_min_scale + (1 - s_min_scale) * s̃_t^(b)
-
-           where s_min_scale=0.1 (MAGMA_MIN_SCALE).
-
-        5. Apply damping to Muon update:
-
-           Δ̃^(b) = scale^(b) * Δ^(b)  (soft scaling, no Bernoulli masking)
-
-        Key differences from the original Magma paper:
-
-        - Sigmoid range stretching: Paper uses raw sigmoid with narrow range [0.38, 0.62].
-          We stretch to [0, 1] for better discrimination between aligned/misaligned blocks.
-        - Soft scaling: Paper uses Bernoulli masking (50% skip probability).
-          We use continuous soft scaling [0.1, 1.0] for stability in MLIP training.
-        - Minimum scale: Paper allows scale=0 (complete skip).
-          We enforce scale >= 0.1 to guarantee minimum learning rate.
-
-        Parameters
-        ----------
-        param : torch.Tensor
-            Parameter updated by Muon.
-        grad : torch.Tensor
-            Current gradient tensor with shape compatible with ``(batch_size, rows, cols)``.
-        momentum_buffer : torch.Tensor
-            Muon momentum buffer (updated m_t) with same shape as ``grad``.
-        batch_size : int
-            Number of Muon blocks (1 for 2d/flat mode, >1 for slice mode).
-        rows : int
-            Matrix row count per block.
-        cols : int
-            Matrix column count per block.
-
-        Returns
-        -------
-        torch.Tensor
-            Damping scales with shape (batch_size,) in [MAGMA_MIN_SCALE, 1.0].
-        """
-        # === Step 1. Restore or initialize EMA score state ===
-        # The EMA advances in place on the persistent state tensor: a fresh
-        # tensor rebound into the state dict is a host-side assignment that a
-        # captured CUDA graph executes only at capture time, which would
-        # freeze the EMA recursion at that step's value on every replay.
-        state = self.state[param]
-        magma_score = state.get("magma_score")
-        if (
-            magma_score is None
-            or magma_score.ndim != 1
-            or magma_score.numel() != batch_size
-            or magma_score.device != param.device
-        ):
-            magma_score = torch.full(
-                (batch_size,),
-                0.5,
-                dtype=torch.float32,
-                device=param.device,
-            )
-            state["magma_score"] = magma_score
-        elif magma_score.dtype != torch.float32:
-            magma_score = magma_score.to(dtype=torch.float32, device=param.device)
-            state["magma_score"] = magma_score
-
-        # === Step 2. Build matrix-view for block-wise cosine ===
-        grad_view = grad.reshape(batch_size, rows, cols).reshape(batch_size, -1)
-        momentum_view = momentum_buffer.reshape(batch_size, rows, cols).reshape(
-            batch_size, -1
-        )
-        grad_view = grad_view.to(dtype=torch.float32)
-        momentum_view = momentum_view.to(dtype=torch.float32)
-
-        # === Step 3. Compute cosine alignment with numerical protection ===
-        dot = (momentum_view * grad_view).sum(dim=1)
-        denom = (momentum_view.norm(dim=1) * grad_view.norm(dim=1)).clamp(min=MAGMA_EPS)
-        cosine = (dot / denom).clamp(min=-1.0, max=1.0)
-
-        # === Step 4. Sigmoid mapping + range stretching to [0, 1] ===
-        raw_sigmoid = torch.sigmoid(cosine / MAGMA_TAU)
-        raw_score = (raw_sigmoid - MAGMA_SIGMOID_MIN) / (
-            MAGMA_SIGMOID_MAX - MAGMA_SIGMOID_MIN
-        )
-        raw_score = raw_score.clamp(min=0.0, max=1.0)
-
-        # === Step 5. Update EMA score and convert to damping scale ===
-        magma_score.mul_(MAGMA_EMA_DECAY).add_(raw_score, alpha=1.0 - MAGMA_EMA_DECAY)
-        return MAGMA_MIN_SCALE + (1.0 - MAGMA_MIN_SCALE) * magma_score
-
-    def _compute_magma_scales_for_bucket(
-        self,
-        bucket_entries: list[
-            tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]
-        ],
-        batch_size: int,
-        rows: int,
-        cols: int,
-    ) -> list[torch.Tensor]:
-        """
-        Compute Magma-lite damping scales for one Muon bucket in a batched way.
-
-        Parameters
-        ----------
-        bucket_entries : list[tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]]
-            Bucket entries as ``(entry, update_tensor, grad, momentum_buffer)``.
-        batch_size : int
-            Number of Muon blocks per parameter in this bucket.
-        rows : int
-            Matrix row count for this bucket.
-        cols : int
-            Matrix column count for this bucket.
-
-        Returns
-        -------
-        list[torch.Tensor]
-            Magma scales for each bucket entry. Each tensor has shape (batch_size,).
-        """
-        # === Step 0. Fast path for single-entry bucket ===
-        if len(bucket_entries) == 1:
-            entry, _update_tensor, grad, momentum_buffer = bucket_entries[0]
-            return [
-                self._compute_magma_scale(
-                    param=entry["param"],
-                    grad=grad,
-                    momentum_buffer=momentum_buffer,
-                    batch_size=batch_size,
-                    rows=rows,
-                    cols=cols,
-                )
-            ]
-
-        # === Step 1. Build batched matrix views ===
-        grad_views: list[torch.Tensor] = []
-        momentum_views: list[torch.Tensor] = []
-        for _, _, grad, momentum_buffer in bucket_entries:
-            grad_view = grad.reshape(batch_size, rows, cols).reshape(batch_size, -1)
-            momentum_view = momentum_buffer.reshape(batch_size, rows, cols).reshape(
-                batch_size, -1
-            )
-            grad_views.append(grad_view.to(dtype=torch.float32))
-            momentum_views.append(momentum_view.to(dtype=torch.float32))
-
-        grad_batch = torch.stack(grad_views, dim=0)
-        momentum_batch = torch.stack(momentum_views, dim=0)
-
-        # === Step 2. Compute cosine alignment for all entries ===
-        dot = (momentum_batch * grad_batch).sum(dim=2)
-        denom = (momentum_batch.norm(dim=2) * grad_batch.norm(dim=2)).clamp(
-            min=MAGMA_EPS
-        )
-        cosine = (dot / denom).clamp(min=-1.0, max=1.0)
-        raw_sigmoid = torch.sigmoid(cosine / MAGMA_TAU)
-        raw_scores = (raw_sigmoid - MAGMA_SIGMOID_MIN) / (
-            MAGMA_SIGMOID_MAX - MAGMA_SIGMOID_MIN
-        )
-        raw_scores = raw_scores.clamp(min=0.0, max=1.0)
-
-        # === Step 3. Update per-parameter EMA score state ===
-        scales: list[torch.Tensor] = []
-        for idx, (entry, _, _, _) in enumerate(bucket_entries):
-            param = entry["param"]
-            state = self.state[param]
-            magma_score = state.get("magma_score")
-            if (
-                magma_score is None
-                or magma_score.ndim != 1
-                or magma_score.numel() != batch_size
-                or magma_score.device != param.device
-            ):
-                magma_score = torch.full(
-                    (batch_size,),
-                    0.5,
-                    dtype=torch.float32,
-                    device=param.device,
-                )
-                state["magma_score"] = magma_score
-            elif magma_score.dtype != torch.float32:
-                magma_score = magma_score.to(dtype=torch.float32, device=param.device)
-                state["magma_score"] = magma_score
-
-            magma_score.mul_(MAGMA_EMA_DECAY).add_(
-                raw_scores[idx], alpha=(1.0 - MAGMA_EMA_DECAY)
-            )
-            scales.append(MAGMA_MIN_SCALE + (1.0 - MAGMA_MIN_SCALE) * magma_score)
-
-        return scales
 
     def _get_ns_buffers(
         self,
@@ -1447,7 +701,7 @@ class HybridMuonOptimizer(Optimizer):
 
     def _get_gram_orthogonalizer(self) -> _GramNewtonSchulzOrthogonalizer:
         """
-        Lazily initialize the compiled Gram orthogonalizer.
+        Lazily initialize the Gram orthogonalizer.
 
         Returns
         -------
@@ -1457,154 +711,6 @@ class HybridMuonOptimizer(Optimizer):
         if self._gram_orthogonalizer is None:
             self._gram_orthogonalizer = _GramNewtonSchulzOrthogonalizer()
         return self._gram_orthogonalizer
-
-    def _process_merged_gram_buckets(
-        self,
-        gram_buckets: dict[
-            tuple[int, int, torch.device, torch.dtype],
-            list[tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]],
-        ],
-        lr_adjust: float,
-        lr_adjust_coeff: float,
-        magma_scales_map: dict[int, torch.Tensor],
-        out_params: list[torch.Tensor],
-        out_deltas: list[torch.Tensor],
-    ) -> None:
-        """Column-pad merge across rectangular buckets sharing the same min_dim.
-
-        Rectangular Muon matrices with the same ``min(rows, cols)`` can be
-        fused into a single Gram Newton-Schulz call by zero-padding the
-        **column** (large) dimension to the group maximum.  This reduces the
-        number of compiled Gram NS dispatches and improves GPU occupancy.
-
-        Mathematical equivalence proof for column-padding:
-        Both Standard NS and Gram NS operate on the wide orientation
-        ``X  (m x n)``, ``m <= n``.  The Gram matrix is
-        ``R = X @ X^T  (m x m)``.
-
-        Let ``X_pad = [X | 0]  (m x (n+p))`` where the last p columns are
-        zero.  Then:
-
-        1. Frobenius norm is unchanged:
-           ``||X_pad||_F = ||X||_F``
-           because the zero columns contribute nothing.
-
-        2. Gram matrix is unchanged:
-           ``R_pad = X_pad @ X_pad^T = X @ X^T + 0 @ 0^T = R``
-
-        3. Since all NS iterations (both standard quintic and Gram/Polar-
-           Express) depend *only* on R (which is m x m regardless of n),
-           every intermediate ``Q_k`` is identical.
-
-        4. The restart step ``X_new = Q @ X_pad = [Q @ X | 0]`` also
-           preserves the invariant ``R_new = Q @ R @ Q^T``, so subsequent
-           iterations remain identical.
-
-        5. The final output is ``Q_last @ X_pad = [Q_last @ X | 0]``.
-           Truncating to the first n columns exactly recovers the
-           unpadded result.
-
-        **Constraint**: Only the *column* (large) dimension may be padded.
-        Padding rows would change the size of R and break equivalence.
-
-        Per-entry ``scale`` and Magma damping are applied *after* unpadding,
-        since different original shapes have different ``max(rows, cols)``.
-        The finished deltas are appended to ``out_params`` / ``out_deltas``;
-        the caller applies every route's update as one multi-tensor kernel.
-        """
-        # --- Group rectangular buckets by (min_dim, device, dtype) ---
-        super_buckets: dict[
-            tuple[int, torch.device, torch.dtype],
-            list[
-                tuple[
-                    int,
-                    int,
-                    bool,
-                    list[
-                        tuple[
-                            dict[str, Any],
-                            torch.Tensor,
-                            torch.Tensor,
-                            torch.Tensor,
-                        ]
-                    ],
-                ]
-            ],
-        ] = {}
-
-        for (rows, cols, dev, dt), bucket_entries in gram_buckets.items():
-            min_dim = min(rows, cols)
-            transposed = rows > cols
-            sb_key = (min_dim, dev, dt)
-            if sb_key not in super_buckets:
-                super_buckets[sb_key] = []
-            super_buckets[sb_key].append((rows, cols, transposed, bucket_entries))
-
-        gram_orth = self._get_gram_orthogonalizer()
-
-        for (_min_dim, _dev, _dt), sub_list in super_buckets.items():
-            # Find the maximum large-dimension across all sub-buckets.
-            padded_max_dim = max(max(r, c) for r, c, _, _ in sub_list)
-
-            # Collect all matrices in wide orientation (min_dim, padded_max_dim).
-            all_wide: list[torch.Tensor] = []
-            # Track per-matrix metadata for the split-back phase.
-            # Each entry: (param_entry, batch_size, orig_max_dim, was_transposed)
-            all_meta: list[tuple[dict[str, Any], int, int, bool]] = []
-
-            for rows, cols, was_transposed, bucket_entries in sub_list:
-                orig_max_dim = max(rows, cols)
-                for entry, update_tensor, _, _ in bucket_entries:
-                    bs = entry["batch_size"]
-                    mat = _reshape_update_to_matrix_batch(update_tensor, bs, rows, cols)
-                    # Orient to wide: (bs, min_dim, orig_max_dim)
-                    if was_transposed:
-                        mat = mat.transpose(-2, -1)
-                    # Pad columns if needed: (bs, min_dim, padded_max_dim)
-                    pad_width = padded_max_dim - orig_max_dim
-                    if pad_width > 0:
-                        mat = torch.nn.functional.pad(mat, (0, pad_width))
-                    all_wide.append(mat)
-                    all_meta.append((entry, bs, orig_max_dim, was_transposed))
-
-            # Single Gram NS call on the entire super-bucket.
-            # Shape: (total_batch, min_dim, padded_max_dim)
-            stacked = torch.cat(all_wide, dim=0)
-            orthogonalized = gram_orth(stacked)
-
-            # Split back, unpad, un-transpose, apply scale + Magma + update.
-            offset = 0
-            for entry, bs, orig_max_dim, was_transposed in all_meta:
-                orth_slice = orthogonalized[offset : offset + bs]
-                offset += bs
-
-                # Unpad: keep only the first orig_max_dim columns.
-                if orig_max_dim < padded_max_dim:
-                    orth_slice = orth_slice[:, :, :orig_max_dim]
-
-                # Un-transpose back to original (rows, cols) orientation.
-                if was_transposed:
-                    orth_slice = orth_slice.transpose(-2, -1)
-
-                # Per-entry scale (depends on original max(rows, cols)).
-                orig_rows, orig_cols = entry["rows"], entry["cols"]
-                if lr_adjust <= 0:
-                    scale = lr_adjust_coeff * math.sqrt(
-                        float(max(orig_rows, orig_cols))
-                    )
-                else:
-                    scale = max(1.0, orig_rows / orig_cols) ** 0.5
-                orth_slice = orth_slice * scale
-
-                # Per-entry Magma damping.
-                magma_scale = magma_scales_map.get(id(entry["param"]))
-                if magma_scale is not None:
-                    orth_slice = orth_slice * magma_scale.view(bs, 1, 1).to(
-                        dtype=orth_slice.dtype, device=orth_slice.device
-                    )
-
-                out_params.append(entry["param"])
-                out_deltas.append(orth_slice.reshape(entry["param"].shape))
 
     def _build_param_routing(self) -> None:
         """
@@ -1622,6 +728,7 @@ class HybridMuonOptimizer(Optimizer):
 
         self._clear_cuda_graphs()
         self._routing = []
+        parameters = []
         for group in self.param_groups:
             muon_params: list[dict[str, Any]] = []
             adam_no_decay: list[dict[str, Any]] = []
@@ -1630,9 +737,19 @@ class HybridMuonOptimizer(Optimizer):
             muon_mode = group["muon_mode"]
 
             for p in group["params"]:
+                if not p.numel():
+                    continue
+                parameters.append(p)
                 param_name = self._param_name_map.get(id(p))
 
                 # === Step 1. Name-based explicit route ===
+                leaf = None if param_name is None else _effective_leaf_name(param_name)
+                if leaf == "b" or (leaf is not None and "bias" in leaf):
+                    adam_no_decay.append({"param": p, "name": param_name})
+                    continue
+                if id(p) in self._adamw_matches:
+                    adam_decay.append({"param": p, "name": param_name})
+                    continue
                 route = get_adam_route(param_name)
                 if route == "adam":
                     adam_no_decay.append({"param": p, "name": param_name})
@@ -1641,25 +758,24 @@ class HybridMuonOptimizer(Optimizer):
                     adam_decay.append({"param": p, "name": param_name})
                     continue
 
-                # === Step 2. Effective <2D parameters → Adam ===
+                # === Step 2. Pattern-routed 2D+ weights → AdamW ===
+                if p.ndim >= 2 and id(p) in self._adam_matches:
+                    adam_decay.append({"param": p, "name": param_name})
+                    continue
+
+                # === Step 3. Effective <2D parameters → Adam ===
                 effective_shape = get_effective_shape(p.shape)
                 if len(effective_shape) < 2:
                     adam_no_decay.append({"param": p, "name": param_name})
                     continue
 
-                # === Step 3. Pattern-routed or non-matrix effective shape → AdamW-style ===
-                # A parameter whose full name contains one of ``adam_patterns``
-                # takes the Adam path with decoupled decay instead of Muon: the
-                # orthogonalized Muon step moves every row of a matrix at the
-                # same rate, including rows that only a small part of the data
-                # constrains, whereas Adam moves a row in proportion to its own
-                # gradient history.
+                # === Step 4. Non-matrix effective shape → AdamW ===
                 matrix_shape = get_matrix_view_shape(effective_shape, muon_mode)
-                if matrix_shape is None or self._matches_adam_pattern(param_name):
+                if matrix_shape is None:
                     adam_decay.append({"param": p, "name": param_name})
                     continue
 
-                # === Step 4. Eligible matrix params → Muon ===
+                # === Step 5. Eligible matrix params → Muon ===
                 batch_size, rows, cols = matrix_shape
                 muon_params.append(
                     {
@@ -1679,9 +795,7 @@ class HybridMuonOptimizer(Optimizer):
                 }
             )
 
-        self._graph_params = tuple(
-            p for group in self.param_groups for p in group["params"]
-        )
+        self._graph_params = tuple(parameters)
         adam_param_ids = {
             id(entry["param"])
             for route in self._routing
@@ -1693,7 +807,6 @@ class HybridMuonOptimizer(Optimizer):
             for index, param in enumerate(self._graph_params)
             if id(param) in adam_param_ids
         )
-        self._static_grad_buffers = [None] * len(self._graph_params)
         self._routing_built = True
 
     # ------------------------------------------------------------------
@@ -1857,113 +970,6 @@ class HybridMuonOptimizer(Optimizer):
                     delta = (exp_avg / denom).mul_(step_size)
                     p.add_(delta.to(p.dtype), alpha=-1)
 
-    def _apply_param_deltas(
-        self,
-        params: list[torch.Tensor],
-        deltas: list[torch.Tensor],
-        lr_device: torch.Tensor,
-    ) -> None:
-        """Apply ``p -= lr * delta`` over a route as multi-tensor kernels."""
-        if not params:
-            return
-        if self._use_foreach and len(params) > 1:
-            groups: dict[torch.dtype, list[int]] = {}
-            for i, p in enumerate(params):
-                groups.setdefault(p.dtype, []).append(i)
-            for dtype, idxs in groups.items():
-                scaled = torch._foreach_mul([deltas[i] for i in idxs], lr_device)
-                if dtype is not torch.float32:
-                    scaled = [d.to(dtype) for d in scaled]
-                torch._foreach_add_([params[i] for i in idxs], scaled, alpha=-1)
-        else:
-            for p, delta in zip(params, deltas, strict=True):
-                p.add_((delta * lr_device).to(p.dtype), alpha=-1)
-
-    # ------------------------------------------------------------------
-    # step()
-    # ------------------------------------------------------------------
-
-    @torch.no_grad()
-    def step(
-        self,
-        closure: Callable[[], torch.Tensor] | None = None,
-    ) -> torch.Tensor | None:
-        """
-        Perform a single optimization step.
-
-        On CUDA each gradient-owner signature is captured after two eager
-        warmup steps and replayed thereafter. This preserves whole-step graph
-        acceleration when multi-task training alternates parameter subsets.
-        The signatures share static gradient buffers and one graph memory
-        pool. Parameters that are not plain CUDA tensors run the identical
-        update eagerly.
-
-        Parameters
-        ----------
-        closure : callable, optional
-            A closure that reevaluates the model and returns the loss.
-
-        Returns
-        -------
-        torch.Tensor | None
-            The loss value if closure is provided, otherwise None.
-        """
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-
-        # Build static parameter routing on first call.
-        self._build_param_routing()
-        self._migrate_bias_corrections()
-
-        signature, grads = self._collect_gradients()
-        if not signature:
-            return loss
-        self._prepare_adam_clock(signature)
-
-        # Host-driven scalars refresh outside every capture or replay.
-        device = self.param_groups[0]["params"][0].device
-        for group in self.param_groups:
-            group_device = group["params"][0].device
-            self._ensure_group_tensors(group, group_device)
-            group["lr_device"].fill_(float(group["lr"]))
-
-        if not self._graph_supported(device):
-            self._step_impl(None)
-            return loss
-
-        graph_step = self._graphs.get(signature)
-        if graph_step is not None:
-            torch._foreach_copy_(graph_step.static_grads, grads)
-            graph_step.graph.replay()
-            return loss
-
-        warmups = self._graph_warmups.get(signature, 0)
-        if warmups < CUDA_GRAPH_WARMUP_STEPS:
-            self._graph_warmups[signature] = warmups + 1
-            self._step_impl(None)
-            return loss
-
-        graph_step = self._capture_cuda_graph(signature, grads, device)
-        self._graphs[signature] = graph_step
-        self._graph_warmups.pop(signature)
-        graph_step.graph.replay()
-        return loss
-
-    def _graph_supported(self, device: torch.device) -> bool:
-        """Whether the whole-step CUDA graph serves this configuration."""
-        if not self._graph_enabled or device.type != "cuda":
-            return False
-        for group in self.param_groups:
-            for p in group["params"]:
-                if (
-                    type(p) not in (torch.Tensor, torch.nn.Parameter)
-                    or p.device != device
-                ):
-                    return False
-        return True
-
     def _migrate_bias_corrections(self) -> None:
         """Restore either uniform or per-parameter Adam clock state.
 
@@ -1991,7 +997,9 @@ class HybridMuonOptimizer(Optimizer):
                 ):
                     has_per_parameter_clock = True
 
-        if has_per_parameter_clock:
+        # Every partition of a multi-task model uses local clocks from
+        # the first step, even if only a different rank owns a private head.
+        if has_per_parameter_clock or self._multiple_tasks:
             self._per_parameter_adam_clock = True
             for group in self.param_groups:
                 group_beta1_pow = group.pop("beta1_pow_device", None)
@@ -2052,7 +1060,7 @@ class HybridMuonOptimizer(Optimizer):
                 )
                 if has_adam_state and beta1_pow is None:
                     raise RuntimeError("HybridMuon Adam state is missing its clock")
-                if beta1_pow is not None:
+                if beta1_pow is not None and group["params"]:
                     device = group["params"][0].device
                     group["beta1_pow_device"] = torch.as_tensor(
                         beta1_pow, dtype=torch.float32, device=device
@@ -2091,6 +1099,8 @@ class HybridMuonOptimizer(Optimizer):
     def _materialize_per_parameter_adam_clock(self) -> None:
         """Split uniform group clocks without changing any Adam step count."""
         for group in self.param_groups:
+            if not group["params"]:
+                continue
             beta1_pow = group.pop("beta1_pow_device", None)
             beta2_pow = group.pop("beta2_pow_device", None)
             if beta1_pow is None or beta2_pow is None:
@@ -2127,331 +1137,381 @@ class HybridMuonOptimizer(Optimizer):
             grads.append(param.grad)
         return tuple(signature), tuple(grads)
 
-    def _capture_cuda_graph(
+    def _active_group(self, index: int) -> _ActiveGroup:
+        """Bind the current owners and initialize only their checkpoint state."""
+        group = self.param_groups[index]
+        route = self._routing[index]
+        adam, decay = [], []
+        corrections: tuple[list[torch.Tensor], list[torch.Tensor]] = ([], [])
+        for key in ("adam_no_decay", "adam_decay"):
+            for entry in route[key]:
+                p = entry["param"]
+                if p.grad is None:
+                    continue
+                state = self.state[p]
+                if "exp_avg" not in state:
+                    state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                    state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    if self._per_parameter_adam_clock:
+                        for name in ("bias_correction1", "bias_correction2"):
+                            state[name] = torch.zeros(
+                                (), dtype=torch.float32, device=p.device
+                            )
+                for name in ("exp_avg", "exp_avg_sq"):
+                    state[name] = state[name].to(p.device).contiguous()
+                if self._per_parameter_adam_clock:
+                    for clock, name in zip(
+                        corrections,
+                        ("bias_correction1", "bias_correction2"),
+                        strict=True,
+                    ):
+                        state[name] = state[name].to(p.device)
+                        clock.append(state[name])
+                adam.append(p)
+                if key == "adam_decay":
+                    decay.append(p)
+        muon = []
+        for entry in route["muon_params"]:
+            p = entry["param"]
+            if p.grad is None:
+                continue
+            state = self.state[p]
+            if "momentum_buffer" not in state:
+                state["momentum_buffer"] = torch.zeros_like(
+                    p, memory_format=torch.contiguous_format
+                )
+            else:
+                state["momentum_buffer"] = state["momentum_buffer"].to(p).contiguous()
+            if group["magma_muon"]:
+                score = state.get("magma_score")
+                shape = (entry["batch_size"],)
+                if score is None or score.shape != shape:
+                    score = p.new_full(shape, 0.5, dtype=torch.float32)
+                state["magma_score"] = score.to(dtype=torch.float32, device=p.device)
+            rows, cols = entry["rows"], entry["cols"]
+            scale = (
+                group["lr_adjust_coeff"] * math.sqrt(max(rows, cols))
+                if group["lr_adjust"] <= 0
+                else math.sqrt(max(1.0, rows / cols))
+            )
+            muon.append(dict(entry, scale=scale))
+        return _ActiveGroup(group, adam, decay, muon, corrections)
+
+    def _advance_individual_clocks(
+        self, active: _ActiveGroup, skip: torch.Tensor | None = None
+    ) -> None:
+        if not self._per_parameter_adam_clock:
+            return
+        betas = active.group["adam_betas"]
+        if skip is None:
+            self._update_adam_bias_corrections(*active.corrections, *betas)
+            return
+        one = self._adam_one(skip.device)
+        for clocks, beta in zip(active.corrections, betas, strict=True):
+            weight = torch.where(skip, 0.0, 1.0 - beta)
+            torch._foreach_lerp_(clocks, [one] * len(clocks), [weight] * len(clocks))
+
+    def _reference_step(self, active: _ActiveGroup, clip: torch.Tensor | None) -> None:
+        """Apply the PyTorch update for tensors without a dense CUDA layout."""
+        if not active.adam and not active.muon:
+            return
+        group = active.group
+        lr, decay = group["lr_device"], group["weight_decay"]
+
+        def gradient(p: torch.Tensor) -> torch.Tensor:
+            return p.grad if clip is None else p.grad * clip
+
+        if active.adam:
+            if decay > 0 and active.decay:
+                self._weight_decay_inplace(
+                    active.decay, 1.0 - lr * (active.adam_factor * decay)
+                )
+            self._advance_individual_clocks(active)
+            avg = [self.state[p]["exp_avg"] for p in active.adam]
+            sq = [self.state[p]["exp_avg_sq"] for p in active.adam]
+            grads = [gradient(p).float() for p in active.adam]
+            self._adam_update_moments(avg, sq, grads, *group["adam_betas"])
+            self._adam_apply_updates(
+                active.adam, avg, sq, *active.corrections, group, active.adam_factor
+            )
+        if not active.muon:
+            return
+        params = [entry["param"] for entry in active.muon]
+        if decay > 0:
+            self._weight_decay_inplace(params, 1.0 - lr * decay)
+        buffers = [self.state[p]["momentum_buffer"] for p in params]
+        grads = [
+            gradient(p).to(buf.dtype) for p, buf in zip(params, buffers, strict=True)
+        ]
+        updates = _compute_muon_nesterov_updates(
+            grads, buffers, group["momentum"], self._use_foreach
+        )
+        buckets: dict[tuple[int, int, torch.device, torch.dtype], list[int]] = {}
+        for i, entry in enumerate(active.muon):
+            key = entry["rows"], entry["cols"], params[i].device, params[i].dtype
+            buckets.setdefault(key, []).append(i)
+        for (rows, cols, device, _), indices in buckets.items():
+            matrices = [updates[i].reshape(-1, rows, cols) for i in indices]
+            x = matrices[0] if len(matrices) == 1 else torch.cat(matrices)
+            if group["enable_gram"] and rows != cols:
+                y = self._get_gram_orthogonalizer()(x)
+            elif self._flash_enabled(x, group):
+                y = _flash_newton_schulz_orth(
+                    x[0], *self._get_ns_buffers(min(rows, cols), device)
+                ).unsqueeze(0)
+            else:
+                y = _batched_newton_schulz_orth(x)
+            pos = 0
+            for i in indices:
+                p, entry = params[i], active.muon[i]
+                end = pos + entry["batch_size"]
+                delta = y[pos:end] * entry["scale"]
+                if group["magma_muon"]:
+                    factor = damping(buffers[i], grads[i], self.state[p]["magma_score"])
+                    delta = delta * factor.to(delta.dtype).view(-1, 1, 1)
+                p.add_((delta.reshape_as(p) * lr).to(p.dtype), alpha=-1)
+                pos = end
+
+    def _flash_enabled(self, x: torch.Tensor, group: dict[str, Any]) -> bool:
+        return (
+            self._use_flash
+            and x.is_cuda
+            and dense_cuda(x, x.device)
+            and not group["enable_gram"]
+            and x.shape[0] == 1
+            and min(x.shape[-2:]) >= FLASH_MIN_DIM
+        )
+
+    def _cuda_plan(self, signature: _GradientSignature) -> list[_ActiveGroup]:
+        """Build immutable address tables for one active set on the guarded device."""
+        from .hybrid_muon_cuda import (
+            AdamBatch,
+            MuonBatch,
+        )
+
+        indices = {id(self._graph_params[k]): i for i, k in enumerate(signature)}
+        groups = []
+        for index, group in enumerate(self.param_groups):
+            active = self._active_group(index)
+            groups.append(active)
+            if active.adam:
+                active.adam_batch = AdamBatch(
+                    active.adam, self.state, indices, {id(p) for p in active.decay}
+                )
+            if not active.muon:
+                continue
+            # Mutually exclusive task signatures reuse the same storage.
+            if index not in self._workspaces:
+                count = sum(
+                    e["param"].numel() for e in self._routing[index]["muon_params"]
+                )
+                self._workspaces[index] = torch.empty(
+                    count, dtype=torch.float32, device=group["lr_device"].device
+                )
+            workspace = self._workspaces[index]
+            batches = []
+            for gram in (True, False):
+                entries = [
+                    e
+                    for e in active.muon
+                    if (group["enable_gram"] and e["rows"] != e["cols"]) == gram
+                ]
+                if entries:
+                    batch = MuonBatch(
+                        entries,
+                        self.state,
+                        indices,
+                        workspace,
+                        gram,
+                        group["magma_muon"],
+                    )
+                    batches.append(batch)
+                    workspace = workspace[batch.updates.numel() :]
+            active.muon_batches = tuple(batches)
+        return groups
+
+    def _finish_muon(
+        self, groups: list[_ActiveGroup], skip: torch.Tensor | None
+    ) -> None:
+        for active in groups:
+
+            def standard(x: torch.Tensor, out: torch.Tensor) -> None:
+                if self._flash_enabled(x, active.group):
+                    buffers = self._get_ns_buffers(x.shape[1], x.device)
+                    out[0].copy_(flash_iteration(x[0], *buffers))
+                else:
+                    standard_iteration(x, out)
+
+            for batch in active.muon_batches:
+                batch.apply(
+                    active.group["lr_device"],
+                    active.group["weight_decay"],
+                    self._get_gram_orthogonalizer(),
+                    standard,
+                    skip,
+                )
+
+    def _cuda_step(
         self,
         signature: _GradientSignature,
         grads: tuple[torch.Tensor, ...],
-        device: torch.device,
-    ) -> _CudaGraphStep:
-        """Capture one warmed gradient-owner signature."""
-        static_grads: list[torch.Tensor] = []
-        grad_map: dict[int, torch.Tensor] = {}
-        for index, grad in zip(signature, grads, strict=True):
-            static_grad = self._static_grad_buffers[index]
-            if static_grad is None:
-                static_grad = torch.zeros_like(grad)
-                self._static_grad_buffers[index] = static_grad
-            static_grads.append(static_grad)
-            grad_map[id(self._graph_params[index])] = static_grad
-
-        static_grads_tuple = tuple(static_grads)
-        torch._foreach_copy_(static_grads_tuple, grads)
-
-        with torch.cuda.device(device):
+        clip: torch.Tensor | None,
+        skip: torch.Tensor | None,
+    ) -> None:
+        device = grads[0].device
+        # ZeRO may replace bucket storage. Captured update constants also
+        # belong to the plan, while the scheduled learning rate stays live.
+        key = (
+            device,
+            grads[0].dtype,
+            skip.data_ptr() if skip is not None else None,
+            tuple(p.data_ptr() for p in self._graph_params),
+            tuple(
+                (
+                    g["weight_decay"],
+                    g["lr_adjust"],
+                    g["lr_adjust_coeff"],
+                    g["enable_gram"],
+                    g["magma_muon"],
+                )
+                for g in self.param_groups
+            ),
+        )
+        if key != self._plan_key:
+            self._clear_cuda_graphs()
+            self._plan_key = key
+        if signature not in self._plans:
+            self._plans[signature] = self._cuda_plan(signature)
+        groups = self._plans[signature]
+        pointers = device_table([g.data_ptr() for g in grads], device)
+        for active in groups:
+            group = active.group
+            if active.adam_batch is not None:
+                self._advance_individual_clocks(active, skip)
+                active.adam_batch.apply(
+                    group,
+                    pointers,
+                    clip,
+                    active.adam_factor,
+                    ADAM_EPS,
+                    self._per_parameter_adam_clock,
+                    skip,
+                )
+            for batch in active.muon_batches:
+                batch.prepare(pointers, clip, group["momentum"], skip)
+        torch.autograd.graph.increment_version(
+            [self._graph_params[i] for i in signature]
+        )
+        if not any(g.muon_batches for g in groups):
+            return
+        if not self._graph_enabled:
+            self._finish_muon(groups, skip)
+            return
+        if signature not in self._graphs:
+            warmups = self._graph_warmups.get(signature, 0)
+            if warmups < CUDA_GRAPH_WARMUP_STEPS:
+                self._graph_warmups[signature] = warmups + 1
+                self._finish_muon(groups, skip)
+                return
             if self._graph_pool is None:
                 self._graph_pool = torch.cuda.graph_pool_handle()
                 self._graph_capture_stream = torch.cuda.Stream(device=device)
-            if self._graph_capture_stream is None:
-                raise RuntimeError(
-                    "HybridMuon CUDA graph capture stream is not initialized"
-                )
-            torch.cuda.synchronize(device)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(
                 graph,
                 pool=self._graph_pool,
                 stream=self._graph_capture_stream,
+                capture_error_mode="thread_local",
             ):
-                self._step_impl(grad_map)
+                self._finish_muon(groups, skip)
+            self._graphs[signature] = graph
+            self._graph_warmups.pop(signature)
+        self._graphs[signature].replay()
 
-        return _CudaGraphStep(graph=graph, static_grads=static_grads_tuple)
+    def set_next_grad_scale(
+        self, scale: torch.Tensor | None, skip: torch.Tensor | None = None
+    ) -> None:
+        """Set the gradient multiplier and optional skip predicate for one step.
 
-    def _step_impl(self, grad_map: dict[int, torch.Tensor] | None) -> None:
-        """Run one optimization update over every parameter group.
-
-        ``grad_map`` routes parameter ids to the static gradient buffers when
-        the update runs under graph capture; ``None`` reads the live
-        ``p.grad`` directly (warmup and the eager fallback).
+        Both scalars reside on the gradient device. A true boolean ``skip``
+        preserves parameters and optimizer state. An empty step consumes both.
         """
-        for group_idx, group in enumerate(self.param_groups):
-            route = self._routing[group_idx]
-            momentum = group["momentum"]
-            weight_decay = group["weight_decay"]
-            adam_betas = group["adam_betas"]
-            lr_adjust = group["lr_adjust"]
-            lr_adjust_coeff = group["lr_adjust_coeff"]
-            enable_gram = bool(group.get("enable_gram", True))
-            magma_muon = bool(group.get("magma_muon", True))
-            lr_device = group["lr_device"]
-            adam_lr_factor = 1.0 if lr_adjust <= 0 else 1.0 / lr_adjust
-
-            def read_grad(p: torch.Tensor) -> torch.Tensor | None:
-                if grad_map is not None:
-                    return grad_map.get(id(p))
-                return p.grad
-
-            # === Step 1. Collect Adam and AdamW routes ===
-            adam_params: list[torch.Tensor] = []
-            adam_decay_params: list[torch.Tensor] = []
-            adam_grads_fp32: list[torch.Tensor] = []
-            adam_exp_avgs: list[torch.Tensor] = []
-            adam_exp_avg_sqs: list[torch.Tensor] = []
-            adam_bias_correction1: list[torch.Tensor] = []
-            adam_bias_correction2: list[torch.Tensor] = []
-
-            for entries, decay in (
-                (route["adam_no_decay"], False),
-                (route["adam_decay"], True),
-            ):
-                for entry in entries:
-                    p = entry["param"]
-                    grad = read_grad(p)
-                    if grad is None:
-                        continue
-
-                    state = self.state[p]
-                    if "exp_avg" not in state:
-                        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
-                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
-                        if self._per_parameter_adam_clock:
-                            state["bias_correction1"] = torch.zeros(
-                                (), dtype=torch.float32, device=p.device
-                            )
-                            state["bias_correction2"] = torch.zeros(
-                                (), dtype=torch.float32, device=p.device
-                            )
-
-                    adam_params.append(p)
-                    adam_grads_fp32.append(grad.float())
-                    adam_exp_avgs.append(state["exp_avg"])
-                    adam_exp_avg_sqs.append(state["exp_avg_sq"])
-                    if decay:
-                        adam_decay_params.append(p)
-                    if self._per_parameter_adam_clock:
-                        if (
-                            "bias_correction1" not in state
-                            or "bias_correction2" not in state
-                        ):
-                            raise RuntimeError(
-                                "HybridMuon Adam state is missing its dynamic clock"
-                            )
-                        adam_bias_correction1.append(state["bias_correction1"])
-                        adam_bias_correction2.append(state["bias_correction2"])
-
-            # === Step 2. Apply the fused Adam update ===
-            if adam_params:
-                if weight_decay > 0 and adam_decay_params:
-                    self._weight_decay_inplace(
-                        adam_decay_params,
-                        1.0 - lr_device * (adam_lr_factor * weight_decay),
-                    )
-
-                if self._per_parameter_adam_clock:
-                    self._update_adam_bias_corrections(
-                        adam_bias_correction1,
-                        adam_bias_correction2,
-                        adam_betas[0],
-                        adam_betas[1],
-                    )
-                else:
-                    group["beta1_pow_device"].mul_(adam_betas[0])
-                    group["beta2_pow_device"].mul_(adam_betas[1])
-
-                self._adam_update_moments(
-                    adam_exp_avgs,
-                    adam_exp_avg_sqs,
-                    adam_grads_fp32,
-                    adam_betas[0],
-                    adam_betas[1],
-                )
-                self._adam_apply_updates(
-                    adam_params,
-                    adam_exp_avgs,
-                    adam_exp_avg_sqs,
-                    adam_bias_correction1,
-                    adam_bias_correction2,
-                    group,
-                    adam_lr_factor,
-                )
-
-            # === Step 3. Muon update for matrix parameters ===
-            # === Step 3.1. Collect gradients and initialize momentum ===
-            muon_params_for_decay: list[torch.Tensor] = []
-            muon_grads: list[torch.Tensor] = []
-            muon_momentum_buffers: list[torch.Tensor] = []
-            active_entries: list[tuple[dict[str, Any], torch.Tensor]] = []
-
-            for entry in route["muon_params"]:
-                p = entry["param"]
-                grad = read_grad(p)
-                if grad is None:
-                    continue
-
-                state = self.state[p]
-                if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(grad)
-
-                buf = state["momentum_buffer"]
-                if grad.dtype != buf.dtype:
-                    grad = grad.to(dtype=buf.dtype)
-
-                muon_params_for_decay.append(p)
-                muon_grads.append(grad)
-                muon_momentum_buffers.append(buf)
-                active_entries.append((entry, grad))
-
-            # === Step 3.2. Apply weight decay on Muon path ===
-            if weight_decay > 0 and muon_params_for_decay:
-                self._weight_decay_inplace(
-                    muon_params_for_decay, 1.0 - lr_device * weight_decay
-                )
-
-            if not active_entries:
-                continue
-
-            # === Step 3.3. Momentum update (Nesterov) ===
-            muon_updates = _compute_muon_nesterov_updates(
-                gradients=muon_grads,
-                momentum_buffers=muon_momentum_buffers,
-                momentum=momentum,
-                use_foreach=self._use_foreach,
+        if scale is not None and (scale.ndim != 0 or not scale.is_floating_point()):
+            raise ValueError(
+                "HybridMuon gradient scale must be a floating-point scalar"
             )
+        if skip is not None and (skip.ndim != 0 or skip.dtype != torch.bool):
+            raise ValueError("HybridMuon skip predicate must be a boolean scalar")
+        self._next_grad_scale = scale
+        self._skip_update = skip
 
-            # === Step 3.4. Bucket by (rows, cols, device, dtype) ===
-            # Merging across batch_sizes: entries with the same matrix
-            # shape are concatenated along the batch dimension, producing
-            # fewer but larger NS orth calls → better GPU occupancy.
-            buckets: dict[
-                tuple[int, int, torch.device, torch.dtype],
-                list[tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]],
-            ] = {}
-
-            for idx, entry_info in enumerate(active_entries):
-                entry, _ = entry_info
-                update_tensor = muon_updates[idx]
-                bucket_key = (
-                    entry["rows"],
-                    entry["cols"],
-                    update_tensor.device,
-                    update_tensor.dtype,
+    @torch.no_grad()
+    def step(
+        self, closure: Callable[[], torch.Tensor] | None = None
+    ) -> torch.Tensor | None:
+        """Advance the active parameters and return the optional closure loss."""
+        clip, self._next_grad_scale = self._next_grad_scale, None
+        skip, self._skip_update = self._skip_update, None
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        self._build_param_routing()
+        signature, grads = self._collect_gradients()
+        device = grads[0].device if grads else None
+        if device is not None:
+            if clip is not None and clip.device != device:
+                raise ValueError(
+                    f"Gradient scale is on {clip.device}, expected {device}"
                 )
-                if bucket_key not in buckets:
-                    buckets[bucket_key] = []
-                buckets[bucket_key].append(
-                    (
-                        entry,
-                        muon_updates[idx],
-                        muon_grads[idx],
-                        muon_momentum_buffers[idx],
-                    )
+            if skip is not None and skip.device != device:
+                raise ValueError(
+                    f"Skip predicate is on {skip.device}, expected {device}"
                 )
-
-            for bucket_entries in buckets.values():
-                bucket_entries.sort(key=lambda item: item[0]["param"].data_ptr())
-
-            # === Step 3.5. Pre-compute all Magma scales before NS loop ===
-            # All Magma GPU kernels are launched first as a contiguous batch,
-            # then all NS orth kernels follow.  This avoids interleaving
-            # Magma and NS dispatches, giving the GPU a denser pipeline.
-            magma_scales_map: dict[int, torch.Tensor] = {}
-            if magma_muon:
-                for (rows, cols, _, _), bucket_entries in buckets.items():
-                    per_bucket = self._compute_magma_scales_merged(
-                        bucket_entries=bucket_entries,
-                        rows=rows,
-                        cols=cols,
-                    )
-                    for (entry, _, _, _), sc in zip(
-                        bucket_entries, per_bucket, strict=True
-                    ):
-                        magma_scales_map[id(entry["param"])] = sc
-
-            # === Step 3.6. Newton-Schulz orthogonalization and update ===
-            # Split buckets into square (standard NS) and rectangular (Gram NS).
-            # Rectangular buckets are column-pad merged by min_dim in a single
-            # Gram NS call per group; square buckets use the standard bmm path.
-            square_buckets: dict[
-                tuple[int, int, torch.device, torch.dtype],
-                list[tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]],
-            ] = {}
-            gram_buckets: dict[
-                tuple[int, int, torch.device, torch.dtype],
-                list[tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]],
-            ] = {}
-            for key, bucket_entries in buckets.items():
-                rows, cols = key[0], key[1]
-                if enable_gram and rows != cols:
-                    gram_buckets[key] = bucket_entries
+        fused = (
+            TRITON_AVAILABLE
+            and device is not None
+            and device.type == "cuda"
+            and all(
+                dense_cuda(p, device) and p.dtype == grads[0].dtype
+                for p in self._graph_params
+            )
+            and all(dense_cuda(g, device) and g.dtype == grads[0].dtype for g in grads)
+        )
+        # A cold signature may create state or change the Adam clock layout.
+        # The decision stays local so every ZeRO rank still joins the broadcast.
+        if (
+            skip is not None
+            and (not fused or signature not in self._plans)
+            and bool(skip)
+        ):
+            return loss
+        self._migrate_bias_corrections()
+        self._prepare_adam_clock(signature)
+        for group in self.param_groups:
+            if group["params"]:
+                self._ensure_group_tensors(group, group["params"][0].device)
+                rate = group["lr_device"]
+                if skip is None:
+                    rate.fill_(float(group["lr"]))
                 else:
-                    square_buckets[key] = bucket_entries
-
-            # The per-entry deltas of both NS paths are collected and applied
-            # as one multi-tensor update after the buckets finish.
-            muon_apply_params: list[torch.Tensor] = []
-            muon_apply_deltas: list[torch.Tensor] = []
-
-            # --- 3.6a  Rectangular buckets → column-pad merged Gram NS ---
-            if gram_buckets:
-                self._process_merged_gram_buckets(
-                    gram_buckets=gram_buckets,
-                    lr_adjust=lr_adjust,
-                    lr_adjust_coeff=lr_adjust_coeff,
-                    magma_scales_map=magma_scales_map,
-                    out_params=muon_apply_params,
-                    out_deltas=muon_apply_deltas,
-                )
-
-            # --- 3.6b  Square buckets → standard / flash NS path ---
-            for (rows, cols, _device, _dtype), bucket_entries in square_buckets.items():
-                # scale = coeff * sqrt(max(m, n))  [match-RMS mode]
-                # scale = sqrt(max(1, m/n))        [rectangular mode]
-                if lr_adjust <= 0:
-                    scale = lr_adjust_coeff * math.sqrt(float(max(rows, cols)))
-                else:
-                    scale = max(1.0, rows / cols) ** 0.5
-
-                flat_updates: list[torch.Tensor] = []
-                entry_slices: list[tuple[int, int]] = []
-                offset = 0
-                for entry, update_tensor, _, _ in bucket_entries:
-                    bs = entry["batch_size"]
-                    mat = _reshape_update_to_matrix_batch(update_tensor, bs, rows, cols)
-                    flat_updates.append(mat)
-                    entry_slices.append((offset, bs))
-                    offset += bs
-                all_updates = torch.cat(flat_updates, dim=0)
-
-                # Flash path: triton-accelerated symmetric matmul for single
-                # large matrices (min_dim >= FLASH_MIN_DIM).
-                total_batch = all_updates.size(0)
-                M = min(rows, cols)
-                use_flash = (
-                    not enable_gram
-                    and total_batch == 1
-                    and self._use_flash
-                    and _device.type == "cuda"
-                    and M >= FLASH_MIN_DIM
-                )
-                if use_flash:
-                    buf1, buf2 = self._get_ns_buffers(M, _device)
-                    orthogonalized = _flash_newton_schulz_orth(
-                        all_updates.squeeze(0), buf1, buf2
-                    ).unsqueeze(0)
-                else:
-                    orthogonalized = _batched_newton_schulz_orth(all_updates)
-
-                orthogonalized.mul_(scale)
-
-                for idx, (entry, _, _, _) in enumerate(bucket_entries):
-                    off, bs = entry_slices[idx]
-                    orth_slice = orthogonalized[off : off + bs]
-                    magma_scale = magma_scales_map.get(id(entry["param"]))
-                    if magma_scale is not None:
-                        orth_slice = orth_slice * magma_scale.view(bs, 1, 1).to(
-                            dtype=orth_slice.dtype,
-                            device=orth_slice.device,
-                        )
-                    muon_apply_params.append(entry["param"])
-                    muon_apply_deltas.append(orth_slice.reshape(entry["param"].shape))
-
-            self._apply_param_deltas(muon_apply_params, muon_apply_deltas, lr_device)
+                    rate.copy_(torch.where(skip, rate, float(group["lr"])))
+                # ZeRO stores the group clock on the writer, which may own
+                # only Muon matrices while another rank owns all Adam tensors.
+                if not self._per_parameter_adam_clock:
+                    beta1, beta2 = group["adam_betas"]
+                    if skip is not None:
+                        beta1 = torch.where(skip, 1.0, beta1)
+                        beta2 = torch.where(skip, 1.0, beta2)
+                    group["beta1_pow_device"].mul_(beta1)
+                    group["beta2_pow_device"].mul_(beta2)
+        if not signature:
+            return loss
+        assert device is not None
+        if fused:
+            with torch.cuda.device(device):
+                self._cuda_step(signature, grads, clip, skip)
+        else:
+            for index in range(len(self.param_groups)):
+                self._reference_step(self._active_group(index), clip)
+        return loss

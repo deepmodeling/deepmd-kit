@@ -3,7 +3,7 @@
 // Host-side launch interface of the compressed DPA4C descriptor.
 //
 // The kernel templates are instantiated in generated translation units
-// (shard.cu.in), one per angular degree for the widest scalar widths and one
+// (sources.cmake), one per angular degree for the widest scalar widths and one
 // per width for the others, which keeps the compile time of the topology
 // specializations bounded and parallel. The dispatching translation unit only
 // sees the plain argument bundle declared here.
@@ -14,7 +14,7 @@
 
 #include <cstdint>
 
-#include "pair_potential.h"
+#include "../pair_potential.h"
 
 namespace deepmd_dpa4c {
 
@@ -236,6 +236,9 @@ constexpr int kForceRangeWord = 3;
 constexpr float kForceFixedLimit = 1073741824.0f;
 
 // === Compile-time descriptor profile ===
+
+constexpr int aligned4(int count) { return (count + 3) / 4 * 4; }
+constexpr int aligned8(int count) { return (count + 7) / 8 * 8; }
 
 constexpr int triangular(int width) { return width * (width + 1) / 2; }
 
@@ -498,6 +501,10 @@ struct Profile {
   static constexpr int SpinOnsiteTensor = SpinOnsiteVector + 3;          // 5
   static constexpr int MomentWidth = SpinOffset + SpinMomentWidth;
   static constexpr int StateWidth = MomentWidth + 2;
+  // Row stride of the state and moment-gradient buffers, rounded up to an
+  // eight-float (32-byte) sector boundary so warp-wide reads and writes align
+  // to single cache sectors on every profile.
+  static constexpr int StateStride = aligned8(StateWidth);
 
   // Cached intermediates of the invariant readout.
   static constexpr int AlignedWidth = 3 * C1 + 5 * C2;
@@ -521,6 +528,7 @@ struct Profile {
       BispectrumBase + bispectrum_prefix(Lmax, K1, K2, 2, 2, 2);
   static constexpr int OutputQuartic =
       BispectrumBase + bispectrum_prefix(Lmax, K1, K2, 0, 0, 0);
+
   // Spin invariants of even spin order. The quadrupole Gram omits its
   // on-site self-term, which the identity |B_2(s)|^2 = |s|^4 makes a per-type
   // constant times the square of the vector block's on-site self-term.
@@ -542,6 +550,10 @@ struct Profile {
   static constexpr int OutputDivisor = OutputQuartic + Quartic + SpinDim;
   static constexpr int OutputType = OutputDivisor + 2;
   static constexpr int OutputWidth = OutputType + C0;
+  // Row stride of internal descriptor and descriptor-gradient buffers, rounded
+  // up to an eight-float (32-byte) sector boundary so 16-byte vector loads and
+  // 32-byte sector-aligned stagers apply unconditionally across every profile.
+  static constexpr int OutputStride = aligned8(OutputWidth);
 
   // The group width does not widen for the high angular degrees. Their
   // single-channel components add one accumulator per lane and tile, but every
@@ -675,15 +687,15 @@ constexpr int slot_resident_warps() {
 #define DPA4C_FOR_EACH_CHANNEL(macro) \
   macro(8) macro(16) macro(32) macro(64) macro(128)
 
-/// One direction of the descriptor for one scalar width and angular degree.
-/// The angular degree is a compile-time specialization because degrees three
-/// and four add moment accumulators that must not enter the register budget
-/// of the production ``lmax=2`` path. Every width of DPA4C_FOR_EACH_CHANNEL
-/// and every degree from 2 to 4 is instantiated, both directions of a degree
-/// in one generated translation unit (shard.cu.in).
-template <int Channels, int Lmax>
+/// Compile-time spin shard layout for bispectrum descriptors.
+enum class SpinLayout : int { None = 0, Inline = 1 };
+
+/// One direction of the descriptor for one scalar width, angular degree, and
+/// spin layout. Instantiated across generated parallel shards
+/// (``c<width>_l<degrees>[_spin_inline].cu``).
+template <int Channels, int Lmax, SpinLayout Layout>
 void launch_forward(const Arguments& arguments, cudaStream_t stream);
-template <int Channels, int Lmax>
+template <int Channels, int Lmax, SpinLayout Layout>
 void launch_backward(const Arguments& arguments, cudaStream_t stream);
 
 }  // namespace deepmd_dpa4c

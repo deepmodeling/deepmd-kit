@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.utils.neighbor_graph import (
         NeighborGraph,
     )
+    from deepmd.pt_expt.utils.vesin_search import (
+        VesinNeighborSearch,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +79,7 @@ def resolve_auto_graph_builder(
 
     from deepmd.pt.utils.nv_nlist import (
         is_nv_available,
+        nv_unavailable_reason,
     )
     from deepmd.pt_expt.utils.cell_graph_builder import (
         is_cell_search_available,
@@ -93,27 +97,26 @@ def resolve_auto_graph_builder(
     dev = torch.device(device)
     if dev.type == "cuda" and nf == 1 and is_vesin_torch_available():
         return "vesin"
-    nv_available = is_nv_available()
+    nv_available = is_nv_available(dev) if dev.type == "cuda" else False
     if dev.type == "cuda" and nv_available:
         return "nv"
     if dev.type == "cpu" and is_cell_search_available():
         return "cell"
     if nf == 1 and is_vesin_torch_available():
         return "vesin"
-    if dev.type == "cuda" and not nv_available:
-        if not _warned_auto_no_nv:
-            _warned_auto_no_nv = True
-            log.warning(
-                "nvalchemi-toolkit-ops is unavailable; falling back from "
-                "neighbor_graph_method='auto' to the dense graph builder"
-                + (
-                    ""
-                    if nf == 1
-                    else " (vesin is not used for nf>1; its API loops frames in Python)"
-                )
-                + ". Install it with `pip install nvalchemi-toolkit-ops` to enable "
-                "the NV graph builder."
-            )
+    if dev.type == "cuda" and not nv_available and not _warned_auto_no_nv:
+        _warned_auto_no_nv = True
+        detail = (
+            nv_unavailable_reason(dev)
+            or "nvalchemi-toolkit-ops is unavailable; install it with `pip install nvalchemi-toolkit-ops`."
+        )
+        log.warning(
+            "Falling back from neighbor_graph_method='auto' to the dense graph builder%s: %s",
+            ""
+            if nf == 1
+            else " (vesin is not used for nf>1; its API loops frames in Python)",
+            detail,
+        )
     return "dense"
 
 
@@ -143,7 +146,9 @@ def resolve_neighbor_graph_method(
         If the requested method is unknown or NV is requested on a non-CUDA
         device.
     ImportError
-        If NV is requested explicitly but nvalchemiops is unavailable.
+        If NV is requested explicitly but ``nvalchemi-toolkit-ops`` is missing.
+    RuntimeError
+        If NV is requested explicitly on CUDA but Warp cannot use the host CUDA driver.
     """
     if requested not in {"auto", "dense", "nv"}:
         raise ValueError(
@@ -155,18 +160,22 @@ def resolve_neighbor_graph_method(
 
     from deepmd.pt.utils.nv_nlist import (
         is_nv_available,
+        nv_unavailable_reason,
+        require_nv_available,
     )
 
     if requested == "auto":
         if device.type != "cuda":
             return "dense"
-        if is_nv_available():
+        if is_nv_available(device):
             return "nv"
+        detail = (
+            nv_unavailable_reason(device)
+            or "nvalchemi-toolkit-ops is unavailable; install it with `pip install nvalchemi-toolkit-ops`."
+        )
         log.warning(
-            "nvalchemi-toolkit-ops is unavailable; falling back from "
-            "neighbor_graph_method='auto' to the dense graph builder. "
-            "Install it with `pip install nvalchemi-toolkit-ops` to enable "
-            "the NV graph builder."
+            "Falling back from neighbor_graph_method='auto' to the dense graph builder: %s",
+            detail,
         )
         return "dense"
     if device.type != "cuda":
@@ -174,15 +183,11 @@ def resolve_neighbor_graph_method(
             "neighbor_graph_method='nv' requires a CUDA training device, "
             f"got {device!s}"
         )
-    if not is_nv_available():
-        raise ImportError(
-            "neighbor_graph_method='nv' requires nvalchemi-toolkit-ops. "
-            "Install the DeePMD-kit 'nvalchemi' extra or use 'auto'/'dense'."
-        )
+    require_nv_available(device, "neighbor_graph_method='nv'")
     return "nv"
 
 
-def build_ragged_neighbor_graph(
+def _build_ragged_neighbor_graph_padded(
     method: str,
     coord: torch.Tensor,
     atype: torch.Tensor,
@@ -193,40 +198,7 @@ def build_ragged_neighbor_graph(
     *,
     with_csr: bool = False,
 ) -> "NeighborGraph":
-    """Build a carry-all graph over a batch whose node axis is already flat.
-
-    The searches all take a rectangular tensor -- ``dense`` compares every pair
-    of one, and the others derive their per-frame bounds from its shape -- so
-    the frames are widened to a common width here and the resulting graph is
-    narrowed back onto the flat axis. Widening is a scatter and narrowing a
-    renumbering that drops no edge, since no builder draws one to a padded
-    slot. ``nv`` additionally withholds the padded slots from the search
-    itself, so for that backend the widening does not reach the geometry.
-
-    Parameters
-    ----------
-    method : str
-        The concrete builder, as resolved by :func:`resolve_neighbor_graph_method`.
-    coord : torch.Tensor
-        Local coordinates with shape ``(N, 3)``, frame-major over ``n_node``.
-    atype : torch.Tensor
-        Local atom types with shape ``(N,)``.
-    n_node : torch.Tensor
-        Atoms per frame with shape ``(nf,)``.
-    box : torch.Tensor or None
-        Simulation cell with shape ``(nf, 3, 3)``, or ``None`` for non-periodic.
-    rcut : float
-        Cutoff radius.
-    pair_excl : PairExcludeMask or None
-        Model-level pair exclusion, folded into the edge mask at build time.
-    with_csr : bool, default: False
-        Whether to attach destination/source CSR views.
-
-    Returns
-    -------
-    NeighborGraph
-        A graph whose node axis is the one described by ``n_node``.
-    """
+    """Widen a flat ragged batch to a rectangular shape, search, and compact back."""
     from deepmd.dpmodel.utils.neighbor_graph import (
         compact_nodes,
     )
@@ -261,6 +233,61 @@ def build_ragged_neighbor_graph(
     return compact_nodes(graph, padded_atype.reshape(-1) >= 0)[0]
 
 
+def build_ragged_neighbor_graph(
+    method: str,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    n_node: torch.Tensor,
+    box: torch.Tensor | None,
+    rcut: float,
+    pair_excl: "PairExcludeMask | None",
+    *,
+    with_csr: bool = False,
+) -> "NeighborGraph":
+    """Build a carry-all graph over a batch whose node axis is already flat.
+
+    For ``method == "nv"`` on CUDA, the native ragged builder runs directly on
+    the flat coordinates without rectangular padding or compaction. Other
+    backends take a rectangular tensor, so the frames are widened to a common
+    width and the resulting graph is narrowed back onto the flat axis.
+
+    Parameters
+    ----------
+    method : str
+        The concrete builder, as resolved by :func:`resolve_neighbor_graph_method`.
+    coord : torch.Tensor
+        Local coordinates with shape ``(N, 3)``, frame-major over ``n_node``.
+    atype : torch.Tensor
+        Local atom types with shape ``(N,)``.
+    n_node : torch.Tensor
+        Atoms per frame with shape ``(nf,)``.
+    box : torch.Tensor or None
+        Simulation cell with shape ``(nf, 3, 3)``, or ``None`` for non-periodic.
+    rcut : float
+        Cutoff radius.
+    pair_excl : PairExcludeMask or None
+        Model-level pair exclusion, folded into the edge mask at build time.
+    with_csr : bool, default: False
+        Whether to attach destination/source CSR views.
+
+    Returns
+    -------
+    NeighborGraph
+        A graph whose node axis is the one described by ``n_node``.
+    """
+    if method == "nv" and coord.is_cuda:
+        from deepmd.pt_expt.utils.ragged_nv_graph import (
+            build_ragged_neighbor_graph_nv,
+        )
+
+        return build_ragged_neighbor_graph_nv(
+            coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr
+        )
+    return _build_ragged_neighbor_graph_padded(
+        method, coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr
+    )
+
+
 def build_neighbor_graph_for_method(
     method: str,
     coord: torch.Tensor,
@@ -270,47 +297,10 @@ def build_neighbor_graph_for_method(
     pair_excl: "PairExcludeMask | None",
     *,
     with_csr: bool = False,
+    canonicalize: bool = False,
+    search: "VesinNeighborSearch | None" = None,
 ) -> "NeighborGraph":
     """Build a carry-all graph with one concrete pt_expt backend."""
-    if method == "dense":
-        from deepmd.dpmodel.utils.neighbor_graph import (
-            build_neighbor_graph,
-        )
-
-        return build_neighbor_graph(
-            coord,
-            atype,
-            box,
-            rcut,
-            with_csr=with_csr,
-            pair_excl=pair_excl,
-        )
-    if method == "ase":
-        from deepmd.dpmodel.utils.neighbor_graph import (
-            build_neighbor_graph_ase,
-        )
-
-        return build_neighbor_graph_ase(
-            coord,
-            atype,
-            box,
-            rcut,
-            with_csr=with_csr,
-            pair_excl=pair_excl,
-        )
-    if method == "cell":
-        from deepmd.pt_expt.utils.cell_graph_builder import (
-            build_neighbor_graph_cell,
-        )
-
-        return build_neighbor_graph_cell(
-            coord,
-            atype,
-            box,
-            rcut,
-            with_csr=with_csr,
-            pair_excl=pair_excl,
-        )
     if method == "vesin":
         from deepmd.pt_expt.utils.vesin_graph_builder import (
             build_neighbor_graph_vesin,
@@ -322,22 +312,35 @@ def build_neighbor_graph_for_method(
             box,
             rcut,
             with_csr=with_csr,
+            canonicalize=canonicalize,
             pair_excl=pair_excl,
+            search=search,
         )
-    if method == "nv":
+    if method == "dense":
+        from deepmd.dpmodel.utils.neighbor_graph import build_neighbor_graph as build
+    elif method == "ase":
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            build_neighbor_graph_ase as build,
+        )
+    elif method == "cell":
+        from deepmd.pt_expt.utils.cell_graph_builder import (
+            build_neighbor_graph_cell as build,
+        )
+    elif method == "nv":
         from deepmd.pt_expt.utils.nv_graph_builder import (
-            build_neighbor_graph_nv,
+            build_neighbor_graph_nv as build,
         )
-
-        return build_neighbor_graph_nv(
-            coord,
-            atype,
-            box,
-            rcut,
-            with_csr=with_csr,
-            pair_excl=pair_excl,
+    else:
+        raise ValueError(
+            f"unknown neighbor_graph_method {method!r}; use 'dense', 'ase', "
+            "'cell', 'vesin', or 'nv'"
         )
-    raise ValueError(
-        f"unknown neighbor_graph_method {method!r}; use 'dense', 'ase', "
-        "'cell', 'vesin', or 'nv'"
+    return build(
+        coord,
+        atype,
+        box,
+        rcut,
+        with_csr=with_csr,
+        canonicalize=canonicalize,
+        pair_excl=pair_excl,
     )

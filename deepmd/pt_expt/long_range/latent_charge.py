@@ -34,23 +34,6 @@ class LatentChargeLongRange(LatentChargeLongRangeDP):
     charge_net: LatentChargeFitting
     kernel: LESKernel | SOGKernel
 
-    def _pair_kernel(
-        self, r_sq: torch.Tensor, src: torch.Tensor, n: int
-    ) -> torch.Tensor:
-        # A graph traced for a symbolic pair count plans the reduction of the
-        # coefficient gradients over the pairs before it sees a batch. In
-        # training the coefficients therefore reach the pairs through the node
-        # axis, which turns that reduction into a scatter over the pairs and a
-        # sum over the nodes, parallel in the pair count of every batch. A
-        # concrete pair count is reduced directly.
-        if not (self.training and isinstance(r_sq.shape[0], torch.SymInt)):
-            return self.kernel(r_sq)
-        coefficients = {
-            name: value.expand(n, *value.shape)[src]
-            for name, value in self.kernel.coefficients(r_sq).items()
-        }
-        return self.kernel.evaluate(r_sq, coefficients)
-
     def operator_eligible(self) -> bool:
         """Whether :meth:`energy_force_from_coord` evaluates this configuration.
 

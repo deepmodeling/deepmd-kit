@@ -722,6 +722,12 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             ret[key] = xp.where(real, ret[key], xp.zeros_like(ret[key]))
         return ret
 
+    def get_embedding_dim(self) -> int:
+        """Return the descriptor width of the node embeddings."""
+        raise NotImplementedError(
+            f"{type(self).__name__} provides no descriptor embeddings."
+        )
+
     def forward_embedding_graph(
         self,
         graph: "NeighborGraph",

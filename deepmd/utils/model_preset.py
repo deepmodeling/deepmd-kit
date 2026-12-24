@@ -3,14 +3,15 @@
 
 A preset names a released model architecture. Writing ``"preset":
 "<family>-<grade>-<version>"`` in the ``model`` section of an input file
-fills in the four architecture-defining regions of the model configuration:
-``type``, ``type_map``, ``descriptor`` and ``fitting_net``. Entries written
-explicitly next to the preset take precedence: ``type`` and ``type_map`` as a
-whole, ``descriptor`` and ``fitting_net`` key by key, so a cutoff radius or a
-fitting width can be overridden, and options that are not part of an
-architecture (``use_amp``, ``seed``, ``sel``, charge and spin conditioning,
-...) are supplied alongside the preset, unless a family makes one of them
-part of its architecture.
+fills in the architecture-defining regions of the model configuration:
+``type``, ``type_map``, ``descriptor``, ``fitting_net`` and optional
+model-level options such as ``bridging_method``. Entries written explicitly
+next to the preset take precedence: ``type``, ``type_map`` and
+``bridging_method`` as a whole, ``descriptor`` and ``fitting_net`` key by key,
+so a cutoff radius or a fitting width can be overridden, and options that are
+not part of an architecture (``use_amp``, ``seed``, ``sel``, charge and spin
+conditioning, ...) are supplied alongside the preset, unless a family or
+version makes one of them part of its architecture.
 
 Preset tables in :mod:`deepmd.utils.model_preset_data` are organised per
 family. Shared descriptor and fitting options are written once, every grade
@@ -56,7 +57,11 @@ __all__ = [
 # Regions a preset may define. An expanded configuration lists the regions its
 # preset defines first, in this order, followed by the remaining explicit
 # entries in their original order.
-_PRESET_REGIONS = ("type", "type_map", "descriptor", "fitting_net")
+_PRESET_REGIONS = ("type", "type_map", "descriptor", "fitting_net", "bridging_method")
+
+# Preset regions whose explicit string value names an entry of ``shared_dict``
+# in a multi-task configuration rather than a literal option value.
+_SHARED_REF_REGIONS = ("type_map", "descriptor", "fitting_net")
 
 # Argument-schema plugin that resolves the legacy key aliases of a region's
 # component, keyed by the region name.
@@ -80,7 +85,8 @@ def get_model_preset(name: str) -> dict[str, Any]:
     -------
     dict[str, Any]
         A deep copy of the preset's ``type`` (when set), ``type_map``,
-        ``descriptor`` and ``fitting_net``.
+        ``descriptor``, ``fitting_net`` and optional model-level options
+        such as ``bridging_method`` (when set).
 
     Raises
     ------
@@ -125,11 +131,11 @@ def _merge_region(
 
     ``descriptor`` and ``fitting_net`` are merged key by key: explicit keys
     replace preset keys, other keys supplement the preset, and lists inside
-    are replaced as a whole. ``type`` and ``type_map``, and any other explicit
-    value given for ``descriptor`` or ``fitting_net`` (a multi-task shared-dict
-    reference), replace the region entirely. Entries that change a preset
-    value are appended to ``overrides``; a shared-dict reference is wiring,
-    not an override, and is not reported.
+    are replaced as a whole. ``type``, ``type_map``, ``bridging_method``, and
+    any explicit string reference to ``shared_dict`` for ``type_map``,
+    ``descriptor`` or ``fitting_net`` replace the region entirely. Entries
+    that change a preset value are appended to ``overrides``; a shared-dict
+    reference is wiring, not an override, and is not reported.
     """
     if region in ("descriptor", "fitting_net") and isinstance(explicit, dict):
         explicit = _canonicalize_aliases(region, preset_value.get("type"), explicit)
@@ -139,7 +145,7 @@ def _merge_region(
             if key in preset_value and value != preset_value[key]
         )
         return {**preset_value, **explicit}
-    if isinstance(explicit, str) and region != "type":
+    if isinstance(explicit, str) and region in _SHARED_REF_REGIONS:
         return explicit
     if explicit != preset_value:
         overrides.append(region)
@@ -163,9 +169,7 @@ def _expand_single(model_config: dict[str, Any]) -> dict[str, Any]:
     preset = get_model_preset(name)
     expanded: dict[str, Any] = {}
     overrides: list[str] = []
-    for region in _PRESET_REGIONS:
-        if region not in preset:
-            continue
+    for region in preset:
         if region not in model_config:
             expanded[region] = preset[region]
         else:
@@ -217,14 +221,14 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
     ``preset`` next to ``model_dict`` is the default for every branch that
     has none of its own and the base of the ``shared_dict`` entries that the
     branches reference as ``descriptor`` or ``fitting_net``; ``type``,
-    ``type_map``, ``descriptor`` and ``fitting_net`` written next to
-    ``model_dict`` are branch defaults in the same way as the model-wide
-    options of the PyTorch backend, so they take part in the merge of every
-    branch that expands a preset. The preset supplies ``type``, ``type_map``,
-    ``descriptor`` and ``fitting_net``;
-    entries written explicitly take precedence key by key inside
-    ``descriptor`` and ``fitting_net`` and as a whole for ``type`` and
-    ``type_map``. The ``preset`` key itself is removed, so the result is a
+    ``type_map``, ``descriptor``, ``fitting_net`` and ``bridging_method``
+    written next to ``model_dict`` are branch defaults in the same way as the
+    model-wide options of the PyTorch backend, so they take part in the merge
+    of every branch that expands a preset. The preset supplies ``type``,
+    ``type_map``, ``descriptor``, ``fitting_net`` and optional model-level
+    options such as ``bridging_method``; entries written explicitly take
+    precedence key by key inside ``descriptor`` and ``fitting_net`` and as a
+    whole for ``type``, ``type_map`` and ``bridging_method``. The ``preset`` key itself is removed, so the result is a
     plain model configuration and the function is idempotent. A ``model_dict``
     or a branch that is not a mapping is left to the argument check.
 
@@ -257,12 +261,15 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
         )
     ):
         return model_config
+    regions = _PRESET_REGIONS
+    if has_default:
+        regions = tuple(
+            dict.fromkeys((*regions, *get_model_preset(model_config["preset"])))
+        )
     # Branch defaults: the default preset and the region entries written next
     # to ``model_dict``. Branch entries replace them as whole values.
     defaults = {
-        key: model_config[key]
-        for key in ("preset", *_PRESET_REGIONS)
-        if key in model_config
+        key: model_config[key] for key in ("preset", *regions) if key in model_config
     }
     # Every branch that receives the top-level default, or carries its own
     # preset, is merged with the defaults before its own preset is expanded;
@@ -284,7 +291,7 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
         # The regions distributed to every branch above no longer belong at
         # the top level; a downstream backend without its own model-wide
         # cascade would otherwise reject them as unknown top-level keys.
-        if key != "preset" and not (has_default and key in _PRESET_REGIONS)
+        if key != "preset" and not (has_default and key in regions)
     }
     if has_default and isinstance(model_config.get("shared_dict"), dict):
         expanded["shared_dict"] = _expand_shared_dict(

@@ -107,6 +107,16 @@ def make_base_model() -> type[object]:
             """
             return []
 
+        def adamw_route_patterns(self) -> list[str]:
+            """Return model-relative parameter name patterns forced to AdamW under HybridMuon.
+
+            Unlike :meth:`adam_route_patterns`, these patterns take precedence
+            over the ``adam_`` leaf-name convention (for example, lookup tables
+            that should receive decoupled weight decay) while still leaving
+            biases undecayed.
+            """
+            return []
+
         def has_spin(self) -> bool:
             """Returns whether the model has spin input and output.
 

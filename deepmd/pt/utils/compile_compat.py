@@ -25,6 +25,13 @@ from __future__ import (
 
 import logging
 import os
+import threading
+from contextlib import (
+    contextmanager,
+)
+from functools import (
+    wraps,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -38,6 +45,7 @@ from packaging.version import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
     )
 
     from torch._inductor.codegen.cpp_wrapper_cpu import (
@@ -50,6 +58,7 @@ __all__ = [
     "AM_PREFIX",
     "FIT_PREFIX",
     "SUPPORTED_COMPILE_TORCH",
+    "aoti_graph_layout_guards",
     "apply_global_compile_patches",
     "build_inductor_compile_options",
     "build_make_fx_decompositions",
@@ -61,6 +70,7 @@ __all__ = [
     "patch_aoti_int_array_cache",
     "patch_inductor_autotune_benchmark_tolerance",
     "patch_inductor_force_int64_indexing",
+    "patch_inductor_reduction_reloads",
     "patch_inductor_stable_sort_fallback",
     "patch_inductor_symbolic_divisibility",
     "rebuild_graph_module",
@@ -81,6 +91,7 @@ SUPPORTED_COMPILE_TORCH = ((2, 11), (2, 12), (2, 13))
 #: :func:`patch_inductor_symbolic_divisibility`. PyTorch 2.11 evaluates the
 #: predicate correctly and must be left alone.
 _DIVISIBILITY_REGRESSION_TORCH = ((2, 12), (2, 13))
+_AOTI_LAYOUT_LOCK = threading.RLock()
 
 
 def _torch_release() -> tuple[int, int]:
@@ -95,6 +106,67 @@ def _torch_release() -> tuple[int, int]:
     """
     release = Version(torch.__version__).release
     return (release[0], release[1]) if len(release) >= 2 else (0, 0)
+
+
+@contextmanager
+def aoti_graph_layout_guards() -> Iterator[None]:
+    """Keep singleton graph dimensions valid during PyTorch 2.13 AOTI lowering.
+
+    Fake copy's overlap test and the view-stride calculation compare symbolic
+    sizes to one. A layout that works for a nonsingleton dimension still works
+    when it has only one element. A regular guard on the example nevertheless
+    raises the exported node or frame minimum from one to two. Use PyTorch's
+    size-oblivious boolean guard for these two layout decisions only. Bounds
+    checks on the archive's inputs and all other shape guards stay active.
+    """
+    if _torch_release() != (2, 13):
+        yield
+        return
+    from torch._subclasses import (
+        fake_impls,
+    )
+    from torch.fx.experimental.sym_node import (
+        SymNode,
+    )
+
+    # The framework functions are process-wide. Only the compiling thread
+    # enters the layout context; other users of these functions delegate.
+    state = threading.local()
+    state.in_layout = False
+
+    def for_layout(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(fn)
+        def call(*args: Any, **kwargs: Any) -> Any:
+            previous = getattr(state, "in_layout", None)
+            if previous is None:
+                return fn(*args, **kwargs)
+            state.in_layout = True
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                state.in_layout = previous
+
+        return call
+
+    with _AOTI_LAYOUT_LOCK:
+        stride = fake_impls._compute_stride
+        overlap = torch._debug_has_internal_overlap
+        guard = SymNode.guard_bool
+
+        def layout_guard(node: SymNode, file: str, line: int) -> bool:
+            if getattr(state, "in_layout", False):
+                return node.guard_size_oblivious(file, line)
+            return guard(node, file, line)
+
+        fake_impls._compute_stride = for_layout(stride)
+        torch._debug_has_internal_overlap = for_layout(overlap)
+        SymNode.guard_bool = layout_guard
+        try:
+            yield
+        finally:
+            SymNode.guard_bool = guard
+            torch._debug_has_internal_overlap = overlap
+            fake_impls._compute_stride = stride
 
 
 # =============================================================================
@@ -169,6 +241,7 @@ def apply_global_compile_patches() -> None:
     # supported PyTorch versions and is independent of runtime shapes.
     patch_inductor_force_int64_indexing()
     patch_inductor_stable_sort_fallback()
+    patch_inductor_reduction_reloads()
 
     # Let GEMM autotuning survive a candidate whose benchmark harness is
     # broken; only the opt-in ``max_autotune_gemm`` (``DP_TUNE_TRAIN=2``)
@@ -215,6 +288,42 @@ def patch_aoti_int_array_cache() -> None:
         )
 
         CppWrapperCpu.codegen_int_array_var = _codegen_int_array_var
+
+
+def patch_inductor_reduction_reloads() -> None:
+    """Order cross-warp transfers between loops of a fused Triton kernel.
+
+    Inductor invalidates loop-local stores when it closes a reduction loop.
+    A later load of such a buffer can use a different lane layout, even for
+    identical logical indices. In a multi-warp block the consumer can then
+    read the old contents before another warp has stored its result. The
+    barrier belongs in the uniform kernel body between the two loops.
+    """
+    if _torch_release() != (2, 13) or not torch.cuda.is_available():
+        return
+
+    from torch._inductor.codegen.triton import (
+        TritonKernel,
+    )
+    from torch.compiler import config as compiler_config
+
+    # The kernel class is process-wide, but the FX cache tag is context-local.
+    # A cache hit bypasses codegen and can restore unsynchronized kernels.
+    suffix = ":deepmd-sync-reduction-reloads"
+    if suffix not in compiler_config.cache_key_tag:
+        compiler_config.cache_key_tag += suffix
+    if getattr(TritonKernel, "_dp_sync_reloads", False):
+        return
+    load = TritonKernel.load
+
+    @wraps(load)
+    def synchronized_load(self: Any, name: str, index: Any) -> Any:
+        if name in self.cse.invalidated_stores:
+            self.body.writeline("tl.debug_barrier()")
+        return load(self, name, index)
+
+    TritonKernel.load = synchronized_load
+    TritonKernel._dp_sync_reloads = True
 
 
 def patch_inductor_force_int64_indexing() -> None:

@@ -50,7 +50,7 @@ def canonical_model_eligible(model: Any) -> bool:
         fitting_eligible,
     )
 
-    return mega_eligible(descriptor) and fitting_eligible(fitting)
+    return mega_eligible(descriptor) and fitting_eligible(fitting, gated=False)
 
 
 def op_available() -> bool:

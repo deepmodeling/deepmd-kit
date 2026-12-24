@@ -507,7 +507,26 @@ void NativeSpinPTExpt::init(const std::string& model,
     }
   }
 
+  if (gpu_enabled && canonical_abi_ && metadata.has("canonical_checkpoint")) {
+    planner_ = std::make_unique<ptexpt::CanonicalPlanner>(
+        model, metadata["canonical_checkpoint"]);
+  }
+  global_count_ = ptexpt::read_global_atom_count(
+      metadata, gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
+                            : torch::Device(torch::kCPU));
   inited = true;
+}
+
+bool NativeSpinPTExpt::requires_global_natoms() const {
+  const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
+  return global_count_ && global_count_->required(default_chg_spin_);
+}
+
+void NativeSpinPTExpt::set_global_natoms(std::int64_t count) {
+  const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
+  if (global_count_) {
+    translate_error([&] { global_count_->set(count); });
+  }
 }
 
 void NativeSpinPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
@@ -526,9 +545,9 @@ void NativeSpinPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
   // All allocation completes before the compiled constants change. The final
   // vector swap is non-throwing, so the visible default follows the installed
   // constants without opening a second failure point.
+  const std::lock_guard<std::recursive_mutex> state_lock(evaluation_mutex_);
   std::vector<double> next_charge_spin(charge_spin);
   if (charge_state_fold_) {
-    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
     translate_error([&] {
       // Evaluations still in flight on a caller's stream, and a captured
       // evaluation, read the constants the fold replaces, and the next
@@ -551,7 +570,6 @@ void NativeSpinPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
     });
   }
   if (canonical_charge_spin_.defined()) {
-    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
     translate_error([&] {
       // Evaluations still in flight, and a captured evaluation, read the
       // condition in place, so it changes once the device has finished them;
@@ -563,6 +581,7 @@ void NativeSpinPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
           charge_spin, dchgspin, torch::Device(torch::kCPU)));
     });
   }
+  ++condition_generation_;
   default_chg_spin_.swap(next_charge_spin);
 }
 
@@ -597,13 +616,20 @@ std::vector<torch::Tensor> NativeSpinPTExpt::run_model_canonical(
     inputs.push_back(charge_spin);
   }
   if (canonical_graph_requires_halo()) {
-    inputs.push_back(torch::full(
-        {1}, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(world)),
-        torch::TensorOptions().dtype(torch::kInt64)));
+    inputs.push_back(halo.communicator.defined()
+                         ? halo.communicator
+                         : ptexpt::communicator_tensor(world));
     inputs.push_back(halo.send_nodes);
     inputs.push_back(halo.swaps);
   }
-  const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
+  if (global_count_) {
+    global_count_->append(inputs, graph.n_local);
+  }
+  if (planner_) {
+    return planner_
+        ->select(*loader, gpu_id, graph.atype.size(0), graph.source.size(0))
+        .run(inputs);
+  }
   return loader->run(inputs);
 }
 
@@ -639,13 +665,13 @@ std::vector<torch::Tensor> NativeSpinPTExpt::run_model_graph(
     inputs.push_back(charge_spin);
   }
   if (has_message_passing_) {
-    inputs.push_back(torch::full(
-        {1}, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(world)),
-        torch::TensorOptions().dtype(torch::kInt64)));
+    inputs.push_back(ptexpt::communicator_tensor(world));
     inputs.push_back(halo.send_nodes);
     inputs.push_back(halo.swaps);
   }
-  const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
+  if (global_count_) {
+    global_count_->append(inputs, graph.n_local);
+  }
   return loader->run(inputs);
 }
 
@@ -877,7 +903,7 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
   }
 
   const torch::Tensor cpu_energy =
-      output_map["energy_redu"].view({-1}).to(torch::kCPU);
+      output_map["energy_redu"].view({-1}).to(torch::kCPU, torch::kFloat64);
   ener.assign(cpu_energy.data_ptr<ENERGYTYPE>(),
               cpu_energy.data_ptr<ENERGYTYPE>() + cpu_energy.numel());
 
@@ -1134,7 +1160,7 @@ void NativeSpinPTExpt::compute_frame(ENERGYVTYPE& ener,
 
   // === Step 4. Read the outputs and fold ghost rows onto their owners ===
   const torch::Tensor cpu_energy =
-      output_map["energy_redu"].view({-1}).to(torch::kCPU);
+      output_map["energy_redu"].view({-1}).to(torch::kCPU, torch::kFloat64);
   ener.assign(cpu_energy.data_ptr<ENERGYTYPE>(),
               cpu_energy.data_ptr<ENERGYTYPE>() + cpu_energy.numel());
 
@@ -1313,6 +1339,7 @@ void NativeSpinPTExpt::computew(std::vector<double>& ener,
                                 const bool atomic) {
   translate_error([&] {
     reject_unsupported_parametric_inputs(fparam, aparam, dfparam, daparam);
+    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
     check_call_charge_spin(charge_spin, frame_count(coord, atype.size()),
                            settable_chgspin, reads_charge_spin_per_call(),
                            default_chg_spin_, chg_spin_table_ranges_);
@@ -1337,6 +1364,7 @@ void NativeSpinPTExpt::computew(std::vector<double>& ener,
                                 const bool atomic) {
   translate_error([&] {
     reject_unsupported_parametric_inputs(fparam, aparam, dfparam, daparam);
+    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
     check_call_charge_spin(charge_spin, frame_count(coord, atype.size()),
                            settable_chgspin, reads_charge_spin_per_call(),
                            default_chg_spin_, chg_spin_table_ranges_);
@@ -1364,6 +1392,7 @@ void NativeSpinPTExpt::computew(std::vector<double>& ener,
                                 const bool atomic) {
   translate_error([&] {
     reject_unsupported_parametric_inputs(fparam, aparam, dfparam, daparam);
+    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
     check_call_charge_spin(charge_spin, 1, settable_chgspin,
                            reads_charge_spin_per_call(), default_chg_spin_,
                            chg_spin_table_ranges_);
@@ -1392,6 +1421,7 @@ void NativeSpinPTExpt::computew(std::vector<double>& ener,
                                 const bool atomic) {
   translate_error([&] {
     reject_unsupported_parametric_inputs(fparam, aparam, dfparam, daparam);
+    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
     check_call_charge_spin(charge_spin, 1, settable_chgspin,
                            reads_charge_spin_per_call(), default_chg_spin_,
                            chg_spin_table_ranges_);
@@ -1420,30 +1450,16 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
     const std::int64_t nloc,
     const std::int64_t nall_nodes,
     const std::int64_t edge_storage,
-    void* stream) {
+    void* stream,
+    const DP_CanonicalStep* request) {
   if (!canonical_abi_) {
     throw deepmd::deepmd_exception(
         "device-resident inference consumes the compact canonical graph; this "
         "archive declares the NeighborGraph lower, which the host entry "
         "points serve.");
   }
-  // Further message-passing blocks read features of the sources of their
-  // edges, which the halo nodes of a node set receive from their owners
-  // through its halo exchange; every other model reads none.
   const bool reads_halo = canonical_graph_requires_halo();
-  if (halo != nullptr && !reads_halo) {
-    throw deepmd::deepmd_exception(
-        "compute_canonical_graph_gpu: a halo exchange was given, but the "
-        "model has no further message-passing blocks that read it.");
-  }
-  if (reads_halo && halo == nullptr && nall_nodes > nloc) {
-    throw deepmd::deepmd_exception(
-        "compute_canonical_graph_gpu: a model with further message-passing "
-        "blocks reads features of the halo nodes from their owners, so a node "
-        "set with " +
-        std::to_string(nall_nodes - nloc) +
-        " halo nodes requires its halo exchange.");
-  }
+  ptexpt::check_canonical_halo(halo, reads_halo, nloc, nall_nodes);
   if (!gpu_enabled) {
     throw deepmd::deepmd_exception(
         "compute_canonical_graph_gpu requires a CUDA device.");
@@ -1453,10 +1469,19 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
         "invalid compact canonical graph dimensions.");
   }
   ptexpt::check_canonical_index(d_source, index_width, nall_nodes);
-  if (d_force == nullptr || d_force_mag == nullptr || d_atype == nullptr ||
-      d_source == nullptr || d_edge_vec == nullptr ||
-      d_destination_row_ptr == nullptr || d_spin == nullptr ||
-      (nloc > 0 && d_atom_energy == nullptr)) {
+  const auto* step =
+      request && (request->consume || request->fill || request->bind_stream)
+          ? request
+          : nullptr;
+  if (step && (!step->bind_stream || !step->consume || !stream ||
+               !step->layout || step->layout_size <= 0)) {
+    throw deepmd_exception(
+        "A canonical engine step requires a stream, "
+        "consumer and nonempty layout key.");
+  }
+  if ((!step && (!d_force || !d_force_mag || (nloc > 0 && !d_atom_energy))) ||
+      !d_atype || !d_source || !d_edge_vec || !d_destination_row_ptr ||
+      !d_spin) {
     throw deepmd::deepmd_exception(
         "compute_canonical_graph_gpu: the energy, force and magnetic force "
         "outputs and the graph and moment inputs must not be null; only the "
@@ -1500,16 +1525,29 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
       canonical_execution_ = std::make_unique<ptexpt::CanonicalExecution>();
     }
     auto& execution = *canonical_execution_;
+    execution.acquire();
+    execution.prepare_species(request, condition_generation_);
     execution.prepare(!reads_halo, nloc, nall_nodes, stream, opt_i64);
     const auto rows = execution.rows;
+    const auto* exchange = halo
+                               ? &execution.prepare_halo(*halo, device, world,
+                                                         nloc, nall_nodes, true)
+                               : nullptr;
+    if (planner_ && !planner_->matches(nall_nodes, edge_storage)) {
+      execution.invalidate();
+    }
+    auto& program =
+        planner_ ? planner_->select(*loader, gpu_id, nall_nodes, edge_storage)
+                 : *loader;
     // The tensors over the caller's buffers are built inside the evaluation,
     // which a replay skips: wrapping a device buffer queries the driver for
     // the device that holds it.
     const auto evaluate = [&] {
+      if (step && step->fill) {
+        step->fill(step->context);
+      }
       const auto opt_f32 =
           torch::TensorOptions().dtype(torch::kFloat32).device(device);
-      const auto opt_f64 =
-          torch::TensorOptions().dtype(torch::kFloat64).device(device);
       CanonicalGraphTensorPack inputs;
       inputs.atype = torch::from_blob(const_cast<std::int64_t*>(d_atype),
                                       {nall_nodes}, opt_i64);
@@ -1532,47 +1570,25 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
               : source_order_placeholder_;
       const auto spin = torch::from_blob(const_cast<float*>(d_spin),
                                          {nall_nodes, 3}, opt_f32);
-      // The node counts are allocated inside the evaluation, so that a
-      // captured graph owns them.
-      inputs.n_node = torch::full({1}, nall_nodes, opt_i64);
-      inputs.n_local = execution.count(nloc, opt_i64);
+      // A prepared exchange owns its immutable counts. Otherwise the graph
+      // owns the constants allocated during capture.
+      inputs.n_node =
+          exchange ? exchange->n_node : torch::full({1}, nall_nodes, opt_i64);
+      inputs.n_local =
+          exchange ? exchange->n_local : execution.count(nloc, opt_i64);
+      const auto tally = d_atom_virial ? LocalNodeExtent::Virial::Atomic
+                         : d_virial    ? LocalNodeExtent::Virial::Global
+                                       : LocalNodeExtent::Virial::None;
       const LocalNodeExtent extent(inputs.n_local.data_ptr(),
-                                   execution.domain() ? rows : nall_nodes);
+                                   execution.domain() ? rows : nall_nodes,
+                                   tally, &execution.species);
       std::map<std::string, torch::Tensor> output;
-      extract_outputs(
-          output, run_model_canonical(
-                      inputs, spin, canonical_charge_spin_, world,
-                      halo != nullptr ? ptexpt::halo_tensors(*halo, device,
-                                                             nloc, nall_nodes)
-                                      : ptexpt::empty_halo(device)));
-      auto atom_energy = output["atom_energy"]
-                             .reshape({nall_nodes})
-                             .slice(0, 0, rows)
-                             .contiguous();
-      auto force = output["force"].reshape({nall_nodes, 3}).contiguous();
-      auto force_mag =
-          output["force_mag"].reshape({nall_nodes, 3}).contiguous();
-      // ptexpt::copy_results writes the force, the magnetic force, the virial
-      // and the atomic energy into the fp64 outputs, converting each result
-      // of another precision.
-      std::vector<torch::Tensor> targets = {
-          torch::from_blob(d_force, {nall_nodes, 3}, opt_f64),
-          torch::from_blob(d_force_mag, {nall_nodes, 3}, opt_f64)};
-      std::vector<torch::Tensor> results = {force, force_mag};
-      if (d_virial != nullptr) {
-        targets.push_back(torch::from_blob(d_virial, {9}, opt_f64));
-        results.push_back(output["virial"].reshape({9}));
-      }
-      if (rows > 0) {
-        targets.push_back(
-            torch::from_blob(execution.energy(d_atom_energy), {rows}, opt_f64));
-        results.push_back(atom_energy);
-      }
-      ptexpt::copy_results(targets, results, nall_nodes);
-      if (d_atom_virial != nullptr) {
-        torch::from_blob(d_atom_virial, {nall_nodes, 9}, opt_f64)
-            .copy_(output["atom_virial"].reshape({nall_nodes, 9}));
-      }
+      extract_outputs(output,
+                      run_model_canonical(
+                          inputs, spin, canonical_charge_spin_, world,
+                          exchange ? *exchange : ptexpt::empty_halo(device)));
+      execution.deliver(step, output, nall_nodes, d_atom_energy, d_force,
+                        d_virial, d_atom_virial, nullptr, d_force_mag);
     };
     if (!execution.can_replay(nloc, nall_nodes, halo)) {
       evaluate();
@@ -1582,9 +1598,14 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
                         d_atype, d_source, d_edge_vec, d_destination_row_ptr,
                         source_row_data, source_order_data);
       key.push_back(ptexpt::address_key(d_force_mag));
-      key.push_back(ptexpt::address_key(d_spin));
+      key.insert(key.end(),
+                 {ptexpt::address_key(d_spin), ptexpt::address_key(&program),
+                  condition_generation_, ptexpt::address_key(stream)});
       execution.run(std::move(key), nall_nodes, edge_storage, index_width,
-                    gpu_id, evaluate);
+                    gpu_id, evaluate, step, halo);
+    }
+    if (halo || execution.species.tables) {
+      execution.record_use();
     }
     execution.copy_energy(d_atom_energy, nloc);
     if (stream == nullptr) {

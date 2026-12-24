@@ -25,7 +25,6 @@ import torch
 from deepmd.pt.model.model import get_model as pt_get_model
 from deepmd.pt.optimizer.hybrid_muon import (
     HybridMuonOptimizer,
-    adam_route_patterns,
     get_adam_route,
 )
 from deepmd.pt_expt.model import get_model as pt_expt_get_model
@@ -171,12 +170,18 @@ class TestDPA4Interop:
             config = hybrid
             config["descriptor"] = config["descriptor"]["list"][0]
         model = get_model(config).to("cpu")
-        patterns = adam_route_patterns([model])
+        patterns = model.adam_route_patterns()
         parameters = dict(model.named_parameters())
-        radial_inputs = (
+        routed_inputs = (
             "radial_embedding.net.0.",
             "env_seed_embedding.rbf_proj_layer1.",
         )
+        if layout == "spin" and get_model is pt_expt_get_model:
+            routed_inputs += (
+                "env_seed_embedding.spin_output_proj.",
+                "spin_embedding.mag_layer2.",
+                "spin_embedding.pair_layer.",
+            )
         matrices = {
             name: parameter
             for name, parameter in parameters.items()
@@ -185,9 +190,11 @@ class TestDPA4Interop:
             and get_adam_route(name) == "muon"
         }
         expected = {
-            name for name in matrices if any(path in name for path in radial_inputs)
+            name for name in matrices if any(path in name for path in routed_inputs)
         }
-        assert len(expected) == {"default": 0, "linear": 4}.get(layout, 2)
+        assert len(expected) == {"default": 0, "linear": 4}.get(
+            layout, len(routed_inputs)
+        )
         assert {
             name for name in matrices if any(pattern in name for pattern in patterns)
         } == expected

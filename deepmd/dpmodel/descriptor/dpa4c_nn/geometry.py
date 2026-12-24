@@ -5,25 +5,45 @@ from __future__ import (
     annotations,
 )
 
-import math
 from typing import (
     TYPE_CHECKING,
 )
 
-import array_api_compat
+import numpy as np
 
 if TYPE_CHECKING:
     from collections.abc import (
         Sequence,
     )
 
-    from deepmd.dpmodel.array_api import (
-        Array,
-    )
+from deepmd.dpmodel.utils.cartesian_harmonics import (
+    MAX_ANGULAR_DEGREE as MAX_ANGULAR_DEGREE,
+)
+from deepmd.dpmodel.utils.cartesian_harmonics import (
+    build_angular_basis as build_angular_basis,
+)
+from deepmd.dpmodel.utils.cartesian_harmonics import (
+    packed_l2_to_stf as packed_l2_to_stf,
+)
 
-MAX_ANGULAR_DEGREE = 4
 SUPPORTED_CHANNELS = (8, 16, 32, 64, 128)
 SUPPORTED_LMAX = (2, 3, 4)
+#: Minimum covalent sum diameter in Å to prevent singular division on H-H pairs.
+MIN_COVALENT_DIAMETER = 1.2
+
+
+def padded_covalent_radii(type_map: Sequence[str], precision: str) -> np.ndarray:
+    """Return covalent radii ``(ntypes + 1,)`` in Å with a safe padding entry."""
+    from deepmd.dpmodel import (
+        PRECISION_DICT,
+    )
+    from deepmd.utils.element_radii import (
+        covalent_radii_from_type_map,
+    )
+
+    radii = np.ones(len(type_map) + 1, dtype=np.float64)
+    radii[: len(type_map)] = covalent_radii_from_type_map(list(type_map))
+    return radii.astype(PRECISION_DICT[precision.lower()])
 
 
 def derive_degree_channels(channels: object, lmax: object) -> list[int]:
@@ -73,149 +93,31 @@ def derive_degree_channels(channels: object, lmax: object) -> list[int]:
     return [channels, degree_one, degree_two] + [1] * (lmax - 2)
 
 
-def build_angular_basis(direction: Array, lmax: int) -> Array:
-    r"""Build normalized real Cartesian harmonics through degree four.
-
-    For vectors :math:`u` and :math:`v`, each degree block obeys
-
-    .. math::
-
-       B_\ell(u)\cdot B_\ell(v)
-       =(\lVert u\rVert\lVert v\rVert)^\ell
-        P_\ell\left(
-        \frac{u\cdot v}{\lVert u\rVert\lVert v\rVert}\right).
-
-    Parameters
-    ----------
-    direction
-        Regularized edge directions with shape ``(E, 3)``.
-    lmax
-        Maximum angular degree. Supported values are zero through four.
-
-    Returns
-    -------
-    Array
-        Concatenated degree blocks with shape ``(E, (lmax + 1) ** 2)``.
-
-    Raises
-    ------
-    ValueError
-        If ``lmax`` is outside the supported range.
-    """
-    if lmax < 0 or lmax > MAX_ANGULAR_DEGREE:
+def validate_degree_channels(degree_channels: Sequence[int]) -> list[int]:
+    """Validate an explicit degree-wise channel profile ``[C_0, C_1, ..., C_lmax]``."""
+    profile = list(degree_channels)
+    if len(profile) < 3 or len(profile) - 1 not in SUPPORTED_LMAX:
         raise ValueError(
-            f"`lmax` must be between 0 and {MAX_ANGULAR_DEGREE}, got {lmax}"
+            f"`degree_channels` length must imply lmax in {SUPPORTED_LMAX}, got {profile}"
         )
-    xp = array_api_compat.array_namespace(direction)
-    x, y, z = direction[:, 0], direction[:, 1], direction[:, 2]
-    squared_norm = x * x + y * y + z * z
-    blocks = [xp.ones_like(x)[:, None]]
-    if lmax >= 1:
-        blocks.append(xp.stack([x, y, z], axis=-1))
-    if lmax >= 2:
-        sqrt_three = math.sqrt(3.0)
-        blocks.append(
-            xp.stack(
-                [
-                    sqrt_three * x * y,
-                    sqrt_three * y * z,
-                    0.5 * (3.0 * z * z - squared_norm),
-                    sqrt_three * x * z,
-                    0.5 * sqrt_three * (x * x - y * y),
-                ],
-                axis=-1,
+    out: list[int] = []
+    for idx, width in enumerate(profile):
+        if not isinstance(width, int) or isinstance(width, bool) or width < 1:
+            raise ValueError(
+                f"`degree_channels[{idx}]` must be a positive integer, got {width!r}"
             )
+        out.append(int(width))
+    if out[0] < 8 or out[0] % 8 != 0:
+        raise ValueError(
+            f"`degree_channels[0]` (C_0) must be >= 8 and divisible by 8, got {out[0]}"
         )
-    if lmax >= 3:
-        blocks.append(
-            xp.stack(
-                [
-                    math.sqrt(5.0 / 8.0) * y * (3.0 * x * x - y * y),
-                    math.sqrt(15.0) * x * y * z,
-                    math.sqrt(3.0 / 8.0) * y * (5.0 * z * z - squared_norm),
-                    0.5 * z * (5.0 * z * z - 3.0 * squared_norm),
-                    math.sqrt(3.0 / 8.0) * x * (5.0 * z * z - squared_norm),
-                    0.5 * math.sqrt(15.0) * z * (x * x - y * y),
-                    math.sqrt(5.0 / 8.0) * x * (x * x - 3.0 * y * y),
-                ],
-                axis=-1,
+    for idx, width in enumerate(out[1:], start=1):
+        if width > out[0]:
+            raise ValueError(
+                f"`degree_channels[{idx}]` ({width}) must not exceed "
+                f"`degree_channels[0]` ({out[0]})"
             )
-        )
-    if lmax >= 4:
-        z_squared = z * z
-        x2_minus_y2 = x * x - y * y
-        blocks.append(
-            xp.stack(
-                [
-                    0.5 * math.sqrt(35.0) * x * y * x2_minus_y2,
-                    0.25 * math.sqrt(70.0) * y * z * (3.0 * x * x - y * y),
-                    0.5 * math.sqrt(5.0) * x * y * (7.0 * z_squared - squared_norm),
-                    0.25
-                    * math.sqrt(10.0)
-                    * y
-                    * z
-                    * (7.0 * z_squared - 3.0 * squared_norm),
-                    0.125
-                    * (
-                        35.0 * z_squared * z_squared
-                        - 30.0 * z_squared * squared_norm
-                        + 3.0 * squared_norm * squared_norm
-                    ),
-                    0.25
-                    * math.sqrt(10.0)
-                    * x
-                    * z
-                    * (7.0 * z_squared - 3.0 * squared_norm),
-                    0.25
-                    * math.sqrt(5.0)
-                    * x2_minus_y2
-                    * (7.0 * z_squared - squared_norm),
-                    0.25 * math.sqrt(70.0) * x * z * (x * x - 3.0 * y * y),
-                    0.125 * math.sqrt(35.0) * (x**4 - 6.0 * x * x * y * y + y**4),
-                ],
-                axis=-1,
-            )
-        )
-    return xp.concat(blocks, axis=-1)
-
-
-def packed_l2_to_stf(packed: Array) -> Array:
-    r"""Convert normalized degree-two coefficients to STF matrices.
-
-    The conversion preserves
-
-    .. math::
-
-       p\cdot q = \operatorname{STF}(p):\operatorname{STF}(q).
-
-    Parameters
-    ----------
-    packed
-        Degree-two coefficients with shape ``(..., 5)``.
-
-    Returns
-    -------
-    Array
-        Symmetric-traceless matrices with shape ``(..., 3, 3)``.
-    """
-    xp = array_api_compat.array_namespace(packed)
-    inv_sqrt_two = 1.0 / math.sqrt(2.0)
-    inv_sqrt_six = 1.0 / math.sqrt(6.0)
-    q0, q1, q2, q3, q4 = (packed[..., index] for index in range(5))
-    qxy = q0 * inv_sqrt_two
-    qyz = q1 * inv_sqrt_two
-    qxz = q3 * inv_sqrt_two
-    qxx = -q2 * inv_sqrt_six + q4 * inv_sqrt_two
-    qyy = -q2 * inv_sqrt_six - q4 * inv_sqrt_two
-    qzz = 2.0 * q2 * inv_sqrt_six
-    return xp.stack(
-        [
-            xp.stack([qxx, qxy, qxz], axis=-1),
-            xp.stack([qxy, qyy, qyz], axis=-1),
-            xp.stack([qxz, qyz, qzz], axis=-1),
-        ],
-        axis=-2,
-    )
+    return out
 
 
 def degree_offsets(degree_channels: Sequence[int]) -> tuple[int, ...]:

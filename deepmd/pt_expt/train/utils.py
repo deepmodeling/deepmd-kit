@@ -102,9 +102,11 @@ class MatmulPrecisionPolicy:
             yield
             return
         previous = torch.get_float32_matmul_precision()
-        torch.set_float32_matmul_precision(
-            self.train_precision if training else self.eval_precision
-        )
+        precision = self.train_precision if training else self.eval_precision
+        if previous == precision:
+            yield
+            return
+        torch.set_float32_matmul_precision(precision)
         try:
             yield
         finally:

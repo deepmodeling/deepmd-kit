@@ -675,7 +675,8 @@ void DeepPotBackend::compute_canonical_graph_gpu(
     const std::int64_t nloc,
     const std::int64_t nall_nodes,
     const std::int64_t edge_storage,
-    void* stream) {
+    void* stream,
+    const DP_CanonicalStep* step) {
   (void)d_atom_energy;
   (void)d_force;
   (void)d_virial;
@@ -694,6 +695,7 @@ void DeepPotBackend::compute_canonical_graph_gpu(
   (void)nall_nodes;
   (void)edge_storage;
   (void)stream;
+  (void)step;
   throw deepmd::deepmd_exception(
       "compact canonical graph inference is only supported by a compatible "
       "PyTorch Exportable backend.");
@@ -785,12 +787,13 @@ void DeepPot::compute_canonical_graph_gpu(
     const std::int64_t nloc,
     const std::int64_t nall_nodes,
     const std::int64_t edge_storage,
-    void* stream) {
+    void* stream,
+    const DP_CanonicalStep* step) {
   dp->compute_canonical_graph_gpu(
       d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
       index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
       d_source_order, d_coord, world, halo, box, nloc, nall_nodes, edge_storage,
-      stream);
+      stream, step);
 }
 
 bool DeepPot::uses_fp32_edge_vectors() const {

@@ -290,7 +290,10 @@ class TestNativeSpinEnergyModelPtExpt:
         """The DPA4 backbone and its native-spin model declare the same routed tensors."""
         expected = [
             "atomic_model.descriptor.env_seed_embedding.rbf_proj_layer1.",
+            "atomic_model.descriptor.env_seed_embedding.spin_output_proj.",
             "atomic_model.descriptor.radial_embedding.net.0.",
+            "atomic_model.descriptor.spin_embedding.mag_layer2.",
+            "atomic_model.descriptor.spin_embedding.pair_layer.",
         ]
         for model in (_build_jittered_backbone(), _jittered_wrapper()):
             patterns = sorted(model.adam_route_patterns())

@@ -213,7 +213,7 @@ class TestDPA4C:
             ),
         )
         atype = torch.zeros(2, dtype=torch.long, device=env.DEVICE)
-        output, _ = descriptor.call_graph(graph, atype)
+        output = descriptor.call_graph(graph, atype).invariant
         cotangent = torch.linspace(
             -0.7,
             1.3,
@@ -367,9 +367,9 @@ class TestDPA4C:
         descriptor = self.build(n_blocks=2).eval()
         coord, atype, mapping, nlist = self._inputs(self.coord)
         graph, atype = graph_from_dense_quartet(coord, atype, nlist, mapping)
-        reference, _ = descriptor.call_graph(graph, atype)
+        reference = descriptor.call_graph(graph, atype).invariant
         subset = dataclasses.replace(graph, n_local=graph.n_node - 1)
-        actual, _ = descriptor.call_graph(subset, atype)
+        actual = descriptor.call_graph(subset, atype).invariant
         # CUDA node reductions may accumulate the same edges in another order.
         torch.testing.assert_close(actual, reference, atol=1e-12, rtol=1e-12)
 
@@ -726,11 +726,12 @@ def test_native_spin_graph_without_edges(
     spin = torch.ones(
         (node_count, 3), dtype=dtype, device=env.DEVICE, requires_grad=True
     )
-    output, rot_mat = descriptor.call_graph(
+    features = descriptor.call_graph(
         graph,
         torch.arange(node_count, dtype=torch.int64, device=env.DEVICE) % 2,
         spin=spin,
     )
+    output, rot_mat = features.invariant, features.rot_mat
     assert output.shape == (node_count, descriptor.get_dim_out())
     assert output.dtype == dtype
     assert output.device == spin.device
@@ -784,7 +785,7 @@ class TestDPA4CSpinGate:
         )
 
         graph = build_neighbor_graph(coord, atype, None, 3.0)
-        output, _ = descriptor.call_graph(graph, atype.reshape(-1), spin=spin)
+        output = descriptor.call_graph(graph, atype.reshape(-1), spin=spin).invariant
         output.sum().backward()
         gradient = descriptor.spin.spin_gate.grad
         assert gradient is not None
@@ -840,7 +841,9 @@ class TestDPA4CSpin:
 
     def probe(self, spin: torch.Tensor) -> torch.Tensor:
         """Reduce the descriptor with fixed weights into a scalar probe."""
-        output, _ = self.descriptor.call_graph(self.graph, self.flat_atype, spin=spin)
+        output = self.descriptor.call_graph(
+            self.graph, self.flat_atype, spin=spin
+        ).invariant
         weights = torch.arange(
             1, output.shape[1] + 1, dtype=output.dtype, device=output.device
         )
@@ -861,7 +864,9 @@ class TestDPA4CSpin:
         # spin branch is validated against numerical differentiation rather
         # than against stored values.
         def descriptor_of_spin(spin: torch.Tensor) -> torch.Tensor:
-            return self.descriptor.call_graph(self.graph, self.flat_atype, spin=spin)[0]
+            return self.descriptor.call_graph(
+                self.graph, self.flat_atype, spin=spin
+            ).invariant
 
         assert torch.autograd.gradcheck(
             descriptor_of_spin,
@@ -1025,10 +1030,12 @@ def test_exchange_mode_spin_rotation_and_magnetic_gradient() -> None:
         dtype=torch.float64,
         device=env.DEVICE,
     )
-    output = descriptor.call_graph(graph, atype.reshape(-1), spin=spin)[0]
+    output = descriptor.call_graph(graph, atype.reshape(-1), spin=spin).invariant
     gradient = torch.autograd.grad(output.sum(), spin)[0]
     rotated_spin = (spin.detach() @ rotation.T).requires_grad_()
-    rotated = descriptor.call_graph(graph, atype.reshape(-1), spin=rotated_spin)[0]
+    rotated = descriptor.call_graph(
+        graph, atype.reshape(-1), spin=rotated_spin
+    ).invariant
     rotated_gradient = torch.autograd.grad(rotated.sum(), rotated_spin)[0]
     torch.testing.assert_close(rotated, output, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(
@@ -1110,13 +1117,13 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
             graph,
             atype.reshape(-1),
             spin=spin.reshape(-1, 3),
-        )[0]
+        ).invariant
         torch_spin = torch.from_numpy(spin)
         torch_output = descriptor.call_graph(
             torch_graph,
             torch_atype.reshape(-1),
             spin=torch_spin.reshape(-1, 3),
-        )[0]
+        ).invariant
         np.testing.assert_allclose(torch_output.detach().numpy(), output, atol=1e-12)
         energy = portable.call(coord, atype, spin)["energy"]
         torch_energy = model(torch_coord, torch_atype, spin=torch_spin)["energy"]
@@ -1141,3 +1148,34 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
     assert np.max(np.abs(outputs[0][0] - outputs[1][0])) > 1e-8
     np.testing.assert_allclose(outputs[0][1:], outputs[1][1:], atol=1e-12, rtol=0)
     assert np.max(np.abs(energies[0] - energies[1])) > 1e-8
+
+
+def test_descriptor_profile_zero_width_collisions() -> None:
+    """All 15 (channels, lmax) profiles x 3 layouts (free, exchange, orbit) have distinct widths."""
+    from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+        SUPPORTED_CHANNELS,
+        SUPPORTED_LMAX,
+        descriptor_profile,
+    )
+
+    for channels in SUPPORTED_CHANNELS:
+        for lmax in SUPPORTED_LMAX:
+            widths = {
+                "free": descriptor_profile(channels, lmax, has_spin=False).output_width,
+                "exchange": descriptor_profile(
+                    channels, lmax, has_spin=True, spin_mode="exchange"
+                ).output_width,
+                "orbit": descriptor_profile(
+                    channels, lmax, has_spin=True, spin_mode="orbit"
+                ).output_width,
+            }
+            assert len(set(widths.values())) == 3, (
+                f"Collision at C0={channels} L={lmax}: {widths}"
+            )
+            for mode in ("exchange", "orbit"):
+                prof = descriptor_profile(channels, lmax, has_spin=True, spin_mode=mode)
+                resolved = descriptor_profile(
+                    channels, lmax, has_spin=True, output_width=prof.output_width
+                )
+                assert resolved.spin_mode == mode
+                assert resolved.moment_width == prof.moment_width

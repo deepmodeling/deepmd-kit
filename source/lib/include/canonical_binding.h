@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#pragma once
+
+#include <cstdint>
+
+namespace deepmd {
+
+// A binding supplies host metadata for an argument during a single
+// synchronous submission. Only an exact pointer match can use that value.
+// The library owns the thread-local scope across producer and backend DSOs.
+template <class Value>
+class CanonicalBinding {
+ public:
+  CanonicalBinding(const void* key, Value value);
+  ~CanonicalBinding();
+  CanonicalBinding(const CanonicalBinding&) = delete;
+  CanonicalBinding& operator=(const CanonicalBinding&) = delete;
+
+  static Value lookup(const void* key);
+
+ private:
+  const void* key_;
+  Value value_;
+  const CanonicalBinding* previous_;
+  static thread_local const CanonicalBinding* current_;
+};
+
+// A zero limit denotes an arbitrary CSR. A producer with a proven
+// maximum degree associates it with the destination row pointer.
+using CanonicalRowBound = CanonicalBinding<std::int64_t>;
+
+// A producer binds the immutable plan generation to the address of its
+// DP_HaloExchange when every captured buffer, extent and callback argument
+// stays fixed until a collective transition. Zero requests per-step checks.
+// Leaving a fixed layout requires a transition on all participating ranks.
+using CanonicalHaloEpoch = CanonicalBinding<std::uint64_t>;
+
+// All participants bind the same decision to the DP_HaloExchange. When
+// enabled, the step consumes only the owned prefix of the folded forces.
+using CanonicalForceFold = CanonicalBinding<bool>;
+
+// The positive number of owned entries in a DP_HaloExchange demand mask
+// whose -1 entries certify receivers with only owned candidate sources.
+using CanonicalInterior = CanonicalBinding<std::int32_t>;
+
+// One collective vote covers an attempted evaluation. Eager paths can
+// validate before exchanging rows. A graph replay leaves the vote to its
+// producer, which commits the buffered outputs only after all ranks agree.
+class CanonicalRetry {
+ public:
+  using Binding = CanonicalBinding<CanonicalRetry*>;
+  using Vote = bool (*)(void*, bool);
+
+  CanonicalRetry(void* context, Vote vote) : context_(context), vote_(vote) {}
+
+  bool overflow(bool stream_complete = false) {
+    if (state_ == Pending) {
+      state_ = vote_(context_, stream_complete) ? Rejected : Accepted;
+    }
+    return state_ == Rejected;
+  }
+
+  // The repeated submission uses a proven upper bound on every rank.
+  void repeat() { state_ = Repeated; }
+  bool repeated() const { return state_ == Repeated; }
+
+ private:
+  enum State { Pending, Accepted, Rejected, Repeated };
+  void* context_;
+  Vote vote_;
+  State state_ = Pending;
+};
+
+}  // namespace deepmd

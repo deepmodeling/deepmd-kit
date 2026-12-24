@@ -91,6 +91,7 @@ from torch.library import (
 )
 
 from deepmd.pt_expt.kernels.autotune import (
+    TRITON_LOWER_KINDS,
     register_autotuner,
 )
 from deepmd.pt_expt.kernels.triton.dpa1.activation import (
@@ -930,4 +931,4 @@ def _autotune_conv(model: torch.nn.Module, level: int, device: torch.device) -> 
 
 
 if TRITON_AVAILABLE:
-    register_autotuner("dpa1_se_conv", _autotune_conv)
+    register_autotuner("dpa1_se_conv", _autotune_conv, lower_kinds=TRITON_LOWER_KINDS)

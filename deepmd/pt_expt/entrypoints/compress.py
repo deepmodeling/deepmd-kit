@@ -6,7 +6,10 @@ from typing import (
     TYPE_CHECKING,
 )
 
+import torch
+
 from deepmd.pt_expt.utils.serialization import (
+    compressed_export_unsupported_reason,
     deserialize_to_file,
     serialize_from_file,
 )
@@ -17,6 +20,28 @@ if TYPE_CHECKING:
     )
 
 log = logging.getLogger(__name__)
+
+
+def can_auto_compress(model: "BaseModel") -> bool:
+    """Select stat-free compression only when both snapshot and export are supported."""
+    if model.compression_needs_min_nbor_dist():
+        return False
+    parts = model.atomic_model.fused_decomposition()
+    if parts is None or parts[0] is None or parts[0].requires_l1():
+        return False
+    # A descriptor without a statistics pass need not implement compression.
+    descriptor = parts[0].descriptor
+    check = getattr(descriptor, "auto_compression_ineligibility_reason", None)
+    if check is None or getattr(descriptor, "compress", False):
+        return False
+    reason = check() or compressed_export_unsupported_reason(model)
+    if reason is not None:
+        log.warning(
+            "Automatic compression is unavailable: %s Freezing without compression.",
+            reason,
+        )
+        return False
+    return True
 
 
 def _read_saved_min_nbor_dist(
@@ -243,7 +268,8 @@ def compress_model(
     # The vacuum reference must be resolved before a charge-conditioned
     # descriptor specializes its tables to the deployment charge state.
     model.eval()
-    model.fold_vacuum_reference()
+    with torch.no_grad():
+        model.fold_vacuum_reference()
     uncompressed_model_dict = model.serialize()
     from deepmd.pt_expt.utils.tabulate_ops import (
         ensure_fake_registered,

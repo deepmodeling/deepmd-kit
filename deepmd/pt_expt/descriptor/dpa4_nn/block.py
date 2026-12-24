@@ -83,26 +83,24 @@ def exchange_ghost_features(
         When ``comm_dict`` carries ``has_spin`` — spin models do not route
         the DPA4 graph lower.
     """
-    n_nodes, ebed_dim, n_focus, channels = x.shape
+    # Border operators exchange contiguous rows, including zero-row domains.
+    rows = x.flatten(start_dim=1).contiguous()
     if isinstance(comm_dict, BorderPlan):
-        return comm_dict.exchange(x.reshape(n_nodes, -1)).reshape(x.shape)
+        return comm_dict.exchange(rows).reshape(x.shape)
     if "has_spin" in comm_dict:
         raise NotImplementedError("spin models do not route the DPA4 graph lower")
-    # border_op exchanges whole rows by raw pointer arithmetic, so the
-    # buffer must be contiguous; a strided view would corrupt the exchange.
-    g1 = x.reshape(n_nodes, ebed_dim * n_focus * channels).contiguous()
-    g1 = torch.ops.deepmd_export.border_op(
+    exchanged = torch.ops.deepmd_export.border_op(
         comm_dict["send_list"],
         comm_dict["send_proc"],
         comm_dict["recv_proc"],
         comm_dict["send_num"],
         comm_dict["recv_num"],
-        g1,
+        rows,
         comm_dict["communicator"],
         comm_dict["nlocal"],
         comm_dict["nghost"],
     )
-    return g1.reshape(n_nodes, ebed_dim, n_focus, channels)
+    return exchanged.reshape(x.shape)
 
 
 @torch_module
@@ -111,24 +109,19 @@ class SeZMInteractionBlock(SeZMInteractionBlockDP):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Inference env policy, sampled once here (see
-        # ``_use_infer_activation_checkpoint``).
-        self._act_infer = os.environ.get("DP_ACT_INFER", "").strip().lower() in _TRUTHY
-        self._compile_infer = (
-            os.environ.get("DP_COMPILE_INFER", "").strip().lower() in _TRUTHY
+        self._act_infer = (
+            os.environ.get("DP_ACT_INFER", "").strip().lower() in _TRUTHY
+            and os.environ.get("DP_COMPILE_INFER", "").strip().lower() not in _TRUTHY
         )
 
-    def _use_infer_activation_checkpoint(self, *tensors: torch.Tensor) -> bool:
-        """Return whether eval-time activation checkpointing should be used.
+    def set_export_checkpointing(self, enabled: bool) -> None:
+        """Select local activation recomputation on the exporter's private model."""
+        self._act_infer = enabled
 
-        Disabled on the compiled inference path (``DP_COMPILE_INFER``): Inductor
-        already reuses activation buffers, so recomputation only adds latency for
-        a negligible memory gain there.
-        """
+    def _use_infer_activation_checkpoint(self, *tensors: torch.Tensor) -> bool:
         return (
             not self.training
             and self._act_infer
-            and not self._compile_infer
             and torch.is_grad_enabled()
             and any(tensor.requires_grad for tensor in tensors)
         )
@@ -143,6 +136,10 @@ class SeZMInteractionBlock(SeZMInteractionBlockDP):
         if comm_dict is not None:
             x = exchange_ghost_features(x, comm_dict)
         if self._use_infer_activation_checkpoint(x, radial_feat):
+            # Populate the shared rotation cache outside the recomputed region.
+            provider = self.so2_conv._cuda_conv_fn
+            if provider is not None and edge_cache.csr_cache is not None:
+                provider.edge_runs(edge_cache)
             edge_cache_no_proj = dataclasses.replace(
                 edge_cache,
                 D_to_m_cache=None,

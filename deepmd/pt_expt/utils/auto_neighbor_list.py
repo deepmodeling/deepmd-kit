@@ -25,10 +25,14 @@ from deepmd.dpmodel.utils.neighbor_list import (
 from deepmd.pt.utils.nv_nlist import (
     NvNeighborList,
     is_nv_available,
+    require_nv_available,
 )
 from deepmd.pt_expt.utils.vesin_neighbor_list import (
     VesinNeighborList,
     is_vesin_torch_available,
+)
+from deepmd.pt_expt.utils.vesin_search import (
+    VesinNeighborSearch,
 )
 
 
@@ -79,10 +83,18 @@ class AdaptiveNeighborList(NeighborList):
     """
 
     def __init__(
-        self, skin: float = 0.0, *, method: Literal["auto", "native"] = "auto"
+        self,
+        skin: float = 0.0,
+        *,
+        method: Literal["auto", "native"] = "auto",
+        search: VesinNeighborSearch | None = None,
     ) -> None:
         self._method = method
-        self._vesin = VesinNeighborList(skin=0.0 if method == "native" else skin)
+        self._vesin = (
+            VesinNeighborList()
+            if method == "native"
+            else VesinNeighborList(skin=skin, search=search)
+        )
         self._nv = NvNeighborList()
         self._native = _NativeNeighborList()
 
@@ -97,13 +109,17 @@ class AdaptiveNeighborList(NeighborList):
         pair_excl: PairExcludeMask | None = None,
     ) -> tuple[Any, Any, Any, Any] | EdgeNeighborList:
         """Build the requested schema with the available inference strategy."""
+        coord_device = getattr(coord, "device", None)
+        device = coord_device if isinstance(coord_device, torch.device) else "cpu"
         vesin_available = is_vesin_torch_available()
         single_vesin = atype.shape[0] == 1 and (
-            self._method == "auto" or coord.device.type == "cpu"
+            self._method == "auto"
+            or not isinstance(coord_device, torch.device)
+            or coord_device.type == "cpu"
         )
         if single_vesin and vesin_available:
             builder = self._vesin
-        elif is_nv_available():
+        elif is_nv_available(device):
             builder = self._nv
         elif vesin_available:
             builder = self._vesin
@@ -120,6 +136,7 @@ def make_neighbor_list(
     skin: float = 0.0,
     *,
     return_mode: Literal["extended", "edges"] = "extended",
+    search: VesinNeighborSearch | None = None,
 ) -> NeighborList | None:
     """Select a search strategy compatible with the lower-input contract.
 
@@ -135,9 +152,9 @@ def make_neighbor_list(
         if (
             return_mode == "edges"
             or is_vesin_torch_available()
-            or (device.type in {"cpu", "cuda"} and is_nv_available())
+            or (device.type in {"cpu", "cuda"} and is_nv_available(device))
         ):
-            return AdaptiveNeighborList(skin=skin)
+            return AdaptiveNeighborList(skin=skin, search=search)
         return None
     if method == "vesin":
         if not is_vesin_torch_available():
@@ -145,12 +162,9 @@ def make_neighbor_list(
                 "Vesin neighbor search requires vesin[torch]>=0.6; "
                 "install it or select the native neighbor builder."
             )
-        return VesinNeighborList(skin=skin)
+        return VesinNeighborList(skin=skin, search=search)
     if method == "nv":
-        if device.type not in {"cpu", "cuda"}:
-            raise ValueError("NV neighbor search requires CPU or CUDA tensors")
-        if not is_nv_available():
-            raise ImportError("NV neighbor search requires nvalchemi-toolkit-ops")
+        require_nv_available(device, "NV neighbor search")
         return NvNeighborList()
     raise ValueError(
         f"Unknown neighbor backend {method!r}; expected 'auto', 'native', 'vesin', or 'nv'."

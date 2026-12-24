@@ -31,7 +31,20 @@ from deepmd.utils.model_preset import (
     expand_model_preset,
 )
 
+from .amp import (
+    AmpSchedule,
+)
+from .task_sampling import (
+    validate_task_sampling_backend,
+)
+
 log = logging.getLogger(__name__)
+
+
+def validate_training_backend(training: dict[str, Any], backend: str) -> None:
+    """Reject unsupported training options before setting up the runtime."""
+    validate_task_sampling_backend(training, backend)
+    AmpSchedule.parse(training.get("enable_amp"), backend=backend)
 
 
 @dataclass

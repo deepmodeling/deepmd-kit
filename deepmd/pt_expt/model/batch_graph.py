@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Carry-all batch geometry shared by eager and compiled model forwards."""
+
+from collections.abc import (
+    Iterator,
+)
+from contextlib import (
+    contextmanager,
+)
+from contextvars import (
+    ContextVar,
+)
+from typing import (
+    NamedTuple,
+)
+
+import torch
+
+from deepmd.dpmodel.utils.neighbor_graph import (
+    NeighborGraph,
+    compact_nodes,
+)
+from deepmd.pt_expt.utils.graph_builder import (
+    build_neighbor_graph_for_method,
+    build_ragged_neighbor_graph,
+)
+
+
+class BatchGraph(NamedTuple):
+    """A neighbor graph, its flat types and the map back to padded indices."""
+
+    graph: NeighborGraph
+    atype: torch.Tensor
+    node_index: torch.Tensor | None
+
+
+# Restrict a prepared batch to the calling thread and model. It never becomes
+# module state, a DDP buffer, or part of the traced graph-lower interface.
+_prepared: ContextVar[tuple[torch.nn.Module, BatchGraph | None] | None] = ContextVar(
+    "prepared_batch_graph", default=None
+)
+
+
+@contextmanager
+def use_batch_graph(model: torch.nn.Module, batch: BatchGraph | None) -> Iterator[None]:
+    """Provide a prebuilt graph for the current forward pass."""
+    token = _prepared.set((model, batch))
+    try:
+        yield
+    finally:
+        _prepared.reset(token)
+
+
+def build_batch_graph(
+    model: torch.nn.Module,
+    method: str,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
+    n_node: torch.Tensor | None,
+    *,
+    with_csr: bool = False,
+) -> BatchGraph:
+    """Build geometry without observing contacts or reading trainable weights."""
+    pair_excl = model.atomic_model.pair_excl
+    rcut = model.get_rcut()
+    if n_node is not None:
+        graph = build_ragged_neighbor_graph(
+            method, coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr
+        )
+        return BatchGraph(graph, atype, None)
+
+    graph = build_neighbor_graph_for_method(
+        method, coord, atype, box, rcut, pair_excl, with_csr=with_csr
+    )
+    # Padded slots (type < 0) participate in no edge. Their real neighbors
+    # keep a single flat numbering across the graph and every node input.
+    flat = atype.reshape(-1)
+    graph, index = compact_nodes(graph, flat >= 0)
+    return BatchGraph(graph, flat[index], index)
+
+
+def forward_batch_graph(
+    model: torch.nn.Module,
+    method: str,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
+    n_node: torch.Tensor | None,
+    *,
+    with_csr: bool = False,
+) -> BatchGraph:
+    """Return the current forward's geometry and observe its contacts once."""
+    prepared = _prepared.get()
+    batch = prepared[1] if prepared is not None and prepared[0] is model else None
+    if batch is None:
+        batch = build_batch_graph(
+            model, method, coord, atype, box, n_node, with_csr=with_csr
+        )
+    model.observe_contacts(batch.graph, batch.atype)
+    return batch

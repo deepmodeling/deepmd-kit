@@ -73,6 +73,11 @@ def _aligned(size: int) -> int:
     return (size + 3) // 4 * 4
 
 
+def _aligned8(size: int) -> int:
+    """Round a row stride up to a whole 32-byte cache sector (8 floats)."""
+    return (size + 7) // 8 * 8
+
+
 @dataclass(frozen=True)
 class BlockLayout:
     r"""Float offsets of the sections of the record of one further block.
@@ -97,19 +102,24 @@ class BlockLayout:
         Channel width of every degree from zero through ``lmax``.
     descriptor_width
         Width of the calibrated invariants that the node maps read.
+    descriptor_stride
+        32-byte sector-aligned row stride of the invariants (multiple of 8).
     keys
         Offset of the key projection of every degree from one, ``(C_l, H)``.
     node_weight
-        Offset of the input layer of the node maps, ``(descriptor_width,
-        node_width)``: the gate and the value of the state encoder, then the
-        hidden-layer term, then the null-mass logits, then padding.
+        Offset of the input layer of the node maps, ``(descriptor_stride,
+        node_width)``: the gate and value of the state encoder, then the
+        hidden-layer term, zero-padded past ``descriptor_width``.
     node_width
-        Padded column count of the node input layer.
-    node_bias
-        Offset of the bias of the node input layer, ``(node_width,)``; only
-        the null-mass columns are nonzero.
+        Column count of the node input layer (``2 * STATE_WIDTH + C_0``).
     state_output
         Offset of the output layer of the state encoder, ``(STATE_WIDTH, C_0)``.
+    null_weight
+        Offset of the head-major null-mass weights, ``(HEADS,
+        descriptor_stride)``, zero-padded past ``descriptor_width``.
+    null_bias
+        Offset of the null-mass bias, ``(HEADS,)``, padded to a 16-byte
+        multiple before ``edge_field``.
     edge_field
         Offset of the field term of the edge hidden layer, ``(L H, C_0)``,
         immediately followed by its amplitude term ``(C_0, C_0)``.
@@ -133,11 +143,13 @@ class BlockLayout:
     channels: int
     degree_channels: tuple[int, ...]
     descriptor_width: int
+    descriptor_stride: int
     keys: tuple[int, ...]
     node_weight: int
     node_width: int
-    node_bias: int
     state_output: int
+    null_weight: int
+    null_bias: int
     edge_field: int
     edge_amplitude: int
     edge_gain: int
@@ -197,13 +209,16 @@ def block_layout(profile: DescriptorProfile) -> BlockLayout:
     for width in profile.degree_channels[1:]:
         keys.append(offset)
         offset += _aligned(width * HEADS)
-    node_width = _aligned(2 * STATE_WIDTH + channels + HEADS)
+    descriptor_stride = _aligned8(profile.output_width)
+    node_width = 2 * STATE_WIDTH + channels
     node_weight = offset
-    offset += profile.output_width * node_width
-    node_bias = offset
-    offset += node_width
+    offset += descriptor_stride * node_width
     state_output = offset
     offset += STATE_WIDTH * channels
+    null_weight = offset
+    offset += _aligned(HEADS * descriptor_stride)
+    null_bias = offset
+    offset += _aligned(HEADS)
     edge_field = offset
     edge_amplitude = edge_field + fields * channels
     offset = edge_amplitude + channels * channels
@@ -224,11 +239,13 @@ def block_layout(profile: DescriptorProfile) -> BlockLayout:
         channels=channels,
         degree_channels=tuple(profile.degree_channels),
         descriptor_width=profile.output_width,
+        descriptor_stride=descriptor_stride,
         keys=tuple(keys),
         node_weight=node_weight,
         node_width=node_width,
-        node_bias=node_bias,
         state_output=state_output,
+        null_weight=null_weight,
+        null_bias=null_bias,
         edge_field=edge_field,
         edge_amplitude=edge_amplitude,
         edge_gain=edge_gain,
@@ -285,31 +302,38 @@ def _pack_block(
         attention.LOGIT_CAP,
         attention.NULL_FLOOR,
     )
-    put(0, torch.tensor(header, dtype=torch.float64, device=device))
+    put(0, torch.tensor(header, dtype=torch.float32, device=device))
     for offset, projection in zip(layout.keys, attention.key_projections, strict=True):
         put(offset, projection.w)
 
-    # The three maps of the calibrated invariants share their input, so they
-    # form one layer: gate and value of the state encoder, the hidden-layer
-    # term of the neighbor, then the null-mass logits of the center.
+    # The state encoder input and hidden-layer neighbor term form one tile-aligned
+    # matrix of width ``2 * STATE_WIDTH + C_0``, while the two null-mass columns
+    # live in a separate head-major slice so the GEMM grid never pads a partial
+    # tile for two columns.
     channels = layout.channels
     node = torch.zeros(
-        layout.descriptor_width,
+        layout.descriptor_stride,
         layout.node_width,
         dtype=torch.float32,
         device=device,
     )
-    node[:, : 2 * STATE_WIDTH] = torch.as_tensor(attention.state_encoder.layers[0].w)
-    node[:, 2 * STATE_WIDTH : 2 * STATE_WIDTH + channels] = torch.as_tensor(
+    node[: layout.descriptor_width, : 2 * STATE_WIDTH] = torch.as_tensor(
+        attention.state_encoder.layers[0].w
+    )
+    node[: layout.descriptor_width, 2 * STATE_WIDTH :] = torch.as_tensor(
         attention.hidden_state.w
     )
-    null_begin = 2 * STATE_WIDTH + channels
-    node[:, null_begin : null_begin + HEADS] = torch.as_tensor(attention.null_mass.w)
     put(layout.node_weight, node)
-    bias = torch.zeros(layout.node_width, dtype=torch.float32, device=device)
-    bias[null_begin : null_begin + HEADS] = torch.as_tensor(attention.null_mass.b)
-    put(layout.node_bias, bias)
     put(layout.state_output, attention.state_encoder.layers[-1].w)
+    null_w = torch.zeros(
+        HEADS,
+        layout.descriptor_stride,
+        dtype=torch.float32,
+        device=device,
+    )
+    null_w[:, : layout.descriptor_width] = torch.as_tensor(attention.null_mass.w).T
+    put(layout.null_weight, null_w)
+    put(layout.null_bias, attention.null_mass.b)
 
     put(layout.edge_field, attention.hidden_field.w)
     amplitude = torch.as_tensor(attention.hidden_amplitude.w)
@@ -488,18 +512,22 @@ def further_block_moments(
         keys.append(block / torch.sqrt(1.0 + squared / (key_knee * key_knee)))
     keys = torch.cat(keys, dim=1)
     saturated_invariants = _soft_saturate(invariants, state_knee)
-    pre = saturated_invariants @ _section(
-        record, layout.node_weight, layout.descriptor_width, layout.node_width
-    ).to(dtype) + record[layout.node_bias : layout.node_bias + layout.node_width].to(
-        dtype
-    )
+    node_w = _section(
+        record, layout.node_weight, layout.descriptor_stride, layout.node_width
+    )[: layout.descriptor_width].to(dtype)
+    pre = saturated_invariants @ node_w
     gate = pre[:, :STATE_WIDTH]
     value = pre[:, STATE_WIDTH : 2 * STATE_WIDTH]
     state = (torch.nn.functional.silu(gate) * value) @ _section(
         record, layout.state_output, STATE_WIDTH, channels
     ).to(dtype)
     hidden_node = pre[:, 2 * STATE_WIDTH : 2 * STATE_WIDTH + channels]
-    null_logit = pre[:, 2 * STATE_WIDTH + channels : 2 * STATE_WIDTH + channels + HEADS]
+    null_w = _section(record, layout.null_weight, HEADS, layout.descriptor_stride)[
+        :, : layout.descriptor_width
+    ].to(dtype)
+    null_logit = saturated_invariants @ null_w.T + record[
+        layout.null_bias : layout.null_bias + HEADS
+    ].to(dtype)
     key_end = layout.harmonic_width * HEADS
     sources = torch.cat(
         [keys.reshape(node_count, key_end), state, hidden_node],
