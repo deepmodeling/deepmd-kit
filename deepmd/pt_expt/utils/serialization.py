@@ -2529,6 +2529,8 @@ def _trace_and_export_impl(
         lower_kind=lower_kind,
     )
 
+    graph_name = "multi-rank inference graph" if with_comm_dict else "inference graph"
+
     # Graph-form exports use a dynamic edge axis and an energy-model contract.
     if graph_lower:
         import math
@@ -2644,6 +2646,8 @@ def _trace_and_export_impl(
             ),
             next_safe_prime(3, _forbidden | {nframes_sample, nloc_sample}),
         )
+        log.info("Tracing the %s...", graph_name)
+        log.debug("Tracing the lower graph on CPU (make_fx).")
         if canonical:
             # The compact lower of a model with a long-range module reads the
             # node positions and the cells, from which its operator evaluates
@@ -2826,6 +2830,8 @@ def _trace_and_export_impl(
             )
             sample_inputs = (*sample_inputs, *flatten_topologies(topologies))
         metadata["output_keys"] = traced_output_keys(traced)
+        log.info("Exporting the %s...", graph_name)
+        log.debug("Exporting the traced graph (torch.export).")
         exported = torch.export.export(
             traced,
             sample_inputs,
@@ -2951,7 +2957,6 @@ def _trace_and_export_impl(
     # 4. Trace via make_fx on CPU.
     # This decomposes torch.autograd.grad into aten ops so the resulting
     # GraphModule no longer contains autograd calls.
-    graph_name = "multi-rank inference graph" if with_comm_dict else "inference graph"
     log.info("Tracing the %s...", graph_name)
     log.debug("Tracing the lower graph on CPU (make_fx).")
     if is_spin:
