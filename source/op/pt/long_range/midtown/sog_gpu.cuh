@@ -87,6 +87,10 @@ int sog_gpu_update_green_metric_f32(SogGpuState* s,
                                     const double* bw,
                                     int spline);
 
+// Ensure the Form-A assignment-window symbol <|W(k)|^2> is resident on the
+// device for the current replicated grid without altering `f_gp`.
+int sog_gpu_ensure_form_a_window_f32(SogGpuState* s, int spline, int nth);
+
 // Device-cell variable-cell path for 100% CUDA-graph-capturable NPT replay:
 // reads the live 9-double row-major cell directly from GPU-readable memory
 // (e.g. mapped pinned host memory from PinnedCell), updates device geometry

@@ -106,10 +106,16 @@ struct MidtownState {
   // cache key or a rebuild in another path silently changes the physics.
   int form = 0;
   // Whether the measured Form-A <|W(k)|^2> symbol for the current replicated
-  // (nx, ny, nz, spline) grid is resident on the device; kept separate from
-  // `form` so switching Form A -> Form B -> Form A on the same grid never
-  // serves a stale Form-B green table.
+  // (nx, ny, nz, spline, form_a_nth) grid is resident on the device; kept
+  // separate from `form` so switching Form A -> Form B -> Form A or capturing
+  // at a tilted cell and replaying orthorhombic never serves a stale table.
   bool has_form_a_win = false;
+  int form_a_nth = 0;
+  // Once a CUDA graph captures the device-cell path on this state, subsequent
+  // replays mutate `f_gp`, `d_geom`, and `d_hinv` directly on the device
+  // without running host code. Conservatively disable eager `same`-cache reuse
+  // so interleaved replay/eager calls never consume stale replay-mutated state.
+  bool graph_mutates_state = false;
   // Cached decoded SOG kernel coefficients keyed by weak TensorImpl identity,
   // data pointer, element count and mutation version, avoiding a per-step D2H
   // readback when ``coefficient`` is a static CUDA buffer.
@@ -801,53 +807,84 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     // orders.  `SOG_MIDTOWN_FORM_A=0/1` overrides either way; tilted cells have
     // no measured window symbol and stay on Form B.
     const char* fa_env_want = std::getenv("SOG_MIDTOWN_FORM_A");
+    // Tilt-independent Form-A policy for CubeS2: `k_fill_gp_from_geom` ignores
+    // `form_a_w2` whenever the live device cell is tilted and applies Form A
+    // whenever the live device cell is orthorhombic, so device-cell capture
+    // must gate on this policy rather than the host-time `!tilted` flag.
+    const bool form_a_policy =
+        !is_quads &&
+        (fa_env_want != nullptr ? std::atoi(fa_env_want) != 0 : true);
+    const char* nth_env = std::getenv("SOG_MIDTOWN_FORM_A_NTH");
+    const int nth = std::max(1, nth_env ? std::atoi(nth_env) : 8);
     // QuadS builds the exact window inverse directly (sog_green.h), so its
-    // table is Form A by construction; the env switch below only governs the
+    // table is Form A by construction; the env switch above only governs the
     // CubeS2 variance subtraction.
-    const int want_form =
-        (is_quads ||
-         (!tilted &&
-          (fa_env_want != nullptr ? std::atoi(fa_env_want) != 0 : true)))
-            ? 1
-            : 0;
-    const bool same = local.ready && !local.slab && local.form == want_form &&
+    const int want_form = (is_quads || (!tilted && form_a_policy)) ? 1 : 0;
+    const bool same = !local.graph_mutates_state && local.ready &&
+                      !local.slab && local.form == want_form &&
                       local.nx == nx && local.ny == ny && local.nz == nz &&
                       local.spline == spline && local.amp == amp &&
                       local.bw == bw && local.tilted == tilted && same_cell;
+    // On eager calls, ensure the Form-A window symbol is resident whenever the
+    // tilt-independent Form-A policy is enabled so a subsequent capture at a
+    // tilted cell can dynamically dispatch Form A on orthorhombic replays.
+    if (!call_capturing && form_a_policy && amp.size() <= 32 && local.ready &&
+        !local.slab && local.nx == nx && local.ny == ny && local.nz == nz &&
+        local.spline == spline &&
+        (!local.has_form_a_win || local.form_a_nth != nth) &&
+        sog_gpu_replicated_ready(local.state) != 0) {
+      const int fa_rc =
+          sog_gpu_ensure_form_a_window_f32(local.state, spline, nth);
+      TORCH_CHECK(fa_rc == 0,
+                  "midtown: Form-A window symbol failed rc=", fa_rc);
+      local.has_form_a_win = true;
+      local.form_a_nth = nth;
+    }
     // Device-cell variable-cell path: when `box` lives in pinned host memory
     // (PinnedCell in DeepPotPTExpt or pinned Python tensors), read the live
     // cell directly on the GPU so CUDA graph capture & replay track variable-
     // cell NPT steps with zero host intervention and zero stale-box replay.
-    const bool form_ready = (want_form == 0) || local.has_form_a_win;
+    const bool form_ready =
+        !form_a_policy || (local.has_form_a_win && local.form_a_nth == nth);
     const bool can_device_cell =
         box_dev_base != nullptr && !local.slab && !is_quads &&
         amp.size() <= 32 && local.ready && local.nx == nx && local.ny == ny &&
         local.nz == nz && local.spline == spline && form_ready &&
         sog_gpu_replicated_ready(local.state) != 0;
     const bool use_device_cell = can_device_cell && (call_capturing || !same);
+    if (call_capturing && box_dev_base != nullptr && !is_quads &&
+        amp.size() <= 32 && !use_device_cell) {
+      TORCH_CHECK(false,
+                  "midtown: variable-cell CUDA graph capture requires an "
+                  "eager warmup for the current grid and Form-A settings; "
+                  "falling back to eager evaluation");
+    }
     if (use_device_cell) {
       if (std::getenv("SOG_MIDTOWN_DEBUG") != nullptr) {
         fprintf(stderr,
                 "[midtown] rebuild grid %dx%dx%d (device-cell%s) tilted=%d "
-                "form=%d bands=%zu\n",
+                "form=%d policy=%d bands=%zu\n",
                 nx, ny, nz, call_capturing ? ",graph" : "", int(tilted),
-                want_form, amp.size());
+                want_form, int(form_a_policy), amp.size());
       }
-      const char* nth_env = std::getenv("SOG_MIDTOWN_FORM_A_NTH");
-      const int nth = std::max(1, nth_env ? std::atoi(nth_env) : 8);
       const int upd_rc = sog_gpu_update_green_from_cell_f32(
           local.state, box_dev_base + 9 * f, static_cast<int>(amp.size()),
-          amp.data(), bw.data(), spline, want_form, nth);
+          amp.data(), bw.data(), spline, form_a_policy ? 1 : 0, nth);
       TORCH_CHECK(upd_rc == 0,
                   "midtown: GPU device-cell green update failed rc=", upd_rc);
       local.amp = amp;
       local.bw = bw;
       if (call_capturing) {
-        // Subsequent graph replays mutate `f_gp` and `d_geom` on the device
-        // without running host code; invalidate `local.cell` so any later
-        // eager call does not mistakenly assume `same_cell == true`.
+        // Subsequent graph replays mutate `f_gp`, `d_geom`, and `d_hinv` on
+        // the device without running host code; disable eager `same`-cache
+        // reuse so interleaved replay/eager calls always refresh the table.
+        local.graph_mutates_state = true;
         local.cell[0] = std::numeric_limits<double>::quiet_NaN();
       } else {
+        // Keep host-side metric/volume synchronized with `local.cell` so a
+        // subsequent eager call at the same cell using
+        // `sog_gpu_compute_dev_defer` never reads stale `s->metric`/`volume`.
+        sog_gpu_set_metric(local.state, Ainv, volume, tilted ? 1 : 0);
         for (int k = 0; k < 9; ++k) {
           local.cell[k] = c[k];
         }
@@ -861,17 +898,16 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
       TORCH_CHECK(!call_capturing || same_cell,
                   "midtown: variable-cell CUDA graph capture requires box in "
                   "pinned memory; falling back to eager evaluation");
-      // Exact variable-cell fast path: when only the cell (or kernel bands)
-      // changed while the grid dimensions (nx, ny, nz), spline, tilt mode and
-      // Form A/B selection are unchanged, recompute `f_gp` directly on the GPU
-      // using the cached cuFFT plans and (for Form A) cached <|W(k)|^2> symbol.
-      // Preserves exact 9-entry cell matching with zero host-side green rebuild
-      // and zero device synchronization.
+      // Exact variable-cell fast path: when the grid dimensions (nx, ny, nz)
+      // and spline are unchanged, recompute `f_gp` in-place on the GPU using
+      // the cached cuFFT plans and (for Form A) cached <|W(k)|^2> symbol.
+      // Keeping `f_gp` in-place avoids reallocating buffers that a live CUDA
+      // graph may still reference across ortho/tilted or Form A/B transitions.
       const bool can_fast_update =
           local.ready && !local.slab && !is_quads && local.nx == nx &&
           local.ny == ny && local.nz == nz && local.spline == spline &&
-          local.tilted == tilted && local.form == want_form &&
-          amp.size() <= 32 && sog_gpu_replicated_ready(local.state) != 0;
+          (!call_capturing || form_ready) && amp.size() <= 32 &&
+          sog_gpu_replicated_ready(local.state) != 0;
       // Invalidate cache readiness before mutating any resident GPU table so a
       // failed setup or Form-A conversion never leaves stale cache keys active.
       local.ready = false;
@@ -888,17 +924,21 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
               local.state, W, static_cast<int>(amp.size()), amp.data(),
               bw.data(), spline);
         } else {
-          const char* nth_env = std::getenv("SOG_MIDTOWN_FORM_A_NTH");
-          const int nth = std::max(1, nth_env ? std::atoi(nth_env) : 8);
           upd_rc = sog_gpu_update_green_ortho_f32(
               local.state, lx, ly, lz, static_cast<int>(amp.size()), amp.data(),
               bw.data(), spline, want_form, nth);
+          if (upd_rc == 0 && want_form == 1) {
+            local.has_form_a_win = true;
+            local.form_a_nth = nth;
+          }
         }
         TORCH_CHECK(upd_rc == 0,
                     "midtown: GPU green-table fast update failed rc=", upd_rc);
         sog_gpu_set_metric(local.state, Ainv, volume, tilted ? 1 : 0);
         local.amp = amp;
         local.bw = bw;
+        local.tilted = tilted;
+        local.form = want_form;
         for (int k = 0; k < 9; ++k) {
           local.cell[k] = c[k];
         }
@@ -959,6 +999,11 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         sog_gpu_setup_f32(local.state, nx, ny, nz, ge.data(), gf.data(),
                           gv.data());
         local.has_form_a_win = false;
+        local.form_a_nth = 0;
+        if (local.nx != nx || local.ny != ny || local.nz != nz || local.slab ||
+            is_quads) {
+          local.graph_mutates_state = false;
+        }
         TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
                     "midtown: GPU mesh/cuFFT plan setup failed for ", nx, "x",
                     ny, "x", nz);
@@ -970,28 +1015,31 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         // (18-78x on the same grid) and is small but nonzero at order 6; exact
         // inversion is the reference form and `SOG_MIDTOWN_FORM_A=0/1`
         // overrides.
-        const char* fa_env = std::getenv("SOG_MIDTOWN_FORM_A");
         const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
-        // QuadS is already the exact window inverse; converting it again with
-        // the CubeS2 symbol would apply the wrong deconvolution.
-        const bool form_a = !tilted && !is_quads &&
-                            (fa_env != nullptr ? std::atoi(fa_env) != 0 : true);
-        if (form_a) {
-          // nth must be >= 1: with 0 the theta loops never run, acc stays zero
-          // and w = 0 * inf is NaN, which the floor test then silently swallows
-          // while zeroing the whole reciprocal interaction.
-          const char* nth_env = std::getenv("SOG_MIDTOWN_FORM_A_NTH");
-          const int nth = std::max(1, nth_env ? std::atoi(nth_env) : 8);
-          const int fa_rc =
-              (amp.size() <= 32)
-                  ? sog_gpu_update_green_ortho_f32(
-                        local.state, lx, ly, lz, static_cast<int>(amp.size()),
-                        amp.data(), bw.data(), spline, /*use_form_a=*/1, nth)
-                  : sog_gpu_green_form_a(local.state, nord, nth, lx, ly, lz);
-          TORCH_CHECK(fa_rc == 0,
-                      "midtown: Form-A window symbol failed rc=", fa_rc);
-          if (amp.size() <= 32) {
+        if (form_a_policy) {
+          if (!tilted) {
+            const int fa_rc =
+                (amp.size() <= 32)
+                    ? sog_gpu_update_green_ortho_f32(
+                          local.state, lx, ly, lz, static_cast<int>(amp.size()),
+                          amp.data(), bw.data(), spline, /*use_form_a=*/1, nth)
+                    : sog_gpu_green_form_a(local.state, nord, nth, lx, ly, lz);
+            TORCH_CHECK(fa_rc == 0,
+                        "midtown: Form-A window symbol failed rc=", fa_rc);
+            if (amp.size() <= 32) {
+              local.has_form_a_win = true;
+              local.form_a_nth = nth;
+            }
+          } else if (amp.size() <= 32 && !call_capturing) {
+            // Precompute <|W(k)|^2> on a tilted warmup as well so capturing a
+            // CUDA graph at a tilted cell can dynamically switch to Form A when
+            // replaying an orthorhombic cell on the same mesh.
+            const int fa_rc =
+                sog_gpu_ensure_form_a_window_f32(local.state, spline, nth);
+            TORCH_CHECK(fa_rc == 0,
+                        "midtown: Form-A window symbol failed rc=", fa_rc);
             local.has_form_a_win = true;
+            local.form_a_nth = nth;
           }
         }
         local.form = want_form;
@@ -1259,6 +1307,8 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
     // Local spread runs sog_gpu_solve_f, i.e. the single-precision meshes.
     sog_gpu_setup_f32(local.state, nx, ny, nz, ge.data(), gf.data(), gv.data());
     local.has_form_a_win = false;
+    local.form_a_nth = 0;
+    local.graph_mutates_state = false;
     TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
                 "midtown local: GPU mesh/cuFFT plan setup failed for ", nx, "x",
                 ny, "x", nz);
@@ -1709,6 +1759,8 @@ ChargeSumOutputs midtown_sum_slab(const torch::Tensor& coord,
     sog_gpu_setup_slab(local.state, nx, ny, nz, YL, ZL, sge.data(), sgv.data(),
                        gn);
     local.has_form_a_win = false;
+    local.form_a_nth = 0;
+    local.graph_mutates_state = false;
     local.nx = nx;
     local.ny = ny;
     local.nz = nz;

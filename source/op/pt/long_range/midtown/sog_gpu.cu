@@ -6600,6 +6600,16 @@ __global__ void k_fill_gp_from_geom(int nh,
   }
 }
 
+extern "C" int sog_gpu_ensure_form_a_window_f32(SogGpuState* s,
+                                                int spline,
+                                                int nth) {
+  if (s == nullptr || s->slab_mode) {
+    return -1;
+  }
+  const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
+  return ensure_form_a_window(s, nord, nth);
+}
+
 extern "C" int sog_gpu_update_green_from_cell_f32(SogGpuState* s,
                                                   const double* d_cell9,
                                                   int n_bands,
