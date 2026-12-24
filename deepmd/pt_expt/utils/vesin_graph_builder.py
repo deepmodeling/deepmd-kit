@@ -42,7 +42,7 @@ from deepmd.pt_expt.utils.canonical_graph import (
     CanonicalGraph,
     canonical_graph_from_pairs,
 )
-from deepmd.pt_expt.utils.graph_builder import (
+from deepmd.pt_expt.utils.packed_coord import (
     packed_counts,
 )
 from deepmd.pt_expt.utils.vesin_neighbor_list import (

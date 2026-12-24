@@ -49,7 +49,7 @@ from deepmd.pt.utils.nv_nlist import (
 from deepmd.pt.utils.region import (
     normalize_coord,
 )
-from deepmd.pt_expt.utils.graph_builder import (
+from deepmd.pt_expt.utils.packed_coord import (
     packed_counts,
     pad_coordinates,
 )
