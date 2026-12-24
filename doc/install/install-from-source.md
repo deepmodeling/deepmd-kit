@@ -21,6 +21,18 @@ deepmd_source_dir=`pwd`
 
 ## Install the Python interface
 
+### CUDA requirements for PyTorch
+
+The NVIDIA driver provides access to the GPU. PyTorch CUDA wheels supply runtime libraries. A successful `torch.cuda.is_available()` check does not verify that you can compile CUDA code.
+
+Install the matching CUDA toolkit for CUDA source builds and jobs that compile CUDA code with PyTorch Inductor or C++ extensions. Use `pip install -v` to see source build warnings. Set `CUDA_HOME` in each job before starting Python, including in batch scripts and containers. Check the compiler and the toolkit path PyTorch sees:
+
+```sh
+export CUDA_HOME=/path/to/cuda
+"$CUDA_HOME/bin/nvcc" --version
+python -c 'from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)'
+```
+
 ### Install Backend's Python interface
 
 First, check the Python version on your machine.
@@ -190,8 +202,6 @@ Remove any conflicting CUDA paths (such as `-DCUDAToolkit_ROOT=...`) from `CMAKE
 CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_CUDA_COMPILER=\"$CUDACXX\"" SKBUILD_BUILD_DIR="" \
   DP_VARIANT=cuda DP_ENABLE_PYTORCH=1 DP_ENABLE_TENSORFLOW=0 python -m pip install -Cbuild-dir= .
 ```
-
-If a job compiles CUDA code at runtime, set `CUDA_HOME` in the job and check it with `python -c 'from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)'`.
 :::
 
 ::::
