@@ -803,14 +803,12 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     // Must mirror the default chosen at the rebuild below, or a rebuild in one
     // form would be reported as satisfying a request for the other.
     //
-    // Default: Form A on for every non-tilted midtown mesh, at both CubeS2
-    // orders.  `SOG_MIDTOWN_FORM_A=0/1` overrides either way; tilted cells have
-    // no measured window symbol and stay on Form B.
+    // Default: Form A on for every replicated CubeS2 mesh (both orthorhombic
+    // and triclinic), at both CubeS2 orders.  Because spreading and gathering
+    // run on the unit fractional grid, the measured window symbol <|W(m)|^2>
+    // depends only on (nx, ny, nz, nord, nth) and is independent of the cell
+    // matrix h.  `SOG_MIDTOWN_FORM_A=0/1` overrides either way.
     const char* fa_env_want = std::getenv("SOG_MIDTOWN_FORM_A");
-    // Tilt-independent Form-A policy for CubeS2: `k_fill_gp_from_geom` ignores
-    // `form_a_w2` whenever the live device cell is tilted and applies Form A
-    // whenever the live device cell is orthorhombic, so device-cell capture
-    // must gate on this policy rather than the host-time `!tilted` flag.
     const bool form_a_policy =
         !is_quads &&
         (fa_env_want != nullptr ? std::atoi(fa_env_want) != 0 : true);
@@ -819,7 +817,7 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
     // QuadS builds the exact window inverse directly (sog_green.h), so its
     // table is Form A by construction; the env switch above only governs the
     // CubeS2 variance subtraction.
-    const int want_form = (is_quads || (!tilted && form_a_policy)) ? 1 : 0;
+    const int want_form = (is_quads || form_a_policy) ? 1 : 0;
     const bool same = !local.graph_mutates_state && local.ready &&
                       !local.slab && local.form == want_form &&
                       local.nx == nx && local.ny == ny && local.nz == nz &&
@@ -922,15 +920,15 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         if (tilted) {
           upd_rc = sog_gpu_update_green_metric_f32(
               local.state, W, static_cast<int>(amp.size()), amp.data(),
-              bw.data(), spline);
+              bw.data(), spline, want_form, nth);
         } else {
           upd_rc = sog_gpu_update_green_ortho_f32(
               local.state, lx, ly, lz, static_cast<int>(amp.size()), amp.data(),
               bw.data(), spline, want_form, nth);
-          if (upd_rc == 0 && want_form == 1) {
-            local.has_form_a_win = true;
-            local.form_a_nth = nth;
-          }
+        }
+        if (upd_rc == 0 && want_form == 1) {
+          local.has_form_a_win = true;
+          local.form_a_nth = nth;
         }
         TORCH_CHECK(upd_rc == 0,
                     "midtown: GPU green-table fast update failed rc=", upd_rc);
@@ -1017,30 +1015,28 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         // overrides.
         const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
         if (form_a_policy) {
-          if (!tilted) {
-            const int fa_rc =
-                (amp.size() <= 32)
-                    ? sog_gpu_update_green_ortho_f32(
-                          local.state, lx, ly, lz, static_cast<int>(amp.size()),
-                          amp.data(), bw.data(), spline, /*use_form_a=*/1, nth)
-                    : sog_gpu_green_form_a(local.state, nord, nth, lx, ly, lz);
-            TORCH_CHECK(fa_rc == 0,
-                        "midtown: Form-A window symbol failed rc=", fa_rc);
-            if (amp.size() <= 32) {
-              local.has_form_a_win = true;
-              local.form_a_nth = nth;
-            }
-          } else if (amp.size() <= 32 && !call_capturing) {
-            // Precompute <|W(k)|^2> on a tilted warmup as well so capturing a
-            // CUDA graph at a tilted cell can dynamically switch to Form A when
-            // replaying an orthorhombic cell on the same mesh.
-            const int fa_rc =
-                sog_gpu_ensure_form_a_window_f32(local.state, spline, nth);
-            TORCH_CHECK(fa_rc == 0,
-                        "midtown: Form-A window symbol failed rc=", fa_rc);
-            local.has_form_a_win = true;
-            local.form_a_nth = nth;
+          int fa_rc = 0;
+          if (tilted) {
+            fa_rc = (amp.size() <= 32)
+                        ? sog_gpu_update_green_metric_f32(
+                              local.state, W, static_cast<int>(amp.size()),
+                              amp.data(), bw.data(), spline, /*use_form_a=*/1,
+                              nth)
+                        : sog_gpu_green_form_a(local.state, nord, nth, 1.0, 1.0,
+                                               1.0);
+          } else {
+            fa_rc = (amp.size() <= 32)
+                        ? sog_gpu_update_green_ortho_f32(
+                              local.state, lx, ly, lz,
+                              static_cast<int>(amp.size()), amp.data(),
+                              bw.data(), spline, /*use_form_a=*/1, nth)
+                        : sog_gpu_green_form_a(local.state, nord, nth, lx, ly,
+                                               lz);
           }
+          TORCH_CHECK(fa_rc == 0,
+                      "midtown: Form-A window symbol failed rc=", fa_rc);
+          local.has_form_a_win = true;
+          local.form_a_nth = nth;
         }
         local.form = want_form;
         sog_gpu_set_metric(local.state, Ainv, volume, tilted ? 1 : 0);

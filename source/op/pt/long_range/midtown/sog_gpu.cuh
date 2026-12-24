@@ -85,7 +85,9 @@ int sog_gpu_update_green_metric_f32(SogGpuState* s,
                                     int n_bands,
                                     const double* amp,
                                     const double* bw,
-                                    int spline);
+                                    int spline,
+                                    int use_form_a,
+                                    int nth);
 
 // Ensure the Form-A assignment-window symbol <|W(k)|^2> is resident on the
 // device for the current replicated grid without altering `f_gp`.

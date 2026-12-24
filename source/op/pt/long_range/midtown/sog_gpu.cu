@@ -6250,6 +6250,8 @@ __global__ void k_fill_gp_metric_f32(int nh,
                                      double c_fy,
                                      double c_fz,
                                      SogBandParams bands,
+                                     const double* form_a_w2,
+                                     double floor_rel,
                                      float2* gp) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t ntot = (size_t)nh * ny * nz;
@@ -6293,11 +6295,20 @@ __global__ void k_fill_gp_metric_f32(int nh,
     kfac += e;
     kfacv += e * bands.bw[m];
   }
-  const double fx = c_fx * mx;
-  const double fy = c_fy * my;
-  const double fz = c_fz * mz;
-  const double dc = exp(fx * fx + fy * fy + fz * fz);
-  gp[gi] = make_float2((float)(kfac * dc), (float)(kfacv * dc));
+  if (form_a_w2 != nullptr) {
+    const double w = form_a_w2[i];
+    if (!(w > floor_rel)) {
+      gp[gi] = make_float2(0.0f, 0.0f);
+      return;
+    }
+    gp[gi] = make_float2((float)(kfac / w), (float)(kfacv / w));
+  } else {
+    const double fx = c_fx * mx;
+    const double fy = c_fy * my;
+    const double fz = c_fz * mz;
+    const double dc = exp(fx * fx + fy * fy + fz * fz);
+    gp[gi] = make_float2((float)(kfac * dc), (float)(kfacv * dc));
+  }
 }
 
 // Convert the green table in place from Form B to Form A.  `nord` is the
@@ -6382,10 +6393,19 @@ extern "C" int sog_gpu_update_green_metric_f32(SogGpuState* s,
                                                int n_bands,
                                                const double* amp,
                                                const double* bw,
-                                               int spline) {
+                                               int spline,
+                                               int use_form_a,
+                                               int nth) {
   if (s == nullptr || s->slab_mode || s->f_gp == nullptr || n_bands <= 0 ||
       n_bands > kSogMaxFastBands) {
     return -1;
+  }
+  const int nord = (spline == SOG_CUBES2_6) ? 6 : 4;
+  if (use_form_a) {
+    const int rc = ensure_form_a_window(s, nord, nth);
+    if (rc != 0) {
+      return rc;
+    }
   }
   SogBandParams bp;
   bp.n_bands = n_bands;
@@ -6399,8 +6419,8 @@ extern "C" int sog_gpu_update_green_metric_f32(SogGpuState* s,
   }
   const int nx = s->nx, ny = s->ny, nz = s->nz, nh = nx / 2 + 1;
   const size_t nspec = (size_t)nh * ny * nz;
-  const double xi = (spline == SOG_CUBES2_6) ? sog_spline::kCubes2Xi6
-                                             : sog_spline::kCubes2Xi4;
+  const double xi = (nord == 6) ? sog_spline::kCubes2Xi6
+                                : sog_spline::kCubes2Xi4;
   const double two_pi_sq = (2.0 * M_PI) * (2.0 * M_PI);
   const double cm[3] = {0.5 * nx, 0.5 * ny, 0.5 * nz};
   double k_sq_max = 0.0;
@@ -6412,10 +6432,13 @@ extern "C" int sog_gpu_update_green_metric_f32(SogGpuState* s,
   const double c_fx = 2.0 * M_PI * xi / nx;
   const double c_fy = 2.0 * M_PI * xi / ny;
   const double c_fz = 2.0 * M_PI * xi / nz;
+  const char* fl = std::getenv("SOG_MIDTOWN_FORM_A_FLOOR");
+  const double floor_rel = fl ? std::atof(fl) : 1.0e-4;
   const int tb = 256;
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   k_fill_gp_metric_f32<<<(int)((nspec + tb - 1) / tb), tb, 0, stream>>>(
-      nh, nx, ny, nz, Wm, k_sq_max, c_fx, c_fy, c_fz, bp, s->f_gp);
+      nh, nx, ny, nz, Wm, k_sq_max, c_fx, c_fy, c_fz, bp,
+      use_form_a ? s->f_form_a_w2 : nullptr, floor_rel, s->f_gp);
   const cudaError_t ce = cudaGetLastError();
   return ce == cudaSuccess ? 0 : (-2000 + (int)ce);
 }
@@ -6562,11 +6585,20 @@ __global__ void k_fill_gp_from_geom(int nh,
       kfac += e;
       kfacv += e * bands.bw[m];
     }
-    const double fx = c_fx * mm[0];
-    const double fy = c_fy * mm[1];
-    const double fz = c_fz * mm[2];
-    const double dc = exp(fx * fx + fy * fy + fz * fz);
-    gp[gi] = make_float2((float)(kfac * dc), (float)(kfacv * dc));
+    if (form_a_w2 != nullptr) {
+      const double w = form_a_w2[i];
+      if (!(w > floor_rel)) {
+        gp[gi] = make_float2(0.0f, 0.0f);
+        return;
+      }
+      gp[gi] = make_float2((float)(kfac / w), (float)(kfacv / w));
+    } else {
+      const double fx = c_fx * mm[0];
+      const double fy = c_fy * mm[1];
+      const double fz = c_fz * mm[2];
+      const double dc = exp(fx * fx + fy * fy + fz * fz);
+      gp[gi] = make_float2((float)(kfac * dc), (float)(kfacv * dc));
+    }
     return;
   }
 
