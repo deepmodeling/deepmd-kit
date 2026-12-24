@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Testing of density-of-states models."""
 
+import numpy as np
+
 from deepmd.infer.model_test.base import (
     ChunkContext,
     ModelTester,
@@ -11,6 +13,7 @@ from deepmd.utils.data import (
 )
 from deepmd.utils.eval_metrics import (
     mae,
+    real_atom_mask,
     rmse,
 )
 
@@ -77,22 +80,33 @@ class DosTester(ModelTester):
         )
         dos = ret[0].reshape([nframes, dp.numb_dos])
 
+        # Virtual atoms (type -1) of padded mixed-type systems are not atoms
+        # of the frame, so they neither count towards Natoms nor enter the
+        # atomic metrics.
+        real_atoms = real_atom_mask(atype, nframes, natoms)
+        atom_counts = real_atoms.sum(axis=1)
+
         diff_dos = dos - test_data["dos"]
-        mae_dos = mae(diff_dos)
-        rmse_dos = rmse(diff_dos)
         errors: dict[str, tuple[float, float]] = {
-            "mae_dos": (mae_dos, dos.size),
-            "mae_dosa": (mae_dos / natoms, dos.size),
-            "rmse_dos": (rmse_dos, dos.size),
-            "rmse_dosa": (rmse_dos / natoms, dos.size),
+            "mae_dos": (mae(diff_dos), dos.size),
+            "rmse_dos": (rmse(diff_dos), dos.size),
         }
+        populated = atom_counts > 0
+        if np.any(populated):
+            # Normalize every frame by its own number of real atoms.
+            diff_dosa = diff_dos[populated] / atom_counts[populated, None]
+            errors["mae_dosa"] = (mae(diff_dosa), diff_dosa.size)
+            errors["rmse_dosa"] = (rmse(diff_dosa), diff_dosa.size)
 
         ados = None
         if self.atomic:
             ados = ret[1].reshape([nframes, natoms * dp.numb_dos])
-            diff_ados = ados - test_data["atom_dos"]
-            errors["mae_ados"] = (mae(diff_ados), ados.size)
-            errors["rmse_ados"] = (rmse(diff_ados), ados.size)
+            if np.any(populated):
+                diff_ados = (ados - test_data["atom_dos"]).reshape(
+                    [nframes, natoms, dp.numb_dos]
+                )[real_atoms]
+                errors["mae_ados"] = (mae(diff_ados), diff_ados.size)
+                errors["rmse_ados"] = (rmse(diff_ados), diff_ados.size)
 
         if context.detail_path is not None:
             _write_per_frame_details(
