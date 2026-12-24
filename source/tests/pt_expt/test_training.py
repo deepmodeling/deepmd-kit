@@ -504,11 +504,13 @@ class TestTraining(unittest.TestCase):
 
     def test_cuda_graph_default_and_fallback(self) -> None:
         """A dense descriptor keeps its ordinary step even on CUDA."""
-        config = normalize(
-            update_deepmd_input(_make_config(self.data_dir), warning=False)
+        config = update_deepmd_input(_make_config(self.data_dir), warning=False)
+        self.assertNotIn(
+            "enable_cuda_graph", normalize(copy.deepcopy(config))["training"]
         )
-        self.assertFalse(config["training"]["enable_cuda_graph"])
         config["training"]["enable_cuda_graph"] = True
+        config = normalize(config)
+        self.assertTrue(config["training"]["enable_cuda_graph"])
         trainer = get_trainer(config)
         self.addCleanup(trainer._close_data_systems)
         self.assertIsNone(trainer.cuda_graph)
