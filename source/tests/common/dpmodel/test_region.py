@@ -51,3 +51,14 @@ class TestRegion(unittest.TestCase):
                 np.testing.assert_allclose(
                     dists[ii][jj], expected, rtol=self.prec, atol=self.prec
                 )
+
+    def test_to_face_dist_left_handed(self) -> None:
+        # swapping two lattice vectors describes the same lattice with a
+        # negative determinant; the face distances must stay positive
+        expected = to_face_distance(self.cell)
+        left_handed = self.cell[..., [1, 0, 2], :]
+        self.assertLess(np.linalg.det(left_handed[0][0]), 0.0)
+        dists = to_face_distance(left_handed)
+        np.testing.assert_allclose(
+            dists, expected[..., [1, 0, 2]], rtol=self.prec, atol=self.prec
+        )
