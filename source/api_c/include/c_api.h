@@ -15,7 +15,7 @@ extern "C" {
 /** C API version. Bumped whenever the API is changed.
  * @since API version 22
  */
-#define DP_C_API_VERSION 32
+#define DP_C_API_VERSION 33
 
 /**
  * @brief Neighbor list.
@@ -552,6 +552,38 @@ extern void DP_DPA4ComputeCanonicalGraphGPU2(
     int64_t nall_nodes,
     int64_t edge_storage,
     void* stream);
+
+/**
+ * @brief Evaluate as in DP_DPA4ComputeCanonicalGraphGPU2 with an optional
+ * second per-node virial for a short-range, single-block compressed DPA4C
+ * model. A non-null d_pair_virial receives the sum of the center and
+ * neighbor contributions, in the same layout and units as d_atom_virial,
+ * which must also be provided as a separate, non-overlapping device buffer.
+ * Multiply by 1/2 for equal sharing.
+ * @since API version 33
+ */
+extern void DP_DPA4ComputeCanonicalGraphGPU3(
+    DP_DeepPot* dp,
+    double* d_atom_energy,
+    double* d_force,
+    double* d_virial,
+    double* d_atom_virial,
+    const int64_t* d_atype,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
+    const float* d_edge_vec,
+    const int64_t* d_destination_row_ptr,
+    const int64_t* d_source_row_ptr,
+    const int64_t* d_source_order,
+    const double* d_coord,
+    void* world,
+    const DP_HaloExchange* halo,
+    const double* box,
+    int64_t nloc,
+    int64_t nall_nodes,
+    int64_t edge_storage,
+    void* stream,
+    double* d_pair_virial);
 
 /**
  * @brief API 31 canonical GPU evaluation without a halo exchange plan.

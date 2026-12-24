@@ -8,6 +8,7 @@
 #include "BackendPlugin.h"
 #include "common.h"
 #include "device.h"
+#include "local_node_extent.h"
 
 using namespace deepmd;
 
@@ -786,6 +787,39 @@ void DeepPot::compute_canonical_graph_gpu(
     const std::int64_t nall_nodes,
     const std::int64_t edge_storage,
     void* stream) {
+  compute_canonical_graph_gpu(d_atom_energy, d_force, d_virial, d_atom_virial,
+                              d_atype, d_source, index_width, d_edge_vec,
+                              d_destination_row_ptr, d_source_row_ptr,
+                              d_source_order, d_coord, world, halo, box, nloc,
+                              nall_nodes, edge_storage, stream, nullptr);
+}
+
+void DeepPot::compute_canonical_graph_gpu(
+    double* d_atom_energy,
+    double* d_force,
+    double* d_virial,
+    double* d_atom_virial,
+    const std::int64_t* d_atype,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
+    const float* d_edge_vec,
+    const std::int64_t* d_destination_row_ptr,
+    const std::int64_t* d_source_row_ptr,
+    const std::int64_t* d_source_order,
+    const double* d_coord,
+    void* world,
+    const DP_HaloExchange* halo,
+    const double* box,
+    std::int64_t nloc,
+    std::int64_t nall_nodes,
+    std::int64_t edge_storage,
+    void* stream,
+    double* d_pair_virial) {
+  if (d_pair_virial && (!d_atom_virial || d_pair_virial == d_atom_virial)) {
+    throw deepmd_exception(
+        "Pair stress requires a separate per-atom virial buffer.");
+  }
+  PairVirial tally(d_edge_vec, d_pair_virial);
   dp->compute_canonical_graph_gpu(
       d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
       index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,

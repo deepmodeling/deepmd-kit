@@ -1272,15 +1272,15 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     d_model2loc = k_model2loc.template view<DeviceType>();
   }
 
-  // Scale the per-node virial into the host centroid tally in LAMMPS order.
+  // Scale the per-node virial into the host tally in LAMMPS order.
   // In the folded graph every model row already belongs to one local atom.
   // Omitted types contribute nothing and other pair styles may have tallied
   // into the same rows.
-  template <class Buffer, class PairKokkos>
+  template <int Width = 9, class Buffer, class PairKokkos>
   void add_atom_virials(
       const Kokkos::View<double*, DeviceType>& virial,
       const double scale,
-      double** cvatom,
+      double** tally,
       CompactCanonicalGhostFold<DeviceType, Buffer>& ghost_fold,
       PairKokkos* pair) {
     const int map9[9] = {0, 4, 8, 3, 6, 7, 1, 2, 5};
@@ -1300,8 +1300,8 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       auto host = Kokkos::subview(h_local_virial, rows);
       Kokkos::deep_copy(host, Kokkos::subview(virial, rows));
       for (int m = 0; m < nloc_model; ++m) {
-        double* row = cvatom[model2loc(m)];
-        for (int k = 0; k < 9; ++k) {
+        double* row = tally[model2loc(m)];
+        for (int k = 0; k < Width; ++k) {
           row[k] += scale * host(9 * m + map9[k]);
         }
       }
@@ -1313,17 +1313,17 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     auto host = Kokkos::create_mirror_view(virial);
     Kokkos::deep_copy(host, virial);
     const int nall = atom->nlocal + atom->nghost;
-    std::vector<double> values(static_cast<std::size_t>(9) * nall, 0.0);
+    std::vector<double> values(static_cast<std::size_t>(Width) * nall, 0.0);
     for (int m = 0; m < nnode_model; ++m) {
       const int i = model2loc(m);
-      for (int k = 0; k < 9; ++k) {
-        values[9 * i + k] = scale * host(9 * m + map9[k]);
+      for (int k = 0; k < Width; ++k) {
+        values[Width * i + k] = scale * host(9 * m + map9[k]);
       }
     }
-    ghost_fold.fold(comm, world, pair, values, 9);
+    ghost_fold.fold(comm, world, pair, values, Width);
     for (int i = 0; i < atom->nlocal; ++i) {
-      for (int k = 0; k < 9; ++k) {
-        cvatom[i][k] += values[9 * i + k];
+      for (int k = 0; k < Width; ++k) {
+        tally[i][k] += values[Width * i + k];
       }
     }
   }

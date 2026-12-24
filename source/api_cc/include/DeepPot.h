@@ -1041,6 +1041,30 @@ class DeepPot : public DeepBaseModel {
                                    const std::int64_t edge_storage,
                                    void* stream = nullptr);
 
+  /** As above, also returning the summed center and neighbor virials
+   * in d_pair_virial (same layout as d_atom_virial) for single-block,
+   * short-range compressed DPA4C. The two device buffers must not overlap. */
+  void compute_canonical_graph_gpu(double* d_atom_energy,
+                                   double* d_force,
+                                   double* d_virial,
+                                   double* d_atom_virial,
+                                   const std::int64_t* d_atype,
+                                   const void* d_source,
+                                   DP_CanonicalIndexWidth index_width,
+                                   const float* d_edge_vec,
+                                   const std::int64_t* d_destination_row_ptr,
+                                   const std::int64_t* d_source_row_ptr,
+                                   const std::int64_t* d_source_order,
+                                   const double* d_coord,
+                                   void* world,
+                                   const DP_HaloExchange* halo,
+                                   const double* box,
+                                   std::int64_t nloc,
+                                   std::int64_t nall_nodes,
+                                   std::int64_t edge_storage,
+                                   void* stream,
+                                   double* d_pair_virial);
+
   int dim_chg_spin() const;
 
   /**

@@ -16,4 +16,14 @@ std::int64_t LocalNodeExtent::lookup(const void* counts,
              ? std::min(current_.rows, fallback)
              : fallback;
 }
+
+thread_local PairVirial* PairVirial::current_ = nullptr;
+PairVirial::PairVirial(const void* edges, double* output)
+    : output(output), edges_(edges), previous_(current_) {
+  current_ = output ? this : nullptr;
+}
+PairVirial::~PairVirial() { current_ = previous_; }
+PairVirial* PairVirial::lookup(const void* edges) {
+  return current_ && current_->edges_ == edges ? current_ : nullptr;
+}
 }  // namespace deepmd

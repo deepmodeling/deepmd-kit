@@ -23,4 +23,23 @@ class LocalNodeExtent {
   const Bound previous_;
   static thread_local Bound current_;
 };
+
+// Request a second endpoint tally from the operator in a frozen graph.
+// Match the exact edge buffer, including when models are called recursively.
+class PairVirial {
+ public:
+  PairVirial(const void* edges, double* output);
+  ~PairVirial();
+  PairVirial(const PairVirial&) = delete;
+  PairVirial& operator=(const PairVirial&) = delete;
+  static PairVirial* lookup(const void* edges);
+
+  double* const output;
+  bool written = false;
+
+ private:
+  const void* const edges_;
+  PairVirial* const previous_;
+  static thread_local PairVirial* current_;
+};
 }  // namespace deepmd

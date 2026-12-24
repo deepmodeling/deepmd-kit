@@ -2969,6 +2969,16 @@ dpa4c_canonical_compress_energy_force(
                       has_spin ? &spin_terms : nullptr,
                       atom_virial ? &source_terms : nullptr, nullptr, energy,
                       atom_energy, force, virial, atom_virial_output);
+  // Each directed edge contributes once at its center and once at its
+  // neighbor. LAMMPS scales the sum by one half for stress/atom.
+  if (atom_virial && !block_virial.defined()) {
+    if (auto* pair = deepmd::PairVirial::lookup(edge_vec.data_ptr())) {
+      torch::from_blob(pair->output, {node_count, 9}, f64)
+          .copy_(node_virial)
+          .add_(atom_virial_output.view({node_count, 9}));
+      pair->written = true;
+    }
+  }
   if (block_virial.defined() && atom_virial) {
     atom_virial_output.add_(block_virial.reshape({node_count, 3, 3}));
   }

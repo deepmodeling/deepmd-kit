@@ -119,6 +119,7 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
   Kokkos::View<double*, DeviceType> d_atom_energy;  // (nlocal)
   Kokkos::View<double*, DeviceType> d_out_force;    // (3 * nnode_model)
   Kokkos::View<double*, DeviceType> d_atom_virial;  // (9 * nnode_model)
+  Kokkos::View<double*, DeviceType> d_pair_virial;
   // Virial of the evaluation: the compact canonical artifact returns it for
   // the whole graph alongside the per-node outputs, and output_virial() sums
   // it from the per-node virial of the edge-input form.

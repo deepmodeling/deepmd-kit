@@ -471,17 +471,19 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
                "pair style deepmd/kk cannot execute this model input schema.");
   }
   ev_init(eflag, vflag);
-  if (vflag_atom) {
+  if (vflag_atom && (!canonical_graph || canonical_halo || long_range)) {
     error->all(FLERR,
-               "6-element atomic virial is not supported. Use compute "
-               "centroid/stress/atom command for 9-element atomic virial.");
+               "Pair stress requires a single-block, short-range compressed "
+               "DPA4C model with atomic virials. Use centroid/stress/atom "
+               "for the nine-component tally.");
   }
 
   const int nlocal = atom->nlocal;
   int nedge = 0;
   // The source CSR feeds the source-attributed per-atom virial, and every
   // force assembly of an artifact that groups edges by source.
-  const bool source_csr = canonical_source_csr || cvflag_atom;
+  const bool atom_tally = vflag_atom || cvflag_atom;
+  const bool source_csr = canonical_source_csr || atom_tally;
   int model_rows = 0;
   if (canonical_graph) {
     // Keep the exact node extent for source-attributed atomic virials.
@@ -513,6 +515,10 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
         "deepmd/kk:out_force", 3 * static_cast<std::size_t>(model_rows));
     d_atom_virial = Kokkos::View<double*, DeviceType>(
         "deepmd/kk:atom_virial", 9 * static_cast<std::size_t>(model_rows));
+  }
+  if (vflag_atom && d_pair_virial.extent(0) < d_atom_virial.extent(0)) {
+    d_pair_virial = Kokkos::View<double*, DeviceType>("deepmd/kk:pair_virial",
+                                                      d_atom_virial.extent(0));
   }
 
   // Runtime frame (fparam) and per-atom (aparam) parameters, built per step
@@ -651,7 +657,8 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
             source_csr ? compact_graph.d_source_row_ptr.data() : nullptr,
             source_csr ? compact_graph.d_source_order.data() : nullptr,
             coord_ptr, world_ptr, model_halo, cell_ptr, nloc_m, model_rows,
-            compact_graph.storage_count, model_stream);
+            compact_graph.storage_count, model_stream,
+            atom_virial && vflag_atom ? d_pair_virial.data() : nullptr);
       } else if (edge_vec_fp32) {
         model.compute_edges_gpu(d_atom_energy.data(), d_out_force.data(),
                                 d_atom_virial.data(), coord_ptr,
@@ -669,7 +676,7 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
       error->one(FLERR, e.what());
     }
   };
-  evaluate(deep_pot, cvflag_atom ? d_atom_virial.data() : nullptr);
+  evaluate(deep_pot, atom_tally ? d_atom_virial.data() : nullptr);
 
   // === Scatter the model-node forces onto their atoms ===
   // ``model2loc`` maps a model node back to its LAMMPS atom (the identity when
@@ -749,6 +756,11 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
     compact_graph.add_atom_virials(d_atom_virial,
                                    scale[1][1] * ener_unit_cvt_factor, cvatom,
                                    ghost_fold, this);
+  }
+  if (vflag_atom) {
+    compact_graph.template add_atom_virials<6>(
+        d_pair_virial, 0.5 * scale[1][1] * ener_unit_cvt_factor, vatom,
+        ghost_fold, this);
   }
 
   // === Evaluate the further models of an ensemble ===

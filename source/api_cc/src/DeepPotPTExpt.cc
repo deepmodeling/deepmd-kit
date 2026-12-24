@@ -2982,6 +2982,7 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       canonical_execution_ = std::make_unique<ptexpt::CanonicalExecution>();
     }
     auto& execution = *canonical_execution_;
+    auto* pair_virial = PairVirial::lookup(d_edge_vec);
     execution.prepare(!reads_halo && !long_range, nloc, nall_nodes, stream,
                       opt_i64);
     const auto rows = execution.rows;
@@ -3055,6 +3056,10 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       }
       ptexpt::copy_results(targets, results, nall_nodes);
       if (d_atom_virial != nullptr) {
+        if (pair_virial && !pair_virial->written) {
+          throw deepmd::deepmd_exception(
+              "Pair stress requires a single-block compressed DPA4C model.");
+        }
         torch::from_blob(d_atom_virial, {nall_nodes, 9}, opt_f64)
             .copy_(output["atom_virial"].reshape({nall_nodes, 9}));
       }
@@ -3091,6 +3096,9 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
           execution.key(d_atom_energy, d_force, d_virial, d_atom_virial,
                         d_atype, d_source, d_edge_vec, d_destination_row_ptr,
                         source_row_data, source_order_data);
+      if (pair_virial) {
+        key.push_back(ptexpt::address_key(pair_virial->output));
+      }
       if (long_range) {
         key.push_back(ptexpt::address_key(d_coord));
         key.push_back(ptexpt::address_key(cell.data_ptr()));
