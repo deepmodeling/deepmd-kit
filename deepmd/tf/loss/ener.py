@@ -870,7 +870,8 @@ class EnerSpinLoss(Loss):
         if self.has_fr:
             results["rmse_fr"] = np.sqrt(error_fr)
         if self.has_fm:
-            results["rmse_fm"] = np.sqrt(error_fm)
+            magnetic = natoms[0] - sum(natoms[2 : 2 + len(self.use_spin)])
+            results["rmse_fm"] = np.sqrt(error_fm) if magnetic else None
         if self.has_v:
             results["rmse_v"] = np.sqrt(error_v) / natoms[0]
         return results

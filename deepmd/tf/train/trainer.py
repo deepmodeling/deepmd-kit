@@ -826,26 +826,24 @@ class DPTrainer:
     ) -> dict | None:
         if single_batch_list is None:
             return None
-        numb_batch = len(single_batch_list)
-        sum_results = {}  # sum of losses on all atoms
-        sum_natoms = 0
-        for i in range(numb_batch):
-            batch = single_batch_list[i]
-            natoms = batch["natoms_vec"]
+        totals = {}
+        weights = {}
+        for batch in single_batch_list:
             feed_dict = get_feed_dict_func(batch, is_training=False)
-            results = loss.eval(sess, feed_dict, natoms)
-
-            for k, v in results.items():
-                if k == "natoms":
-                    sum_natoms += v
-                else:
-                    sum_results[k] = sum_results.get(k, 0.0) + v * results["natoms"]
-        single_results = {
-            prefix + k: v / sum_natoms
-            for k, v in sum_results.items()
-            if not k == "natoms"
+            results = loss.eval(sess, feed_dict, batch["natoms_vec"])
+            for key, value in results.items():
+                if key == "natoms":
+                    continue
+                # Missing observations carry no weight. Numerical failures still propagate.
+                totals.setdefault(key, 0.0)
+                weights.setdefault(key, 0)
+                if value is not None:
+                    totals[key] += value * results["natoms"]
+                    weights[key] += results["natoms"]
+        return {
+            prefix + key: total / weights[key] if weights[key] else np.nan
+            for key, total in totals.items()
         }
-        return single_results
 
     def get_evaluation_results(self, batch_list: list) -> dict:
         avg_results = self.eval_single_list(

@@ -4,6 +4,7 @@ import os
 import unittest
 
 import numpy as np
+import pytest
 
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
@@ -208,7 +209,8 @@ class TestInitFrzModelR(unittest.TestCase):
         )
 
 
-def test_spin_validation_without_magnetic_atoms(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_spin_validation_without_magnetic_atoms(tmp_path, monkeypatch, mixed):
     """Validation can omit every magnetic and virtual atom type."""
     monkeypatch.chdir(tmp_path)
     system = tests_path / "model_spin"
@@ -225,10 +227,26 @@ def test_spin_validation_without_magnetic_atoms(tmp_path, monkeypatch):
         np.save(data / f"{key}.npy", array)
     config = j_loader(str(tests_path / "test_model_spin.json"))
     training = config["training"]
-    training["training_data"]["systems"] = [str(system)]
+    training["training_data"]["systems"] = [str(system if mixed else validation)]
     training["validation_data"]["systems"] = [str(validation)]
+    if mixed:
+        # Include the training frame as the only magnetic validation reference.
+        validate = DPTrainer.valid_on_the_fly
+
+        def validate_mixed(self, fp, train_batches, valid_batches, **kwargs):
+            validate(self, fp, train_batches, valid_batches + train_batches, **kwargs)
+
+        monkeypatch.setattr(DPTrainer, "valid_on_the_fly", validate_mixed)
     training.update(numb_steps=1, disp_freq=1)
     config["loss"]["type"] = "ener_spin"
     (tmp_path / "input.json").write_text(json.dumps(config))
     run_dp("dp --tf train input.json")
-    assert np.isfinite(np.loadtxt(tmp_path / "lcurve.out", ndmin=2)[:, 1:3]).all()
+    curve = np.genfromtxt("lcurve.out", names=True, ndmin=1)
+    for key in ("rmse_val", "rmse_trn"):
+        assert np.isfinite(curve[key]).all()
+    if mixed:
+        assert np.isfinite(curve["rmse_fm_trn"]).all()
+        np.testing.assert_array_equal(curve["rmse_fm_val"], curve["rmse_fm_trn"])
+    else:
+        assert np.isnan(curve["rmse_fm_val"]).all()
+        assert np.isnan(curve["rmse_fm_trn"]).all()
