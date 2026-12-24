@@ -124,7 +124,7 @@ def test_compiled_model_uses_runtime_graph_method():
     box = torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 3, 3) * 8.0
     with (
         patch(
-            "deepmd.pt_expt.utils.graph_builder.build_neighbor_graph_for_method",
+            "deepmd.pt_expt.model.batch_graph.build_neighbor_graph_for_method",
             side_effect=BuilderCalled,
         ) as builder,
         patch(
