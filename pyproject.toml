@@ -89,7 +89,7 @@ nvalchemi-ops = [
 [tool.deepmd_build_backend.extra-includes]
 torch = ["nvalchemi-ops"]
 nvalchemi = ["nvalchemi-toolkit", "nvalchemi-ops"]
-test = ["nvalchemi-toolkit", "nvalchemi-ops"]
+test = ["nvalchemi-ops"]
 
 # Optional dependencies organized along three orthogonal axes:
 #   1. ML backends: cpu, gpu (TensorFlow), torch, jax

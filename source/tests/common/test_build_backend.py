@@ -266,15 +266,15 @@ def test_dynamic_metadata_shared_extras_and_orthogonal_cuda(
     ):
         assert extras[required_extra], f"Extra {required_extra!r} must not be empty"
 
-    # Shared nvalchemi requirements expand flat across torch, nvalchemi, and test.
+    # Generic tests use the graph operators, not the toolkit's dynamics stack.
     assert any(Requirement(s).name == "nvalchemi-toolkit-ops" for s in extras["torch"])
     assert {Requirement(s).name for s in extras["nvalchemi"]} == {
         "nvalchemi-toolkit",
         "nvalchemi-toolkit-ops",
     }
-    assert {"nvalchemi-toolkit", "nvalchemi-toolkit-ops"} <= {
-        Requirement(s).name for s in extras["test"]
-    }
+    test_requirements = {Requirement(s).name for s in extras["test"]}
+    assert "nvalchemi-toolkit-ops" in test_requirements
+    assert "nvalchemi-toolkit" not in test_requirements
     for extra_name in ("torch", "nvalchemi", "cu12", "cu13", "test"):
         assert all(Requirement(s).name != "warp-lang" for s in extras[extra_name])
 

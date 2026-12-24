@@ -96,7 +96,11 @@ jobs:
       - run: |
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
           export TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
-          source/install/uv_with_retry.sh pip install --system -v --group pin_pytorch_gpu -e .[gpu,test,lmp,cu12,torch,jax] mpi4py --reinstall-package deepmd-kit
+          extras=gpu,test,lmp,cu12,torch,jax
+          if [[ "${{ matrix.shard }}" == pt_expt-other ]]; then
+            extras+=,nvalchemi
+          fi
+          source/install/uv_with_retry.sh pip install --system -v --group pin_pytorch_gpu -e ".[$extras]" mpi4py --reinstall-package deepmd-kit
           # See https://github.com/jax-ml/jax/issues/29042
           source/install/uv_with_retry.sh pip install --system -U 'nvidia-cublas-cu12>=12.9.0.13'
         env:
