@@ -3032,6 +3032,10 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
                       halo != nullptr ? ptexpt::halo_tensors(*halo, device,
                                                              nloc, nall_nodes)
                                       : ptexpt::empty_halo(device)));
+      if (pair_virial && !pair_virial->written) {
+        throw deepmd::deepmd_exception(
+            "Pair stress requires a single-block compressed DPA4C model.");
+      }
       auto atom_energy = output["atom_energy"]
                              .reshape({nall_nodes})
                              .slice(0, 0, rows)
@@ -3056,10 +3060,6 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       }
       ptexpt::copy_results(targets, results, nall_nodes);
       if (d_atom_virial != nullptr) {
-        if (pair_virial && !pair_virial->written) {
-          throw deepmd::deepmd_exception(
-              "Pair stress requires a single-block compressed DPA4C model.");
-        }
         torch::from_blob(d_atom_virial, {nall_nodes, 9}, opt_f64)
             .copy_(output["atom_virial"].reshape({nall_nodes, 9}));
       }

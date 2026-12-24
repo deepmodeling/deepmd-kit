@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "DeepPot.h"
 
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 
@@ -815,9 +816,17 @@ void DeepPot::compute_canonical_graph_gpu(
     std::int64_t edge_storage,
     void* stream,
     double* d_pair_virial) {
-  if (d_pair_virial && (!d_atom_virial || d_pair_virial == d_atom_virial)) {
-    throw deepmd_exception(
-        "Pair stress requires a separate per-atom virial buffer.");
+  if (d_pair_virial) {
+    const auto a = reinterpret_cast<std::uintptr_t>(d_atom_virial);
+    const auto b = reinterpret_cast<std::uintptr_t>(d_pair_virial);
+    // Count complete rows between the two starts without adding byte sizes
+    // to device addresses.
+    const auto rows = (a < b ? b - a : a - b) / (9 * sizeof(double));
+    if (!d_atom_virial ||
+        (nall_nodes > 0 && rows < static_cast<std::uint64_t>(nall_nodes))) {
+      throw deepmd_exception(
+          "Pair stress requires a separate per-atom virial buffer.");
+    }
   }
   PairVirial tally(d_edge_vec, d_pair_virial);
   dp->compute_canonical_graph_gpu(
