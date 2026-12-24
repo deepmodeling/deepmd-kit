@@ -62,9 +62,10 @@ def _pad_ragged(atype: torch.Tensor, counts: torch.Tensor, labels: dict) -> tupl
             "atom_pref",
             "atom_ener_coeff",
         ):
-            length = frames if key in ("energy", "virial") else nodes
+            # Per-atom weights may arrive flat with three entries per atom.
+            rows, capacity = (nf, frames) if key in ("energy", "virial") else (n, nodes)
             padded[key] = torch.nn.functional.pad(
-                value.reshape(len(value), -1), (0, 0, 0, length - len(value))
+                value.reshape(rows, -1), (0, 0, 0, capacity - rows)
             )
     padded["frame_mask"] = (
         torch.arange(frames, dtype=torch.int64, device=atype.device) < nf

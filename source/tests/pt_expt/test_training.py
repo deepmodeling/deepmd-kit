@@ -529,6 +529,7 @@ class TestTraining(unittest.TestCase):
         }
         config["model"]["fitting_net"]["precision"] = "float32"
         config["learning_rate"]["decay_steps"] = 2
+        config["loss"].update(start_pref_pf=1.0, limit_pref_pf=1.0, use_default_pf=True)
         config["training"]["training_data"]["batch_size"] = 2
         config = normalize(update_deepmd_input(config, warning=False))
         eager = get_trainer(copy.deepcopy(config))
@@ -550,6 +551,14 @@ class TestTraining(unittest.TestCase):
                 inputs["n_node"] = inputs["atype"].new_tensor([len(inputs["atype"])])
                 inputs["coord"] = inputs["coord"].reshape(-1, 3)
                 labels["force"] = labels["force"].reshape(-1, 3)
+                # LMDB repeats each atom's force weight on the flat axis.
+                labels["atom_pref"] = torch.linspace(
+                    0.5,
+                    1.5,
+                    len(inputs["atype"]),
+                    device=inputs["atype"].device,
+                    dtype=labels["force"].dtype,
+                ).repeat_interleave(3)
             losses = []
             for trainer in (eager, replay):
                 task = trainer.select_task(trainer.training_tasks)
