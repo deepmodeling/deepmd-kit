@@ -1042,6 +1042,10 @@ class Trainer:
                 # out of the graph would hang the reducer rather than fail, so
                 # an optional branch added later has to be checked against
                 # this assumption before it ships.
+                # Empty compression slots have no backward path for DDP to reduce.
+                for parameter in self.wrapper.parameters():
+                    if parameter.numel() == 0:
+                        parameter.requires_grad_(False)
                 self.wrapper = DDP(
                     self.wrapper,
                     device_ids=[LOCAL_RANK],
@@ -2487,7 +2491,17 @@ def get_loss(
                 )
     if loss_type in {"ener", "ener_hess"}:
         loss_params["starter_learning_rate"] = start_lr
-        return EnergyStdLoss(**loss_params)
+        loss = EnergyStdLoss(**loss_params)
+        if isinstance(fitting, EnergyFittingNetDirect):
+            if not (loss.has_f or loss.has_pf or loss.has_gf):
+                raise ValueError(
+                    "Direct force fitting requires a force loss. Use ener for energy-only training."
+                )
+            if fitting.return_energy and not (loss.has_e or loss.has_ae):
+                raise ValueError(
+                    "direct_force_ener requires an energy loss. Use direct_force for force-only training."
+                )
+        return loss
     elif loss_type == "dens":
         loss_params["starter_learning_rate"] = start_lr
         return DeNSLoss(**loss_params)

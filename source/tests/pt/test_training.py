@@ -387,10 +387,18 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                 )
                 atype = torch.tensor([[0, 1]], device=device)
                 model.zero_grad(set_to_none=True)
-                output = model(coord, atype)
-                loss = output["force"].sum()
-                if kind == "direct_force_ener":
-                    loss = loss + output["energy"].sum()
+                _, loss, _ = trainer.loss(
+                    {"coord": coord, "atype": atype},
+                    model,
+                    {
+                        "energy": coord.new_zeros((1, 1)),
+                        "force": torch.zeros_like(coord),
+                        "find_energy": 1.0,
+                        "find_force": 1.0,
+                    },
+                    natoms=2,
+                    learning_rate=trainer.loss.starter_learning_rate,
+                )
                 loss.backward()
                 for name, param in model.get_fitting_net().named_parameters():
                     if param.requires_grad:
@@ -427,6 +435,20 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                     self.assertTrue(np.isnan(virial).all())
                 with self.assertRaisesRegex(ValueError, "direct force"):
                     DeepPot(path, nlist_backend="vesin")
+
+    def test_direct_force_requires_supervised_outputs(self):
+        for term, message in (("e", "energy loss"), ("f", "force loss")):
+            with self.subTest(term=term):
+                config = deepcopy(self.config)
+                config["model"]["fitting_net"] = {
+                    "type": "direct_force_ener",
+                    "neuron": [8],
+                }
+                config["loss"].update(start_pref_v=0, limit_pref_v=0)
+                config["loss"][f"start_pref_{term}"] = 0
+                config["loss"][f"limit_pref_{term}"] = 0
+                with self.assertRaisesRegex(ValueError, message):
+                    get_trainer(normalize(config))
 
     def test_direct_force_incompatible_inputs(self):
         for key in (
