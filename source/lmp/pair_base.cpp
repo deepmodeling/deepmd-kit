@@ -560,7 +560,7 @@ void PairDeepBaseModel::write_restart(FILE*) {
 }
 
 void PairDeepBaseModel::init_style() {
-  model_deviation.start_run();
+  model_deviation.invalidate_neighbors();
 #if LAMMPS_VERSION_NUMBER >= 20220324
   neighbor->add_request(this, NeighConst::REQ_FULL);
 #else

@@ -151,9 +151,8 @@ bool ModelDeviation::due() const {
 }
 
 int ModelDeviation::ensemble_ago() {
-  // The count of neighbor builds identifies the list in use within a run;
-  // unlike the step of the last build, it does not repeat after a reset of
-  // the step, and start_run() forgets it when a run restarts the count.
+  // The build counter, unlike the step of the last build, survives a
+  // timestep reset. A compact-list invalidation clears evaluated_builds.
   const int ago = evaluated_builds == neighbor->ncalls ? neighbor->ago : 0;
   evaluated_builds = neighbor->ncalls;
   return ago;

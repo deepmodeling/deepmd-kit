@@ -51,11 +51,9 @@ class PairDeepMD : public PairDeepBaseModel {
 
  protected:
   virtual int model_device() { return get_node_rank(); }
+  GlobalAtomCount global_atoms;
   // The first model of the ensemble, which drives the dynamics, and the
   // others, evaluated at the steps that write the model deviation.
-  GlobalAtomCount global_atoms;
-  std::vector<unsigned char> model_membership;
-  int update_model_count(const std::vector<int>& types, int nlocal);
   deepmd_compat::DeepPot deep_pot;
   std::deque<deepmd_compat::DeepPot> ensemble;
   // Assemble the send/recv swap metadata (a comm-only neighbor list; its

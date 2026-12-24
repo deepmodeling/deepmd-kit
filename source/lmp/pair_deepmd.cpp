@@ -131,35 +131,6 @@ PairDeepMD::~PairDeepMD() {
   // Ensure base class destructor is called
 }
 
-// A type edit can change the model's node set while the physical
-// neighbor list remains valid. Refresh its compact indices on every rank
-// before evaluating the shared condition, including on an empty rank.
-int PairDeepMD::update_model_count(const std::vector<int>& types, int nlocal) {
-  const bool distributed = comm->nprocs > 1;
-  int owned = nlocal;
-  int ago = neighbor->ago;
-  if (global_atoms.needs_membership()) {
-    int changed = model_membership.size() != types.size();
-    model_membership.resize(types.size());
-    owned = 0;
-    for (std::size_t i = 0; i < types.size(); ++i) {
-      const bool member = types[i] >= 0;
-      changed |= member != model_membership[i];
-      model_membership[i] = member;
-      owned += member && i < static_cast<std::size_t>(nlocal);
-    }
-    if (distributed && ago != 0) {
-      MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_MAX, world);
-    }
-    if (changed) {
-      ago = 0;
-    }
-  }
-  global_atoms.update(deep_pot, ensemble, atom->natoms, owned, world,
-                      distributed, ago == 0);
-  return ago;
-}
-
 double PairDeepMD::eval_energy_with_fparam(
     const std::vector<double>& fparam_override) {
   if (!ensemble.empty()) {
@@ -243,7 +214,9 @@ double PairDeepMD::eval_energy_with_fparam(
     }
 #endif
   }
-  const int ago = update_model_count(dtype, nlocal);
+  const int ago =
+      global_atoms.update_host(deep_pot, ensemble, atom->natoms, dtype, nlocal,
+                               neighbor->ago, world, comm->nprocs > 1);
 
   if (do_ghost) {
     if (!list) {
@@ -369,7 +342,12 @@ void PairDeepMD::compute(int eflag, int vflag) {
     make_fparam_from_fix(fparam);
   }
 
-  const int ago = update_model_count(dtype, nlocal);
+  const int ago =
+      global_atoms.update_host(deep_pot, ensemble, atom->natoms, dtype, nlocal,
+                               neighbor->ago, world, comm->nprocs > 1);
+  if (ago == 0) {
+    model_deviation.invalidate_neighbors();
+  }
   if (do_ghost) {
     auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
         comm, error, &world, list);
@@ -823,19 +801,12 @@ void PairDeepMD::coeff(int narg, char** arg) {
     // than the system has atom types (e.g. a periodic-table pretrained or
     // fine-tuned model), that positional mapping may mislabel the species, so
     // warn and recommend naming the elements explicitly.
-    std::string type_map_str;
-    deep_pot.get_type_map(type_map_str);
-    std::istringstream iss(type_map_str);
-    std::string type_name;
-    int model_ntypes = 0;
-    while (iss >> type_name) {
-      ++model_ntypes;
-    }
-    if (model_ntypes > n) {
+    numb_types = deep_pot.numb_types();
+    if (numb_types > n) {
       error->warning(
           FLERR, "pair_coeff * * maps the system atom types onto the first " +
                      std::to_string(n) + " of the model's " +
-                     std::to_string(model_ntypes) +
+                     std::to_string(numb_types) +
                      " element types; list the elements explicitly, e.g. "
                      "pair_coeff * * O H, to avoid a possible mislabeling.");
     }
@@ -883,14 +854,14 @@ void PairDeepMD::coeff(int narg, char** arg) {
       iarg += 1;
     }
     numb_types = type_idx_map.size();
-    if (numb_types < n) {
-      type_idx_map.resize(n);
-      for (int ii = numb_types; ii < n; ++ii) {
-        type_idx_map[ii] = -1;
-      }
-    }
   }
+  // Check positional indices before treating those outside every model as
+  // NULL. The compact graph and the global count must select the same atoms.
   check_ensemble_types(type_idx_map, deep_pot, ensemble, error);
+  if (numb_types < n) {
+    type_idx_map.resize(n);
+    std::fill(type_idx_map.begin() + numb_types, type_idx_map.end(), -1);
+  }
   for (int i = ilo; i <= ihi; i++) {
     for (int j = MAX(jlo, i); j <= jhi; j++) {
       setflag[i][j] = 1;

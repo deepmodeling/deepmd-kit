@@ -28,7 +28,6 @@ namespace deepmd_compat = deepmd;
 namespace deepmd_compat = deepmd::hpp;
 #endif
 
-#include <cstdint>
 #include <deque>
 #include <string>
 #include <vector>
@@ -98,15 +97,12 @@ class PairDPA4Spin : public Pair {
   // model deviation of the current step.
   void write_model_deviation();
 
-  int update_model_count(const std::vector<int>& types, int nlocal);
-
   std::vector<double> fparam, aparam;
   std::string frame_compute_id, frame_fix_id, atom_compute_id, atom_fix_id;
   int frame_fix_index = -1;
+  GlobalAtomCount global_atoms;
   // The first model of the ensemble, which drives the dynamics, and the
   // others, evaluated at the steps that write the model deviation.
-  GlobalAtomCount global_atoms;
-  std::vector<std::uint8_t> model_membership;
   deepmd_compat::DeepSpin deep_spin;
   std::deque<deepmd_compat::DeepSpin> ensemble;
   ModelDeviation model_deviation;

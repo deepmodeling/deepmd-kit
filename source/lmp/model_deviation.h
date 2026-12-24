@@ -60,9 +60,9 @@ class ModelDeviation : protected Pointers {
              double ener_unit_cvt_factor,
              double force_unit_cvt_factor);
 
-  // Forget the neighbor list the further models hold, at the start of every
-  // run, whose neighbor builds LAMMPS counts afresh.
-  void start_run() { evaluated_builds = -1; }
+  // A run restart resets the LAMMPS build counter. A membership edit can
+  // invalidate the compact list between output steps without changing it.
+  void invalidate_neighbors() { evaluated_builds = -1; }
   // Number of models of the ensemble.
   int models() const { return nmodels; }
   // Whether the current step evaluates every model and writes the deviation.

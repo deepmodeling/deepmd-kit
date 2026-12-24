@@ -496,41 +496,13 @@ void PairDPA4Spin::coeff(int narg, char** arg) {
   }
 }
 
-int PairDPA4Spin::update_model_count(const std::vector<int>& types,
-                                     int nlocal) {
-  const bool distributed = comm->nprocs > 1;
-  int owned = nlocal;
-  int ago = neighbor->ago;
-  if (global_atoms.needs_membership()) {
-    int changed = model_membership.size() != types.size();
-    model_membership.resize(types.size());
-    owned = 0;
-    for (std::size_t i = 0; i < types.size(); ++i) {
-      const bool member = types[i] >= 0;
-      changed |= member != (model_membership[i] != 0);
-      model_membership[i] = member ? 1 : 0;
-      owned += member && i < static_cast<std::size_t>(nlocal);
-    }
-    if (distributed && ago != 0) {
-      MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_MAX, world);
-    }
-    if (changed) {
-      ago = 0;
-    }
-  }
-  global_atoms.update(deep_spin, ensemble, atom->natoms, owned, world,
-                      distributed, ago == 0);
-  return ago;
-}
-
 void PairDPA4Spin::init_style() {
   global_atoms.setup(type_idx_map, deep_spin, ensemble);
-  model_membership.clear();
   if (strcmp(update->unit_style, "metal") != 0) {
     error->all(FLERR, "Pair style dpa4spin requires units metal");
   }
   neighbor->add_request(this, NeighConst::REQ_FULL);
-  model_deviation.start_run();
+  model_deviation.invalidate_neighbors();
 
   const std::string style = force->pair_style;
   if (!atom->sp_flag) {
@@ -609,7 +581,12 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   for (int ii = 0; ii < nall; ++ii) {
     dtype[ii] = type_idx_map[type[ii] - 1];
   }
-  const int ago = update_model_count(dtype, nlocal);
+  const int ago =
+      global_atoms.update_host(deep_spin, ensemble, atom->natoms, dtype, nlocal,
+                               neighbor->ago, world, comm->nprocs > 1);
+  if (ago == 0) {
+    model_deviation.invalidate_neighbors();
+  }
   if (nall == 0) {
     // A rank holding no atom at all contributes nothing to any output; at a
     // step that writes the model deviation it takes part in its reductions
