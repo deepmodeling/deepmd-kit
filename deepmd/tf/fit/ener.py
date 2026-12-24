@@ -1044,6 +1044,8 @@ def change_energy_bias_lower(
     idx_type_map = sorter[
         np.searchsorted(full_type_map, origin_type_map, sorter=sorter)
     ]
+    old_bias = bias_atom_e[idx_type_map]
+    fixed = None if assigned_bias is None else assigned_bias[idx_type_map]
     mixed_type = data.mixed_type
     numb_type = len(full_type_map)
     for sys in data.data_systems:
@@ -1089,19 +1091,20 @@ def change_energy_bias_lower(
                 aparam = test_data["aparam"][:numb_test]
             else:
                 aparam = None
-            ret = dp.eval(
-                coord,
-                box,
-                atype,
-                mixed_type=mixed_type,
-                fparam=fparam,
-                aparam=aparam,
-            )
-            energy_predict.append(ret[0].reshape([numb_test, 1]))
+            options = {"mixed_type": mixed_type, "fparam": fparam, "aparam": aparam}
+            prediction = dp.eval(coord, box, atype, **options)[0].reshape(-1, 1)
+            if fixed is not None and np.isnan(fixed).any():
+                # With atom_ener the shared fitting network subtracts the
+                # isolated-atom output for every type, including free types.
+                isolated = np.zeros_like(coord)
+                isolated[:, ::3] = np.arange(coord.shape[1] // 3, dtype=coord.dtype) * (
+                    dp.get_rcut() + 1
+                )
+                vacuum = dp.eval(isolated, None, atype, **options)[0].reshape(-1, 1)
+                prediction = prediction - vacuum + type_numbs[-1] @ old_bias[:, None]
+            energy_predict.append(prediction)
     type_numbs = np.concatenate(type_numbs)
     energy_ground_truth = np.concatenate(energy_ground_truth)
-    old_bias = bias_atom_e[idx_type_map]
-    fixed = None if assigned_bias is None else assigned_bias[idx_type_map]
     if bias_adjust_mode == "change-by-statistic":
         energy_predict = np.concatenate(energy_predict)
         bias_diff = energy_ground_truth - energy_predict
@@ -1132,4 +1135,7 @@ def change_energy_bias_lower(
     log.info(
         f"Change energy bias of {origin_type_map!s} from {old_bias!s} to {bias_atom_e[idx_type_map]!s}."
     )
+    if assigned_bias is not None:
+        assigned = ~np.isnan(assigned_bias)
+        bias_atom_e[assigned] = assigned_bias[assigned]
     return bias_atom_e

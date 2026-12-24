@@ -339,6 +339,27 @@ def test_finetune_input_script(tmp_path, monkeypatch):
         energy, _, _ = tuned.eval(np.zeros((1, 3)), None, [index])
         np.testing.assert_allclose(energy, value, atol=1e-6)
 
+    # The isolated H energy determines the free bias when O is fixed.
+    system = tmp_path / "hydrogen"
+    frames = system / "set.000"
+    frames.mkdir(parents=True)
+    (system / "type.raw").write_text("0\n")
+    (system / "type_map.raw").write_text("H\n")
+    np.save(frames / "coord.npy", np.zeros((1, 3)))
+    np.save(frames / "force.npy", np.zeros((1, 3)))
+    np.save(frames / "box.npy", (30 * np.eye(3)).reshape(1, 9))
+    np.save(frames / "energy.npy", np.array([9.0]))
+    for key in ("training_data", "validation_data"):
+        config["training"][key].update(systems=[str(system)], batch_size=1)
+    model["descriptor"].pop("exclude_types")
+    model["fitting_net"]["atom_ener"] = [-1.0, None]
+    script.write_text(json.dumps(config))
+    run_dp("dp --tf train input.json --finetune pre.pb --no-use-pretrain-script")
+    run_dp("dp --tf freeze -o partial.pb")
+    partial = DeepPotential("partial.pb")
+    energy, _, _ = partial.eval(np.zeros((1, 3)), None, [0])
+    np.testing.assert_allclose(energy, 9.0, atol=1e-6)
+
 
 def test_partial_atomic_energy_assignment():
     from unittest.mock import (
@@ -358,13 +379,14 @@ def test_partial_atomic_energy_assignment():
     }
     model = Mock()
     model.get_dim_fparam.return_value = model.get_dim_aparam.return_value = 0
-    model.eval.return_value = (np.array([[7.0]]),)
+    model.get_rcut.return_value = 6.0
+    model.eval.return_value = (np.array([[10.0]]),)
     bias = change_energy_bias_lower(
         Mock(data_systems=[system], mixed_type=False),
         model,
         ["O", "H"],
         ["H", "X", "O"],
         np.array([2.0, 8.0, 3.0]),
-        assigned_bias=np.array([4.0, np.nan, np.nan]),
+        assigned_bias=np.array([4.0, 6.0, np.nan]),
     )
-    np.testing.assert_allclose(bias, [4.0, 8.0, 5.0])
+    np.testing.assert_allclose(bias, [4.0, 6.0, 5.0])
