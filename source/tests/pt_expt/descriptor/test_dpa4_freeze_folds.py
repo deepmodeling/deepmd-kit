@@ -245,8 +245,8 @@ def test_large_node_counts_keep_int64_keys(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(torch, "argsort", recording_argsort)
     key = torch.tensor([5, 1, 3, 1, 0, 5])
     expected = argsort(key, dim=0, stable=True)
-    for bound, dtype in ((6, torch.int32), (5, torch.int64)):
+    for bound in (6, 5):
         monkeypatch.setattr(edge_cache_module, "_INT32_MAX", bound)
         order, _ = edge_cache_module.cached_edge_csr(_edge_cache(key), "src", 6)
-        assert sorted_dtypes.pop() is dtype
         torch.testing.assert_close(order, expected, rtol=0, atol=0)
+    assert sorted_dtypes == [torch.int32, torch.int64]
