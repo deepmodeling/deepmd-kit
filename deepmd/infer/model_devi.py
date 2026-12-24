@@ -314,7 +314,8 @@ def calc_model_devi(
     natom = np.array(atype).shape[-1]
     # virtual atoms (type -1) of mixed_type systems are padding
     real_atoms = real_atom_mask(atype, coord.shape[0], natom)
-    natom_real = real_atoms.sum(axis=1, keepdims=True)
+    # a frame can consist of virtual atoms only
+    natom_real = np.maximum(real_atoms.sum(axis=1, keepdims=True), 1)
     for dp in models:
         ret = dp.eval(
             coord,
@@ -343,11 +344,14 @@ def calc_model_devi(
             forces, real_data["force"], relative=relative, atomic=True
         )[3]
         devi_e = calc_model_devi_e(energies, real_data["energy"])
+    has_real = real_atoms.any(axis=1)
+    max_devi_f = np.max(devi_f, axis=-1, where=real_atoms, initial=-np.inf)
+    min_devi_f = np.min(devi_f, axis=-1, where=real_atoms, initial=np.inf)
     devi += [
         *devi_v,
-        np.max(devi_f, axis=-1, where=real_atoms, initial=0.0),
-        np.min(devi_f, axis=-1, where=real_atoms, initial=np.inf),
-        np.mean(devi_f, axis=-1, where=real_atoms),
+        np.where(has_real, max_devi_f, 0.0),
+        np.where(has_real, min_devi_f, 0.0),
+        np.sum(devi_f, axis=-1, where=real_atoms) / natom_real[:, 0],
         devi_e,
     ]
     devi = np.vstack(devi).T
@@ -484,9 +488,8 @@ def make_model_devi(
                 aparam = None
             if real_error:
                 natoms = atype.shape[-1]
-                natoms_real = real_atom_mask(atype, coord.shape[0], natoms).sum(
-                    axis=1, keepdims=True
-                )
+                real_atoms = real_atom_mask(atype, coord.shape[0], natoms)
+                natoms_real = np.maximum(real_atoms.sum(axis=1, keepdims=True), 1)
                 real_data = {
                     "energy": data["energy"] / natoms_real,
                     "force": data["force"].reshape([-1, natoms, 3]),

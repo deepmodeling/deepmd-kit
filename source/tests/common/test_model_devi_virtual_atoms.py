@@ -40,9 +40,9 @@ class LinearModel:
 
 class TestModelDeviVirtualAtoms(unittest.TestCase):
     def test_padding_does_not_change_the_deviation(self) -> None:
-        # two frames with 3 and 2 real atoms, padded to 4 atoms
-        x = np.array([[1.0, 2.0, 3.0, 0.0], [4.0, 5.0, 0.0, 0.0]])
-        types = np.array([[0, 0, 0, -1], [0, 0, -1, -1]])
+        # frames with 3, 2 and 0 real atoms, padded to 4 atoms
+        x = np.array([[1.0, 2.0, 3.0, 0.0], [4.0, 5.0, 0.0, 0.0], [0.0] * 4])
+        types = np.array([[0, 0, 0, -1], [0, 0, -1, -1], [-1] * 4])
         coord = np.stack([x, 0 * x, 0 * x], axis=-1)
         total = x.sum(axis=1)
         # Models k=1 and k=3 deviate by x per atom. Labels of k=2 give the same
@@ -50,6 +50,7 @@ class TestModelDeviVirtualAtoms(unittest.TestCase):
         expected = [
             [2.0, 0.0, np.sqrt(3 * 2.0**2) / 3, 3.0, 1.0, 2.0, 2.0],
             [4.5, 0.0, np.sqrt(3 * 4.5**2) / 3, 5.0, 4.0, 4.5, 4.5],
+            [0.0] * 7,
         ]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "system"
@@ -58,10 +59,10 @@ class TestModelDeviVirtualAtoms(unittest.TestCase):
             np.savetxt(root / "type.raw", np.zeros(4), fmt="%d")
             (root / "type_map.raw").write_text("O\n")
             np.save(set_dir / "real_atom_types.npy", types)
-            np.save(set_dir / "coord.npy", coord.reshape(2, -1))
-            np.save(set_dir / "box.npy", np.tile(10.0 * np.eye(3).reshape(9), (2, 1)))
+            np.save(set_dir / "coord.npy", coord.reshape(3, -1))
+            np.save(set_dir / "box.npy", np.tile(10.0 * np.eye(3).reshape(9), (3, 1)))
             np.save(set_dir / "energy.npy", 2 * total)
-            np.save(set_dir / "force.npy", 2 * coord.reshape(2, -1))
+            np.save(set_dir / "force.npy", 2 * coord.reshape(3, -1))
             np.save(set_dir / "virial.npy", np.outer(2 * total, np.eye(3)))
             for real_error in (False, True):
                 with (
