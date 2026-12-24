@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Build-option regressions that do not require either neural-network backend."""
 
+import os
+import subprocess
 from pathlib import (
     Path,
 )
@@ -72,3 +74,55 @@ def test_cpp_interface_respects_tensorflow_selection(
         assert "-DBUILD_CPP_IF:BOOL=FALSE" in args
         assert "-DUSE_TF_PYTHON_LIBS:BOOL=TRUE" not in args
     assert ("dp_ipi" in scripts) == (interface == "ipi")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The CUDA installer targets Linux")
+@pytest.mark.parametrize(
+    ("toolkit", "version", "cuda", "error"),
+    [
+        ("12.8", "2.11.0", "12.8", None),
+        ("12.8", "2.11.0+cu128", "12.8", None),
+        ("12.6", "2.11.0+cu128", "12.8", "matching PyTorch"),
+        (None, "2.11.0+cu128", "12.8", "CUDA compiler"),
+        ("12.8", "2.11.0+cpu", "", "CUDA support"),
+    ],
+)
+def test_cuda_installer(tmp_path, toolkit, version, cuda, error):
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    nvcc = binary / "nvcc"
+    if toolkit:
+        nvcc.write_text(f"#!/bin/sh\necho 'release {toolkit},'\n")
+        nvcc.chmod(0o755)
+    python = binary / "python"
+    python.write_text("""#!/bin/sh
+case "$2" in
+  *torch.version.cuda*) echo "$TORCH_CUDA" ;;
+  *importlib.metadata*) echo "$TORCH_BUILD" ;;
+  *torch.__path__*) echo /opt/torch ;;
+  pip) echo "$@" ;;
+  *) exit 2 ;;
+esac
+""")
+    python.chmod(0o755)
+    script = Path(__file__).parents[1] / "install" / "build_pytorch_cuda.sh"
+    result = subprocess.run(
+        ["sh", str(script), "--force-reinstall"],
+        env={
+            **os.environ,
+            "CUDA_HOME": str(tmp_path),
+            "TORCH_BUILD": version,
+            "TORCH_CUDA": cuda,
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if error is None:
+        assert result.returncode == 0, result.stderr
+        assert f"torch==={version}" in result.stdout.split()
+        assert "--force-reinstall" in result.stdout.split()
+    else:
+        assert result.returncode != 0
+        assert error in result.stderr
+        assert not result.stdout

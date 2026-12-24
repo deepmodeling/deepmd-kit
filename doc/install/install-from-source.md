@@ -178,7 +178,7 @@ export CUDA_HOME=/path/to/cuda
 sh source/install/build_pytorch_cuda.sh
 ```
 
-The script checks the toolkit version and selects the same compiler for CMake and PyTorch. It uses `DP_ENABLE_PYTORCH=1` to build PyTorch operators and `.[torch]` to install the PyTorch dependencies. Remove conflicting toolkit settings from `CMAKE_ARGS` before running it. By default, pip installs the build dependencies in an isolated environment.
+The script checks the toolkit version, keeps the installed PyTorch build, and selects the same compiler for CMake and PyTorch. It uses `DP_ENABLE_PYTORCH=1` to build PyTorch operators and `.[torch]` to install the PyTorch dependencies. Remove conflicting toolkit settings from `CMAKE_ARGS` before running it. By default, pip installs the build dependencies in an isolated environment.
 
 ```{literalinclude} ../../source/install/build_pytorch_cuda.sh
 :language: sh
