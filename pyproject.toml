@@ -193,6 +193,7 @@ docs = [
 ]
 test = [
     # Build-option tests import the backend outside its isolated build environment.
+    "scikit-build-core>=1",
     "dependency_groups",
     'tomli >= 1.1.0 ; python_version < "3.11"',
     "dpdata>=0.2.7",
