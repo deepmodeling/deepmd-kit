@@ -566,8 +566,7 @@ def test_midtown_pinned_box_cuda_graph_variable_cell(
 
 
 def test_midtown_triclinic_form_a_accuracy_virial_and_graph(monkeypatch) -> None:
-    """Triclinic Form A improves accuracy over Form B, passes strain FD virial,
-    and replays bit-for-bit through CUDA graphs across tri <-> ortho transitions."""
+    """Triclinic Form A improves accuracy, is continuous at zero tilt, and matches FD virial."""
     monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
     monkeypatch.delenv("SOG_MIDTOWN_DIST", raising=False)
 
@@ -588,24 +587,51 @@ def test_midtown_triclinic_form_a_accuracy_virial_and_graph(monkeypatch) -> None
 
     # 1. Order-4 triclinic Form A is markedly more accurate than Form B vs fine bspline.
     ref_bs = latent_charge_sum(
-        coord, charge, mask, n_node, total,
-        kernel=kernel, channel=0, prefactor=COULOMB,
-        box=box, order=8, spacing=0.25, mesh_backend="bspline",
+        coord,
+        charge,
+        mask,
+        n_node,
+        total,
+        kernel=kernel,
+        channel=0,
+        prefactor=COULOMB,
+        box=box,
+        order=8,
+        spacing=0.25,
+        mesh_backend="bspline",
     )
     e_ref = float(ref_bs[0].sum().item())
     v_ref = ref_bs[4].to(torch.float64)
 
     monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")
     out_b = latent_charge_sum(
-        coord, charge, mask, n_node, total,
-        kernel=kernel, channel=0, prefactor=COULOMB,
-        box=box, order=4, spacing=0.5, mesh_backend="midtown",
+        coord,
+        charge,
+        mask,
+        n_node,
+        total,
+        kernel=kernel,
+        channel=0,
+        prefactor=COULOMB,
+        box=box,
+        order=4,
+        spacing=0.5,
+        mesh_backend="midtown",
     )
     monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "1")
     out_a = latent_charge_sum(
-        coord, charge, mask, n_node, total,
-        kernel=kernel, channel=0, prefactor=COULOMB,
-        box=box, order=4, spacing=0.5, mesh_backend="midtown",
+        coord,
+        charge,
+        mask,
+        n_node,
+        total,
+        kernel=kernel,
+        channel=0,
+        prefactor=COULOMB,
+        box=box,
+        order=4,
+        spacing=0.5,
+        mesh_backend="midtown",
     )
     err_e_b = abs(float(out_b[0].sum().item()) - e_ref) / abs(e_ref)
     err_e_a = abs(float(out_a[0].sum().item()) - e_ref) / abs(e_ref)
@@ -614,11 +640,83 @@ def test_midtown_triclinic_form_a_accuracy_virial_and_graph(monkeypatch) -> None
     assert err_e_a < 0.1 * err_e_b
     assert err_v_a < 0.2 * err_v_b
 
+    # 1b. Zero-tilt continuity: a tiny shear (1e-6 A) across tilt=0 must stay
+    #     continuous under Form A (no Form A <-> Form B jump at order 4).
+    h_ortho = torch.diag(torch.tensor([15.6, 15.3, 15.4], dtype=torch.float64))
+    h_tiny = h_ortho.clone()
+    h_tiny[1, 0] = 1e-6
+    out_ortho = latent_charge_sum(
+        coord,
+        charge,
+        mask,
+        n_node,
+        total,
+        kernel=kernel,
+        channel=0,
+        prefactor=COULOMB,
+        box=h_ortho.reshape(1, 9),
+        order=4,
+        spacing=0.5,
+        mesh_backend="midtown",
+    )
+    out_tiny = latent_charge_sum(
+        coord,
+        charge,
+        mask,
+        n_node,
+        total,
+        kernel=kernel,
+        channel=0,
+        prefactor=COULOMB,
+        box=h_tiny.reshape(1, 9),
+        order=4,
+        spacing=0.5,
+        mesh_backend="midtown",
+    )
+    monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")
+    out_tiny_b = latent_charge_sum(
+        coord,
+        charge,
+        mask,
+        n_node,
+        total,
+        kernel=kernel,
+        channel=0,
+        prefactor=COULOMB,
+        box=h_tiny.reshape(1, 9),
+        order=4,
+        spacing=0.5,
+        mesh_backend="midtown",
+    )
+    monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "1")
+    e_ortho = float(out_ortho[0].sum().item())
+    e_tiny = float(out_tiny[0].sum().item())
+    e_tiny_b = float(out_tiny_b[0].sum().item())
+    # Remaining ~2e-4 eV delta is only the Nyquist planes zeroed in the metric
+    # branch, >1000x smaller than the old Form A <-> Form B jump across tilt=0.
+    assert abs(e_tiny - e_ortho) < 1e-3
+    assert abs(e_tiny - e_ortho) < 0.01 * abs(e_tiny_b - e_ortho)
+    torch.testing.assert_close(
+        out_tiny[2].to(torch.float64),
+        out_ortho[2].to(torch.float64),
+        rtol=1e-3,
+        atol=1e-3,
+    )
+
     # 2. 6-component central strain FD virial check on triclinic Form A (order 6).
     out6 = latent_charge_sum(
-        coord, charge, mask, n_node, total,
-        kernel=kernel, channel=0, prefactor=COULOMB,
-        box=box, order=6, spacing=0.4, mesh_backend="midtown",
+        coord,
+        charge,
+        mask,
+        n_node,
+        total,
+        kernel=kernel,
+        channel=0,
+        prefactor=COULOMB,
+        box=box,
+        order=6,
+        spacing=0.4,
+        mesh_backend="midtown",
     )
     v_ana = out6[4].reshape(3, 3).cpu().to(torch.float64)
     delta = 1.5e-3
@@ -635,19 +733,39 @@ def test_midtown_triclinic_form_a_accuracy_virial_and_graph(monkeypatch) -> None
             im = torch.eye(3, dtype=torch.float64) - eps
             ep = float(
                 latent_charge_sum(
-                    coord @ ip.cuda(), charge, mask, n_node, total,
-                    kernel=kernel, channel=0, prefactor=COULOMB,
-                    box=(hmat @ ip).reshape(1, 9), order=6, spacing=0.4,
+                    coord @ ip.cuda(),
+                    charge,
+                    mask,
+                    n_node,
+                    total,
+                    kernel=kernel,
+                    channel=0,
+                    prefactor=COULOMB,
+                    box=(hmat @ ip).reshape(1, 9),
+                    order=6,
+                    spacing=0.4,
                     mesh_backend="midtown",
-                )[0].sum().item()
+                )[0]
+                .sum()
+                .item()
             )
             em = float(
                 latent_charge_sum(
-                    coord @ im.cuda(), charge, mask, n_node, total,
-                    kernel=kernel, channel=0, prefactor=COULOMB,
-                    box=(hmat @ im).reshape(1, 9), order=6, spacing=0.4,
+                    coord @ im.cuda(),
+                    charge,
+                    mask,
+                    n_node,
+                    total,
+                    kernel=kernel,
+                    channel=0,
+                    prefactor=COULOMB,
+                    box=(hmat @ im).reshape(1, 9),
+                    order=6,
+                    spacing=0.4,
                     mesh_backend="midtown",
-                )[0].sum().item()
+                )[0]
+                .sum()
+                .item()
             )
             val = -(ep - em) / (2.0 * delta)
             v_fd[a, b] = val
