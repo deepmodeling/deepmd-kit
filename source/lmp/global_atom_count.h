@@ -4,8 +4,9 @@
 #include <mpi.h>
 
 #include <algorithm>
-#include <cstdint>
 #include <vector>
+
+#include "lmptype.h"
 
 namespace LAMMPS_NS {
 
@@ -30,18 +31,18 @@ class GlobalAtomCount {
   template <class Model, class Ensemble>
   void update(Model& first,
               Ensemble& others,
-              std::int64_t total,
-              std::int64_t owned,
+              bigint total,
+              bigint owned,
               MPI_Comm world,
               bool distributed,
               bool membership_changed) {
     if (!active_ || (total == total_ && !(filtered_ && membership_changed))) {
       return;
     }
-    std::int64_t global = total;
+    bigint global = total;
     if (filtered_) {
       if (distributed) {
-        MPI_Allreduce(&owned, &global, 1, MPI_INT64_T, MPI_SUM, world);
+        MPI_Allreduce(&owned, &global, 1, MPI_LMP_BIGINT, MPI_SUM, world);
       } else {
         global = owned;
       }
@@ -54,7 +55,7 @@ class GlobalAtomCount {
   }
 
  private:
-  std::int64_t total_ = -1;
+  bigint total_ = -1;
   bool active_ = false;
   bool filtered_ = false;
 };
