@@ -460,16 +460,18 @@ To use the PyTorch installation in your Python environment:
 cmake -DENABLE_PYTORCH=TRUE -DUSE_PT_PYTHON_LIBS=TRUE -DCMAKE_INSTALL_PREFIX=$deepmd_root ..
 ```
 
-
-For a CUDA build with the PyTorch wheel and the host LAMMPS plugin, download the LAMMPS source first. Set `LAMMPS_SOURCE_ROOT` to the absolute path of the directory containing `src`. Use the same MPI implementation for both builds.
+For the host LAMMPS plugin with CUDA-enabled PyTorch, use a CUDA toolkit matching `torch.version.cuda` and the same MPI library for both builds.
+Set `LAMMPS_SOURCE_ROOT` to the LAMMPS source directory containing `src`.
 
 ```sh
+export CUDA_HOME=/path/to/cuda
+export LAMMPS_SOURCE_ROOT=/path/to/lammps
 cmake -DENABLE_PYTORCH=TRUE -DENABLE_TENSORFLOW=FALSE -DUSE_PT_PYTHON_LIBS=TRUE \
   -DUSE_CUDA_TOOLKIT=TRUE -DCUDAToolkit_ROOT="$CUDA_HOME" -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
   -DLAMMPS_SOURCE_ROOT="$LAMMPS_SOURCE_ROOT" -DCMAKE_INSTALL_PREFIX="$deepmd_root" ..
 ```
 
-After installing the C++ interface, build LAMMPS from the same source directory.
+After installing the C++ interface, build [LAMMPS in plugin mode](install-lammps.md#install-lammps-plugin-mode) from the same source directory with `PKG_PLUGIN=ON` and `BUILD_SHARED_LIBS=yes`.
 
 For `deepmd/kk` or `dpa4spin/kk`, build LAMMPS with Kokkos first. Follow the [Kokkos plugin instructions](install-lammps.md#install-lammps-plugin-mode).
 :::
