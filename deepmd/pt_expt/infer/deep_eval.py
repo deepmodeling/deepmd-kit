@@ -614,9 +614,12 @@ class DeepEval(GraphEvaluator):
         """Return the checkpoint or archived weights independently of the active state."""
         if self._model_json:
             return self._model_data(self._model_json)
-        self._require_dpmodel("serialize")
-        if self.eager:
-            return self._dpmodel.serialize()
+        # Only the loader can establish that an archive is metadata-only.
+        # A path alone still permits recovery via the file serializer.
+        if "_model" in vars(self):
+            self._require_dpmodel("serialize")
+            if self.eager:
+                return self._dpmodel.serialize()
         from deepmd.pt_expt.utils.serialization import (
             serialize_from_file,
         )
