@@ -1017,21 +1017,20 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         if (form_a_policy) {
           int fa_rc = 0;
           if (tilted) {
-            fa_rc = (amp.size() <= 32)
-                        ? sog_gpu_update_green_metric_f32(
-                              local.state, W, static_cast<int>(amp.size()),
-                              amp.data(), bw.data(), spline, /*use_form_a=*/1,
-                              nth)
-                        : sog_gpu_green_form_a(local.state, nord, nth, 1.0, 1.0,
-                                               1.0);
+            fa_rc =
+                (amp.size() <= 32)
+                    ? sog_gpu_update_green_metric_f32(
+                          local.state, W, static_cast<int>(amp.size()),
+                          amp.data(), bw.data(), spline, /*use_form_a=*/1, nth)
+                    : sog_gpu_green_form_a(local.state, nord, nth, 1.0, 1.0,
+                                           1.0);
           } else {
-            fa_rc = (amp.size() <= 32)
-                        ? sog_gpu_update_green_ortho_f32(
-                              local.state, lx, ly, lz,
-                              static_cast<int>(amp.size()), amp.data(),
-                              bw.data(), spline, /*use_form_a=*/1, nth)
-                        : sog_gpu_green_form_a(local.state, nord, nth, lx, ly,
-                                               lz);
+            fa_rc =
+                (amp.size() <= 32)
+                    ? sog_gpu_update_green_ortho_f32(
+                          local.state, lx, ly, lz, static_cast<int>(amp.size()),
+                          amp.data(), bw.data(), spline, /*use_form_a=*/1, nth)
+                    : sog_gpu_green_form_a(local.state, nord, nth, lx, ly, lz);
           }
           TORCH_CHECK(fa_rc == 0,
                       "midtown: Form-A window symbol failed rc=", fa_rc);

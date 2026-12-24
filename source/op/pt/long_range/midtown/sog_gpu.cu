@@ -6419,8 +6419,8 @@ extern "C" int sog_gpu_update_green_metric_f32(SogGpuState* s,
   }
   const int nx = s->nx, ny = s->ny, nz = s->nz, nh = nx / 2 + 1;
   const size_t nspec = (size_t)nh * ny * nz;
-  const double xi = (nord == 6) ? sog_spline::kCubes2Xi6
-                                : sog_spline::kCubes2Xi4;
+  const double xi =
+      (nord == 6) ? sog_spline::kCubes2Xi6 : sog_spline::kCubes2Xi4;
   const double two_pi_sq = (2.0 * M_PI) * (2.0 * M_PI);
   const double cm[3] = {0.5 * nx, 0.5 * ny, 0.5 * nz};
   double k_sq_max = 0.0;
