@@ -11,11 +11,19 @@ import sys
 from pathlib import (
     Path,
 )
+from typing import (
+    TYPE_CHECKING,
+)
 
 import pytest
 from packaging.requirements import (
     Requirement,
 )
+
+if TYPE_CHECKING:
+    from types import (
+        ModuleType,
+    )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -410,3 +418,36 @@ def test_dp_backend_import_and_idempotent_rocm_flags(
     config.configure_scikit_build_env()
     config.configure_scikit_build_env()
     assert os.environ["HIPFLAGS"] == "-O2 --offload-arch=gfx90a"
+
+
+@pytest.mark.parametrize(
+    ("variant", "enabled", "home", "expected"),
+    [
+        ("cuda", "1", None, True),
+        ("cuda", "1", "/opt/cuda", False),
+        ("cuda", "0", None, False),
+        ("cpu", "1", None, False),
+    ],
+)
+def test_pytorch_cuda_home_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_modules: tuple[ModuleType, ...],
+    recwarn: pytest.WarningsRecorder,
+    variant: str,
+    enabled: str,
+    home: str | None,
+    expected: bool,
+) -> None:
+    config, frameworks, _, _ = backend_modules
+    monkeypatch.setenv("DP_ENABLE_TENSORFLOW", "0")
+    monkeypatch.setenv("DP_ENABLE_PYTORCH", enabled)
+    monkeypatch.setenv("DP_VARIANT", variant)
+    monkeypatch.setenv("CUDAToolkit_ROOT", "/opt/cuda")
+    if home is None:
+        monkeypatch.delenv("CUDA_HOME", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_HOME", home)
+    monkeypatch.setattr(config, "discover_package", lambda name, env: "/opt/torch")
+    monkeypatch.setattr(frameworks, "read_pt_version", lambda path: "2.11.0")
+    config.resolve_build_config()
+    assert any("CUDA_HOME is unset" in str(w.message) for w in recwarn) == expected

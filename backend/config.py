@@ -8,6 +8,7 @@ from __future__ import (
 import os
 import site
 import sys
+import warnings
 from dataclasses import (
     dataclass,
 )
@@ -256,6 +257,13 @@ def resolve_build_config() -> BuildConfig:
     pt_root: str | None = None
     pt_version = ""
     if enable_pytorch:
+        if dp_variant == "cuda" and not os.environ.get("CUDA_HOME"):
+            warnings.warn(
+                "CUDA_HOME is unset. For jobs that compile CUDA code with PyTorch, "
+                "set CUDA_HOME to the CUDA toolkit directory before starting Python.",
+                UserWarning,
+                stacklevel=2,
+            )
         pt_root = discover_package("torch", "PYTORCH_ROOT")
         pt_version = read_pt_version(pt_root)
         cmake_args.append("-DENABLE_PYTORCH=ON")
