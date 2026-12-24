@@ -1,15 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Publish PyTorch Exportable checkpoints and their restart paths."""
+"""Serialize PyTorch Exportable checkpoints on the chief rank."""
 
-import os
-import shutil
-import tempfile
-from collections.abc import (
-    Iterator,
-)
-from contextlib import (
-    contextmanager,
-)
 from pathlib import (
     Path,
 )
@@ -18,45 +9,63 @@ from typing import (
 )
 
 import torch
+from filelock import (
+    FileLock,
+)
 
 from deepmd.dpmodel.train.checkpoint import (
-    CheckpointStore,
+    build_checkpoint_stores,
+    staged_checkpoint,
+)
+from deepmd.pt_expt.train.ema import (
+    get_ema_checkpoint_prefix,
 )
 
 
-@contextmanager
-def _staged_path(path: Path) -> Iterator[Path]:
-    """Keep the previous file visible until the replacement is complete."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
-        staged = Path(directory) / path.name
-        yield staged
-        os.replace(staged, path)
+class TorchCheckpointManager:
+    """Own periodic, EMA and validation checkpoint publication."""
 
+    def __init__(self, training: dict, num_steps: int, rank: int) -> None:
+        self.rank = rank
+        self.regular, self.ema = build_checkpoint_stores(
+            training,
+            num_steps=num_steps,
+            ema_prefix=get_ema_checkpoint_prefix(
+                training.get("save_ckpt", "model.ckpt")
+            ),
+            rank=rank,
+            local_pointer=True,
+        )
+        for store in (self.regular, self.ema):
+            store.validate_family()
+        self.best_dir = (
+            self.regular.directory / (self.regular.prefix.name + ".best")
+            if training.get("save_dir")
+            else self.regular.prefix.parent
+        )
 
-def write_checkpoint(state: dict[str, Any], path: Path) -> None:
-    """Write a training or validation checkpoint atomically."""
-    with _staged_path(path) as staged:
-        torch.save(state, staged)
-
-
-def latest_paths(store: CheckpointStore) -> list[Path]:
-    """Return the restart aliases in the working and checkpoint directories."""
-    name = store.prefix.name + store.suffix
-    return sorted({store.prefix.parent / name, store.directory / name})
-
-
-def publish_checkpoint(store: CheckpointStore, path: Path) -> None:
-    """Publish the restart aliases before retiring older checkpoints."""
-    for latest in latest_paths(store):
-        with _staged_path(latest) as staged:
-            if os.name == "nt":
-                shutil.copyfile(path, staged)
-            else:
-                staged.symlink_to(
-                    os.path.relpath(path.resolve(), latest.parent.resolve())
-                )
-    if store.pointer_file is not None:
-        with _staged_path(store.pointer_file) as staged:
-            staged.write_text(str(path))
-    store.prune(path)
+    def save(
+        self,
+        state: dict[str, Any],
+        step: int,
+        *,
+        ema: bool,
+        destination: Path | None = None,
+    ) -> None:
+        """Publish periodic state or a validation snapshot outside retention."""
+        if self.rank != 0:
+            return
+        store = self.ema if ema else self.regular
+        publication = (
+            store.publication(step)
+            if destination is None
+            else staged_checkpoint(destination, family=store.latest.name)
+        )
+        directory = store.directory if destination is None else destination.parent
+        workspace = directory / ".deepmd-checkpoints"
+        workspace.mkdir(parents=True, exist_ok=True)
+        with (
+            FileLock(str(workspace / (store.latest.name + ".lock"))),
+            publication as staged,
+        ):
+            torch.save(state, staged)

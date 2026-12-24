@@ -42,8 +42,7 @@ from deepmd.dpmodel.train.checkpoint import (
 from deepmd.pt.train.training import Trainer as PTTrainer
 from deepmd.pt.train.wrapper import ModelWrapper as PTModelWrapper
 from deepmd.pt_expt.train.checkpoint import (
-    publish_checkpoint,
-    write_checkpoint,
+    TorchCheckpointManager,
 )
 from deepmd.pt_expt.train.ema import (
     EMA_CHECKPOINT_KEY,
@@ -95,8 +94,17 @@ def _make_trainer(backend, directory, *, rank=0, stage=0, distributed=False):
         else torch.optim.Adam(trainer.wrapper.parameters(), lr=1e-3)
     )
     trainer.nonfinite_grad_guard = NonFiniteGradGuard()
-    trainer.ckpt_store = CheckpointStore(directory / "model.ckpt")
-    trainer.ema_ckpt_store = CheckpointStore(directory / "model_ema.ckpt")
+    if backend == "pt_expt":
+        trainer.checkpoints = TorchCheckpointManager(
+            {"save_ckpt": str(directory / "model.ckpt")},
+            2,
+            rank,
+        )
+        trainer.ckpt_store = trainer.checkpoints.regular
+        trainer.ema_ckpt_store = trainer.checkpoints.ema
+    else:
+        trainer.ckpt_store = CheckpointStore(directory / "model.ckpt")
+        trainer.ema_ckpt_store = CheckpointStore(directory / "model_ema.ckpt")
     directory.mkdir(parents=True, exist_ok=True)
     return trainer
 
@@ -397,19 +405,16 @@ def _distributed_checkpoint_worker(rank, rendezvous, directory):
                             "_collect_checkpoint_states",
                             wraps=trainer._collect_checkpoint_states,
                         ) as collect,
-                        patch(
-                            "deepmd.pt_expt.train.training.write_checkpoint",
-                            wraps=write_checkpoint,
+                        patch.object(
+                            TorchCheckpointManager,
+                            "save",
+                            autospec=True,
+                            side_effect=TorchCheckpointManager.save,
                         ) as write,
-                        patch(
-                            "deepmd.pt_expt.train.training.publish_checkpoint",
-                            wraps=publish_checkpoint,
-                        ) as publish,
                     ):
                         save(2)
                     if backend == "pt_expt" and rank != 0:
                         write.assert_not_called()
-                        publish.assert_not_called()
                     expected_calls = 2 if boundary == "regular" else 1
                     if stage == 0 and rank != 0:
                         expected_calls = 0
@@ -473,14 +478,20 @@ def test_checkpoint_publication_survives_interrupted_save(
     prefix = Path("run/model.ckpt")
     if absolute:
         prefix = tmp_path / prefix
-    store = CheckpointStore(
-        prefix, save_dir=Path("models"), max_keep=1, pointer_file="checkpoint"
+    trainer.checkpoints = TorchCheckpointManager(
+        {"save_ckpt": str(prefix), "save_dir": "models", "max_ckpt_keep": 1},
+        2,
+        0,
     )
-    trainer.ckpt_store = store
+    store = trainer.checkpoints.regular
     trainer.save_checkpoint(1)
     latest = Path("models/model.ckpt.pt")
     explicit = store.path_for(1)
     original = explicit.read_bytes()
+    residue = latest.parent / ".deepmd-checkpoints" / (latest.name + ".pending")
+    residue.write_bytes(b"incomplete checkpoint")
+    unrelated = latest.with_name(f".{latest.name}.pending")
+    unrelated.write_bytes(b"unrelated")
 
     def interrupt(state, path):
         Path(path).write_bytes(b"partial")
@@ -494,7 +505,31 @@ def test_checkpoint_publication_survives_interrupted_save(
     for path in (latest, explicit, Path("run/model.ckpt.pt")):
         assert path.read_bytes() == original
         assert "optimizer" in torch.load(path, weights_only=True)
-    assert Path("checkpoint").read_text() == str(explicit)
+    pointer = Path("models/checkpoint")
+    assert pointer.read_text() == str(explicit)
+    replace = os.replace
+
+    def fail_pointer(src, dst):
+        if dst == pointer and src.name.endswith(".pending"):
+            raise OSError("publication failed")
+        replace(src, dst)
+
+    with (
+        patch("os.replace", side_effect=fail_pointer),
+        pytest.raises(OSError, match="publication failed"),
+    ):
+        trainer.save_checkpoint(2)
+    assert latest.read_bytes() == original
+    assert (prefix.parent / latest.name).read_bytes() == original
+    assert pointer.read_text() == str(explicit)
+    assert not store.path_for(2).exists()
+    with pytest.raises(ValueError, match="numbered checkpoint"):
+        TorchCheckpointManager(
+            {"save_ckpt": "b/model.ckpt-1", "save_dir": "models"}, 3, 0
+        )
+    assert explicit.read_bytes() == original
     trainer.save_checkpoint(2)
+    assert not residue.exists()
+    assert unrelated.read_bytes() == b"unrelated"
     assert not explicit.exists()
     assert latest.read_bytes() == store.path_for(2).read_bytes()

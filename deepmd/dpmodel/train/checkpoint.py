@@ -12,7 +12,13 @@ from __future__ import (
 )
 
 import logging
+import os
 import shutil
+import tempfile
+from contextlib import (
+    ExitStack,
+    contextmanager,
+)
 from math import (
     ceil,
 )
@@ -33,12 +39,34 @@ from deepmd.loggers import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Iterator,
         Mapping,
     )
 
 log = logging.getLogger(__name__)
 
 __all__ = ["CheckpointStore", "build_checkpoint_stores", "resolve_keep_ckpt_count"]
+
+
+@contextmanager
+def staged_checkpoint(path: Path, *, family: str | None = None) -> Iterator[Path]:
+    """Reserve one reusable staging slot per single-writer checkpoint family."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if family is None:
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            staged = Path(directory) / "reference.pending"
+            yield staged
+            os.replace(staged, path)
+        return
+    workspace = path.parent / ".deepmd-checkpoints"
+    workspace.mkdir(exist_ok=True)
+    staged = workspace / (family + ".pending")
+    staged.unlink(missing_ok=True)
+    try:
+        yield staged
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 class CheckpointStore:
@@ -149,6 +177,71 @@ class CheckpointStore:
             and path.parent.resolve() == self.directory.resolve()
         )
 
+    @property
+    def latest(self) -> Path:
+        """The canonical restart path in the numbered checkpoint directory."""
+        return self.directory / (self.prefix.name + self.suffix)
+
+    @property
+    def aliases(self) -> tuple[Path, ...]:
+        """The canonical alias and, when distinct, the prefix alias."""
+        legacy = self.prefix.parent / self.latest.name
+        if legacy.parent.resolve() == self.directory.resolve():
+            return (self.latest,)
+        return self.latest, legacy
+
+    def validate_family(self) -> None:
+        """Reserve numbered names for steps, including copied aliases on Windows."""
+        stem, separator, step = self.prefix.name.rpartition("-")
+        if stem and separator and step.isdecimal():
+            raise ValueError(
+                f"Checkpoint prefix {self.prefix} conflicts with a numbered checkpoint"
+            )
+
+    @contextmanager
+    def publication(self, step: int) -> Iterator[Path]:
+        """Stage a single-file checkpoint and restore prior references on failure."""
+        self.validate_family()
+        path = self.path_for(step)
+        with ExitStack() as cleanup, ExitStack() as rollback:
+
+            def protect(target: Path) -> None:
+                directory = cleanup.enter_context(
+                    tempfile.TemporaryDirectory(dir=target.parent)
+                )
+                backup = Path(directory) / "previous"
+                if target.is_symlink():
+                    backup.symlink_to(os.readlink(target))
+                elif target.exists():
+                    os.link(target, backup)
+                else:
+                    rollback.callback(target.unlink, missing_ok=True)
+                    return
+                rollback.callback(os.replace, backup, target)
+
+            with staged_checkpoint(path, family=self.latest.name) as staged:
+                yield staged
+                protect(path)
+            for alias in reversed(self.aliases):
+                with staged_checkpoint(alias) as staged:
+                    if os.name == "nt":
+                        shutil.copyfile(path, staged)
+                    else:
+                        target = path if alias == self.latest else self.latest
+                        staged.symlink_to(
+                            os.path.relpath(
+                                target.parent.resolve() / target.name,
+                                alias.parent.resolve(),
+                            )
+                        )
+                    protect(alias)
+            if self.pointer_file is not None:
+                with staged_checkpoint(self.pointer_file) as staged:
+                    staged.write_text(str(path))
+                    protect(self.pointer_file)
+            rollback.pop_all()
+        self.prune(path)
+
     def publish(self, path: Path) -> None:
         """Point the prefix-named files and the pointer file at a checkpoint.
 
@@ -254,6 +347,7 @@ def build_checkpoint_stores(
     ema_prefix: str | Path,
     rank: int = 0,
     suffix: str = ".pt",
+    local_pointer: bool = False,
 ) -> tuple[CheckpointStore, CheckpointStore]:
     """Build the checkpoint stores of a training run.
 
@@ -280,6 +374,8 @@ def build_checkpoint_stores(
         retention is reported by each node's local chief when available.
     suffix : str, optional
         Backend checkpoint suffix, including the leading dot.
+    local_pointer : bool
+        Store the restart pointer in the configured save directory.
 
     Returns
     -------
@@ -314,7 +410,9 @@ def build_checkpoint_stores(
         training_params.get("save_ckpt", "model.ckpt"),
         save_dir=directory,
         max_keep=max_keep,
-        pointer_file="checkpoint",
+        pointer_file=directory / "checkpoint"
+        if local_pointer and directory
+        else "checkpoint",
         suffix=suffix,
     )
     ema_store = CheckpointStore(

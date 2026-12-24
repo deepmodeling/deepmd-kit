@@ -63,7 +63,6 @@ from deepmd.dpmodel.train import (
     TrainingTask,
     TrainingTaskCollection,
     TrainStepResult,
-    build_checkpoint_stores,
     change_model_out_bias,
     change_model_out_bias_by_task,
     resolve_step_schedule,
@@ -158,9 +157,7 @@ from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
 )
 from deepmd.pt_expt.train.checkpoint import (
-    latest_paths,
-    publish_checkpoint,
-    write_checkpoint,
+    TorchCheckpointManager,
 )
 from deepmd.pt_expt.train.element_rows import (
     ElementRowReduction,
@@ -168,7 +165,6 @@ from deepmd.pt_expt.train.element_rows import (
 from deepmd.pt_expt.train.ema import (
     EMA_CHECKPOINT_KEY,
     ModelEMA,
-    get_ema_checkpoint_prefix,
 )
 from deepmd.pt_expt.train.gradient import (
     NonFiniteGradGuard,
@@ -2065,7 +2061,6 @@ class Trainer(AbstractTrainer):
         self.save_freq = training_params.get("save_freq", 1000)
         self.enable_ema = bool(training_params.get("enable_ema", False))
         self.ema_decay = float(training_params.get("ema_decay", 0.999))
-        self.ema_save_ckpt = get_ema_checkpoint_prefix(self.save_ckpt)
         self.display_in_training = training_params.get("disp_training", True)
         self.timing_in_training = training_params.get("time_training", True)
         self.change_bias_after_training = bool(
@@ -2269,18 +2264,11 @@ class Trainer(AbstractTrainer):
         # Checkpoint layout ----------------------------------------------------
         # num_steps is final here, so a retention ratio can be converted into an
         # absolute keep count once.
-        self.ckpt_store, self.ema_ckpt_store = build_checkpoint_stores(
-            training_params,
-            num_steps=self.num_steps,
-            ema_prefix=self.ema_save_ckpt,
-            rank=self.rank,
+        self.checkpoints = TorchCheckpointManager(
+            training_params, self.num_steps, self.rank
         )
 
-        self.default_best_dir = (
-            self.ckpt_store.directory / (self.ckpt_store.prefix.name + ".best")
-            if training_params.get("save_dir")
-            else self.ckpt_store.prefix.parent
-        )
+        self.default_best_dir = self.checkpoints.best_dir
 
         # Learning rate -------------------------------------------------------
         self.lr_schedule = make_learning_rate_schedule(
@@ -2795,8 +2783,8 @@ class Trainer(AbstractTrainer):
             return
         path = target.resolve()
         outputs = [Path(self.disp_file), *(Path(p) for p in sources if p)]
-        for store in (self.ckpt_store, self.ema_ckpt_store):
-            outputs.extend(latest_paths(store))
+        for store in (self.checkpoints.regular, self.checkpoints.ema):
+            outputs.extend(store.aliases)
             if store.pointer_file is not None:
                 outputs.append(store.pointer_file)
             if store.holds(path):
@@ -3445,16 +3433,9 @@ class Trainer(AbstractTrainer):
         data_progress = self._collect_data_progress()
         if self.rank != 0 and not self.sharding.enabled:
             return
-        ckpt_path = self.ckpt_store.path_for(step)
-        self._save_checkpoint_to_path(ckpt_path, step=step, data_progress=data_progress)
-        if self.rank == 0:
-            publish_checkpoint(self.ckpt_store, ckpt_path)
-            log.info(f"Saved model to {ckpt_path}")
+        self._save_checkpoint_to_path(None, step=step, data_progress=data_progress)
         if self.model_ema is not None:
-            ema_path = self.ema_ckpt_store.path_for(step)
-            self._save_checkpoint_to_path(ema_path, step=step, use_ema_weights=True)
-            if self.rank == 0:
-                publish_checkpoint(self.ema_ckpt_store, ema_path)
+            self._save_checkpoint_to_path(None, step=step, use_ema_weights=True)
 
     def _save_full_validation_checkpoint(
         self,
@@ -3484,7 +3465,7 @@ class Trainer(AbstractTrainer):
 
     def _save_checkpoint_to_path(
         self,
-        ckpt_path: Path,
+        ckpt_path: Path | None,
         *,
         step: int,
         use_ema_weights: bool = False,
@@ -3520,7 +3501,7 @@ class Trainer(AbstractTrainer):
 
     def _write_checkpoint(
         self,
-        ckpt_path: Path,
+        ckpt_path: Path | None,
         *,
         step: int,
         include_optimizer: bool = True,
@@ -3560,7 +3541,9 @@ class Trainer(AbstractTrainer):
             state[DATA_PROGRESS_CHECKPOINT_KEY] = data_progress
         if include_ema_state and self.model_ema is not None:
             state[EMA_CHECKPOINT_KEY] = self.model_ema.state_dict()
-        write_checkpoint(state, ckpt_path)
+        self.checkpoints.save(
+            state, step, ema=not include_optimizer, destination=ckpt_path
+        )
 
     def _collect_checkpoint_states(
         self,
