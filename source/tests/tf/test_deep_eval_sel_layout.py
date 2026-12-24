@@ -12,7 +12,12 @@ def test_same_selected_positions_are_accepted() -> None:
 
 
 def test_all_types_selected_is_accepted() -> None:
-    DeepEvalTF._check_sel_layout(np.array([[0, 1, -1], [1, -1, 0]]), np.array([0, 1]))
+    DeepEvalTF._check_sel_layout(np.array([[0, 1, -1], [1, 0, -1]]), np.array([0, 1]))
+
+
+def test_virtual_atom_swap_is_rejected() -> None:
+    with pytest.raises(NotImplementedError, match="selected atoms"):
+        DeepEvalTF._check_sel_layout(np.array([[0, -1], [-1, 0]]), np.array([0]))
 
 
 def test_moved_selected_positions_are_rejected() -> None:

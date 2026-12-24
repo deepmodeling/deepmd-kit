@@ -469,8 +469,9 @@ class DeepEval(DeepEvalBackend):
         describe the type layout of the first frame only, and its outputs are
         mapped back with that layout. When per-frame (mixed) types select
         different atom positions, later frames would be reported in the slots
-        of the first one. Virtual atoms (type -1) are counted as type 0, as in
-        the atom-count vector the graph receives.
+        of the first one. The selected positions are taken from the raw types,
+        as in ``sort_input`` and the output mapping, so virtual atoms (type -1)
+        are never selected.
 
         Polarizability fittings also apply per-type scales and shifts laid out
         from the first frame's atom counts, so for them the types at the
@@ -492,11 +493,10 @@ class DeepEval(DeepEvalBackend):
             If the selected positions, or with ``same_types`` their types,
             differ between frames.
         """
-        graph_types = np.where(atom_type == -1, 0, atom_type)
-        sel_mask = np.isin(graph_types, sel_atoms)
+        sel_mask = np.isin(atom_type, sel_atoms)
         if np.any(sel_mask != sel_mask[:1]) or (
             same_types
-            and np.any(graph_types[:, sel_mask[0]] != graph_types[:1, sel_mask[0]])
+            and np.any(atom_type[:, sel_mask[0]] != atom_type[:1, sel_mask[0]])
         ):
             raise NotImplementedError(
                 "The TensorFlow backend cannot evaluate tensor outputs of frames "
