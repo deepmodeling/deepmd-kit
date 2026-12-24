@@ -15,6 +15,10 @@ import signal
 import threading
 import time
 import warnings
+from abc import (
+    ABC,
+    abstractmethod,
+)
 from collections.abc import (
     Callable,
     Iterable,
@@ -136,11 +140,15 @@ _FRAME_LEVEL_KEYS = frozenset(
         "virial",
         "fparam",
         "charge_spin",
+        "frame_mask",
+        "default_mesh",
         "natoms",
         "real_natoms_vec",
         "pair_margin",
     }
 )
+
+_BATCH_FIELDS = _STRUCTURAL_PER_ATOM_KEYS | _OPTIONAL_PER_ATOM_KEYS | _FRAME_LEVEL_KEYS
 
 # Process-level cache: python-lmdb does not allow opening the same path twice
 # in one process.  We ref-count so the Environment is closed (and freed from
@@ -308,6 +316,17 @@ def _canonical_lmdb_key(key: str) -> str:
     if key.startswith("atomic_"):
         return "atom_" + key.removeprefix("atomic_")
     return key
+
+
+def _batch_field(key: str, requirements: dict[str, Any]) -> bool:
+    """Keep both atomic and global labels for each output's bias statistics."""
+    quantity = key.removeprefix("find_").removeprefix("atom_")
+    return (
+        quantity in _BATCH_FIELDS
+        or quantity in requirements
+        or f"atom_{quantity}" in requirements
+        or f"atomic_{quantity}" in requirements
+    )
 
 
 def _remap_keys(frame: dict[str, Any]) -> dict[str, Any]:
@@ -807,6 +826,21 @@ def _make_type_remap(
     return remap
 
 
+class SampledFrameTransform(ABC):
+    """A pure frame transform keyed by the logical draw, safe to prefetch."""
+
+    @abstractmethod
+    def __call__(
+        self,
+        frame: dict[str, Any],
+        frame_index: int,
+        *,
+        dataset: str = "",
+        draw: tuple[int, ...] = (),
+    ) -> dict[str, Any]:
+        """Return transformed fields independently of the decoder process."""
+
+
 @dataclass
 class LmdbDecodeConfig:
     """Serializable state required to decode one LMDB frame.
@@ -841,6 +875,9 @@ class LmdbDecodeConfig:
     lmdb_type_map
         Source element symbols used to identify unsupported atom types in
         frame-level diagnostics.
+    select_fields
+        Whether a registered task consumes only standard and declared fields.
+        Readers without a task retain the full record.
     """
 
     ntypes: int
@@ -851,6 +888,7 @@ class LmdbDecodeConfig:
     type_map: list[str] | None = None
     frame_transform: Callable[[dict[str, Any], int], dict[str, Any]] | None = None
     lmdb_type_map: list[str] | None = None
+    select_fields: bool = False
 
 
 def _requirement_dtype(requirement: Any) -> np.dtype:
@@ -1124,6 +1162,7 @@ def decode_lmdb_frame(
     *,
     copy_arrays: bool,
     derive: bool = True,
+    draw: tuple[int, ...] = (),
 ) -> dict[str, Any]:
     """Decode and normalize one LMDB record.
 
@@ -1144,6 +1183,9 @@ def decode_lmdb_frame(
         Batch decoding sets this to ``False`` and resolves them once on the
         assembled batch, where the geometric scan they need runs over all
         frames at once.
+    draw
+        Sampler seed, rank, epoch, batch and row of this occurrence.
+        Statistical and direct reads have no draw.
 
     Returns
     -------
@@ -1237,16 +1279,23 @@ def decode_lmdb_frame(
             "fid",
         }
     )
-    if config.frame_transform is not None:
-        # Ahead of the requirement checks below: a self-supervised transform is
-        # what produces the fields those checks look for, by corrupting the
-        # input it was handed.
-        frame = config.frame_transform(frame, original_key)
+    # A transform can derive required labels from fields that the batch itself
+    # never carries. Selection and validation follow the transformation.
+    transform = config.frame_transform
+    select_fields = config.select_fields
+    if isinstance(transform, SampledFrameTransform):
+        frame = transform(frame, original_key, dataset=config.dataset, draw=draw)
+        select_fields = True
+    elif transform is not None:
+        frame = transform(frame, original_key)
 
     for key in list(frame):
-        if key.startswith("find_") or key in structural_keys or key in requirements:
+        if key in structural_keys or key in requirements:
             continue
-        frame.setdefault(f"find_{key}", np.float32(1.0))
+        if select_fields and requirements and not _batch_field(key, requirements):
+            del frame[key]
+        elif not key.startswith("find_"):
+            frame.setdefault(f"find_{key}", np.float32(1.0))
 
     for key, requirement in requirements.items():
         if isinstance(requirement, dict):
@@ -1376,12 +1425,18 @@ class BatchLayout:
         Atoms each frame occupies under the rectangular layout. It stays the
         width of the whole batch even where ``n_node`` covers one chunk of it,
         since chunks that padded to their own widths would not concatenate.
+    draw : tuple[int, ...]
+        Sampler key shared by every chunk of a logical batch.
+    first_row : int
+        Index of the first frame of this chunk in its unpartitioned batch.
     """
 
     n_node: np.ndarray
     strides: dict[str, int]
     ragged: bool
     width: int
+    draw: tuple[int, ...] = ()
+    first_row: int = 0
 
     def __post_init__(self) -> None:
         # Frame offsets on the ragged axis, in atoms. Held rather than summed
@@ -1392,7 +1447,12 @@ class BatchLayout:
 
     @classmethod
     def over(
-        cls, n_node: np.ndarray, strides: dict[str, int], *, ragged: bool
+        cls,
+        n_node: np.ndarray,
+        strides: dict[str, int],
+        *,
+        ragged: bool,
+        draw: tuple[int, ...] = (),
     ) -> "BatchLayout":
         """Return the layout of a batch holding the given per-frame counts."""
         return cls(
@@ -1400,11 +1460,29 @@ class BatchLayout:
             strides=strides,
             ragged=ragged,
             width=int(n_node.max()) if n_node.size else 0,
+            draw=draw,
         )
 
     def chunk(self, start: int, stop: int) -> "BatchLayout":
         """Return the layout of a contiguous run of this batch's frames."""
-        return dataclasses.replace(self, n_node=self.n_node[start:stop])
+        return dataclasses.replace(
+            self, n_node=self.n_node[start:stop], first_row=self.first_row + start
+        )
+
+    def compact_nodes(self, batch: dict[str, Any]) -> "BatchLayout":
+        """Remove stored phantom slots on every flat node axis in source order."""
+        if "atype" not in batch or batch["atype"].min(initial=0) >= 0:
+            return self
+        live = batch["atype"] >= 0
+        prefix = np.concatenate([[0], np.cumsum(live)])
+        counts = np.diff(prefix[self._offset])
+        for key, stride in self.strides.items():
+            if key in batch:
+                rows = live if stride == 1 else np.repeat(live, stride)
+                batch[key] = batch[key][rows]
+        for key in ("natoms", "real_natoms_vec"):
+            batch[key][:, :2] = counts[:, None]
+        return dataclasses.replace(self, n_node=counts)
 
     def field_length(self, key: str) -> int:
         """Return the leading-axis length one per-atom field is allocated."""
@@ -1568,6 +1646,9 @@ def decode_lmdb_batch(
             config,
             copy_arrays=False,
             derive=False,
+            draw=(*layout.draw, layout.first_row + row)
+            if layout is not None and layout.draw
+            else (),
         )
         frame_nloc = frame["coord"].shape[0]
         if layout is None:
@@ -1646,6 +1727,7 @@ def decode_lmdb_batch(
         if count < batch_size and not field.startswith("find_"):
             batch.pop(field, None)
     if layout.ragged:
+        layout = layout.compact_nodes(batch)
         batch["n_node"] = layout.n_node
     for key, requirement in config.data_requirements.items():
         if _requirement_source_policy(requirement) == "derived":
@@ -1937,12 +2019,13 @@ class LmdbBatchIterator:
         """Finish an already scheduled decode without drawing or committing a batch.
 
         A single consumer may offload this call between successive reads. It
-        must join the decode before accessing the iterator again. Transforms
-        can consume randomness and run only on the regular read path.
+        must join the decode before accessing the iterator again. Stateful
+        transforms run only on the regular read path.
         """
         if self._decoded is not None:
             return self._decoded
-        if self._reader.decode_config.frame_transform is not None:
+        transform = self._reader.decode_config.frame_transform
+        if transform is not None and not isinstance(transform, SampledFrameTransform):
             return None
         if self._pending is None and self._deferred_indices is None:
             return None
@@ -1961,11 +2044,24 @@ class LmdbBatchIterator:
             )
         return self._decode(indices)
 
+    def _draw_key(self) -> tuple[int, ...]:
+        """Name the queued batch by the cursor that a checkpoint restores."""
+        if not isinstance(
+            self._reader.decode_config.frame_transform, SampledFrameTransform
+        ):
+            return ()
+        return (
+            getattr(self._sampler, "_seed", 0),
+            getattr(self._sampler, "rank", 0),
+            self._next_epoch,
+            self._next_batch_index,
+        )
+
     def _decode(self, indices: list[int]) -> dict[str, Any]:
         """Decode one batch, in the pool when that is worthwhile and possible."""
         futures = self._offer(indices)
         if futures is None:
-            return self._reader.decode_batch(indices)
+            return self._reader.decode_batch(indices, draw=self._draw_key())
         return self._collect(_PendingBatch(indices, futures))
 
     def _offer(self, indices: list[int]) -> list[Future[dict[str, Any]]] | None:
@@ -2005,7 +2101,7 @@ class LmdbBatchIterator:
         except BrokenProcessPool:
             pass
         self._lose_the_pool(pending.futures)
-        return self._reader.decode_batch(pending.indices)
+        return self._reader.decode_batch(pending.indices, draw=self._draw_key())
 
     def _wait_for_decoder(
         self,
@@ -2220,7 +2316,7 @@ class LmdbBatchIterator:
         chunk decodes to the same field shapes and the results concatenate.
         """
         original_keys = self._reader.original_keys(indices)
-        layout = self._reader.batch_layout(indices)
+        layout = self._reader.batch_layout(indices, draw=self._draw_key())
         workers = min(self._num_workers, len(original_keys))
         base_size, remainder = divmod(len(original_keys), workers)
         chunks: list[tuple[list[int], BatchLayout]] = []
@@ -2774,7 +2870,11 @@ class LmdbDataReader:
         return int(self._frame_nlocs[np.asarray(indices, dtype=np.int64)].max())
 
     def batch_layout(
-        self, indices: Sequence[int], *, ragged: bool | None = None
+        self,
+        indices: Sequence[int],
+        *,
+        ragged: bool | None = None,
+        draw: tuple[int, ...] = (),
     ) -> BatchLayout:
         """Return where one batch's per-atom rows belong once decoded.
 
@@ -2793,6 +2893,8 @@ class LmdbDataReader:
             Layout to use, overriding the one configured for training batches.
             Consumers with a layout of their own, such as statistics, name it
             rather than inherit it.
+        draw : tuple[int, ...]
+            Logical batch key for transforms that sample per occurrence.
 
         Returns
         -------
@@ -2807,6 +2909,7 @@ class LmdbDataReader:
             self._frame_nlocs[np.asarray(indices, dtype=np.int64)].astype(np.int64),
             self.per_atom_strides(indices[0]),
             ragged=self._ragged_batches if ragged is None else ragged,
+            draw=draw,
         )
 
     @property
@@ -2896,7 +2999,11 @@ class LmdbDataReader:
         return self._per_atom_strides
 
     def decode_batch(
-        self, indices: Sequence[int], *, ragged: bool | None = None
+        self,
+        indices: Sequence[int],
+        *,
+        ragged: bool | None = None,
+        draw: tuple[int, ...] = (),
     ) -> dict[str, Any]:
         """Decode one batch directly into contiguous NumPy arrays.
 
@@ -2907,6 +3014,8 @@ class LmdbDataReader:
         ragged : bool, optional
             Layout to decode into, overriding the one configured for training
             batches. See :meth:`batch_layout`.
+        draw : tuple[int, ...]
+            Logical batch key for transforms that sample per occurrence.
 
         Returns
         -------
@@ -2919,7 +3028,7 @@ class LmdbDataReader:
             self.original_keys(indices),
             self._frame_fmt,
             self._decode_config,
-            self.batch_layout(indices, ragged=ragged),
+            self.batch_layout(indices, ragged=ragged, draw=draw),
         )
 
     @property
@@ -3014,14 +3123,25 @@ class LmdbDataReader:
             self._env = _open_lmdb(self.lmdb_path, sequential=False)
             self._txn = self._env.begin()
 
-    def add_data_requirement(self, data_requirement: list[DataRequirementItem]) -> None:
-        """Register the consumer data contract before resolving any frame."""
+    def add_data_requirement(
+        self,
+        data_requirement: list[DataRequirementItem],
+        *,
+        select_fields: bool = False,
+    ) -> None:
+        """Register the consumer data contract before resolving any frame.
+
+        Training selects structural fields and declared labels so that unrelated
+        variable-size arrays never enter collation. General readers retain all
+        fields by default.
+        """
         if self._data_requirements_frozen:
             raise RuntimeError(
                 "LMDB data requirements must be registered before reading any frame"
             )
         for item in data_requirement:
             self._data_requirements[item["key"]] = item
+        self._decode_config.select_fields |= select_fields
         self._data_requirements_revision += 1
         self._uniform_availability = None
         self._availability_index = None
@@ -3150,6 +3270,19 @@ class LmdbDataReader:
         it to corrupt inputs and derive labels before the model runs.
         """
         self._decode_config.frame_transform = transform
+        self._per_atom_strides = None
+
+    def test_data(self) -> "LmdbTestData":
+        """Build a fixed validation view of the same input and label contract."""
+        snapshot = LmdbTestData(
+            self.lmdb_path, type_map=list(self.type_map), shuffle_test=False
+        )
+        snapshot.add_data_requirement(self.data_requirements)
+        snapshot._decode_config.select_fields = self._decode_config.select_fields
+        transform = self._decode_config.frame_transform
+        if isinstance(transform, SampledFrameTransform):
+            snapshot._decode_config.frame_transform = transform
+        return snapshot
 
     # --- Properties ---
 

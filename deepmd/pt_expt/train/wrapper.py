@@ -15,6 +15,9 @@ import torch
 from deepmd.dpmodel.utils.multi_task import (
     apply_shared_links,
 )
+from deepmd.pt_expt.train.graph import (
+    forward_hvp,
+)
 from deepmd.pt_expt.train.utils import (
     MatmulPrecisionPolicy,
 )
@@ -202,13 +205,28 @@ class ModelWrapper(torch.nn.Module):
         # policy is defined over. A compiled model is traced inside this block
         # on its first call, so its kernels are selected at the same precision
         # they later run at.
-        with self.matmul_precision.applied(training=self.training):
+        objective = (
+            self.loss[task_key] if self.loss is not None and label is not None else None
+        )
+        hvp = getattr(objective, "hvp", None)
+        precision = (
+            self.matmul_precision.projected(hvp.method)
+            if hvp is not None
+            else self.matmul_precision.applied(training=self.training)
+        )
+        with precision:
             if self.inference_only:
                 with self._frozen_parameter_context():
                     model_pred = self._forward_without_loss(task_key, input_dict)
                 return model_pred, None, None
 
-            model_pred = self._forward_without_loss(task_key, input_dict)
+            if hvp is None:
+                model_pred = self._forward_without_loss(task_key, input_dict)
+            else:
+                with torch.enable_grad():
+                    model_pred = forward_hvp(
+                        self.model[task_key], input_dict, label["hvp_probe"], hvp
+                    )
             if label is None:
                 return model_pred, None, None
 
@@ -217,7 +235,7 @@ class ModelWrapper(torch.nn.Module):
             # frame's own from ``model_pred["n_node"]``; terms that cannot
             # express themselves per frame refuse such a batch instead.
             natoms = atype.shape[-1]
-            loss, more_loss = self.loss[task_key](
+            loss, more_loss = objective(
                 cur_lr,
                 natoms,
                 model_pred,

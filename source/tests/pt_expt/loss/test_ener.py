@@ -164,6 +164,48 @@ def _energy_only_options(loss_func: str) -> dict:
     }
 
 
+def test_projected_hessian_matches_full_mse() -> None:
+    """Orthogonal sign probes recover the full per-frame MSE and its gradient."""
+    from scipy.linalg import (
+        hadamard,
+    )
+
+    options = _energy_only_options("mae")
+    loss = EnergyLoss(
+        **options,
+        f_use_norm=True,
+        start_pref_h=4.0,
+        limit_pref_h=0.0,
+        hvp={"num_probes": 8},
+    )
+    assert {r.key for r in loss.label_requirement} == {"energy", "hvp_probe", "hvp"}
+    assert loss.training_metric_names == ("rmse", "mae_e", "rmse_hvp")
+    loss = EnergyLoss.deserialize(loss.serialize())
+    h = torch.arange(72, dtype=torch.float64).reshape(2, 6, 6).requires_grad_()
+    mask = torch.tensor([[False, True], [True, True]])
+    signs = h.new_tensor(hadamard(8)[:6])
+    probes = signs * mask.repeat_interleave(3, dim=1)[..., None]
+    products = (h @ probes).reshape(2, 2, 3, 8)
+    expected = (h[0, 3:, 3:].square().mean() + h[1].square().mean()) / 2
+    expected_grad = torch.autograd.grad(2 * expected, h)[0]
+    for flat in (False, True):
+        pred = {"energy": h.new_zeros(2), "hvp": products}
+        if flat:
+            pred.update(hvp=products[mask], n_node=mask.sum(1))
+        else:
+            pred["mask"] = mask
+        labels = {
+            "energy": pred["energy"],
+            "find_energy": 1.0,
+            "hvp": torch.zeros_like(pred["hvp"]),
+        }
+        value, metrics = loss(5e-4, 3 if flat else 2, pred, labels)
+        torch.testing.assert_close(metrics["rmse_hvp"], expected.sqrt())
+        torch.testing.assert_close(value, 2 * expected)
+        actual_grad = torch.autograd.grad(value, h, retain_graph=True)[0]
+        torch.testing.assert_close(actual_grad, expected_grad)
+
+
 @pytest.mark.parametrize("masked", [False, True])
 def test_huber_intensive_reduces_to_squared_term(masked: bool) -> None:
     """A Huber energy term equals half the squared term in its quadratic branch."""

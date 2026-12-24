@@ -70,6 +70,8 @@ class AbstractTrainEntrypoint(ABC):
     construction.  This pipeline only coordinates the common command flow.
     """
 
+    backend: str | None = None
+
     def run(self, options: TrainEntrypointOptions) -> None:
         """Run the training entrypoint."""
         log.info("Configuration path: %s", options.input_file)
@@ -144,7 +146,7 @@ class AbstractTrainEntrypoint(ABC):
         multi_task: bool,
     ) -> dict[str, Any]:
         """Run DeePMD argcheck normalization."""
-        return normalize(config, multi_task=multi_task)
+        return normalize(config, multi_task=multi_task, backend=self.backend)
 
     def update_neighbor_stat(
         self,

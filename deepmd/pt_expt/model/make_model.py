@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import math
 import types
+from contextlib import (
+    nullcontext,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -38,6 +41,7 @@ from deepmd.pt_expt.kernels.utils import (
     cuda_train_level,
     fused_energy_force_enabled,
     fused_operators_enabled,
+    hvp_scope,
 )
 from deepmd.pt_expt.utils.graph_builder import (
     build_neighbor_graph_for_method,
@@ -51,6 +55,7 @@ from .batch_graph import (
     forward_batch_graph,
 )
 from .edge_transform_output import (
+    edge_energy_deriv,
     fit_output_to_model_output_graph,
     releaf_topologies,
 )
@@ -751,6 +756,8 @@ def make_model(
             comm_dict: "dict[str, torch.Tensor] | BorderPlan | None" = None,
             topologies: dict[str, Any] | None = None,
             n_global: torch.Tensor | None = None,
+            hvp_probes: torch.Tensor | None = None,
+            compute_virial: bool = True,
         ) -> dict[str, torch.Tensor]:
             """Graph-native lower with autograd force/virial (dpa1/se_atten concat-tebd, attention included).
 
@@ -852,6 +859,12 @@ def make_model(
                 ``LEAVES`` become autograd leaves next to ``edge_vec``, and
                 force and virial include their pullbacks. ``None`` (default)
                 for models declaring none.
+            hvp_probes
+                Cartesian directions with shape (N, 3, K) for a scalar energy.
+                Each column receives a Hessian-vector product on the node axis.
+            compute_virial
+                Whether to assemble virials from coordinate derivatives.
+                Fused energy-force operators may produce them unconditionally.
 
             Returns
             -------
@@ -894,15 +907,18 @@ def make_model(
                 source_row_ptr=source_row_ptr,
                 destination_sorted=destination_sorted,
             )
-            if (not self.training and fused_energy_force_enabled()) or (
-                self.training
-                and cuda_train_level() == 2
-                and fparam is None
-                and aparam is None
-                and spin is None
-                and comm_dict is None
-                and not topologies
-                and not do_atomic_virial
+            if hvp_probes is None and (
+                (not self.training and fused_energy_force_enabled())
+                or (
+                    self.training
+                    and cuda_train_level() == 2
+                    and fparam is None
+                    and aparam is None
+                    and spin is None
+                    and comm_dict is None
+                    and not topologies
+                    and not do_atomic_virial
+                )
             ):
                 fused = _fused_energy_force_graph(
                     self, graph, atype, do_atomic_virial, spin, charge_spin
@@ -910,24 +926,28 @@ def make_model(
                 if fused is not None:
                     return fused
             graph.edge_vec = edge_vec.detach().requires_grad_(True)
-            atomic_ret = self.atomic_model.forward_common_atomic_graph(
-                graph,
-                atype,
-                fparam=fparam,
-                aparam=aparam,
-                charge_spin=charge_spin,
-                spin=spin,
-                comm_dict=comm_dict,
-                topologies=topologies,
-            )
+            # Explicit directions also request a differentiable force field
+            # when the lower is called outside a training wrapper.
+            with hvp_scope("exact") if hvp_probes is not None else nullcontext():
+                atomic_ret = self.atomic_model.forward_common_atomic_graph(
+                    graph,
+                    atype,
+                    fparam=fparam,
+                    aparam=aparam,
+                    charge_spin=charge_spin,
+                    spin=spin,
+                    comm_dict=comm_dict,
+                    topologies=topologies,
+                )
             # ``forward_common_atomic_graph`` returns flat ``(N, *)`` output.
             # Pass directly to the flat-N transform; no rectangular reshape needed.
-            return fit_output_to_model_output_graph(
+            result = fit_output_to_model_output_graph(
                 atomic_ret,
                 self.atomic_output_def(),
                 graph,
                 do_atomic_virial=do_atomic_virial,
-                create_graph=self.training,
+                create_graph=self.training or hvp_probes is not None,
+                compute_virial=compute_virial,
                 mask=atomic_ret["mask"] if "mask" in atomic_ret else None,
                 spin_leaf=spin,
                 # Assemble force / virial in the INPUT (edge leaf) precision,
@@ -942,6 +962,27 @@ def make_model(
                 n_local=n_local,
                 topologies=topologies,
             )
+            if hvp_probes is not None:
+                # F = -dE/dR. Pulling F.Z back through the same geometry
+                # leaves gives -d(F.Z)/dR = H.Z, including all pair terms.
+                force = result["energy_derv_r"].squeeze(-2)
+                products = []
+                for direction in hvp_probes.unbind(-1):
+                    hv, _, _, _ = edge_energy_deriv(
+                        (force * direction).sum(),
+                        graph.edge_vec,
+                        edge_index,
+                        edge_mask,
+                        n_node,
+                        node_capacity=atype.shape[0],
+                        create_graph=self.training,
+                        compute_virial=False,
+                        topologies=tuple(topologies.values()) if topologies else (),
+                        n_local=n_local,
+                    )
+                    products.append(hv)
+                result["hvp"] = torch.stack(products, dim=-1)
+            return result
 
         def _resolve_graph_method(
             self, neighbor_graph_method: str | None

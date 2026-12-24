@@ -18,7 +18,7 @@ from deepmd.pt_expt.kernels.utils import (
     triton_train_level,
 )
 from deepmd.pt_expt.utils.amp import (
-    supports_training_kernels,
+    supports_block_kernels,
 )
 
 
@@ -164,6 +164,7 @@ def _bind_grid_pair(module: Any) -> None:
     """
     if module.projector.to_grid_mat.dtype is not torch.float32:
         return
+    module._kernel_policy = supports_block_kernels
     slots = int(module.projector.to_grid_mat.shape[1])
     if cuda_infer_level() >= 1:
         from deepmd.pt_expt.kernels.cuda.dpa4.grid_pair import (
@@ -179,7 +180,6 @@ def _bind_grid_pair(module: Any) -> None:
         )
 
         if GRID_PAIR_TRITON_AVAILABLE:
-            module._training_kernel_policy = supports_training_kernels
             module._grid_pair_train_fn = grid_pair_train
 
 

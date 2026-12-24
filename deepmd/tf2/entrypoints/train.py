@@ -81,6 +81,8 @@ class SummaryPrinter(BaseSummaryPrinter):
 class TF2TrainEntrypoint(AbstractTrainEntrypoint):
     """TensorFlow 2 implementation of the common training entrypoint pipeline."""
 
+    backend = "tf2"
+
     def __init__(self) -> None:
         self.finetune_links: dict[str, Any] | None = None
         self.shared_links: dict[str, Any] | None = None

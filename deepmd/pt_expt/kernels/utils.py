@@ -25,8 +25,17 @@ from __future__ import (
 )
 
 import os
+from contextlib import (
+    contextmanager,
+)
+from contextvars import (
+    ContextVar,
+)
 from functools import (
     partial,
+)
+from typing import (
+    TYPE_CHECKING,
 )
 
 import torch
@@ -35,9 +44,36 @@ from deepmd.dpmodel.train.inference import (
     infer_amp_enabled,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+
 _TRUE_VALUES = ("1", "true", "yes", "on")
 
 TRITON_INFER_LEVELS = (0, 1, 2, 3)
+
+
+# Bindings describe available operators. The active objective determines
+# which derivative orders an invocation of a shared module must support.
+_hvp_method: ContextVar[str | None] = ContextVar("hvp_method", default=None)
+
+
+@contextmanager
+def hvp_scope(method: str) -> Iterator[None]:
+    """Select the coordinate derivative contract of one objective."""
+    token = _hvp_method.set(method)
+    try:
+        yield
+    finally:
+        _hvp_method.reset(token)
+
+
+@torch.compiler.assume_constant_result
+def hvp_method() -> str | None:
+    """Return the active Hessian projection method, if any."""
+    return _hvp_method.get()
 
 
 def triton_infer_level() -> int:
@@ -315,6 +351,8 @@ def fused_operators_enabled() -> bool:
         Whether the descriptor, fitting and force-assembly operators of the
         backend device are selectable.
     """
+    if hvp_method() is not None:
+        return False
     return cuda_infer_level() >= 1 if backend_device_type() == "cuda" else True
 
 
@@ -330,6 +368,8 @@ def fused_energy_force_enabled() -> bool:
     bool
         Whether the composition is selectable on the backend device.
     """
+    if hvp_method() is not None:
+        return False
     return cuda_infer_level() >= 2 if backend_device_type() == "cuda" else True
 
 

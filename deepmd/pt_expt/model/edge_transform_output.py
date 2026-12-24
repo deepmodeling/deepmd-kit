@@ -79,12 +79,12 @@ def releaf_topologies(
 
 def _cell_force_virial(
     g_coord: torch.Tensor,
-    g_strain: torch.Tensor,
+    g_strain: torch.Tensor | None,
     coord: torch.Tensor,
     n_node: torch.Tensor,
     n_local: torch.Tensor | None,
     do_atomic_virial: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Force and virial of a reciprocal-space energy from its geometry leaves.
 
     The gradient with respect to the node positions is the negative force,
@@ -100,7 +100,8 @@ def _cell_force_virial(
     g_coord
         (N, 3) gradient of the energy with respect to the positions.
     g_strain
-        (nf, 3, 3) gradient of the energy with respect to the strain.
+        (nf, 3, 3) gradient of the energy with respect to the strain, or
+        ``None`` for a coordinate-only derivative.
     coord
         (N, 3) node positions.
     n_node
@@ -118,9 +119,11 @@ def _cell_force_virial(
     atom_virial
         (N, 3, 3) per-node virial, or ``None``.
     virial
-        (nf, 3, 3) per-frame virial.
+        (nf, 3, 3) per-frame virial, or ``None``.
     """
     force = -g_coord
+    if g_strain is None:
+        return force, None, None
     virial = -g_strain
     if not do_atomic_virial:
         return force, None, virial
@@ -154,14 +157,15 @@ def edge_energy_deriv(
     node_capacity: int | None = None,
     *,
     destination_sorted: bool = False,
+    compute_virial: bool = True,
     do_atomic_virial: bool = False,
     create_graph: bool = False,
     force_precision: torch.dtype | None = None,
     topologies: Sequence[PairGraph | KGrid | MeshGrid] = (),
     n_local: torch.Tensor | None = None,
     spin_leaf: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
-    """Return (force, atom_virial_or_None, virial, spin_grad_or_None) from a graph energy.
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Return force, optional atomic and frame virials, and the optional spin gradient.
 
     g_e = dE/d(edge_vec) via one torch.autograd.grad, then the shared
     edge_force_virial scatter. At ``DP_CUDA_INFER >= 1`` (and with the C++
@@ -215,6 +219,8 @@ def edge_energy_deriv(
         Static node-axis size ``N``.  ``None`` (eager default) falls back to
         ``int(n_node.sum())``.  Pass a static value (e.g. ``atype.shape[0]``)
         to keep this function trace-safe under ``make_fx``/``torch.export``.
+    compute_virial
+        Whether to differentiate cell strain and assemble virials.
     do_atomic_virial
         whether to materialize the per-atom virial (else ``None`` is returned).
     create_graph
@@ -235,13 +241,18 @@ def edge_energy_deriv(
     atom_virial
         (N, 3, 3) per-node virial when ``do_atomic_virial`` else ``None``.
     virial
-        (nf, 3, 3) per-frame virial (always computed).
+        (nf, 3, 3) per-frame virial when ``compute_virial`` else ``None``.
     spin_grad
         (N, 3) gradient of ``energy`` with respect to ``spin_leaf``, or
         ``None`` without it.
     """
+    if do_atomic_virial and not compute_virial:
+        raise ValueError("Atomic virials require compute_virial=True")
     leaves = [
-        getattr(topology, name) for topology in topologies for name in topology.LEAVES
+        getattr(topology, name)
+        for topology in topologies
+        for name in topology.LEAVES
+        if compute_virial or name != "strain"
     ]
     spin_leaves = () if spin_leaf is None else (spin_leaf,)
     g_e, *g_leaves = torch.autograd.grad(
@@ -257,20 +268,19 @@ def edge_energy_deriv(
         and g_e.dtype != force_precision
     ):
         g_e = g_e.to(force_precision)
-        edge_vec = edge_vec.to(force_precision)
-    has_csr = (
-        (destination_order is not None or destination_sorted)
+        if compute_virial:
+            edge_vec = edge_vec.to(force_precision)
+    # The fused inference operators assemble force and virial together.
+    use_csr = (
+        compute_virial
+        and not create_graph
+        and (destination_order is not None or destination_sorted)
         and destination_row_ptr is not None
         and source_order is not None
         and source_row_ptr is not None
     )
-    use_cutile_assembly = use_cutile_infer() and g_e.is_cuda
-    if (
-        fused_operators_enabled()
-        and not create_graph
-        and fused_scatter_available()
-        and has_csr
-    ):
+    use_cutile_assembly = use_csr and g_e.is_cuda and use_cutile_infer()
+    if use_csr and fused_operators_enabled() and fused_scatter_available():
         n_cap = node_capacity if node_capacity is not None else int(n_node.sum())
         force, atom_virial, virial, _ = fused_edge_force_virial(
             g_e,
@@ -287,10 +297,9 @@ def edge_energy_deriv(
             do_atomic_virial,
         )
     elif (
-        (triton_infer_level() >= 1 or use_cutile_assembly)
-        and not create_graph
-        and has_csr
+        use_csr
         and destination_order is not None
+        and (triton_infer_level() >= 1 or use_cutile_assembly)
     ):
         # Inference: assemble force and per-atom virial with two CSR segment
         # reductions instead of three ``index_add`` scatters (which serialize
@@ -321,30 +330,41 @@ def edge_energy_deriv(
         virial = segment_sum(atom_virial, frame_id, n_node.shape[0])
     else:
         force, atom_virial, virial = edge_force_virial(
-            g_e, edge_vec, edge_index, edge_mask, n_node, node_capacity=node_capacity
+            g_e,
+            edge_vec,
+            edge_index,
+            edge_mask,
+            n_node,
+            node_capacity=node_capacity,
+            compute_virial=compute_virial,
         )
-    offset = 0
+    gradients = iter(g_leaves)
     for topology in topologies:
-        grads = g_leaves[offset : offset + len(topology.LEAVES)]
-        offset += len(topology.LEAVES)
         if isinstance(topology, PairGraph):
-            (g_p,) = grads
             leaf_force, leaf_atom_virial, leaf_virial = pair_force_virial(
-                g_p,
+                next(gradients),
                 topology.vec,
                 topology.index,
                 topology.mask,
                 n_node,
                 node_capacity=force.shape[0],
+                compute_virial=compute_virial,
             )
         else:
-            g_coord, g_strain = grads
             leaf_force, leaf_atom_virial, leaf_virial = _cell_force_virial(
-                g_coord, g_strain, topology.coord, n_node, n_local, do_atomic_virial
+                next(gradients),
+                next(gradients) if compute_virial else None,
+                topology.coord,
+                n_node,
+                n_local,
+                do_atomic_virial,
             )
         force = force + leaf_force.to(force.dtype)
-        virial = virial + leaf_virial.to(virial.dtype)
+        if compute_virial:
+            assert virial is not None and leaf_virial is not None
+            virial = virial + leaf_virial.to(virial.dtype)
         if do_atomic_virial:
+            assert atom_virial is not None and leaf_atom_virial is not None
             atom_virial = atom_virial + leaf_atom_virial.to(atom_virial.dtype)
     return force, (atom_virial if do_atomic_virial else None), virial, g_spin
 
@@ -361,6 +381,8 @@ def fit_output_to_model_output_graph(
     force_precision: torch.dtype | None = None,
     spin_leaf: torch.Tensor | None = None,
     topologies: dict[str, PairGraph | KGrid | MeshGrid] | None = None,
+    *,
+    compute_virial: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Graph analogue of the dense pt_expt ``fit_output_to_model_output``.
 
@@ -431,16 +453,18 @@ def fit_output_to_model_output_graph(
         Topologies read by the atomic model, by name. Their geometry leaves
         are autograd leaves of ``fit_ret`` next to ``graph.edge_vec``; force
         and virial include their pullbacks (see :func:`edge_energy_deriv`).
+    compute_virial
+        Whether to compute and return cell derivatives.
 
     Returns
     -------
     model_ret
         ``fit_ret`` plus, for each reducible key, the per-frame reduction
         ``<var>_redu`` ``(nf, *shape)`` and -- for ``r_differentiable`` keys --
-        the FLAT per-atom force ``<var>_derv_r`` ``(N, *shape, 3)``, the
-        per-frame virial ``<var>_derv_c_redu`` ``(nf, *shape, 9)``, and (when
-        ``do_atomic_virial``) the per-atom virial ``<var>_derv_c``
-        ``(N, *shape, 9)``.
+        the FLAT per-atom force ``<var>_derv_r`` ``(N, *shape, 3)``. Cell
+        derivatives include ``<var>_derv_c_redu`` ``(nf, *shape, 9)`` when
+        ``compute_virial`` and ``<var>_derv_c`` ``(N, *shape, 9)`` when
+        ``do_atomic_virial``.
     """
     edge_vec = graph.edge_vec
     edge_index = graph.edge_index
@@ -539,6 +563,7 @@ def fit_output_to_model_output_graph(
                 graph.source_row_ptr,
                 node_capacity=N,
                 destination_sorted=graph.destination_sorted,
+                compute_virial=compute_virial,
                 do_atomic_virial=(vdef.c_differentiable and do_atomic_virial),
                 create_graph=create_graph,
                 force_precision=force_precision if not create_graph else None,
@@ -548,7 +573,8 @@ def fit_output_to_model_output_graph(
             )
             # force (N, 3) -> (N, 1, 3)  [flat; caller unravels at I/O boundary]
             ff_list.append(force.reshape(N, 1, 3))
-            if vdef.c_differentiable:
+            if vdef.c_differentiable and compute_virial:
+                assert vir is not None
                 # virial (nf, 3, 3) -> (nf, 1, 9)
                 vir_list.append(vir.reshape(nf, 1, 9))
                 if do_atomic_virial:
@@ -565,7 +591,7 @@ def fit_output_to_model_output_graph(
             model_ret[kk_derv_r_mag] = torch.cat(mag_list, dim=-2).reshape(
                 [N, *shap, 3]
             )
-        if vdef.c_differentiable:
+        if vdef.c_differentiable and compute_virial:
             # (nf, size, 9) -> (nf, *shape, 9)
             model_ret[kk_derv_c + "_redu"] = torch.cat(vir_list, dim=-2).reshape(
                 [nf, *shap, 9]

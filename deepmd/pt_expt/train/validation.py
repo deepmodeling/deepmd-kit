@@ -37,6 +37,7 @@ from deepmd.dpmodel.train.validation import (
     validation_checkpoint_prefix,
 )
 from deepmd.dpmodel.utils.lmdb_data import (
+    LmdbDataReader,
     LmdbTestData,
     LmdbTestDataNlocView,
 )
@@ -535,6 +536,10 @@ class FullValidator:
             return self._lmdb_snapshots[key]
 
         reader = getattr(lmdb_dataset, "_reader", None)
+        if isinstance(reader, LmdbDataReader):
+            snapshot = reader.test_data()
+            self._lmdb_snapshots[key] = snapshot
+            return snapshot
         lmdb_path = getattr(lmdb_dataset, "lmdb_path", None)
         if lmdb_path is None and reader is not None:
             lmdb_path = getattr(reader, "lmdb_path", None)

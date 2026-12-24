@@ -160,7 +160,7 @@ class LmdbDataSystem:
         return next(self._batch_iterator)
 
     def peek_batch(self) -> dict[str, Any] | None:
-        """Decode queued frames without consuming them or invoking transforms."""
+        """Decode queued frames without consuming them or mutating transform state."""
         return self._batch_iterator.peek()
 
     def state_dict(self) -> dict[str, Any]:
@@ -254,11 +254,10 @@ class LmdbDataSystem:
     def add_data_requirements(
         self, data_requirement: list[DataRequirementItem]
     ) -> None:
-        self._reader.add_data_requirement(data_requirement)
+        self._reader.add_data_requirement(data_requirement, select_fields=True)
         self._refresh_stat_groups()
-        if self._test_data is not None:
-            self._test_data.add_data_requirement(data_requirement)
-            self._test_views = None
+        self._test_data = None
+        self._test_views = None
 
     def set_frame_transform(
         self,
@@ -266,6 +265,8 @@ class LmdbDataSystem:
     ) -> None:
         """Install a per-frame transform on the underlying reader."""
         self._reader.set_frame_transform(transform)
+        self._test_data = None
+        self._test_views = None
 
     def close(self) -> None:
         """Cancel prefetched work and release decoder processes."""
@@ -329,12 +330,7 @@ class LmdbDataSystem:
         retain the same meaning as in the ordinary data-system interface.
         """
         if self._test_data is None:
-            self._test_data = LmdbTestData(
-                self._lmdb_path,
-                type_map=self.type_map,
-                shuffle_test=False,
-            )
-            self._test_data.add_data_requirement(self._reader.data_requirements)
+            self._test_data = self._reader.test_data()
         if self._test_views is None:
             self._test_views = [
                 LmdbTestDataNlocView(self._test_data, nloc, indices)

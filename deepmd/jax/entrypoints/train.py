@@ -121,22 +121,11 @@ class SummaryPrinter(BaseSummaryPrinter):
 class JAXTrainEntrypoint(AbstractTrainEntrypoint):
     """JAX implementation of the common training entrypoint pipeline."""
 
+    backend = "jax"
+
     def __init__(self) -> None:
         self.finetune_links: dict[str, Any] | None = None
         self.shared_links: dict[str, Any] | None = None
-
-    def normalize_config(
-        self,
-        config: dict[str, Any],
-        *,
-        multi_task: bool,
-    ) -> dict[str, Any]:
-        """Validate model options with the JAX training capability set."""
-        from deepmd.utils.argcheck import (
-            normalize,
-        )
-
-        return normalize(config, multi_task=multi_task, backend="jax")
 
     def validate_options(
         self,

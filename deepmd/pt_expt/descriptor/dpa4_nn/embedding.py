@@ -26,6 +26,9 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
 )
+from deepmd.pt_expt.utils.amp import (
+    supports_block_kernels,
+)
 
 from .edge_cache import (
     cached_edge_csr,
@@ -76,7 +79,12 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
             if self._force_fused_scatter is None
             else self._force_fused_scatter
         )
-        return self._cuda_scatter and not self.training and target_is_cuda
+        return (
+            self._cuda_scatter
+            and not self.training
+            and target_is_cuda
+            and supports_block_kernels(self.training)
+        )
 
     def forward_fused_scatter(
         self,

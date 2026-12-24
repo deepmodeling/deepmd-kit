@@ -8,6 +8,10 @@ from unittest import (
 
 import torch
 
+from deepmd.dpmodel.utils.neighbor_graph import (
+    build_mesh_grid,
+    build_pair_graph,
+)
 from deepmd.pt.utils import (
     env,
 )
@@ -23,6 +27,7 @@ from deepmd.pt_expt.kernels.triton.sezm.force_assembly import (
 )
 from deepmd.pt_expt.model.edge_transform_output import (
     edge_energy_deriv,
+    releaf_topologies,
 )
 
 
@@ -170,8 +175,8 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         f_train, _, _, _ = deriv(torch.float32, True)
         self.assertEqual(f_train.dtype, torch.float64)
 
-    def test_atom_virial_optional(self) -> None:
-        """do_atomic_virial=False returns None for atom_virial; force+virial still computed."""
+    def test_optional_virials(self) -> None:
+        """A force-only pullback includes every topology without a strain derivative."""
         N = 3
         n_node = torch.tensor([N], dtype=torch.int64, device=env.DEVICE)
         coord = torch.randn(
@@ -180,13 +185,43 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         edge_index = torch.tensor([[0, 1], [1, 0]], device=env.DEVICE)
         edge_mask = torch.ones(2, dtype=torch.bool, device=env.DEVICE)
         edge_vec = coord[edge_index[0]] - coord[edge_index[1]]
-        energy = (edge_vec**2).sum()
+        box = torch.eye(3, dtype=coord.dtype, device=env.DEVICE)[None]
+        atype = torch.zeros(N, dtype=torch.int64, device=env.DEVICE)
+        topologies = releaf_topologies(
+            {
+                "mesh": build_mesh_grid(box, 0.5, coord),
+                "pairs": build_pair_graph(coord, n_node, atype),
+            }
+        )
+        energy = (
+            edge_vec.square().sum()
+            + topologies["mesh"].coord.square().sum()
+            + topologies["pairs"].vec.square().sum()
+        )
+        geometry = tuple(topologies.values())
         force, av, gv, _ = edge_energy_deriv(
-            energy, edge_vec, edge_index, edge_mask, n_node, do_atomic_virial=False
+            energy + topologies["mesh"].strain.sum(),
+            edge_vec,
+            edge_index,
+            edge_mask,
+            n_node,
+            topologies=geometry,
         )
         self.assertIsNone(av)
         self.assertEqual(force.shape, (N, 3))
         self.assertEqual(gv.shape, (1, 3, 3))
+        only_force, av, gv, _ = edge_energy_deriv(
+            energy,
+            edge_vec,
+            edge_index,
+            edge_mask,
+            n_node,
+            topologies=geometry,
+            compute_virial=False,
+        )
+        torch.testing.assert_close(only_force, force)
+        self.assertIsNone(av)
+        self.assertIsNone(gv)
 
     def test_cpu_does_not_select_cutile_force_assembly(self) -> None:
         """A global cuTile level must not route CPU tensors to a CUDA kernel."""

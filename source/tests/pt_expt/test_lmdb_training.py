@@ -1454,29 +1454,29 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         self.assertEqual(batch["coord"].ndim, 2)
         self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
 
-    def test_loss_contract_can_require_rectangular_batches(self) -> None:
-        """Generalized-force and Hessian labels keep their rectangular axes."""
-        cases = {
-            "generalized force": {
-                "start_pref_gf": 1.0,
-                "limit_pref_gf": 1.0,
-                "numb_generalized_coord": 2,
-            },
-            "Hessian": {
-                "start_pref_h": 1.0,
-                "limit_pref_h": 1.0,
-            },
-        }
+    def test_loss_layout_and_hessian_contract(self) -> None:
+        """Generalized forces need padding and projections require real Hessians."""
         cwd = os.getcwd()
         os.chdir(self.tmpdir)
         try:
-            for name, loss_params in cases.items():
-                with self.subTest(loss=name):
-                    config = self._config(self._dpa1())
-                    config["loss"].update(loss_params)
-                    trainer = get_trainer(config)
-                    self.addCleanup(trainer._close_data_systems)
-                    self.assertFalse(trainer.training_data._reader.ragged_batches)
+            config = self._config(self._dpa1())
+            config["loss"].update(start_pref_h=2.0, limit_pref_h=2.0)
+            with self.assertRaisesRegex(ValueError, r'"hvp": \{\}'):
+                get_trainer(config)
+            config = self._config(self._dpa1())
+            config["loss"].update(start_pref_h=1.0, hvp={})
+            with self.assertRaisesRegex(ValueError, "requires a Hessian"):
+                trainer = get_trainer(config)
+                self.addCleanup(trainer._close_data_systems)
+                trainer.training_data.get_batch()
+
+            config = self._config(self._dpa1())
+            config["loss"].update(
+                start_pref_gf=1.0, limit_pref_gf=1.0, numb_generalized_coord=2
+            )
+            trainer = get_trainer(config)
+            self.addCleanup(trainer._close_data_systems)
+            self.assertFalse(trainer.training_data._reader.ragged_batches)
         finally:
             os.chdir(cwd)
 

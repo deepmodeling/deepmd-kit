@@ -382,7 +382,7 @@ def train(
 
     # argcheck
     config = update_deepmd_input(config, warning=True, dump="input_v2_compat.json")
-    config = normalize(config, multi_task=multi_task)
+    config = normalize(config, multi_task=multi_task, backend="pt")
 
     # do neighbor stat
     min_nbor_dist = None

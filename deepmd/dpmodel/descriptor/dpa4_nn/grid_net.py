@@ -78,9 +78,9 @@ from .so3 import (
     FocusLinear,
 )
 from .utils import (
+    kernels_enabled,
     layer_variables,
     load_layer_variables,
-    training_kernels_enabled,
 )
 
 if TYPE_CHECKING:
@@ -1575,7 +1575,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
             # einsum composition it replaces.
             if (
                 self._grid_pair_train_fn is None
-                or not training_kernels_enabled(self)
+                or not kernels_enabled(self)
                 or left.shape != right.shape
                 or (left.shape[3] // self.n_frames) % 32 != 0
             ):
@@ -1587,7 +1587,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 self._from_grid_t,
                 self.n_frames,
             )
-        if self._grid_pair_fn is None:
+        if self._grid_pair_fn is None or not kernels_enabled(self):
             return None
         return self._grid_pair_fn(
             left, right, self._to_grid_mat, self._from_grid_t, self.n_frames
@@ -1605,7 +1605,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
         if getattr(self, "training", False):
             if (
                 self._grid_pair_train_fn is not None
-                and training_kernels_enabled(self)
+                and kernels_enabled(self)
                 and left.shape == right.shape
                 and channels % 32 == 0
             ):
@@ -1618,7 +1618,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
                     self._grid_order,
                     self._grid_even_count,
                 )
-        elif self._grid_pair_fn is not None:
+        elif self._grid_pair_fn is not None and kernels_enabled(self):
             out = self._grid_pair_fn(
                 left,
                 right,

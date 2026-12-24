@@ -5613,6 +5613,15 @@ def limit_pref(item: str) -> str:
 loss_args_plugin = ArgsPlugin()
 
 
+def _check_hvp(options: dict[str, Any]) -> bool:
+    from deepmd.utils.loss import (
+        HVPConfig,
+    )
+
+    HVPConfig(**options)
+    return True
+
+
 @loss_args_plugin.register(
     "ener",
     alias=["ener_hess"],
@@ -5625,7 +5634,7 @@ def loss_ener() -> list[Argument]:
     doc_limit_pref_f = limit_pref("force")
     doc_start_pref_v = start_pref("virial", abbr="v")
     doc_limit_pref_v = limit_pref("virial")
-    doc_start_pref_h = start_pref("hessian", abbr="h")  # prefactor of hessian
+    doc_start_pref_h = "Initial Hessian loss weight. Supply a full Cartesian Hessian per frame when either Hessian weight is nonzero. PyTorch Exportable uses the hvp option for projected supervision."
     doc_limit_pref_h = limit_pref("hessian")
     doc_start_pref_ae = start_pref("atomic energy", label="atom_ener", abbr="ae")
     doc_limit_pref_ae = limit_pref("atomic energy")
@@ -5724,14 +5733,44 @@ def loss_ener() -> list[Argument]:
             [float, int],
             optional=True,
             default=0.00,
-            doc=supported_backends("pt", "jax", "pd") + doc_start_pref_h,
+            doc=supported_backends("pt", "jax", "pd", "pt_expt") + doc_start_pref_h,
         ),
         Argument(
             "limit_pref_h",
             [float, int],
             optional=True,
             default=0.00,
-            doc=supported_backends("pt", "jax", "pd") + doc_limit_pref_h,
+            doc=supported_backends("pt", "jax", "pd", "pt_expt") + doc_limit_pref_h,
+        ),
+        Argument(
+            "hvp",
+            dict,
+            optional=True,
+            doc=supported_backends("pt_expt")
+            + "Train on Hessian-vector products with full Hessian labels in LMDB. Set start_pref_h or limit_pref_h to a nonzero value.",
+            extra_check=_check_hvp,
+            sub_fields=[
+                Argument(
+                    "method",
+                    str,
+                    optional=True,
+                    default="exact",
+                    doc="Use exact energy derivatives (exact) or centered force differences (finite_difference).",
+                ),
+                Argument(
+                    "num_probes",
+                    int,
+                    optional=True,
+                    default=1,
+                    doc="Number of independent random sign vectors per frame. Must be positive.",
+                ),
+                Argument(
+                    "displacement",
+                    [float, int],
+                    optional=True,
+                    doc="Positive displacement per Cartesian component in Å. Required only for finite_difference.",
+                ),
+            ],
         ),
         Argument(
             "start_pref_ae",
@@ -7887,6 +7926,18 @@ def normalize(
             raise ValueError("training.model_prob_policy requires at least two tasks")
     base = Argument("base", dict, gen_args(multi_task=multi_task))
     data = base.normalize_value(data, trim_pattern="_*")
+    if backend is not None:
+        from deepmd.utils.loss import (
+            validate_loss_backend,
+        )
+
+        losses = (
+            data.get("loss_dict", {}).values()
+            if multi_task
+            else (data.get("loss", {}),)
+        )
+        for loss in losses:
+            validate_loss_backend(loss, backend)
     training = data.get("training", {})
     task_configs = training.get("data_dict", {}).values() if multi_task else (training,)
     group_argument = training_data_args()

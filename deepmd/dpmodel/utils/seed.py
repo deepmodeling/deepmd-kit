@@ -1,7 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import hashlib
 from typing import (
     overload,
 )
+
+
+def stream_entropy(value: int | str | None) -> int:
+    """Return stable entropy for a seed or stream label across processes."""
+    if value is None:
+        return 0
+    if isinstance(value, int):
+        return abs(int(value))
+    digest = hashlib.blake2b(str(value).encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "big")
 
 
 @overload

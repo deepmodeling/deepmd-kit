@@ -25,7 +25,6 @@ marked with ``# noqa: NPY002``.
 """
 
 import contextlib
-import hashlib
 import os
 from collections.abc import (
     Callable,
@@ -34,6 +33,10 @@ from collections.abc import (
 )
 
 import numpy as np
+
+from deepmd.dpmodel.utils.seed import (
+    stream_entropy,
+)
 
 __all__ = [
     "UniMolFrameTransform",
@@ -315,20 +318,6 @@ def reset_epoch_streams() -> None:
     _EPOCH_STREAMS.clear()
 
 
-def _stream_entropy(value: int | str | None) -> int:
-    """A stable non-negative integer for a seed or a stream label.
-
-    ``hash`` will not do: it is randomized per process for strings, which is
-    the very thing that would make a run irreproducible.
-    """
-    if value is None:
-        return 0
-    if isinstance(value, int):
-        return abs(int(value))
-    digest = hashlib.blake2b(str(value).encode(), digest_size=8).digest()
-    return int.from_bytes(digest, "big")
-
-
 def _next_epoch(stream: int, seed: int | None) -> int:
     """Draw the number that stands in for upstream's epoch.
 
@@ -467,7 +456,7 @@ class UniMolFrameTransform:
         # the same configuration has to corrupt the same way twice.
         self.stream = int(
             np.random.SeedSequence(
-                [_stream_entropy(seed), _stream_entropy(stream)]
+                [stream_entropy(seed), stream_entropy(stream)]
             ).generate_state(1)[0]
         )
 

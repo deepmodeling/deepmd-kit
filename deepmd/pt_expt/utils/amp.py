@@ -23,6 +23,9 @@ import torch
 from deepmd.dpmodel.train.amp import (
     AmpSchedule,
 )
+from deepmd.pt_expt.kernels.utils import (
+    hvp_method,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -194,6 +197,8 @@ def precision_scope(dtype: torch.dtype | None) -> Iterator[None]:
 
 def resolve_amp_mode(descriptor: Any) -> torch.dtype | None:
     """Select an autocast dtype without changing the serialized descriptor."""
+    if hvp_method() is not None:
+        return None
     if not descriptor.training:
         return torch.bfloat16 if descriptor.use_amp_infer else None
     override = training_dtype()
@@ -202,11 +207,17 @@ def resolve_amp_mode(descriptor: Any) -> torch.dtype | None:
     return None if override is torch.float32 else override
 
 
-def supports_training_kernels() -> bool:
-    """Individual CUDA and Triton training operators accept FP32 and BF16 operands."""
-    return training_dtype() is not torch.float16 and not (
-        torch.is_autocast_enabled("cuda")
-        and torch.get_autocast_dtype("cuda") is torch.float16
+def supports_block_kernels(training: bool) -> bool:
+    """Check the derivative order and precision of one descriptor invocation."""
+    if not training:
+        return hvp_method() is None
+    return (
+        hvp_method() != "exact"
+        and training_dtype() is not torch.float16
+        and not (
+            torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") is torch.float16
+        )
     )
 
 

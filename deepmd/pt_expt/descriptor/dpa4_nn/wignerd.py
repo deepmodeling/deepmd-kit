@@ -43,6 +43,9 @@ from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
     use_cutile_infer,
 )
+from deepmd.pt_expt.utils.amp import (
+    supports_block_kernels,
+)
 
 # Prefix under which the low-order polynomial kernels are held as buffers of
 # the calculator; the container is pointed at them (see
@@ -186,6 +189,7 @@ class WignerDCalculator(WignerDCalculatorDP):
             and edge_quaternion.is_cuda
             and not self.training
             and (self._use_triton_monomials or self._use_cutile_monomials)
+            and supports_block_kernels(self.training)
         ):
             if self._use_cutile_monomials:
                 from deepmd.pt_expt.kernels.cutile.sezm.wigner_monomials import (
@@ -213,6 +217,7 @@ class WignerDCalculator(WignerDCalculatorDP):
             and edge_quaternion.is_cuda
             and not self.training
             and (self._use_triton_monomials or self._use_cutile_monomials)
+            and supports_block_kernels(self.training)
         ):
             if self._use_cutile_monomials:
                 from deepmd.pt_expt.kernels.cutile.sezm.wigner_monomials import (

@@ -17,7 +17,7 @@ from deepmd.pt_expt.kernels.utils import (
     triton_train_level,
 )
 from deepmd.pt_expt.utils.amp import (
-    supports_training_kernels,
+    supports_block_kernels,
 )
 
 
@@ -42,7 +42,7 @@ class EquivariantRMSNorm(EquivariantRMSNormDP):
         if (
             not self.training
             or not self._triton_train
-            or not supports_training_kernels()
+            or not supports_block_kernels(self.training)
             or not isinstance(x, torch.Tensor)
             or not x.is_cuda
             or x.shape[1:] != (self.balance_weight.numel(), 1, self.channels)

@@ -217,6 +217,9 @@ class _RequirementModel:
     def __init__(self) -> None:
         self.hessian_enable_calls = 0
 
+    def uses_full_neighbor_list(self) -> bool:
+        return False
+
     def enable_hessian(self) -> None:
         self.hessian_enable_calls += 1
 
@@ -324,9 +327,7 @@ def test_jax_init_model_preserves_input_model_script(
         "model": {},
         "model_def_script": checkpoint_model,
     }
-    deserialize_models.return_value = {
-        "Default": SimpleNamespace(get_dim_fparam=lambda: 0)
-    }
+    deserialize_models.return_value = {"Default": _RequirementModel()}
     build_losses.return_value = {"Default": SimpleNamespace(label_requirement=[])}
 
     loaded_model = deserialize_models.return_value["Default"]
@@ -359,9 +360,7 @@ def test_jax_restart_uses_checkpoint_model_script(
         "model": {},
         "model_def_script": checkpoint_model,
     }
-    deserialize_models.return_value = {
-        "Default": SimpleNamespace(get_dim_fparam=lambda: 0)
-    }
+    deserialize_models.return_value = {"Default": _RequirementModel()}
     build_losses.return_value = {"Default": SimpleNamespace(label_requirement=[])}
 
     with patch.object(DPTrainer, "_restore_model_state"):

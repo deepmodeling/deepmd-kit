@@ -123,6 +123,10 @@ def _write_lmdb(path: Path, *, mixed: bool) -> None:
                     "energies": encode(np.array(index * 0.01)),
                     "forces": encode(rng.normal(size=(nloc, 3)) * 0.01),
                 }
+                if mixed:
+                    frame["hessian"] = encode(
+                        np.eye(nloc * 3, dtype=np.float32).ravel()
+                    )
                 txn.put(
                     f"{index:012d}".encode(),
                     msgpack.packb(frame, use_bin_type=True),
@@ -229,7 +233,9 @@ def _record_training(trainer: Trainer, *, data_rng_draws: int = 0) -> list:
                     task_key,
                     {
                         key: value.detach().cpu().clone()
-                        for key, value in inputs.items()
+                        for key, value in (
+                            inputs | {"hvp_probe": labels.get("hvp_probe")}
+                        ).items()
                         if torch.is_tensor(value)
                     },
                     labels["energy"].detach().cpu().clone(),
@@ -330,6 +336,10 @@ def test_restart_matches_uninterrupted_training(
         _write_lmdb(path, mixed=mode == "ragged")
     config = _config(path, mode="directory" if mode == "grouped" else mode)
     config["training"]["seed"] = seed
+    if mode == "ragged":
+        config["loss_dict"]["first"].update(
+            start_pref_h=0.01, limit_pref_h=0.01, hvp={"num_probes": 2}
+        )
     if mode == "grouped":
         lmdb_paths = [tmp_path / f"part_{index}.lmdb" for index in range(2)]
         for lmdb_path in lmdb_paths:

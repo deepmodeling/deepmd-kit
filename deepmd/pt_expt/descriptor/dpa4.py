@@ -28,11 +28,12 @@ from deepmd.pt_expt.descriptor.base_descriptor import (
 )
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
+    hvp_method,
     use_amp_infer,
 )
 from deepmd.pt_expt.utils.amp import (
     resolve_amp_mode,
-    supports_training_kernels,
+    supports_block_kernels,
 )
 from deepmd.pt_expt.utils.aoti import (
     CUDAFreezeProfile,
@@ -154,6 +155,7 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
 @BaseDescriptor.register("dpa4")
 @torch_module
 class DescrptDPA4(DescrptDPA4DP):
+    _kernel_policy = staticmethod(supports_block_kernels)
     _update_sel_cls = UpdateSel
 
     manages_amp: ClassVar[bool] = True
@@ -346,7 +348,7 @@ class DescrptDPA4(DescrptDPA4DP):
         """Follow the device of the rotation table when a model moves between devices."""
         return (
             self._has_packed_training
-            and supports_training_kernels()
+            and supports_block_kernels(self.training)
             and self.blocks[0].so2_conv._cuda_run_coeff.is_cuda
         )
 
@@ -382,7 +384,7 @@ class DescrptDPA4(DescrptDPA4DP):
                 return None
             fused = self.blocks[self._widest_block_index].so2_conv._cuda_value_train
         else:
-            if not self._wigner_free_conv:
+            if not self._wigner_free_conv or not supports_block_kernels(self.training):
                 return None
             fused = self.blocks[self._widest_block_index].so2_conv._cuda_conv_fn
         if fused is None or lmax > self.lmax:
@@ -403,6 +405,12 @@ class DescrptDPA4(DescrptDPA4DP):
         """Measure the density statistics without recording an autograd graph."""
         with torch.no_grad():
             super().compute_input_stats(merged, path)
+
+    def _rotation_angles(self, edge_vec: torch.Tensor) -> torch.Tensor | None:
+        """Keep the local frame fixed across displaced force evaluations."""
+        if hvp_method() is not None:
+            return edge_vec.new_zeros(edge_vec.shape[0])
+        return None
 
     def _in_training_mode(self) -> bool:
         """Torch runtime hook for the training-only random local-Z roll.

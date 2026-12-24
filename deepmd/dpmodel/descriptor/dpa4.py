@@ -142,6 +142,7 @@ from .dpa4_nn.radial import (
 from .dpa4_nn.utils import (
     ATTN_RES_MODES,
     get_promoted_dtype,
+    kernels_enabled,
 )
 from .dpa4_nn.wignerd import (
     WignerDCalculator,
@@ -1840,7 +1841,8 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
                 neighbor_type=xp.take(atype_flat, edge_index[0, ...]),
             )
         )
-        use_fused_geometry = not training and self._use_fused_edge_geometry(edge_vec)
+        inference = not training and kernels_enabled(self)
+        use_fused_geometry = inference and self._use_fused_edge_geometry(edge_vec)
         edge_cache = _edge_cache_from_arrays(
             type_ebed=type_ebed,
             edge_index=edge_index,
@@ -2327,7 +2329,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             return False
         if self._in_training_mode():
             return not self._packed_wigner_train
-        return not self._wigner_free_conv
+        return not (self._wigner_free_conv and kernels_enabled(self))
 
     def _shared_wigner_runs(
         self,

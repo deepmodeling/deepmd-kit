@@ -217,5 +217,115 @@ class TestHessianModel:
         )
 
 
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "dpa4.5-nano-v20261111",
+        "dpa4c-mini-v20261111",
+    ],
+)
+def test_projected_hessian_training(preset: str) -> None:
+    """The combined energy and its parameter derivatives agree with a full Hessian."""
+    from deepmd.pt_expt.loss import (
+        EnergyLoss,
+    )
+    from deepmd.pt_expt.model import (
+        get_model,
+    )
+    from deepmd.pt_expt.model.make_model import (
+        _cal_hessian_ext_graph,
+    )
+    from deepmd.pt_expt.train.wrapper import (
+        ModelWrapper,
+    )
+    from deepmd.utils.model_preset import (
+        expand_model_preset,
+    )
+
+    params = expand_model_preset(
+        {
+            "preset": preset,
+            "type_map": ["O", "H"],
+            "preset_out_bias": {"energy": [-4.25, 0.0]},
+            "descriptor": {"precision": "float64", "seed": 42},
+            "fitting_net": {"precision": "float64", "seed": 43},
+        }
+    )
+    if params["descriptor"]["type"] == "dpa4":
+        params["descriptor"]["sel"] = [32, 32]
+    model = get_model(params).cpu().eval()
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.82, 0.06, -0.11], [0.2, 1.0, 0.35]]], dtype=dtype
+    )
+    atype = torch.tensor([[0, 1, 1]])
+    probes = (
+        torch.randint(
+            2, (1, 3, 3, 2), generator=torch.Generator().manual_seed(GLOBAL_SEED)
+        ).to(dtype)
+        * 2
+        - 1
+    )
+    hessian = _cal_hessian_ext_graph(
+        model,
+        "energy",
+        model.atomic_output_def()["energy"],
+        coord,
+        atype,
+        box=None,
+        fparam=None,
+        aparam=None,
+        spin=None,
+        charge_spin=None,
+        method="dense",
+        pair_excl=model.atomic_model.pair_excl,
+        rcut=model.get_rcut(),
+        create_graph=True,
+    )
+    target = (hessian.reshape(9, 9) @ probes.reshape(9, 2)).reshape_as(probes)
+    weights = tuple(p for p in model.parameters() if p.requires_grad)
+
+    def gradients(value: torch.Tensor) -> torch.Tensor:
+        grads = torch.autograd.grad(value.square().sum(), weights, allow_unused=True)
+        return torch.cat(
+            [
+                (torch.zeros_like(p) if g is None else g).flatten()
+                for p, g in zip(weights, grads, strict=True)
+            ]
+        )
+
+    reference = gradients(target)
+    labels = {
+        "hvp_probe": probes,
+        "hvp": torch.zeros_like(probes),
+        "energy": torch.zeros(1, 1, dtype=dtype),
+        "force": torch.zeros_like(coord),
+        "virial": torch.zeros(1, 9, dtype=dtype),
+        "find_energy": 1.0,
+        "find_force": 1.0,
+        "find_virial": 1.0,
+    }
+    for options, tol in (
+        ({}, 1e-10),
+        ({"method": "finite_difference", "displacement": 1.0e-5}, 1.0e-6),
+    ):
+        objective = EnergyLoss(
+            starter_learning_rate=1.0,
+            start_pref_h=1.0,
+            limit_pref_h=1.0,
+            start_pref_v=1.0,
+            limit_pref_v=1.0,
+            hvp={"num_probes": 2, **options},
+        )
+        wrapper = ModelWrapper(model, objective).train()
+        output, loss, metrics = wrapper(coord, atype, label=labels, cur_lr=1.0)
+        assert loss.isfinite() and metrics["rmse_hvp"] > 0
+        assert {"rmse_e", "rmse_f", "rmse_v"} <= metrics.keys()
+        for actual, expected in (
+            (output["hvp"], target),
+            (gradients(output["hvp"]), reference),
+        ):
+            assert (actual - expected).norm() <= tol * expected.norm()
+
+
 if __name__ == "__main__":
     unittest.main()

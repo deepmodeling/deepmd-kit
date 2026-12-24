@@ -55,6 +55,7 @@ from deepmd.dpmodel.model.expert_merge import (
     check_expert_state,
     check_slot_elements,
     element_banks,
+    expert_atomic_models,
     fitting_has_experts,
     learned_atomic_models,
 )
@@ -68,14 +69,19 @@ from deepmd.dpmodel.train import (
     TrainingTask,
     TrainingTaskCollection,
     TrainStepResult,
+    ValidationMetricAccumulator,
     build_checkpoint_stores,
     change_model_out_bias,
     change_model_out_bias_by_task,
     resolve_step_schedule,
 )
 from deepmd.dpmodel.train.data import (
-    add_training_data_requirements,
+    get_additional_data_requirement as get_additional_data_requirement,
+)
+from deepmd.dpmodel.train.data import (
     next_training_batch,
+    register_task_data,
+    validation_batch_counts,
 )
 from deepmd.dpmodel.train.data_progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,
@@ -147,6 +153,9 @@ from deepmd.pt.utils.spin_finetune import (
     compute_native_spin_input_stats,
     get_native_spin_finetune_state,
 )
+from deepmd.pt_expt.kernels.utils import (
+    hvp_method,
+)
 from deepmd.pt_expt.loss import (
     DOSLoss,
     EnergyLoss,
@@ -159,7 +168,6 @@ from deepmd.pt_expt.model import (
     get_model,
 )
 from deepmd.pt_expt.model.batch_graph import (
-    forward_batch_graph,
     use_batch_graph,
 )
 from deepmd.pt_expt.model.edge_transform_output import (
@@ -187,6 +195,11 @@ from deepmd.pt_expt.train.gradient import (
     clip_grad_norm_,
     compute_grad_norm_,
     separate_gradient_storage,
+)
+from deepmd.pt_expt.train.graph import (
+    GraphInputs,
+    forward_graph,
+    frame_parameters,
 )
 from deepmd.pt_expt.train.profiling import (
     TraceOutput,
@@ -225,9 +238,6 @@ from deepmd.pt_expt.utils.stat import (
     make_stat_input,
 )
 from deepmd.utils import random as dp_random
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
 from deepmd.utils.data_group import (
     epoch_batch_counts,
 )
@@ -443,6 +453,24 @@ def _get_model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
 # ---------------------------------------------------------------------------
 
 
+def _validate_hvp_model(model: torch.nn.Module, method: str) -> None:
+    """Check that both force evaluations use the same physical energy."""
+    if model.has_spin() or not model.do_grad_r("energy"):
+        raise ValueError("loss.hvp requires a differentiable nonmagnetic energy graph")
+    if model.atomic_model.atom_exclude_types:
+        raise ValueError("loss.hvp requires all atoms to participate in the energy")
+    if method != "finite_difference":
+        return
+    for learned in expert_atomic_models(model):
+        for component in (learned.descriptor, learned.fitting_net):
+            moe = component.expert_options().get("moe")
+            if moe and moe["element"] and moe["mat_prob"]:
+                raise ValueError(
+                    "Finite differences require deterministic expert routing. "
+                    "Set moe.mat_prob to 0."
+                )
+
+
 def get_loss(
     loss_params: dict[str, Any],
     start_lr: float,
@@ -452,7 +480,16 @@ def get_loss(
     loss_type = loss_params.get("type", "ener")
     if loss_type == "ener":
         loss_params["starter_learning_rate"] = start_lr
-        return EnergyLoss(**loss_params)
+        loss = EnergyLoss(**loss_params)
+        if loss.has_h and loss.hvp is None:
+            raise ValueError(
+                "Nonzero start_pref_h or limit_pref_h requires loss.hvp for "
+                'pt_expt training. Add "hvp": {} to the energy loss for exact '
+                "projections, or set both Hessian weights to zero."
+            )
+        if loss.hvp is not None:
+            _validate_hvp_model(_model, loss.hvp.method)
+        return loss
     elif loss_type == "dos":
         loss_params["starter_learning_rate"] = start_lr
         loss_params["numb_dos"] = _model.model_output_def()["dos"].output_size
@@ -485,69 +522,6 @@ def get_loss(
         return UniMolLoss(**loss_params)
     else:
         raise ValueError(f"Unsupported loss type for pt_expt: {loss_type}")
-
-
-def get_additional_data_requirement(_model: Any) -> list[DataRequirementItem]:
-    additional_data_requirement: list[DataRequirementItem] = []
-    if _model.get_dim_fparam() > 0:
-        has_default_fparam = _model.has_default_fparam()
-        fparam_default = (
-            np.asarray(_model.get_default_fparam()) if has_default_fparam else 0.0
-        )
-        additional_data_requirement.append(
-            DataRequirementItem(
-                "fparam",
-                _model.get_dim_fparam(),
-                atomic=False,
-                must=not has_default_fparam,
-                default=fparam_default,
-                source_policy="default" if has_default_fparam else "tracked",
-            )
-        )
-    if _model.get_dim_aparam() > 0:
-        additional_data_requirement.append(
-            DataRequirementItem(
-                "aparam", _model.get_dim_aparam(), atomic=True, must=True
-            )
-        )
-    if _model.has_spin():
-        # ``model.spin.allow_missing_label`` relaxes the spin label from
-        # mandatory to optional with a zero default, so a system without a
-        # ``spin`` file is filled with zeros rather than rejected. Mirrors
-        # ``deepmd.pt.train.training.get_additional_data_requirement``.
-        # Every spin model wrapper carries a ``spin`` attribute.
-        allow_missing_spin = _model.spin.allow_missing_label
-        additional_data_requirement.append(
-            DataRequirementItem(
-                "spin",
-                ndof=3,
-                atomic=True,
-                must=not allow_missing_spin,
-                default=0.0,
-                source_policy="default" if allow_missing_spin else "tracked",
-            )
-        )
-    if _model.has_chg_spin_ebd():
-        default_cs = _model.get_default_chg_spin()
-        has_default_cs = default_cs is not None
-        if has_default_cs:
-            if hasattr(default_cs, "cpu"):
-                default_cs = default_cs.cpu().numpy()
-            else:
-                default_cs = np.asarray(default_cs)
-        else:
-            default_cs = 0.0
-        additional_data_requirement.append(
-            DataRequirementItem(
-                "charge_spin",
-                ndof=2,
-                atomic=False,
-                must=not has_default_cs,
-                default=default_cs,
-                source_policy="default" if has_default_cs else "tracked",
-            )
-        )
-    return additional_data_requirement
 
 
 def _as_task_map(
@@ -811,6 +785,8 @@ def _trace_and_compile_graph(
     spin: torch.Tensor | None,
     compile_opts: dict[str, Any] | None = None,
     task_buffers: tuple[_TaskBuffer, ...] = (),
+    num_probes: int = 0,
+    force_only: bool = False,
 ) -> torch.nn.Module:
     """Symbolic-trace ``forward_common_lower_graph`` and inductor-compile it.
 
@@ -847,22 +823,20 @@ def _trace_and_compile_graph(
     task_buffers
         Per-task buffers promoted to FX placeholders (see
         :func:`_detect_task_buffers`).
+    num_probes
+        Number of projected second derivatives to trace. Zero requests the
+        ordinary energy and force graph.
+    force_only
+        Displaced evaluations need only forces and their parameter pullbacks.
     """
     from torch.fx.experimental.proxy_tensor import (
         make_fx,
-    )
-
-    from deepmd.pt_expt.model.make_model import (
-        _translate_energy_keys,
     )
 
     # Traced in the model's current mode, which the caller keys the graph by:
     # forward_common_lower_graph passes create_graph=self.training to the force
     # backward, so the mode decides whether the graph carries it.
     task_buf_vals_trace = _task_buffer_values(task_buffers)
-
-    do_grad_r = model.do_grad_r("energy")
-    do_grad_c = model.do_grad_c("energy")
 
     # ------------------------------------------------------------------
     # Build the trace-time NeighborGraph with prime-distinct nf / N / E.
@@ -878,6 +852,8 @@ def _trace_and_compile_graph(
     # (see _forbidden_dims_from_model) plus charge_spin.
     # ------------------------------------------------------------------
     _forbidden = _forbidden_dims_from_model(model, task_buf_vals_trace)
+    if num_probes:
+        _forbidden.add(num_probes)
     if charge_spin is not None and charge_spin.shape[-1] > 1:
         _forbidden.add(int(charge_spin.shape[-1]))
 
@@ -936,23 +912,13 @@ def _trace_and_compile_graph(
         want_spin=spin is not None,
         canonicalize=False,
     )
-    (
-        s_atype,
-        s_n_node,
-        s_n_local,
-        s_edge_index,
-        s_edge_vec,
-        s_edge_mask,
-        s_destination_order,
-        s_destination_row_ptr,
-        s_source_order,
-        s_source_row_ptr,
-        *s_conditioning,
-    ) = sample
-    # The synthetic native-spin ABI puts spin before the optional conditioning
-    # tensors, while forward_common_lower_graph takes it after them.
-    s_spin = s_conditioning.pop(0) if spin is not None else None
-    s_fparam, s_aparam, s_charge_spin = s_conditioning
+    # The synthetic export schema places spin before the three frame
+    # conditions. The training schema places it last.
+    if spin is not None:
+        sample = (*sample[:-4], *sample[-3:], sample[-4])
+    else:
+        sample = (*sample, None)
+    inputs = GraphInputs(*sample)
     # The dynamic axes of the topologies take sample lengths distinct from the
     # other three and from the CSR offsets.
     s_topologies = build_synthetic_topologies(
@@ -969,86 +935,25 @@ def _trace_and_compile_graph(
     topology_names = tuple(s_topologies)
     s_topology_vals = flatten_topologies(s_topologies)
     n_topology_vals = len(s_topology_vals)
+    sample_probes = (
+        (inputs.edge_vec.new_ones((trace_N, 3, num_probes)),) if num_probes else ()
+    )
 
-    def fn(
-        atype: torch.Tensor,
-        n_node: torch.Tensor,
-        n_local: torch.Tensor,
-        edge_index: torch.Tensor,
-        edge_vec: torch.Tensor,
-        edge_mask: torch.Tensor,
-        destination_order: torch.Tensor | None,
-        destination_row_ptr: torch.Tensor | None,
-        source_order: torch.Tensor | None,
-        source_row_ptr: torch.Tensor | None,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-        spin: torch.Tensor | None,
-        *extra_vals: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        topologies = unflatten_topologies(topology_names, extra_vals[:n_topology_vals])
-        task_buf_vals = extra_vals[n_topology_vals:]
+    def fn(*values: torch.Tensor | None) -> dict[str, torch.Tensor]:
+        graph = GraphInputs(*values[: len(inputs)])
+        extra = values[len(inputs) :]
+        topologies = unflatten_topologies(topology_names, extra[:n_topology_vals])
+        probes = extra[n_topology_vals] if num_probes else None
+        task_buf_vals = extra[n_topology_vals + len(sample_probes) :]
         with _trace_task_buffers(task_buffers, task_buf_vals):
-            # forward_common_lower_graph makes edge_vec and, when present,
-            # spin the autograd leaves internally.
-            model_ret = model.forward_common_lower_graph(
-                atype,
-                n_node,
-                n_local,
-                edge_index,
-                edge_vec,
-                edge_mask,
-                destination_order,
-                destination_row_ptr,
-                source_order,
-                source_row_ptr,
-                do_atomic_virial=False,
-                fparam=fparam,
-                aparam=aparam,
-                charge_spin=charge_spin,
-                spin=spin,
-                topologies=topologies,
-            )
-            if spin is None:
-                return _translate_energy_keys(
-                    model_ret,
-                    do_grad_r=do_grad_r,
-                    do_grad_c=do_grad_c,
-                    do_atomic_virial=False,
-                    local=True,
-                )
-            return model._translate_eager_call(
-                model_ret,
-                atype,
-                do_atomic_virial=False,
-            )
-
-    decomp_table = build_make_fx_decompositions()
+            return graph.evaluate(model, topologies, probes, force_only=force_only)
 
     traced_lower = make_fx(
         fn,
         tracing_mode="symbolic",
         _allow_non_fake_inputs=True,
-        decomposition_table=decomp_table,
-    )(
-        s_atype,
-        s_n_node,
-        s_n_local,
-        s_edge_index,
-        s_edge_vec,
-        s_edge_mask,
-        s_destination_order,
-        s_destination_row_ptr,
-        s_source_order,
-        s_source_row_ptr,
-        s_fparam,
-        s_aparam,
-        s_charge_spin,
-        s_spin,
-        *s_topology_vals,
-        *task_buf_vals_trace,
-    )
+        decomposition_table=build_make_fx_decompositions(),
+    )(*inputs, *s_topology_vals, *sample_probes, *task_buf_vals_trace)
 
     # The per-frame virial reduction scatters E edges into the (nf, 3, 3) virial
     # via an atomic_add; inductor's CPU vectorizer asserts on that scatter's
@@ -1096,8 +1001,11 @@ class _CompiledModel(torch.nn.Module):
         # deliberately held in a plain dict rather than as submodules: a
         # registered graph copies its baked-in constants (``_param_constant*``,
         # duplicates of the real weights) into every checkpoint, once per
-        # compiled mode.  Keyed by the ``self.training`` flag they serve.
-        self._compiled_lower_by_mode: dict[bool, torch.nn.Module] = {}
+        # compiled mode. Projected objectives also specialize on the number
+        # of directions differentiated inside the trace.
+        self._compiled_lower_by_mode: dict[
+            bool | tuple[bool, str], torch.nn.Module
+        ] = {}
         # ``(attributes, start time)`` of a graph whose Inductor compile the
         # next call will trigger; see :meth:`_report_pending_compile`.
         self._pending_compile: tuple[str, float] | None = None
@@ -1115,39 +1023,6 @@ class _CompiledModel(torch.nn.Module):
         # Resolved on the first forward: whether to compile the GRAPH lower
         # (graph-eligible mixed_types descriptors) or the dense forward_lower.
         self._graph_eligible: bool | None = None
-
-    def _frame_parameters(
-        self,
-        coord: torch.Tensor,
-        nframes: int,
-        fparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Supply per-frame defaults before tracing and every compiled call.
-
-        FX specializes on the presence of each optional tensor. Dynamo also
-        guards its strides, so the rows broadcast from a default must have
-        the same contiguous layout as the rows supplied by a dataset.
-        """
-        model = self.original_model
-
-        def broadcast(
-            default: torch.Tensor | list[float] | None, dim: int
-        ) -> torch.Tensor | None:
-            if default is None:
-                return None
-            row = torch.as_tensor(default, dtype=coord.dtype, device=coord.device)
-            return row.reshape(1, dim).expand(nframes, -1).contiguous()
-
-        if fparam is None and hasattr(model, "get_dim_fparam"):
-            dim = model.get_dim_fparam()
-            if dim > 0:
-                fparam = broadcast(model.get_default_fparam(), dim)
-        if charge_spin is None:
-            dim = model.get_dim_chg_spin()
-            if dim > 0:
-                charge_spin = broadcast(model.get_default_chg_spin(), dim)
-        return fparam, charge_spin
 
     def _compiled_lower_for(
         self,
@@ -1198,11 +1073,13 @@ class _CompiledModel(torch.nn.Module):
 
     def discard_training_graph(self) -> None:
         """Evict the training lower from both task and shared caches."""
-        lower = self._compiled_lower_by_mode.pop(True, None)
-        if lower is not None:
-            for key, compiled in tuple(self._compiled_by_structure.items()):
-                if key[-1] and compiled is lower:
-                    del self._compiled_by_structure[key]
+        for mode in tuple(self._compiled_lower_by_mode):
+            training = mode[0] if isinstance(mode, tuple) else mode
+            if training:
+                lower = self._compiled_lower_by_mode.pop(mode)
+                for key, compiled in tuple(self._compiled_by_structure.items()):
+                    if key[-1] and compiled is lower:
+                        del self._compiled_by_structure[key]
 
     def _report_pending_compile(self) -> None:
         """Log the compile time of a graph whose first call just returned.
@@ -1309,7 +1186,8 @@ class _CompiledModel(torch.nn.Module):
         if self._graph_eligible is None:
             self._graph_eligible = model_uses_graph_lower(self.original_model)
         if self._graph_eligible:
-            return self._forward_graph(
+            return forward_graph(
+                self,
                 coord,
                 atype,
                 box,
@@ -1317,8 +1195,6 @@ class _CompiledModel(torch.nn.Module):
                 aparam,
                 charge_spin,
                 spin,
-                nframes,
-                nloc,
             )
 
         nsel = self.original_model.get_nsel()
@@ -1365,8 +1241,8 @@ class _CompiledModel(torch.nn.Module):
                 mapping.unsqueeze(-1).expand(-1, -1, 3),
             )
 
-        fparam, charge_spin = self._frame_parameters(
-            ext_coord, nframes, fparam, charge_spin
+        fparam, charge_spin = frame_parameters(
+            self.original_model, ext_coord, nframes, fparam, charge_spin
         )
         compiled_lower = self._compiled_lower_by_mode.get(self.training)
         if compiled_lower is None:
@@ -1513,7 +1389,8 @@ class _CompiledModel(torch.nn.Module):
                 "this model compiles the dense (nlist) lower, whose batches "
                 "must be padded to a common atom count"
             )
-        return self._forward_graph(
+        return forward_graph(
+            self,
             coord,
             atype,
             box,
@@ -1521,178 +1398,61 @@ class _CompiledModel(torch.nn.Module):
             aparam,
             charge_spin,
             spin,
-            int(n_node.shape[0]),
-            0,
             n_node=n_node,
         )
 
-    def _forward_graph(
+    def compiled_graph_lower(
         self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        box: torch.Tensor | None,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-        spin: torch.Tensor | None,
-        nframes: int,
-        nloc: int,
-        n_node: torch.Tensor | None = None,
+        inputs: GraphInputs,
+        topologies: dict[str, Any],
+        probes: torch.Tensor | None,
+        *,
+        force_only: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """Carry-all GRAPH forward -> compiled ``forward_common_lower_graph``.
-
-        Builds the carry-all NeighborGraph eagerly (the SAME builder the eager
-        uncompiled default-flip uses, so the graph tensors are bit-identical),
-        then calls the compiled graph lower.  The graph force is per-LOCAL-node
-        ``(N, 3)`` with ``N == nframes * nloc`` for a single-rank carry-all graph,
-        so no extended->local scatter is needed; only the flat ``(N, *)`` node
-        keys are unravelled to ``(nf, nloc, *)`` at the I/O boundary.
-
-        A native-spin model additionally passes the per-node moment, which the
-        compiled lower turns into ``force_mag`` (and the type gate ``mask_mag``)
-        alongside the energy keys.  Presence of the moment is a property of the
-        model, not of the batch, and it is part of the structure key
-        (:func:`_get_model_structure_key`), so a cached graph is never shared
-        between a spin and a spin-free task.
-        """
-        from deepmd.dpmodel.utils.neighbor_graph import (
-            expand_node_values,
-        )
-
-        _model = self.original_model
-
-        # A ragged batch already holds the node axis the lower works on; a
-        # rectangular one is unravelled to it, and its per-atom outputs are
-        # folded back at the end.
-        ragged = n_node is not None
-        n_padded = nframes * nloc
-        # The builders take the shape the layout hands over: a flat node axis,
-        # or the rectangular one a padded batch carries.
-        coord_3d = (
-            coord.detach().reshape(-1, 3)
-            if ragged
-            else coord.detach().reshape(nframes, nloc, 3)
-        )
-        box_flat = box.detach().reshape(nframes, 9) if box is not None else None
-        # Graph-lower per-node inputs are flat: aparam is ``(N, nda)`` and
-        # spin is ``(N, 3)``, matching the synthetic trace schema. A ragged
-        # batch already carries that layout; only rectangular inputs need to
-        # be unfolded from their frame axis.
-        if not ragged:
-            if aparam is not None:
-                aparam = aparam.reshape(n_padded, -1)
-            if spin is not None:
-                spin = spin.reshape(n_padded, 3)
-
-        fparam, charge_spin = self._frame_parameters(
-            coord_3d, nframes, fparam, charge_spin
-        )
-        pair_excl = _model.atomic_model.pair_excl
-        method = getattr(_model, "neighbor_graph_method", "dense")
-        ng, atype_flat, node_index = forward_batch_graph(
-            _model, method, coord_3d, atype, box_flat, n_node
-        )
-        if node_index is not None:
-            if aparam is not None:
-                aparam = aparam[node_index]
-            if spin is not None:
-                spin = spin[node_index]
-        # The topologies the atomic model declares are built here as well,
-        # outside the compiled region, on the node axis of the graph.
-        topologies = _model.atomic_model.build_topologies(
-            coord_3d if ragged else coord_3d.reshape(n_padded, 3)[node_index],
-            ng.n_node,
-            box_flat,
-            atype=atype_flat,
-            pair_excl=pair_excl,
-        )
-
-        # Lazy compile of the GRAPH lower (cached per structure key and mode).
-        compiled_lower = self._compiled_lower_by_mode.get(self.training)
+        """Compile the graph once for each derivative contract and execution mode."""
+        if not self.training and not self._compile_eval:
+            return inputs.evaluate(
+                self.original_model, topologies, probes, force_only=force_only
+            )
+        num_probes = 0 if probes is None else probes.shape[-1]
+        mode: bool | tuple[bool, str] = self.training
+        path = "neighbor-graph"
+        if force_only:
+            path = "displaced-force"
+        elif num_probes:
+            path = f"hvp-{num_probes}"
+        elif hvp_method() is not None:
+            path = "center-force"
+        if path != "neighbor-graph":
+            mode = (self.training, path)
+        compiled_lower = self._compiled_lower_by_mode.get(mode)
         if compiled_lower is None:
             compiled_lower = self._compiled_lower_for(
-                "neighbor-graph",
+                path,
                 lambda: _trace_and_compile_graph(
-                    _model,
-                    fparam,
-                    aparam,
-                    charge_spin,
-                    spin,
+                    self.original_model,
+                    inputs.fparam,
+                    inputs.aparam,
+                    inputs.charge_spin,
+                    inputs.spin,
+                    num_probes=num_probes,
+                    force_only=force_only,
                     task_buffers=self._task_buffers,
                     compile_opts=self._compile_opts,
                 ),
             )
-            self._compiled_lower_by_mode[self.training] = compiled_lower
+            self._compiled_lower_by_mode[mode] = compiled_lower
 
-        # make_fx traces the spatial and magnetic forces into the forward
-        # graph. Parameter gradients pass through both derivatives. Neither
-        # detached input consumes a Hessian-vector product of its own.
-        edge_vec = ng.edge_vec.detach()
-        if spin is not None:
-            spin = spin.detach()
-        # The topologies enter as their fields, the geometry of every one a
-        # further leaf.
         topology_vals = flatten_topologies(releaf_topologies(topologies))
-
-        # See the dense path: an evaluation graph needs no surrounding tape.
         with nullcontext() if self.training else torch.no_grad():
             result = compiled_lower(
-                atype_flat,
-                ng.n_node,
-                ng.n_node,
-                ng.edge_index,
-                edge_vec,
-                ng.edge_mask,
-                ng.destination_order,
-                ng.destination_row_ptr,
-                ng.source_order,
-                ng.source_row_ptr,
-                fparam,
-                aparam,
-                charge_spin,
-                spin,
+                *inputs,
                 *topology_vals,
+                *((probes,) if probes is not None else ()),
                 *_task_buffer_values(self._task_buffers),
             )
         self._report_pending_compile()
-
-        # The compiled graph lower emits PUBLIC keys on the FLAT node axis
-        # (``atom_energy`` / ``force`` are (N, *); ``energy`` / ``virial`` are
-        # (nf, *)). A ragged caller reads that axis directly. A rectangular one
-        # has its node-level keys scattered back onto the padded width and
-        # unravelled to (nf, nloc, *), where a phantom slot reads zero -- what
-        # a masked-out atom contributed there before.
-        if ragged:
-            result["n_node"] = ng.n_node
-            return result
-        N = node_index.shape[0]
-        # Node-level (per-atom, lead dim N) public keys emitted by the graph
-        # lower; the remaining keys are frame-level (lead dim nf) and must NOT
-        # be unravelled. Keying on the NAME rather than the ``N != nframes``
-        # shape heuristic keeps the single-atom case (nloc == 1, where
-        # N == nframes) correct -- node-level outputs still reshape to
-        # (nf, 1, *) instead of staying (nf, *).
-        node_level_keys = {
-            "atom_energy",
-            "force",
-            "force_mag",
-            "atom_virial",
-            "mask",
-            "mask_mag",
-        }
-        out: dict[str, torch.Tensor] = {}
-        for key, val in result.items():
-            if (
-                key in node_level_keys
-                and val is not None
-                and val.shape[:1] == torch.Size([N])
-            ):
-                out[key] = expand_node_values(val, node_index, n_padded).reshape(
-                    nframes, nloc, *val.shape[1:]
-                )
-            else:
-                out[key] = val
-        return out
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -1863,6 +1623,11 @@ class Trainer(AbstractTrainer):
         do_case_embd, case_embd_index = (
             _get_case_embd_config(model_params) if self.multi_task else (False, {})
         )
+        loss_params = (
+            config["loss_dict"]
+            if self.multi_task
+            else {DEFAULT_TASK_KEY: config.get("loss", {})}
+        )
         # Descriptors sample the eval-time policy variables exactly once, while
         # they are being constructed; keep the config-derived defaults scoped to
         # construction so they do not leak into the rest of the process. The
@@ -1882,13 +1647,8 @@ class Trainer(AbstractTrainer):
         # Loss ----------------------------------------------------------------
         self.losses: dict[str, EnergyLoss] = {}
         for model_key in self.model_keys:
-            loss_param = (
-                config["loss_dict"][model_key]
-                if self.multi_task
-                else config.get("loss", {})
-            )
             self.losses[model_key] = get_loss(
-                deepcopy(loss_param),
+                deepcopy(loss_params[model_key]),
                 config["learning_rate"]["start_lr"],
                 len(self.model_params_by_task[model_key]["type_map"]),
                 self.models[model_key],
@@ -1904,67 +1664,16 @@ class Trainer(AbstractTrainer):
         )
 
         reset_epoch_streams()
-        self.valid_numb_batch_by_task: dict[str, int] = {}
-        self.pair_filter_enabled_by_task: dict[str, bool] = {}
-        for model_key in self.model_keys:
-            data_requirement = list(self.losses[model_key].label_requirement)
-            data_requirement += get_additional_data_requirement(self.models[model_key])
-            task_params = (
-                training_params["data_dict"][model_key]
-                if self.multi_task
-                else training_params
-            )
-            self.pair_filter_enabled_by_task[model_key] = (
-                add_training_data_requirements(
-                    self.training_data_by_task[model_key],
-                    task_params["training_data"],
-                    data_requirement,
-                    lambda data, requirements: data.add_data_requirements(requirements),
-                )
-            )
-            if self.validation_data_by_task[model_key] is not None:
-                self.validation_data_by_task[model_key].add_data_requirements(
-                    data_requirement
-                )
-            # A self-supervised objective builds its labels by corrupting the
-            # input, which has to happen as the data is read.
-            for split, dataset in (
-                ("training", self.training_data_by_task[model_key]),
-                ("validation", self.validation_data_by_task[model_key]),
-            ):
-                if dataset is None:
-                    continue
-                # A fresh transform per dataset is not enough: an objective that
-                # corrupts its input derives its draw sequence from this label,
-                # so two datasets given the same one share a generator and a
-                # validation pass advances the corruption training is about to
-                # see. The task name is in it too, so two Uni-Mol tasks in one
-                # multi-task run do not collide either.
-                frame_transform = self.losses[model_key].frame_transform(
-                    self.model_params_by_task[model_key]["type_map"],
-                    stream=f"{model_key}/{split}",
-                )
-                if frame_transform is None:
-                    break
-                if not hasattr(dataset, "set_frame_transform"):
-                    raise ValueError(
-                        f"the {self.losses[model_key].__class__.__name__} "
-                        "objective corrupts its input as the data is read, "
-                        "which this dataset type does not support; convert "
-                        "the data to LMDB first"
-                    )
-                dataset.set_frame_transform(frame_transform)
-            if self.multi_task:
-                valid_params = (
-                    training_params["data_dict"][model_key].get("validation_data", {})
-                    or {}
-                )
-            else:
-                valid_params = training_params.get("validation_data", {}) or {}
-            self.valid_numb_batch_by_task[model_key] = max(
-                int(valid_params.get("numb_btch", 1)),
-                1,
-            )
+        self.valid_numb_batch_by_task = validation_batch_counts(
+            training_params, self.model_keys
+        )
+        self.pair_filter_enabled_by_task = register_task_data(
+            training_params,
+            self.models,
+            self.losses,
+            self.training_data_by_task,
+            self.validation_data_by_task,
+        )
         self.training_data = (
             self.training_data_by_task
             if self.multi_task
@@ -2553,9 +2262,6 @@ class Trainer(AbstractTrainer):
             self._compile_model(compile_opts)
 
         self._planner: BatchPlanner | None = None
-        self._graph_tasks = {
-            key for key, model in self.models.items() if model_uses_graph_lower(model)
-        }
         self.training_tasks = self._make_training_tasks()
         super().__init__(
             TrainerConfig.from_training_params(
@@ -2698,9 +2404,9 @@ class Trainer(AbstractTrainer):
 
         A graph lower is necessary but not sufficient: the model must expose an
         entry that takes the flat axis, and the configured loss must accept that
-        representation. Composed models (linear, ZBL bridging) have no such
-        model entry. Generalized-force and Hessian losses require rectangular
-        label axes. Traditional virtual-atom spin models expose no flat-axis
+        representation. Generalized forces and full Hessians require a
+        rectangular label axis. Projected Hessians have one row per atom.
+        Traditional virtual-atom spin models expose no flat-axis
         entry and therefore remain rectangular; native-spin models follow the
         same graph capability contract once their loss accepts flat magnetic
         outputs. Requiring both capabilities keeps the complete objective on a
@@ -2739,12 +2445,17 @@ class Trainer(AbstractTrainer):
 
     def _configure_neighbor_graph_method(self, requested: str) -> None:
         """Resolve and install the training graph builder on eligible models."""
-        graph_models = [
-            self.models[model_key]
-            for model_key in self.model_keys
-            if model_uses_graph_lower(self.models[model_key])
-        ]
-        if not graph_models:
+        # A checkpoint may disable a model's graph lower, so this capability
+        # is resolved after loading the weights and before compiling any task.
+        self._graph_tasks = {
+            key for key, model in self.models.items() if model_uses_graph_lower(model)
+        }
+        for key, loss in self.losses.items():
+            if getattr(loss, "hvp", None) is not None and key not in self._graph_tasks:
+                raise ValueError(
+                    f"loss.hvp requires a graph energy model for task {key!r}"
+                )
+        if not self._graph_tasks:
             if requested != "auto":
                 raise ValueError(
                     "training.neighbor_graph_method applies only to "
@@ -2757,8 +2468,8 @@ class Trainer(AbstractTrainer):
         )
 
         resolved = resolve_neighbor_graph_method(requested, DEVICE)
-        for model in graph_models:
-            model.neighbor_graph_method = resolved
+        for key in self._graph_tasks:
+            self.models[key].neighbor_graph_method = resolved
 
     def _compile_model(self, compile_opts: dict[str, Any]) -> None:
         """Replace ``self.model`` with a compiled version.
@@ -2972,10 +2683,12 @@ class Trainer(AbstractTrainer):
             torch.cuda.set_device(local_rank)
 
         if not self.sharding.shards_parameters:
-            # Multi-task uses only one fitting_net per step, so unused
-            # parameters exist in the graph. Single-task doesn't need this.
+            # A partial objective can leave whole heads or energy offsets unused.
             kwargs: dict[str, Any] = {
-                "find_unused_parameters": self.multi_task,
+                "find_unused_parameters": self.multi_task
+                or (
+                    getattr(self.loss, "hvp", None) is not None and not self.loss.has_e
+                ),
                 "gradient_as_bucket_view": True,
             }
             if local_rank is not None:
@@ -3405,13 +3118,20 @@ class Trainer(AbstractTrainer):
             self.matmul_precision.train_precision = "highest"
 
     @contextmanager
-    def _training_precision(self) -> Iterator[None]:
+    def _training_precision(self, task_key: str) -> Iterator[None]:
         """Keep the precision policy active through the parameter pullback."""
-        if self.training_amp.dtype is None:
+        hvp = getattr(self.losses[task_key], "hvp", None)
+        if hvp is not None:
+            with self.matmul_precision.projected(hvp.method):
+                yield
+        elif self.training_amp.dtype is None:
             yield
-            return
-        with self.training_amp.applied(), self.matmul_precision.applied(training=True):
-            yield
+        else:
+            with (
+                self.training_amp.applied(),
+                self.matmul_precision.applied(training=True),
+            ):
+                yield
 
     def _switch_training_precision(self, step: int) -> None:
         self._set_training_precision(step)
@@ -3501,7 +3221,6 @@ class Trainer(AbstractTrainer):
         ]
         devices = [DEVICE] if DEVICE.type == "cuda" else []
         with (
-            self._training_precision(),
             preserve_training_data_progress(self.training_data_by_task),
             torch.random.fork_rng(devices=devices),
         ):
@@ -3548,13 +3267,14 @@ class Trainer(AbstractTrainer):
         with self._warmup_context():
             for task in self.training_tasks:
                 input_dict, label_dict = self.get_data(is_train=True, task_key=task.key)
-                _, loss, _ = inner(
-                    **input_dict,
-                    cur_lr=self.scheduler.get_last_lr()[0],
-                    label=label_dict,
-                    task_key=task.key,
-                )
-                torch.autograd.grad(loss, trainable_parameters, allow_unused=True)
+                with self._training_precision(task.key):
+                    _, loss, _ = inner(
+                        **input_dict,
+                        cur_lr=self.scheduler.get_last_lr()[0],
+                        label=label_dict,
+                        task_key=task.key,
+                    )
+                    torch.autograd.grad(loss, trainable_parameters, allow_unused=True)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         log.info(
@@ -3826,7 +3546,7 @@ class Trainer(AbstractTrainer):
             and self._can_prefetch(step)
         ):
             self._prefetch.submit()
-        with self._training_precision(), use_batch_graph(model, geometry):
+        with self._training_precision(task_key), use_batch_graph(model, geometry):
             _, loss, more_loss = self.wrapper(
                 **batch.inputs,
                 cur_lr=cur_lr_sched,
@@ -3918,8 +3638,7 @@ class Trainer(AbstractTrainer):
         if task.validation_data is None or self.sharding.shards_parameters:
             return None
 
-        valid_results: dict[str, float] = {}
-        sum_natoms = 0
+        metrics = ValidationMetricAccumulator()
         for _ii in range(task.valid_numb_batch):
             val_input, val_label = self.get_data(is_train=False, task_key=task.key)
             if not val_input:
@@ -3930,20 +3649,16 @@ class Trainer(AbstractTrainer):
                 label=val_label,
                 task_key=task.key,
             )
-            # The metrics are per-atom quantities, so each batch weighs by the
-            # real atoms it holds summed over its frames. Phantom atoms
-            # (atype < 0), which pad a mixed-nloc batch, contribute to none.
-            natoms = int((val_input["atype"] >= 0).sum())
-            sum_natoms += natoms
-            for key, value in vmore.items():
-                if "l2_" not in key:
-                    valid_results[key] = (
-                        valid_results.get(key, 0.0) + self._to_float(value) * natoms
-                    )
-        if sum_natoms > 0:
-            valid_results = {
-                key: value / sum_natoms for key, value in valid_results.items()
-            }
+            metrics.add(
+                {
+                    key: value.detach().double() if torch.is_tensor(value) else value
+                    for key, value in vmore.items()
+                    if "l2_" not in key
+                },
+                val_input,
+                frame_mask=val_label.get("frame_mask"),
+            )
+        valid_results = metrics.average()
         if self.writer is not None:
             for key, value in valid_results.items():
                 self.writer.add_scalar(f"{task.key}/validation/{key}", value, step + 1)

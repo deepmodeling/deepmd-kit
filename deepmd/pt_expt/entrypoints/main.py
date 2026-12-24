@@ -306,6 +306,8 @@ class SummaryPrinter(BaseSummaryPrinter):
 class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
     """pt_expt implementation of the common training entrypoint pipeline."""
 
+    backend = "pt_expt"
+
     def __init__(self) -> None:
         self.finetune_links: dict[str, Any] | None = None
         self.shared_links: dict[str, Any] | None = None

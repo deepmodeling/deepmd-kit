@@ -3,9 +3,13 @@
 
 import copy
 import json
+import shutil
 from contextlib import (
     ExitStack,
     closing,
+)
+from typing import (
+    Any,
 )
 from unittest.mock import (
     patch,
@@ -13,11 +17,18 @@ from unittest.mock import (
 
 import lmdb
 import msgpack
+import numpy as np
 import pytest
 
+from deepmd.dpmodel.loss.ener import (
+    EnergyLoss,
+)
 from deepmd.dpmodel.utils import lmdb_data as lmdb_module
 from deepmd.utils.data import (
     DataRequirementItem,
+)
+from deepmd.utils.data_group import (
+    GroupedDataSystem,
 )
 
 from .test_lmdb_data import (
@@ -241,6 +252,142 @@ def test_statistics_do_not_advance_training(lmdb_path):
         saved = data.state_dict()
         data.get_stat_batch(0)
         assert data.state_dict() == saved
+
+
+def test_projected_labels_follow_the_consumed_draw(tmp_path):
+    """Logical sources and draws determine projections independently of storage."""
+    path = _create_mixed_nloc_lmdb(str(tmp_path / "mixed.lmdb"))
+    with lmdb.open(path) as env, env.begin(write=True) as txn:
+        for i in range(10):
+            key = format(i, "012d").encode()
+            frame = msgpack.unpackb(txn.get(key), raw=False)
+            types = frame["atom_types"]
+            atype = np.frombuffer(types["data"], dtype=types["type"]).copy()
+            atype[1] = -1
+            types["data"] = atype.tobytes()
+            d = 3 * (len(atype) - 1)
+            h = np.arange(d * d, dtype=np.float32).reshape(d, d)
+            # The matrix may include the stored phantom on both axes.
+            if i % 2:
+                keep = np.repeat(atype >= 0, 3)
+                full = np.full((d + 3, d + 3), np.nan, dtype=np.float32)
+                full[np.ix_(keep, keep)] = h
+                h = full
+            rows = np.arange(len(atype), dtype=np.float32)
+            for field, values in (
+                ("hessian", h),
+                ("auxiliary", np.repeat(rows, 3)),
+                ("atomic_energy", rows),
+                ("atom_pref", rows),
+            ):
+                frame[field] = {"type": "<f4", "data": values.tobytes()}
+            txn.put(key, msgpack.packb(frame, use_bin_type=True))
+
+    with closing(_system(path, batch_size="mix:120")) as ordinary:
+        ordinary.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
+        ordinary.use_ragged_batches(True)
+        batch = ordinary.get_batch()
+        assert (batch["atype"] >= 0).all() and "hessian" not in batch
+        assert ordinary.get_stat_batch(0)["find_atom_energy"]
+
+    loss = EnergyLoss(
+        starter_learning_rate=1.0,
+        start_pref_h=1.0,
+        limit_pref_h=1.0,
+        start_pref_pf=1.0,
+        limit_pref_pf=1.0,
+        hvp={"num_probes": 2},
+    )
+
+    def configure(dataset: Any, split: str) -> None:
+        dataset.add_data_requirements(loss.label_requirement)
+        dataset.set_frame_transform(
+            loss.frame_transform(dataset.type_map, f"task/{split}")
+        )
+
+    with closing(_system(path, batch_size="mix:120", num_workers=2)) as data:
+        configure(data, "training")
+        data.use_ragged_batches(True)
+        first = data.get_batch()
+        assert "hessian" not in first and "auxiliary" not in first
+        assert (first["atype"] >= 0).all()
+        for counts in ("natoms", "real_natoms_vec"):
+            np.testing.assert_array_equal(first[counts][:, 0], first["n_node"])
+            np.testing.assert_array_equal(first[counts][:, 2:].sum(1), first["n_node"])
+        offset = 0
+        for n in first["n_node"]:
+            nodes = slice(offset, offset + n)
+            d = 3 * n
+            z = first["hvp_probe"][nodes].reshape(d, 2)
+            np.testing.assert_array_equal(np.abs(z), 1)
+            expected = np.arange(d * d).reshape(d, d) @ z
+            np.testing.assert_array_equal(first["hvp"][nodes].reshape(d, 2), expected)
+            rows = np.delete(np.arange(n + 1), 1)
+            np.testing.assert_array_equal(first["atom_energy"][nodes], rows)
+            np.testing.assert_array_equal(
+                first["atom_pref"].reshape(-1, 3)[nodes, 0], rows
+            )
+            offset += n
+        saved = data.state_dict()
+        pending = data.peek_batch()
+        assert data.state_dict() == saved
+        np.testing.assert_array_equal(data.get_batch()["hvp"], pending["hvp"])
+        # The same frame appears once per pass, in a different shuffled row.
+        row = pending["fid"].index(first["fid"][0])
+        start = pending["n_node"][:row].sum()
+        n = first["n_node"][0]
+        assert not np.array_equal(
+            first["hvp_probe"][:n], pending["hvp_probe"][start : start + n]
+        )
+
+    with closing(_system(path, batch_size="mix:120")) as resumed:
+        resumed.load_state_dict(saved)
+        configure(resumed, "training")
+        resumed.use_ragged_batches(True)
+        stats = resumed.get_stat_batch(0)
+        assert stats["find_atom_energy"] and "atom_energy" in stats
+        restored = resumed.get_batch()
+        for name in ("hvp_probe", "hvp"):
+            np.testing.assert_array_equal(restored[name], pending[name])
+
+    # Copies keep the same projections, but never bypass the path check on
+    # checkpoint loads. Two logical readers of the same file draw independently.
+    replica = str(shutil.copytree(path, tmp_path / "other" / "renamed.lmdb"))
+    readers = [_system(replica, batch_size="mix:120") for _ in range(2)]
+    with closing(GroupedDataSystem(readers, [None, None], seed=7)) as group:
+        with pytest.raises(ValueError, match="path changed"):
+            readers[0].load_state_dict(saved)
+        configure(group, "training")
+        group.use_ragged_batches(True)
+        copied, independent = (reader.get_batch() for reader in readers)
+        for name in ("fid", "hvp_probe", "hvp"):
+            np.testing.assert_array_equal(first[name], copied[name])
+        np.testing.assert_array_equal(copied["fid"], independent["fid"])
+        assert not np.array_equal(copied["hvp_probe"], independent["hvp_probe"])
+
+    with closing(_system(path, batch_size="mix:120")) as validation:
+        configure(validation, "validation")
+        fixed = validation.get_batch()
+        padding = fixed["atype"] < 0
+        assert padding.any()
+        for name in ("hvp_probe", "hvp"):
+            np.testing.assert_array_equal(fixed[name][padding], 0)
+        repeated = validation.get_batch()
+        np.testing.assert_array_equal(
+            fixed["hvp"][np.argsort(fixed["fid"])],
+            repeated["hvp"][np.argsort(repeated["fid"])],
+        )
+
+    with closing(_system(replica, batch_size=2, num_workers=2, seed=19)) as other:
+        configure(other, "validation")
+        by_id = {fid: row for row, fid in enumerate(fixed["fid"])}
+        for _ in range(other.get_batch_pass_length()):
+            batch = other.get_batch()
+            rows = [by_id[fid] for fid in batch["fid"]]
+            for name in ("hvp_probe", "hvp"):
+                np.testing.assert_array_equal(
+                    batch[name], fixed[name][rows, : batch[name].shape[1]]
+                )
 
 
 def test_auto_prob_targets_are_reproduced_and_validated(tmp_path):

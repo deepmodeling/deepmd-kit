@@ -60,12 +60,14 @@ from deepmd.dpmodel.train import (
     TrainingTask,
     TrainingTaskCollection,
     TrainStepResult,
+    ValidationMetricAccumulator,
     build_checkpoint_stores,
     change_model_out_bias_by_task,
     resolve_step_schedule,
 )
 from deepmd.dpmodel.train.data import (
-    add_training_data_requirements,
+    register_task_data,
+    validation_batch_counts,
 )
 from deepmd.dpmodel.train.data_progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,
@@ -174,6 +176,9 @@ from deepmd.utils.data_system import (
 )
 from deepmd.utils.finetune import (
     warn_configuration_mismatch_during_finetune,
+)
+from deepmd.utils.loss import (
+    validate_loss_backend,
 )
 from deepmd.utils.model_stat import (
     make_stat_input,
@@ -363,7 +368,9 @@ class DPTrainer(AbstractTrainer):
                 self.model_params_by_task[model_key]["hessian_mode"] = True
         self.loss = self.losses if self.multi_task else self.losses[DEFAULT_TASK_KEY]
 
-        self.valid_numb_batch_by_task = self._valid_numb_batch_by_task()
+        self.valid_numb_batch_by_task = validation_batch_counts(
+            self.training_param, self.model_keys
+        )
         self.valid_numb_batch = (
             self.valid_numb_batch_by_task
             if self.multi_task
@@ -549,6 +556,7 @@ class DPTrainer(AbstractTrainer):
                 if self.multi_task
                 else jdata.get("loss", {})
             )
+            validate_loss_backend(loss_param, "jax")
             loss_param["starter_learning_rate"] = learning_rate_param["start_lr"]
             loss_type = loss_param.get("type", "ener")
             loss_class = {
@@ -567,21 +575,6 @@ class DPTrainer(AbstractTrainer):
                 )
             losses[model_key] = loss_class.get_loss(loss_param)
         return losses
-
-    def _valid_numb_batch_by_task(self) -> dict[str, int]:
-        result: dict[str, int] = {}
-        for model_key in self.model_keys:
-            if self.multi_task:
-                valid_params = (
-                    self.training_param["data_dict"][model_key].get(
-                        "validation_data", {}
-                    )
-                    or {}
-                )
-            else:
-                valid_params = self.training_param.get("validation_data", {}) or {}
-            result[model_key] = max(int(valid_params.get("numb_btch", 1)), 1)
-        return result
 
     def _create_full_validator(
         self,
@@ -745,32 +738,14 @@ class DPTrainer(AbstractTrainer):
     ) -> None:
         """Initialize statistics, fine-tuning, optimizers, and JIT functions."""
         self.training_data_by_task = dict(train_data_by_task)
-        for model_key in self.model_keys:
-            requirements = self.data_requirements_by_task[model_key]
-            requirements.extend(
-                requirement
-                for requirement in get_additional_data_requirement(
-                    self.models[model_key]
-                )
-                if not has_data_requirement(requirements, requirement.key)
-            )
-            task_params = (
-                self.training_param["data_dict"][model_key]
-                if self.multi_task
-                else self.training_param
-            )
-            self.pair_filter_enabled_by_task[model_key] = (
-                add_training_data_requirements(
-                    train_data_by_task[model_key],
-                    task_params.get("training_data", {}),
-                    requirements,
-                    lambda data, items: data.add_data_requirements(items),
-                )
-            )
-            if valid_data_by_task[model_key] is not None:
-                valid_data_by_task[model_key].add_data_requirements(
-                    self.data_requirements_by_task[model_key]
-                )
+        self.pair_filter_enabled_by_task = register_task_data(
+            self.training_param,
+            self.models,
+            self.losses,
+            train_data_by_task,
+            valid_data_by_task,
+            requirements=self.data_requirements_by_task,
+        )
 
         schedule = resolve_step_schedule(
             self.training_param,
@@ -1387,28 +1362,19 @@ class DPTrainer(AbstractTrainer):
         """Evaluate validation loss terms for display."""
         if task.validation_data is None:
             return None
-        results = []
-        weights = []
+        metrics = ValidationMetricAccumulator()
         for _ in range(task.valid_numb_batch):
             batches = self.distributed.get_batch_group(
                 task.validation_data, task_key=task.key
             )
-            weights.append(int(np.count_nonzero(batches[0]["atype"] >= 0)))
-            results.append(
-                self._evaluate_prepared_batch(
-                    task.key,
-                    step,
-                    self._prepare_batch(batches, task.key, bucket_subdivisions=1),
-                )
+            values = self._evaluate_prepared_batch(
+                task.key,
+                step,
+                self._prepare_batch(batches, task.key, bucket_subdivisions=1),
             )
-        return {
-            key: sum(
-                result[key] * weight
-                for result, weight in zip(results, weights, strict=True)
-            )
-            / sum(weights)
-            for key in results[0]
-        }
+            # Distributed evaluation reports the first logical device's metrics.
+            metrics.add(values, batches[0], frame_mask=batches[0].get("frame_mask"))
+        return metrics.average()
 
     def learning_rate(self, step: int) -> float:
         """Return the configured learning rate for a zero-based step."""
@@ -1854,55 +1820,6 @@ def _evaluate_model_dict(
     # Loss normalization counts physical atoms, excluding padded type -1 rows.
     model_dict["mask"] = model_dict["mask"].reshape(nlist.shape[:2])
     return _adapt_model_outputs(model, model_dict)
-
-
-def get_additional_data_requirement(model: BaseModel) -> list[DataRequirementItem]:
-    """Return conditioning fields required by the model's input contract."""
-    requirements = []
-    if model.get_dim_fparam() > 0:
-        has_default = model.has_default_fparam()
-        requirements.append(
-            DataRequirementItem(
-                "fparam",
-                model.get_dim_fparam(),
-                atomic=False,
-                must=not has_default,
-                default=np.asarray(model.get_default_fparam()) if has_default else 0.0,
-                source_policy="default" if has_default else "tracked",
-            )
-        )
-    if model.get_dim_aparam() > 0:
-        requirements.append(
-            DataRequirementItem(
-                "aparam", model.get_dim_aparam(), atomic=True, must=True
-            )
-        )
-    if model.has_spin():
-        allow_missing = model.spin.allow_missing_label
-        requirements.append(
-            DataRequirementItem(
-                "spin",
-                ndof=3,
-                atomic=True,
-                must=not allow_missing,
-                default=0.0,
-                source_policy="default" if allow_missing else "tracked",
-            )
-        )
-    if model.has_chg_spin_ebd():
-        default_charge_spin = model.get_default_chg_spin()
-        has_default = default_charge_spin is not None
-        requirements.append(
-            DataRequirementItem(
-                "charge_spin",
-                ndof=2,
-                atomic=False,
-                must=not has_default,
-                default=np.asarray(default_charge_spin) if has_default else 0.0,
-                source_policy="default" if has_default else "tracked",
-            )
-        )
-    return requirements
 
 
 def _copy_matching_state_tree(

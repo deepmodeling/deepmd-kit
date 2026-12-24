@@ -92,7 +92,7 @@ from .utils import (
     ATTN_RES_MODES,
     get_promoted_dtype,
     init_trunc_normal_fan_in_out,
-    training_kernels_enabled,
+    kernels_enabled,
 )
 
 if TYPE_CHECKING:
@@ -1883,14 +1883,12 @@ class SO2Convolution(NativeOP):
 
         # === Step 2. Backend dispatch ===
         training = getattr(self, "training", False)
-        run_cuda = self._cuda_conv_fn is not None and not training
+        enabled = kernels_enabled(self)
+        run_cuda = self._cuda_conv_fn is not None and not training and enabled
         run_flash = (
             self._flash_atten_fn is not None
-            and (
-                not training
-                or (self._flash_atten_trains and training_kernels_enabled(self))
-            )
-            and not run_cuda
+            and (not training or self._flash_atten_trains)
+            and enabled
         )
         if run_cuda:
             return self.forward_attention_cuda(x, edge_cache, radial_feat, x_l0_node)
@@ -2449,7 +2447,8 @@ class SO2Convolution(NativeOP):
         n_edge = src.shape[0]
 
         training = getattr(self, "training", False)
-        if self._cutile_value_path is not None and not training:
+        enabled = kernels_enabled(self)
+        if self._cutile_value_path is not None and not training and enabled:
             # === Steps 1-5 (fused cuTile operators). ``rotate_mix`` folds the
             # rotation and the radial degree mixing into one edge-parallel
             # kernel writing the focus-major layout; ``mixing_stack`` runs the
@@ -2460,7 +2459,7 @@ class SO2Convolution(NativeOP):
             self._cuda_value_train is not None
             and training
             and device.type == "cuda"
-            and training_kernels_enabled(self)
+            and enabled
         ):
             # === Steps 1-5 (one CUDA kernel, training). The whole value
             # stream up to the attention aggregation runs in a single launch
@@ -2469,7 +2468,7 @@ class SO2Convolution(NativeOP):
             if self._cached_edge_csr_fn is not None:
                 self._cached_edge_csr_fn(edge_cache, "src", x.shape[0])
             x_local, rad_feat = self._cuda_value_train(x, edge_cache, radial_feat)
-        elif self._triton_value_path is not None and not training:
+        elif self._triton_value_path is not None and not training and enabled:
             # === Steps 1-5 (fused Triton operators). ``so2_rotate_mix`` folds
             # the rotation and the radial degree mixing into one edge-parallel
             # kernel writing the focus-major layout; ``so2_mixing_stack`` runs
@@ -2480,7 +2479,7 @@ class SO2Convolution(NativeOP):
             if self._cached_edge_csr_fn is not None:
                 self._cached_edge_csr_fn(edge_cache, "src", x.shape[0])
             x_local, rad_feat = self._triton_value_path(x, edge_cache, radial_feat)
-        elif self._cute_value_path is not None and not training:
+        elif self._cute_value_path is not None and not training and enabled:
             # === Steps 1-5 (fused CuTe operator). The operator folds
             # rotate_to_local, radial degree mixing, the multi-layer gated SO(2)
             # stack, and the focus competition into the bucketed kernels; the

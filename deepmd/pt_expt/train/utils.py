@@ -22,6 +22,13 @@ from deepmd.dpmodel.train.inference import (
     infer_matmul_precision,
 )
 from deepmd.dpmodel.train.inference import scoped_env_defaults as scoped_env_defaults
+from deepmd.pt_expt.kernels.utils import (
+    hvp_method,
+    hvp_scope,
+)
+from deepmd.pt_expt.utils.amp import (
+    precision_scope,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -79,6 +86,19 @@ class MatmulPrecisionPolicy:
         self.eval_precision = infer_matmul_precision()
 
     @contextmanager
+    def projected(self, method: str) -> Generator[None, None, None]:
+        """Keep projections and their parameter pullback at model precision."""
+        if hvp_method() == method:
+            yield
+            return
+        with (
+            hvp_scope(method),
+            precision_scope(torch.float32),
+            self.applied(training=True),
+        ):
+            yield
+
+    @contextmanager
     def applied(self, *, training: bool) -> Generator[None, None, None]:
         """
         Run a block at the matmul precision of the requested mode.
@@ -103,6 +123,8 @@ class MatmulPrecisionPolicy:
             return
         previous = torch.get_float32_matmul_precision()
         precision = self.train_precision if training else self.eval_precision
+        if hvp_method() is not None:
+            precision = "highest"
         if previous == precision:
             yield
             return

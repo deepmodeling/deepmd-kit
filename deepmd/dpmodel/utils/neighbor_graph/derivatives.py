@@ -45,7 +45,9 @@ def edge_force_virial(
     edge_mask: Array,
     n_node: Array,
     node_capacity: int | None = None,
-) -> tuple[Array, Array, Array]:
+    *,
+    compute_virial: bool = True,
+) -> tuple[Array, Array | None, Array | None]:
     """Assemble per-node force/atom-virial and PER-FRAME virial from ``g_e``.
 
     Handles the fully general layout: multi-frame, RAGGED (different per-frame
@@ -72,6 +74,9 @@ def edge_force_virial(
         force/atom_virial are sized to it; padding nodes (never referenced by an
         edge) get zero. Frame assignment is unaffected (padding nodes are not
         ``dst`` of any real edge).
+    compute_virial
+        Whether to assemble the per-atom and frame virials. Both are
+        ``None`` when only forces are requested.
 
     Returns
     -------
@@ -84,42 +89,15 @@ def edge_force_virial(
         virial separate (DeePMD virials are per frame); edges are assigned to a
         frame via the frame of their ``dst`` node.
     """
-    xp = array_api_compat.array_namespace(g_e)
-    # A supplied capacity remains symbolic under export; converting it to int
-    # would specialize the dynamic node axis to the trace sample.
-    n_out = node_capacity if node_capacity is not None else int(xp.sum(n_node))
-    nf = n_node.shape[0]
-    if isinstance(n_out, int) and n_out == 0:
-        device = array_api_compat.device(g_e)
-        return (
-            xp.zeros((0, 3), dtype=g_e.dtype, device=device),
-            xp.zeros((0, 3, 3), dtype=g_e.dtype, device=device),
-            xp.zeros((nf, 3, 3), dtype=g_e.dtype, device=device),
-        )
-    # Padding edges carry no force or virial contribution.
-    g = g_e * xp.astype(edge_mask[:, None], g_e.dtype)
-    # Real endpoints are already in range. Modulo leaves them unchanged while
-    # bounding masked sentinel endpoints after export removes symbolic shape
-    # equalities between the endpoint and output node axes.
-    src = edge_index[0] % n_out
-    dst = edge_index[1] % n_out
-    # force (output sized to the node axis, incl. any padding tail)
-    force = segment_sum(g, dst, n_out) - segment_sum(g, src, n_out)
-    # per-edge virial w_e[k, j] = -g_e[k] * edge_vec[j]  (broadcast, no einsum)
-    w_edge = -(g[:, :, None] * edge_vec[:, None, :])  # (E, 3, 3)
-    # atom virial: full-to-src
-    atom_virial = segment_sum(w_edge, src, n_out)  # (N, 3, 3)
-    # Per-frame virial: reduce the PER-ATOM virial by its node frame (N -> nf)
-    # rather than the per-edge virial by its edge frame (E -> nf). Real edges
-    # never cross frames (``src`` and ``dst`` share a frame), so summing the
-    # full-to-``src`` atom virial over a frame's nodes equals summing ``w_edge``
-    # over that frame's edges. Reducing the N nodes instead of the E >> N edges
-    # avoids serializing ~E scatter-adds into a single per-frame accumulator --
-    # the single-frame (inference) worst case, where every edge targets one slot
-    # and the scatter degenerates into a fully contended atomic reduction.
-    node_frame = frame_id_from_n_node(n_node, n_total=n_out)  # (N,) frame per node
-    virial = segment_sum(atom_virial, node_frame, nf)  # (nf, 3, 3)
-    return force, atom_virial, virial
+    return _displacement_derivatives(
+        g_e,
+        edge_vec if compute_virial else None,
+        edge_index,
+        edge_mask,
+        n_node,
+        node_capacity,
+        split_virial=False,
+    )
 
 
 def pair_force_virial(
@@ -129,7 +107,9 @@ def pair_force_virial(
     pair_mask: Array,
     n_node: Array,
     node_capacity: int | None = None,
-) -> tuple[Array, Array, Array]:
+    *,
+    compute_virial: bool = True,
+) -> tuple[Array, Array | None, Array | None]:
     """Assemble per-node force/atom-virial and PER-FRAME virial of a pair set.
 
     A pair set lists every unordered pair once (see
@@ -156,6 +136,9 @@ def pair_force_virial(
         (nf,) per-frame node counts.
     node_capacity
         Size of the node axis ``N``; ``None`` takes ``sum(n_node)``.
+    compute_virial
+        Whether to assemble the per-atom and frame virials. Both are
+        ``None`` when only forces are requested.
 
     Returns
     -------
@@ -166,25 +149,61 @@ def pair_force_virial(
     virial
         (nf, 3, 3) per-frame virial.
     """
-    xp = array_api_compat.array_namespace(g_p)
+    return _displacement_derivatives(
+        g_p,
+        pair_vec if compute_virial else None,
+        pair_index,
+        pair_mask,
+        n_node,
+        node_capacity,
+        split_virial=True,
+    )
+
+
+def _displacement_derivatives(
+    gradient: Array,
+    vector: Array | None,
+    index: Array,
+    mask: Array,
+    n_node: Array,
+    node_capacity: int | None,
+    *,
+    split_virial: bool,
+) -> tuple[Array, Array | None, Array | None]:
+    """Scatter signed endpoint forces and, when a vector is supplied, virials."""
+    xp = array_api_compat.array_namespace(gradient)
+    # A supplied capacity remains symbolic under export; converting it to int
+    # would specialize the dynamic node axis to the trace sample.
     n_out = node_capacity if node_capacity is not None else int(xp.sum(n_node))
     nf = n_node.shape[0]
     if isinstance(n_out, int) and n_out == 0:
-        device = array_api_compat.device(g_p)
+        device = array_api_compat.device(gradient)
+        force = xp.zeros((0, 3), dtype=gradient.dtype, device=device)
+        if vector is None:
+            return force, None, None
         return (
-            xp.zeros((0, 3), dtype=g_p.dtype, device=device),
-            xp.zeros((0, 3, 3), dtype=g_p.dtype, device=device),
-            xp.zeros((nf, 3, 3), dtype=g_p.dtype, device=device),
+            force,
+            xp.zeros((0, 3, 3), dtype=gradient.dtype, device=device),
+            xp.zeros((nf, 3, 3), dtype=gradient.dtype, device=device),
         )
-    g = g_p * xp.astype(pair_mask[:, None], g_p.dtype)
-    # As for edges, the modulo bounds the guard endpoints under export.
-    src = pair_index[0] % n_out
-    dst = pair_index[1] % n_out
+    # Modulo leaves real endpoints unchanged and bounds masked sentinels after
+    # export removes symbolic equalities between the input and output axes.
+    g = gradient * xp.astype(mask[:, None], gradient.dtype)
+    src = index[0] % n_out
+    dst = index[1] % n_out
     force = segment_sum(g, dst, n_out) - segment_sum(g, src, n_out)
-    w_half = -0.5 * (g[:, :, None] * pair_vec[:, None, :])  # (P, 3, 3)
-    atom_virial = segment_sum(w_half, src, n_out) + segment_sum(w_half, dst, n_out)
-    # Both endpoints of a pair share a frame, so reducing the per-node virial
-    # over nodes equals reducing the pair virial over pairs.
+    if vector is None:
+        return force, None, None
+
+    # The gradient index is first in the virial outer product.
+    outer = g[:, :, None] * vector[:, None, :]
+    if split_virial:
+        half = -0.5 * outer
+        atom_virial = segment_sum(half, src, n_out) + segment_sum(half, dst, n_out)
+    else:
+        atom_virial = segment_sum(-outer, src, n_out)
+    # Both endpoints share a frame. Reducing the N nodes instead of the E
+    # edges avoids contended updates to the same per-frame accumulator.
     node_frame = frame_id_from_n_node(n_node, n_total=n_out)
     virial = segment_sum(atom_virial, node_frame, nf)
     return force, atom_virial, virial

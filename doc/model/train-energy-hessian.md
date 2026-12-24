@@ -1,36 +1,74 @@
 # Fit energy Hessian {{ pytorch_icon }} {{ jax_icon }}
 
 > [!NOTE]
-> **Supported backends**: PyTorch-TorchScript {{ pytorch_icon }}, JAX
+> **Supported backends**: PyTorch-TorchScript and PyTorch-Exportable {{ pytorch_icon }}, JAX
 > {{ jax_icon }}
 
-To train a model that takes Hessian matrices, i.e., the second order derivatives of energies w.r.t coordinates as input, you only need to prepare full Hessian matrices and modify the `loss` section to define the Hessian-specific settings, keeping other sections the same as the normal energy model's input script.
+Hessian supervision uses the second derivatives of energy with respect to Cartesian coordinates as labels.
+PyTorch-Exportable trains on [Hessian-vector products](#hessian-vector-products).
+PyTorch-TorchScript and JAX train on the full matrix.
 
 ## Energy Hessian Loss
 
-If you want to train with Hessians, add the start and limit prefactors of Hessians, i.e., {ref}`start_pref_h <loss[ener]/start_pref_h>` and {ref}`limit_pref_h <loss[ener]/limit_pref_h>` to the standard energy {ref}`loss <loss>` section in the `input.json`:
+Set {ref}`start_pref_h <loss[ener]/start_pref_h>` and {ref}`limit_pref_h <loss[ener]/limit_pref_h>` in the energy loss.
+For PyTorch-Exportable, include `"hvp": {}` to use one exact projection per frame.
+For full-matrix training with PyTorch-TorchScript or JAX, omit `hvp`.
 
 ```json
-   "loss": {
-      "type": "ener",
-      "start_pref_e": 0.02,
-      "limit_pref_e": 1,
-      "start_pref_f": 1000,
-      "limit_pref_f": 1,
-      "start_pref_v": 0,
-      "limit_pref_v": 0,
-      "start_pref_h": 10,
-      "limit_pref_h": 1
-   },
+{
+  "loss": {
+    "type": "ener",
+    "start_pref_e": 0.02,
+    "limit_pref_e": 1,
+    "start_pref_f": 1000,
+    "limit_pref_f": 1,
+    "start_pref_v": 0,
+    "limit_pref_v": 0,
+    "start_pref_h": 10,
+    "limit_pref_h": 1,
+    "hvp": {}
+  }
+}
 ```
 
 The legacy loss type `"ener_hess"` remains accepted as an alias of `"ener"`, but new input files should use the canonical `"ener"` type.
 
-Setting either Hessian prefactor to a nonzero value enables Hessian supervision, so schedules may ramp the term up from zero or down to zero. Both prefactors must be zero to disable the term. Earlier releases could silently disable the term on some backends when exactly one endpoint was zero.
+Set either Hessian prefactor to a nonzero value to enable supervision. The weight follows the learning-rate schedule. Set both prefactors to zero to disable the term.
 
-The options {ref}`start_pref_e <loss[ener]/start_pref_e>`, {ref}`limit_pref_e <loss[ener]/limit_pref_e>`, {ref}`start_pref_f <loss[ener]/start_pref_f>`, {ref}`limit_pref_f <loss[ener]/limit_pref_f>`, {ref}`start_pref_v <loss[ener]/start_pref_v>` and {ref}`limit_pref_v <loss[ener]/limit_pref_v>` determine the start and limit prefactors of energy, force, and virial, respectively. The calculation and definition of Hessian loss are the same as for the other terms.
+The options {ref}`start_pref_e <loss[ener]/start_pref_e>`, {ref}`limit_pref_e <loss[ener]/limit_pref_e>`, {ref}`start_pref_f <loss[ener]/start_pref_f>`, {ref}`limit_pref_f <loss[ener]/limit_pref_f>`, {ref}`start_pref_v <loss[ener]/start_pref_v>` and {ref}`limit_pref_v <loss[ener]/limit_pref_v>` determine the start and limit prefactors of energy, force, and virial, respectively.
 
 If one does not want to train with virial, set the virial prefactors {ref}`start_pref_v <loss[ener]/start_pref_v>` and {ref}`limit_pref_v <loss[ener]/limit_pref_v>` to 0.
+
+## Hessian-vector products
+
+Use `dp --pt-expt train input.json` with a differentiable graph energy model such as `dpa4.5-nano-v20261111` or `dpa4c-mini-v20261111`.
+HVP training requires a nonmagnetic model without atom exclusions. For finite differences with element-specific experts, set `moe.mat_prob` to 0.
+Each training and validation frame for this task needs a full `hessian` label in LMDB, flattened in row-major Cartesian order with the same atom order as `coord`.
+For a frame with `N` atoms, store `(3N)²` entries in eV/Å².
+
+Set `num_probes` to a positive integer. This example uses two random sign vectors per frame.
+
+```json
+{
+  "loss": {
+    "type": "ener",
+    "start_pref_h": 1,
+    "limit_pref_h": 1,
+    "hvp": {
+      "method": "exact",
+      "num_probes": 2
+    }
+  }
+}
+```
+
+`"hvp": {}` uses exact derivatives and one probe.
+For centered force differences, use `"hvp": {"method": "finite_difference", "displacement": 0.001}`.
+The displacement is a positive length in Å per Cartesian component. Both methods retain energy, force and virial supervision at the original coordinates.
+
+Training resamples the probes on each draw. Validation uses fixed probes per frame.
+The projected term always uses squared errors, even with MAE or Huber loss on other labels.
+`rmse_hvp` reports the square root of the projected estimate of the mean squared Hessian error, with equal weight per frame.
 
 ## Hessian Data Format
 

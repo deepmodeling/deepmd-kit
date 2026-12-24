@@ -65,6 +65,9 @@ from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     triton_infer_level,
 )
+from deepmd.pt_expt.utils.amp import (
+    supports_block_kernels,
+)
 from deepmd.pt_expt.utils.update_sel import (
     UpdateSel,
 )
@@ -617,7 +620,11 @@ class DescrptDPA1(DescrptDPA1DP):
         # Fused kernels apply to inference with a type embedding; backend
         # capability is decided by :meth:`_fused_eligible`, and this method only
         # routes among the eligible implementations.
-        fused = not self.training and type_embedding is not None
+        fused = (
+            not self.training
+            and type_embedding is not None
+            and supports_block_kernels(self.training)
+        )
         # CUDA consumes the fp64 leaf directly. Eligibility already encodes the
         # compressed / MLP rule split; dispatch selects the matching kernel.
         cuda_graph_eligible = not self.geo_compress or _has_graph_fields(

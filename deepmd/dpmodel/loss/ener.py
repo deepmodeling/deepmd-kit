@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -29,12 +30,18 @@ from deepmd.utils.data import (
     DataRequirementItem,
 )
 from deepmd.utils.loss import (
+    HVPConfig,
     resolve_huber_deltas,
     symmetrize_virial,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
 )
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.utils.hvp import (
+        HVPFrameTransform,
+    )
 
 
 def _huber_from_residual(
@@ -132,6 +139,8 @@ class EnergyLoss(Loss):
         The prefactor of Hessian loss at the start of the training.
     limit_pref_h : float
         The prefactor of Hessian loss at the end of the training.
+    hvp : dict, optional
+        Settings for supervision with projected Cartesian Hessians.
     use_default_pf : bool
         If true, use default atom_pref of 1.0 for all atoms when atom_pref data is not provided.
         This allows using the prefactor force loss (pf) without requiring atom_pref.npy files.
@@ -198,6 +207,7 @@ class EnergyLoss(Loss):
         use_default_pf: bool = False,
         intensive_ener_virial: bool = False,
         symm_virial: bool = False,
+        hvp: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
         # Validate loss_func
@@ -233,6 +243,7 @@ class EnergyLoss(Loss):
         self.has_pf = self.start_pref_pf != 0.0 or self.limit_pref_pf != 0.0
         self.has_gf = self.start_pref_gf != 0.0 or self.limit_pref_gf != 0.0
         self.has_h = self.start_pref_h != 0.0 or self.limit_pref_h != 0.0
+        self.hvp = HVPConfig(**hvp) if self.has_h and hvp is not None else None
         if self.has_gf and self.numb_generalized_coord < 1:
             raise RuntimeError(
                 "When generalized force loss is used, the dimension of generalized coordinates should be larger than 0"
@@ -258,13 +269,13 @@ class EnergyLoss(Loss):
             raise RuntimeError(
                 "Huber loss is not implemented for force with atom_pref, generalized force and relative force."
             )
-        if self.use_huber and self.has_h:
+        if self.use_huber and self.has_h and self.hvp is None:
             raise RuntimeError("Huber loss is not implemented for hessian.")
 
     @property
     def supports_ragged_batches(self) -> bool:
         """Whether the configured terms accept a flat per-node batch axis."""
-        return not (self.has_gf or self.has_h)
+        return not (self.has_gf or (self.has_h and self.hvp is None))
 
     def call(
         self,
@@ -783,7 +794,38 @@ class EnergyLoss(Loss):
                 xp.sqrt(l2_gen_force_loss), effective_find_gf
             )
         hessian = model_dict.get("hessian", model_dict.get("energy_derv_r_derv_r"))
-        if self.has_h and hessian is not None and "hessian" in label_dict:
+        if self.hvp is not None:
+            predicted, target = model_dict["hvp"], label_dict["hvp"]
+            k = self.hvp.num_probes
+            if (
+                predicted.shape != target.shape
+                or target.ndim != (3 if is_ragged else 4)
+                or target.shape[-2:] != (3, k)
+            ):
+                raise ValueError(
+                    f"Expected matching HVP shapes ending in (3, {k}), "
+                    f"got {predicted.shape} and {target.shape}"
+                )
+            # Independent sign probes estimate the squared Frobenius norm
+            # before division by the number of entries in each Hessian.
+            per_node = xp.sum(xp.square(predicted - target), axis=(-2, -1))
+            if maskf is not None:
+                per_node = per_node * maskf
+            if is_ragged:
+                if frame_id is None:
+                    frame_id = frame_id_from_n_node(n_node, n_total=per_node.shape[0])
+                per_frame = segment_sum(per_node, frame_id, _nf)
+            else:
+                per_frame = xp.sum(per_node, axis=-1)
+            valid = has_included_node if inv is not None else None
+            if frame_mask is not None:
+                active = xp.astype(xp.reshape(frame_mask, (-1,)), xp.bool)
+                valid = active if valid is None else active & valid
+            inv_d = (inv if inv is not None else atom_norm) / 3
+            hvp_loss = masked_frame_mean(per_frame * inv_d**2 / k, valid)
+            loss += pref_h * hvp_loss
+            more_loss["rmse_hvp"] = xp.sqrt(hvp_loss)
+        elif self.has_h and hessian is not None and "hessian" in label_dict:
             if is_ragged:
                 raise NotImplementedError(
                     "the hessian loss requires a rectangular atom axis"
@@ -980,9 +1022,23 @@ class EnergyLoss(Loss):
             for term in ("e", "f", "v", "ae", "pf")
             if getattr(self, f"has_{term}")
         )
-        return names + tuple(
-            f"rmse_{term}" for term in ("gf", "h") if getattr(self, f"has_{term}")
+        if self.has_gf:
+            names += ("rmse_gf",)
+        if self.has_h:
+            names += ("rmse_hvp" if self.hvp is not None else "rmse_h",)
+        return names
+
+    def frame_transform(
+        self, type_map: list[str], stream: str = "default"
+    ) -> "HVPFrameTransform | None":
+        """Project each Hessian in its source frame's atom order."""
+        if self.hvp is None:
+            return None
+        from deepmd.dpmodel.utils.hvp import (
+            HVPFrameTransform,
         )
+
+        return HVPFrameTransform(self.hvp.num_probes, stream)
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:
@@ -1063,7 +1119,14 @@ class EnergyLoss(Loss):
                     source_policy="default",
                 )
             )
-        if self.has_h:
+        if self.hvp is not None:
+            label_requirement.extend(
+                DataRequirementItem(
+                    key, ndof=3 * self.hvp.num_probes, atomic=True, must=True
+                )
+                for key in ("hvp_probe", "hvp")
+            )
+        elif self.has_h:
             label_requirement.append(
                 DataRequirementItem(
                     "hessian",
@@ -1119,6 +1182,14 @@ class EnergyLoss(Loss):
             data["limit_pref_h"] = self.limit_pref_h
         if self.symm_virial:
             data["symm_virial"] = True
+        if self.hvp is not None:
+            data["@version"] = 7
+            data["hvp"] = {
+                "method": self.hvp.method,
+                "num_probes": self.hvp.num_probes,
+            }
+            if self.hvp.displacement is not None:
+                data["hvp"]["displacement"] = self.hvp.displacement
         return data
 
     @classmethod
@@ -1137,7 +1208,7 @@ class EnergyLoss(Loss):
         """
         data = data.copy()
         version = data.pop("@version")
-        check_version_compatibility(version, 6, 1)
+        check_version_compatibility(version, 7, 1)
         data.pop("@class")
         # Backward compatibility: version 1-2 used legacy normalization
         if version < 3:
