@@ -409,6 +409,44 @@ def test_forward_backward_parity(channels: int, canonical: bool) -> None:
 
 
 @_GPU
+@pytest.mark.parametrize("channels", [8, 128])
+@pytest.mark.parametrize("term", ["diagonal", "off_diagonal", "quartic"])
+def test_tensor_vector_readout_gradient(channels: int, term: str) -> None:
+    """Isolate the two 112 multiplicities and the quartic derivative."""
+    descriptor = _build_descriptor(channels)
+    graph, atype = _build_graph(descriptor, canonical=True, node_count=23)
+    arguments = _arguments(descriptor, graph, atype)
+    edge = graph.edge_vec.detach().requires_grad_(True)
+    output, _ = torch.ops.deepmd.dpa4c_graph_compress(edge, *arguments)
+    reference = _reference_descriptor(edge, *_spin_free(arguments))
+
+    profile = descriptor_profile(channels, descriptor.lmax)
+    vectors, tensors = profile.ranks
+    if term == "quartic":
+        stop = profile.spin_slice.start
+        columns = slice(stop - vectors * tensors, stop)
+    else:
+        # The first two upper-triangular pairs are (0, 0) and (0, 1).
+        start = profile.bispectrum_base + (0 if term == "diagonal" else tensors)
+        columns = slice(start, start + tensors)
+    actual = output[:, columns]
+    expected = reference[:, columns]
+    weights = torch.linspace(
+        -0.7, 1.3, actual.numel(), dtype=actual.dtype, device=actual.device
+    ).reshape_as(actual)
+    (gradient,) = torch.autograd.grad(actual, edge, weights)
+    (reference_gradient,) = torch.autograd.grad(expected, edge, weights)
+    assert reference_gradient.abs().max() > 0
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(
+        gradient,
+        reference_gradient,
+        atol=8e-6 if channels >= 64 else 3e-6,
+        rtol=1e-4 if channels >= 64 else 3e-5,
+    )
+
+
+@_GPU
 @pytest.mark.parametrize("channels", [8, 64, 128])
 def test_backward_tail_node_groups(channels: int) -> None:
     descriptor = _build_descriptor(channels)

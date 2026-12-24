@@ -2063,27 +2063,49 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
     }
   }
 
-  for (int output = thread; output < P::Bis112; output += P::Threads) {
-    const int tensor_index = output % P::K2;
-    int first, second;
-    decode_upper_pair(output / P::K2, P::K1, first, second);
+  // Reuse the Gram scratch for TU. The quartic channels need ||TU||^2
+  // and the 112 channels contract the same products with a second vector.
+  static_assert(P::AlignedWidth >= 3 * P::Quartic);
+  __syncwarp();
+  float* products = aligned;
+  for (int output = thread; output < P::Quartic; output += P::Threads) {
+    const int vector_index = output % P::K1;
+    const int tensor_index = output / P::K1;
     float packed[5];
-    float left[3];
-    float right[3];
+    float value[3];
 #pragma unroll
     for (int component = 0; component < 5; ++component) {
       packed[component] = probes[3 * P::K1 + component * P::K2 + tensor_index];
     }
 #pragma unroll
     for (int component = 0; component < 3; ++component) {
-      left[component] = probes[component * P::K1 + first];
-      right[component] = probes[component * P::K1 + second];
+      value[component] = probes[component * P::K1 + vector_index];
     }
     float product[3];
-    matrix_vector(packed_to_stf(packed), right, product);
-    const float value =
-        -kInvSqrtFive *
-        (left[0] * product[0] + left[1] * product[1] + left[2] * product[2]);
+    matrix_vector(packed_to_stf(packed), value, product);
+#pragma unroll
+    for (int component = 0; component < 3; ++component) {
+      products[component * P::Quartic + output] = product[component];
+    }
+    store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
+                     node, P::OutputWidth, P::OutputQuartic + output,
+                     product[0] * product[0] + product[1] * product[1] +
+                         product[2] * product[2]);
+  }
+  __syncwarp();
+
+  for (int output = thread; output < P::Bis112; output += P::Threads) {
+    const int tensor_index = output % P::K2;
+    int first, second;
+    decode_upper_pair(output / P::K2, P::K1, first, second);
+    const int index = tensor_index * P::K1 + second;
+    float dot = 0.0f;
+#pragma unroll
+    for (int component = 0; component < 3; ++component) {
+      dot = fmaf(probes[component * P::K1 + first],
+                 products[component * P::Quartic + index], dot);
+    }
+    const float value = -kInvSqrtFive * dot;
     store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
                      node, P::OutputWidth, P::OutputBis112 + output,
                      (first == second ? 1.0f : kSqrtTwo) * value);
@@ -2153,27 +2175,6 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
         }
       }
     }
-  }
-
-  for (int output = thread; output < P::Quartic; output += P::Threads) {
-    const int vector_index = output % P::K1;
-    const int tensor_index = output / P::K1;
-    float packed[5];
-    float value[3];
-#pragma unroll
-    for (int component = 0; component < 5; ++component) {
-      packed[component] = probes[3 * P::K1 + component * P::K2 + tensor_index];
-    }
-#pragma unroll
-    for (int component = 0; component < 3; ++component) {
-      value[component] = probes[component * P::K1 + vector_index];
-    }
-    float product[3];
-    matrix_vector(packed_to_stf(packed), value, product);
-    store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                     node, P::OutputWidth, P::OutputQuartic + output,
-                     product[0] * product[0] + product[1] * product[1] +
-                         product[2] * product[2]);
   }
 
   // === Step 3. Emit the spin invariants of even spin order ===
@@ -2537,43 +2538,20 @@ __global__ __launch_bounds__(
 
   __shared__ float d_probes_storage[P::NodeGroups * P::ProbeWidth];
   float* d_probes = d_probes_storage + group * P::ProbeWidth;
+  // For each tensor T and the vector probes U, form Z = UG + (TU)D
+  // with symmetric 112 cotangents G and diagonal quartic cotangents D.
+  // The two derivatives are 2TZ and the STF projection of (Z + (TU)D)U^T.
+  __shared__ float d_aligned_storage[P::NodeGroups * P::AlignedWidth];
+  float* d_aligned = d_aligned_storage + group * P::AlignedWidth;
+  static_assert(P::AlignedWidth >= 3 * P::Quartic);
+  float* tensor_rows = d_aligned;
   if (lane < P::K1) {
     float d_vector[3] = {};
-    for (int output = 0; output < P::Bis112; ++output) {
-      const int tensor_index = output % P::K2;
-      int first, second;
-      decode_upper_pair(output / P::K2, P::K1, first, second);
-      if (lane != first && lane != second) {
-        continue;
-      }
-      float packed[5];
-      float other[3];
-#pragma unroll
-      for (int component = 0; component < 5; ++component) {
-        packed[component] =
-            probes[3 * P::K1 + component * P::K2 + tensor_index];
-      }
-      const int other_index = lane == first ? second : first;
-#pragma unroll
-      for (int component = 0; component < 3; ++component) {
-        other[component] = probes[component * P::K1 + other_index];
-      }
-      const float gradient =
-          -kInvSqrtFive * (first == second ? 2.0f : kSqrtTwo) *
-          load_output_gradient(args.descriptor_gradient, args.output_inv_std,
-                               node, P::OutputWidth, P::OutputBis112 + output);
-      float product[3];
-      matrix_vector(packed_to_stf(packed), other, product);
-#pragma unroll
-      for (int component = 0; component < 3; ++component) {
-        d_vector[component] =
-            fmaf(gradient, product[component], d_vector[component]);
-      }
-    }
     for (int tensor_index = 0; tensor_index < P::K2; ++tensor_index) {
-      const float gradient = load_output_gradient(
-          args.descriptor_gradient, args.output_inv_std, node, P::OutputWidth,
-          P::OutputQuartic + tensor_index * P::K1 + lane);
+      const int index = tensor_index * P::K1 + lane;
+      const float d =
+          load_output_gradient(args.descriptor_gradient, args.output_inv_std,
+                               node, P::OutputWidth, P::OutputQuartic + index);
       float packed[5];
       float value[3];
 #pragma unroll
@@ -2586,14 +2564,33 @@ __global__ __launch_bounds__(
         value[component] = probes[component * P::K1 + lane];
       }
       const Matrix3 matrix = packed_to_stf(packed);
-      float first[3];
-      float second[3];
-      matrix_vector(matrix, value, first);
-      matrix_vector(matrix, first, second);
+      float product[3];
+      matrix_vector(matrix, value, product);
+      float z[3];
 #pragma unroll
       for (int component = 0; component < 3; ++component) {
-        d_vector[component] =
-            fmaf(2.0f * gradient, second[component], d_vector[component]);
+        z[component] = d * product[component];
+      }
+      for (int other = 0; other < P::K1; ++other) {
+        const int output =
+            gram_pair_position(lane, other, P::K1) * P::K2 + tensor_index;
+        const float g = -kInvSqrtFive * (lane == other ? 1.0f : kInvSqrtTwo) *
+                        load_output_gradient(
+                            args.descriptor_gradient, args.output_inv_std, node,
+                            P::OutputWidth, P::OutputBis112 + output);
+#pragma unroll
+        for (int component = 0; component < 3; ++component) {
+          z[component] =
+              fmaf(g, probes[component * P::K1 + other], z[component]);
+        }
+      }
+      float dz[3];
+      matrix_vector(matrix, z, dz);
+#pragma unroll
+      for (int component = 0; component < 3; ++component) {
+        d_vector[component] += 2.0f * dz[component];
+        tensor_rows[component * P::Quartic + index] =
+            fmaf(d, product[component], z[component]);
       }
     }
     if constexpr (Lmax >= 3) {
@@ -2607,71 +2604,31 @@ __global__ __launch_bounds__(
       d_probes[component * P::K1 + lane] = d_vector[component];
     }
   }
+  __syncwarp();
 
   if (lane < P::K2) {
     float d_tensor[5] = {};
     add_bis222_probe_gradient<Channels, Lmax, SpinMode>(
         lane, node, args, probes + 3 * P::K1, d_tensor);
-    for (int output = lane; output < P::Bis112; output += P::K2) {
-      int first, second;
-      decode_upper_pair(output / P::K2, P::K1, first, second);
-      float left[3];
-      float right[3];
-#pragma unroll
-      for (int component = 0; component < 3; ++component) {
-        left[component] = probes[component * P::K1 + first];
-        right[component] = probes[component * P::K1 + second];
-      }
-      const float gradient =
-          -kInvSqrtFive * (first == second ? 1.0f : kSqrtTwo) *
-          load_output_gradient(args.descriptor_gradient, args.output_inv_std,
-                               node, P::OutputWidth, P::OutputBis112 + output);
-      Matrix3 matrix{};
-#pragma unroll
-      for (int row = 0; row < 3; ++row) {
-#pragma unroll
-        for (int column = 0; column < 3; ++column) {
-          matrix.value[row][column] = gradient * left[row] * right[column];
-        }
-      }
-      float packed_gradient[5];
-      matrix_gradient_to_packed(matrix, packed_gradient);
-#pragma unroll
-      for (int component = 0; component < 5; ++component) {
-        d_tensor[component] += packed_gradient[component];
-      }
-    }
+    Matrix3 matrix{};
     for (int vector_index = 0; vector_index < P::K1; ++vector_index) {
-      const float gradient = load_output_gradient(
-          args.descriptor_gradient, args.output_inv_std, node, P::OutputWidth,
-          P::OutputQuartic + lane * P::K1 + vector_index);
-      float packed[5];
-      float value[3];
-#pragma unroll
-      for (int component = 0; component < 5; ++component) {
-        packed[component] = probes[3 * P::K1 + component * P::K2 + lane];
-      }
-#pragma unroll
-      for (int component = 0; component < 3; ++component) {
-        value[component] = probes[component * P::K1 + vector_index];
-      }
-      float product[3];
-      matrix_vector(packed_to_stf(packed), value, product);
-      Matrix3 matrix{};
+      const int index = lane * P::K1 + vector_index;
 #pragma unroll
       for (int row = 0; row < 3; ++row) {
+        const float weight = tensor_rows[row * P::Quartic + index];
 #pragma unroll
         for (int column = 0; column < 3; ++column) {
           matrix.value[row][column] =
-              2.0f * gradient * product[row] * value[column];
+              fmaf(weight, probes[column * P::K1 + vector_index],
+                   matrix.value[row][column]);
         }
       }
-      float packed_gradient[5];
-      matrix_gradient_to_packed(matrix, packed_gradient);
+    }
+    float packed_gradient[5];
+    matrix_gradient_to_packed(matrix, packed_gradient);
 #pragma unroll
-      for (int component = 0; component < 5; ++component) {
-        d_tensor[component] += packed_gradient[component];
-      }
+    for (int component = 0; component < 5; ++component) {
+      d_tensor[component] += packed_gradient[component];
     }
     if constexpr (Lmax >= 3) {
 #pragma unroll
@@ -2686,8 +2643,6 @@ __global__ __launch_bounds__(
   }
   __syncthreads();
 
-  __shared__ float d_aligned_storage[P::NodeGroups * P::AlignedWidth];
-  float* d_aligned = d_aligned_storage + group * P::AlignedWidth;
   for (int channel = lane; channel < P::C1; channel += P::NodeWidth) {
     float gradient[3] = {};
     for (int other = 0; other < P::C1; ++other) {
