@@ -71,6 +71,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
             for a, b in [(144, 192), (192, 192), (192, 192)]
         ]
         self.biases = [torch.randn(192, **options) * 0.03 for _ in range(3)]
+        self.residuals = [1, 1, 1]
         self.head = torch.randn(192, **options) * 0.04
         self.head_bias = torch.full(
             (1,), 0.125, device=self.device, dtype=torch.float32
@@ -124,7 +125,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
             types,
             self.weights,
             self.biases,
-            [1, 1, 1],
+            self.residuals,
             self.head,
             self.head_bias,
             self.atomic_bias,
@@ -135,7 +136,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
             saved,
             self.weights,
             self.biases,
-            [1, 1, 1],
+            self.residuals,
             self.head,
             activation,
         )
@@ -153,7 +154,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
             types,
             self.weights,
             self.biases,
-            [1, 1, 1],
+            self.residuals,
             self.head,
             self.head_bias,
             self.atomic_bias,
@@ -162,6 +163,20 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
             0,
         )
         return energy, gradient
+
+    def test_fused_mixed_residuals_match_per_layer(self):
+        """Only the layer with the identity connection needs its cotangent."""
+        rep = self._fused_repetitions(self.x.shape[0])
+        if rep is None:
+            self._skip_without_fused_route()
+        x = self.x.repeat(rep, 1)
+        types = self.types.repeat(rep)
+        for residuals in ([0, 1, 0], [0, 0, 1]):
+            with self.subTest(residuals=residuals):
+                self.residuals = residuals
+                expected = self.evaluate(x, types)
+                actual = self.evaluate_fused(x, types)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     def _check_batch_rows_and_backward(self, evaluate, repetitions_list):
         for activation in (0, 1):

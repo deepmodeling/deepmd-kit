@@ -1360,7 +1360,8 @@ __global__ void __launch_bounds__(S::threads, S::min_blocks)
                                             v.z * slope.z, v.w * slope.w);
             store_feature_quad<S>(act, n, r, dpre);
             exchange.publish(r, n, dpre);
-            if (r < rows) {
+            // Only an identity residual consumes this output cotangent.
+            if (p.residual[l - 1] && r < rows) {
               store4(p.saved + (l - 1) * sheet + mc * S::width + n, v);
             }
           } else if (r < rows && n < p.din) {
