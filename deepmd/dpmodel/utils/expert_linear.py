@@ -388,7 +388,10 @@ class ExpertWeights:
             Chunks of rows with shape (n_chunks, m, ..., Cout).
         """
         xp = array_api_compat.array_namespace(x)
-        out = xp_matmul(xp.reshape(x, (x.shape[0], -1, x.shape[-1])), weight)
+        # The number of chunks is data-dependent and can be zero. Flatten
+        # only the axes within each chunk without dividing by the chunk count.
+        rows = math.prod(x.shape[1:-1])
+        out = xp_matmul(xp.reshape(x, (x.shape[0], rows, x.shape[-1])), weight)
         if bias is not None:
             out = out + bias[:, None, :]
         return xp.reshape(out, (*x.shape[:-1], weight.shape[-1]))
