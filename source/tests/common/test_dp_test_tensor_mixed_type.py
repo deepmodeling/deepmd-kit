@@ -156,3 +156,38 @@ def test_atomic_dipole_resets_the_count_for_the_next_system() -> None:
     assert tester.run(data, "first", np.inf, None)["rmse"][0] == pytest.approx(0.0)
     _, other = _run_chunked([[0, 0, 1], [1, 0, 0]], sel_type=[0])
     assert tester.run(other, "second", np.inf, None)["rmse"][0] == pytest.approx(0.0)
+
+
+def _write_mixed_system(root) -> None:
+    """Write a mixed-type system as described in ``doc/data/system.md``."""
+    # type.raw holds placeholder types; real_atom_types.npy holds the real ones.
+    np.savetxt(root / "type.raw", np.zeros(2, dtype=np.int32), fmt="%d")
+    (root / "type_map.raw").write_text("O\nH\n")
+    set_dir = root / "set.000"
+    set_dir.mkdir()
+    np.save(set_dir / "coord.npy", np.zeros((2, 6)))
+    np.save(set_dir / "box.npy", np.tile(np.eye(3).reshape(1, 9), (2, 1)))
+    np.save(set_dir / "real_atom_types.npy", np.array([[0, 1], [1, 0]]))
+    # Full-width atomic labels, zero for the unselected atom of each frame.
+    np.save(
+        set_dir / "atom_dipole.npy",
+        np.array([[0.0, 0.0, 0.0, 2.0, 4.0, 6.0], [2.0, 4.0, 6.0, 0.0, 0.0, 0.0]]),
+    )
+
+
+@pytest.mark.parametrize("chunk_atoms", ["2", "4"])
+def test_atomic_dipole_through_the_data_loader(
+    tmp_path, monkeypatch, chunk_atoms
+) -> None:
+    """Real loader: one frame per chunk, then both frames in one chunk."""
+    from deepmd.utils.data import (
+        DeepmdData,
+    )
+
+    _write_mixed_system(tmp_path)
+    monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", chunk_atoms)
+    data = DeepmdData(str(tmp_path), set_prefix="set", shuffle_test=False)
+    assert data.mixed_type
+    tester = DipoleTester(_Evaluator([1]), atomic=True)
+    errors = tester.run(data, "mixed", np.inf, None)
+    assert errors["rmse"] == (pytest.approx(0.0), 6)
