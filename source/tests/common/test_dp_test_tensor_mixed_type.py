@@ -98,6 +98,29 @@ def test_atomic_dipole_rejects_varying_selected_atom_counts() -> None:
         _evaluate([[0, 0, 1], [0, 1, 1]], sel_type=[0], atomic=True)
 
 
+class _GuardedEvaluator(_Evaluator):
+    """Rejects moved selected atoms at inference, as the TF backend does."""
+
+    def eval(self, coord, box, atype, mixed_type=False):
+        sel_mask = np.isin(atype, self.sel_type)
+        if np.any(sel_mask != sel_mask[:1]):
+            raise NotImplementedError("selected atoms sit at different positions")
+        return super().eval(coord, box, atype, mixed_type=mixed_type)
+
+
+def test_atomic_dipole_checks_selected_counts_before_inference() -> None:
+    types = np.array([[0, 0, 1], [0, 1, 1]])
+    evaluator = _GuardedEvaluator([0])
+    tester = DipoleTester(evaluator, atomic=True)
+    labels = _labels(types, _Evaluator([0]), atomic=True)
+    with pytest.raises(ValueError, match="same number of selected atoms"):
+        tester.evaluate_chunk(
+            SimpleNamespace(mixed_type=True, pbc=False),
+            labels,
+            ChunkContext("mixed", None, False, 0),
+        )
+
+
 class _ChunkedData:
     """A mixed-type system that yields one frame per test chunk."""
 

@@ -460,7 +460,9 @@ class DeepEval(DeepEvalBackend):
             return coord, atom_type, idx_map, atom_type, idx_map
 
     @staticmethod
-    def _check_sel_layout(atom_type: np.ndarray, sel_atoms: np.ndarray) -> None:
+    def _check_sel_layout(
+        atom_type: np.ndarray, sel_atoms: np.ndarray, same_types: bool = False
+    ) -> None:
         """Reject frames whose selected atoms sit at different positions.
 
         A tensor graph selects atoms from the per-type atom counts, which
@@ -470,21 +472,32 @@ class DeepEval(DeepEvalBackend):
         of the first one. Virtual atoms (type -1) are counted as type 0, as in
         the atom-count vector the graph receives.
 
+        Polarizability fittings also apply per-type scales and shifts laid out
+        from the first frame's atom counts, so for them the types at the
+        selected positions must match the first frame as well.
+
         Parameters
         ----------
         atom_type
             The atom types, of shape [nframes, natoms]
         sel_atoms
             The selected atom types
+        same_types
+            Whether the types at the selected positions must also match the
+            first frame
 
         Raises
         ------
         NotImplementedError
-            If the selected positions differ between frames.
+            If the selected positions, or with ``same_types`` their types,
+            differ between frames.
         """
         graph_types = np.where(atom_type == -1, 0, atom_type)
         sel_mask = np.isin(graph_types, sel_atoms)
-        if np.any(sel_mask != sel_mask[:1]):
+        if np.any(sel_mask != sel_mask[:1]) or (
+            same_types
+            and np.any(graph_types[:, sel_mask[0]] != graph_types[:1, sel_mask[0]])
+        ):
             raise NotImplementedError(
                 "The TensorFlow backend cannot evaluate tensor outputs of frames "
                 "whose selected atoms sit at different positions; evaluate such "
@@ -985,6 +998,7 @@ class DeepEval(DeepEvalBackend):
             self._check_sel_layout(
                 np.reshape(np.array(atom_types, dtype=int), [-1, natoms]),
                 self.get_sel_type(),
+                same_types=issubclass(self.model_type, (DeepPolar, DeepGlobalPolar)),
             )
         (
             feed_dict_test,

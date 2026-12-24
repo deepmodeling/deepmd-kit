@@ -82,10 +82,6 @@ class TensorTester(ModelTester):
             atype = test_data["type"].reshape([nframes, -1])
         else:
             atype = test_data["type"][0]
-        prediction = self.dp.eval(coord, box, atype, mixed_type=mixed_type).reshape(
-            [nframes, -1]
-        )
-
         sel_mask = np.broadcast_to(
             np.isin(atype, self.dp.get_sel_type()), (nframes, natoms)
         )
@@ -102,6 +98,14 @@ class TensorTester(ModelTester):
                 )
             if nframes:
                 self._system_sel_natoms = sel_natoms
+
+        # Inference runs after the count check, so a varying selected-atom
+        # count is reported as such rather than by a backend layout guard.
+        prediction = self.dp.eval(coord, box, atype, mixed_type=mixed_type).reshape(
+            [nframes, -1]
+        )
+
+        if self.atomic:
             prediction = prediction.reshape((nframes, -1, self.ndof))[sel_mask].reshape(
                 (nframes, -1)
             )
