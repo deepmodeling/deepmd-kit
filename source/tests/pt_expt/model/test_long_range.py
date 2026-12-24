@@ -2706,6 +2706,7 @@ def test_the_route_tuner_measures_the_charge_network(
         fitting_routes,
     )
     from deepmd.pt_expt.kernels.graph_fitting import (
+        FittingArguments,
         fitting_operator_arguments,
     )
 
@@ -2732,8 +2733,10 @@ def test_the_route_tuner_measures_the_charge_network(
 
     measured = []
 
-    def measure(bench, ws, largest):
-        measured.append(int(ws[0].shape[1]))
+    def measure(
+        bench: object, network: FittingArguments, largest: int
+    ) -> tuple[list[int], list[int]]:
+        measured.append(int(network.weights[0].shape[1]))
         return [], [fitting_routes.RULES]
 
     tables: dict = {}

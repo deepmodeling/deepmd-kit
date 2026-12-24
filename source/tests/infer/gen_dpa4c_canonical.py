@@ -51,14 +51,12 @@ from gen_common import (
     write_expected_ref,
 )
 
-# Small fp32 DPA4C, the configurations the compressed operators specialize on:
-# eight channels and degree two, the profile of the smallest released grade.
+# Small fp32 DPA4C with the width set by the block count.
 CANONICAL_CONFIG = {
     "type_map": ["O", "H"],
     "descriptor": {
         "type": "dpa4c",
         "rcut": 4.0,
-        "channels": 8,
         "lmax": 2,
         "basis_type": "bessel",
         "n_radial": 8,
@@ -168,17 +166,28 @@ def _activate_zero_parameters(module: torch.nn.Module, seed: int) -> None:
             parameter.copy_(values.to(dtype=parameter.dtype, device=parameter.device))
 
 
-def _build_model(n_blocks: int = 1, charge_conditioned: bool = True) -> torch.nn.Module:
-    """Build, charge-activate and compress the energy model."""
-    import torch
-
+def _make_dpa4c(
+    config: dict, n_blocks: int, charge_conditioned: bool
+) -> torch.nn.Module:
+    """Use the smallest preset width compiled for each depth by default."""
     from deepmd.pt_expt.model.get_model import (
         get_model,
     )
 
-    config = copy.deepcopy(CANONICAL_CONFIG)
-    config["descriptor"].update(n_blocks=n_blocks, add_chg_spin_ebd=charge_conditioned)
-    model = get_model(config).eval()
+    config = copy.deepcopy(config)
+    config["descriptor"].update(
+        channels=8 if n_blocks == 1 else 32,
+        n_blocks=n_blocks,
+        add_chg_spin_ebd=charge_conditioned,
+    )
+    return get_model(config).eval()
+
+
+def _build_model(n_blocks: int = 1, charge_conditioned: bool = True) -> torch.nn.Module:
+    """Build, charge-activate and compress the energy model."""
+    import torch
+
+    model = _make_dpa4c(CANONICAL_CONFIG, n_blocks, charge_conditioned)
     descriptor = model.atomic_model.fused_decomposition()[0].descriptor
     for block in descriptor.attentions:
         _activate_zero_parameters(block, _HEAD_SEED)
@@ -205,13 +214,7 @@ def _build_spin_model(
     n_blocks: int = 1, charge_conditioned: bool = True
 ) -> torch.nn.Module:
     """Build the native-spin model, open its zero parameters and compress it."""
-    from deepmd.pt_expt.model.get_model import (
-        get_model,
-    )
-
-    config = copy.deepcopy(SPIN_CONFIG)
-    config["descriptor"].update(n_blocks=n_blocks, add_chg_spin_ebd=charge_conditioned)
-    model = get_model(config).eval()
+    model = _make_dpa4c(SPIN_CONFIG, n_blocks, charge_conditioned)
     _activate_zero_parameters(model, _SPIN_REDRAW_SEED)
     return _compress(model)
 

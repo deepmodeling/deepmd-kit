@@ -491,7 +491,10 @@ def test_checkpointed_block_history(monkeypatch: pytest.MonkeyPatch) -> None:
 @_CUDA
 @pytest.mark.parametrize("variant", ["plain", "spin"])
 def test_compact_canonical_freeze(
-    tmp_path: Path, variant: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    variant: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     """A DPA4 model freezes with the compact canonical lower by default.
 
@@ -576,18 +579,17 @@ def test_compact_canonical_freeze(
         torch.cuda.synchronize(env.DEVICE)
         for key in keys:
             _assert_close(outputs[key].reshape(expected[key].shape), expected[key])
-        empty_frames = list(inputs)
-        empty_frames[1] = inputs[1][:0]
-        with pytest.raises(
-            RuntimeError, match=r"input_handles\[1\]: dim value is too small at 0"
+        for index, dim, invalid in (
+            (1, 0, inputs[1][:0]),
+            (3, 1, inputs[3][:, :3].contiguous()),
         ):
-            runner(*empty_frames)
-        short_word = list(inputs)
-        short_word[3] = inputs[3][:, :3].contiguous()
-        with pytest.raises(
-            RuntimeError, match=r"input_handles\[3\]: dim value is too small at 1"
-        ):
-            runner(*short_word)
+            malformed = list(inputs)
+            malformed[index] = invalid
+            with pytest.raises(RuntimeError) as exc:
+                runner(*malformed)
+            # AOTI reports the failing dimension on stderr or in the exception.
+            message = f"input_handles[{index}]: dim value is too small at {dim}"
+            assert message in f"{exc.value}\n{capfd.readouterr().err}"
 
 
 def _check_verlet_replay(archive: Path) -> None:
