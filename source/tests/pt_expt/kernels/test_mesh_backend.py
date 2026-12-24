@@ -563,3 +563,140 @@ def test_midtown_pinned_box_cuda_graph_variable_cell(
             torch.testing.assert_close(
                 g, r, rtol=1e-6, atol=1e-6, msg=f"interleaved({eager_kind}) {name}"
             )
+
+
+def test_midtown_triclinic_form_a_accuracy_virial_and_graph(monkeypatch) -> None:
+    """Triclinic Form A improves accuracy over Form B, passes strain FD virial,
+    and replays bit-for-bit through CUDA graphs across tri <-> ortho transitions."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    monkeypatch.delenv("SOG_MIDTOWN_DIST", raising=False)
+
+    hmat = torch.tensor(
+        [[15.6, 0.0, 0.0], [2.7, 15.3, 0.0], [-1.8, 2.1, 15.4]],
+        dtype=torch.float64,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(11)
+    atoms = 96
+    coord = (torch.rand(atoms, 3, generator=gen, dtype=torch.float64) @ hmat).cuda()
+    charge = torch.randn(atoms, 1, generator=gen, dtype=torch.float32).cuda()
+    charge -= charge.mean()
+    mask = torch.ones(atoms, dtype=torch.bool, device="cuda")
+    n_node = torch.tensor([atoms], dtype=torch.long, device="cuda")
+    total = torch.zeros(1, dtype=torch.float64, device="cuda")
+    box = hmat.reshape(1, 9)
+    kernel = _kernel().to("cuda")
+
+    # 1. Order-4 triclinic Form A is markedly more accurate than Form B vs fine bspline.
+    ref_bs = latent_charge_sum(
+        coord, charge, mask, n_node, total,
+        kernel=kernel, channel=0, prefactor=COULOMB,
+        box=box, order=8, spacing=0.25, mesh_backend="bspline",
+    )
+    e_ref = float(ref_bs[0].sum().item())
+    v_ref = ref_bs[4].to(torch.float64)
+
+    monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "0")
+    out_b = latent_charge_sum(
+        coord, charge, mask, n_node, total,
+        kernel=kernel, channel=0, prefactor=COULOMB,
+        box=box, order=4, spacing=0.5, mesh_backend="midtown",
+    )
+    monkeypatch.setenv("SOG_MIDTOWN_FORM_A", "1")
+    out_a = latent_charge_sum(
+        coord, charge, mask, n_node, total,
+        kernel=kernel, channel=0, prefactor=COULOMB,
+        box=box, order=4, spacing=0.5, mesh_backend="midtown",
+    )
+    err_e_b = abs(float(out_b[0].sum().item()) - e_ref) / abs(e_ref)
+    err_e_a = abs(float(out_a[0].sum().item()) - e_ref) / abs(e_ref)
+    err_v_b = float((out_b[4].to(torch.float64) - v_ref).norm() / v_ref.norm())
+    err_v_a = float((out_a[4].to(torch.float64) - v_ref).norm() / v_ref.norm())
+    assert err_e_a < 0.1 * err_e_b
+    assert err_v_a < 0.2 * err_v_b
+
+    # 2. 6-component central strain FD virial check on triclinic Form A (order 6).
+    out6 = latent_charge_sum(
+        coord, charge, mask, n_node, total,
+        kernel=kernel, channel=0, prefactor=COULOMB,
+        box=box, order=6, spacing=0.4, mesh_backend="midtown",
+    )
+    v_ana = out6[4].reshape(3, 3).cpu().to(torch.float64)
+    delta = 1.5e-3
+    v_fd = torch.zeros(3, 3, dtype=torch.float64)
+    for a in range(3):
+        for b in range(a, 3):
+            eps = torch.zeros(3, 3, dtype=torch.float64)
+            if a == b:
+                eps[a, a] = delta
+            else:
+                eps[a, b] = 0.5 * delta
+                eps[b, a] = 0.5 * delta
+            ip = torch.eye(3, dtype=torch.float64) + eps
+            im = torch.eye(3, dtype=torch.float64) - eps
+            ep = float(
+                latent_charge_sum(
+                    coord @ ip.cuda(), charge, mask, n_node, total,
+                    kernel=kernel, channel=0, prefactor=COULOMB,
+                    box=(hmat @ ip).reshape(1, 9), order=6, spacing=0.4,
+                    mesh_backend="midtown",
+                )[0].sum().item()
+            )
+            em = float(
+                latent_charge_sum(
+                    coord @ im.cuda(), charge, mask, n_node, total,
+                    kernel=kernel, channel=0, prefactor=COULOMB,
+                    box=(hmat @ im).reshape(1, 9), order=6, spacing=0.4,
+                    mesh_backend="midtown",
+                )[0].sum().item()
+            )
+            val = -(ep - em) / (2.0 * delta)
+            v_fd[a, b] = val
+            v_fd[b, a] = val
+    rel_frob = float((v_ana - v_fd).norm() / v_fd.norm())
+    assert rel_frob < 5e-4, f"triclinic Form A FD virial mismatch: {rel_frob:.3e}"
+
+    # 3. CUDA graph capture at triclinic Form A replays bit-for-bit across tri -> ortho.
+    box_tri0 = torch.tensor(
+        [[23.5, 0.0, 0.0, 1.2, 23.4, 0.0, -0.7, 0.9, 23.6]], dtype=torch.float64
+    )
+    next_boxes = [
+        torch.tensor(
+            [[23.8, 0.0, 0.0, 1.7, 23.1, 0.0, -0.4, 1.1, 23.3]], dtype=torch.float64
+        ),
+        torch.tensor(
+            [[23.6, 0.0, 0.0, 0.0, 23.2, 0.0, 0.0, 0.0, 23.4]], dtype=torch.float64
+        ),
+    ]
+    box_pin = box_tri0.clone().pin_memory()
+    coord_g = coord.clone()
+    common = {
+        "kernel": kernel,
+        "channel": 0,
+        "prefactor": COULOMB,
+        "order": 6,
+        "spacing": 0.5,
+        "mesh_backend": "midtown",
+        "force_mode": "ad",
+    }
+    _ = latent_charge_sum(coord_g, charge, mask, n_node, total, box=box_pin, **common)
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph):
+        out_graph = latent_charge_sum(
+            coord_g, charge, mask, n_node, total, box=box_pin, **common
+        )
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    for bnew in next_boxes:
+        box_pin.copy_(bnew)
+        graph.replay()
+        torch.cuda.synchronize()
+        got = [t.clone() for t in out_graph]
+        ref = latent_charge_sum(
+            coord_g, charge, mask, n_node, total, box=bnew.clone(), **common
+        )
+        torch.cuda.synchronize()
+        for r, g in zip(ref, got, strict=True):
+            torch.testing.assert_close(g, r, rtol=0.0, atol=0.0)
