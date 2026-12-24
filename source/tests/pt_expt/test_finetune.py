@@ -563,9 +563,12 @@ class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
 class TestEnergyModelDPA4C(FinetuneTest, unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        data_dir = os.path.join(EXAMPLE_DIR, "data")
+        if not os.path.isdir(data_dir):
+            raise unittest.SkipTest(f"Example data not found: {data_dir}")
         cls._tmpdir = tempfile.mkdtemp(prefix="pt_expt_ft_dpa4c_data_")
         _subsample_data(
-            os.path.join(EXAMPLE_DIR, "data", "data_0"),
+            os.path.join(data_dir, "data_0"),
             os.path.join(cls._tmpdir, "data_0"),
         )
         cls.data_dir = cls._tmpdir

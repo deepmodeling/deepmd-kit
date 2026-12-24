@@ -475,7 +475,12 @@ class DescrptDPA4C(DescrptDPA4CDP):
         model_with_new_type_stat: Any | None = None,
     ) -> None:
         """Change the ``type_map`` and register the new table as trainable."""
+        # The replaced submodules are built on ``env.DEVICE``, which may differ from
+        # the device of this descriptor.
+        device = self.type_embedding.adam_type_embedding.device
         super().change_type_map(type_map, model_with_new_type_stat)
+        self.type_embedding.to(device)
+        self.emask.to(device)
         _promote_trainable_tree(self.type_embedding)
 
     def share_params(
