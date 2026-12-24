@@ -82,6 +82,8 @@ jobs:
           CUDA_VISIBLE_DEVICES: 0
         run: |
           python - <<'PY'
+          import os
+
           import torch
 
           major, minor = torch.cuda.get_device_capability()
@@ -92,6 +94,9 @@ jobs:
           # Device discovery alone does not execute a kernel from the installed wheel.
           torch.ones(1, device="cuda").add_(1)
           torch.cuda.synchronize()
+          # Test builds run on this device; only distribution builds need multiple SMs.
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"TORCH_CUDA_ARCH_LIST={major}.{minor}", file=env)
           PY
       - run: |
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')

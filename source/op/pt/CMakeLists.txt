@@ -151,6 +151,19 @@ if(USE_CUDA_TOOLKIT AND DEEPMD_TORCH_HAS_CUDA)
   # fail the build instead of breaking runtime dlopen.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(deepmd_op_pt PRIVATE "LINKER:--no-undefined")
+    # A multi-architecture CUDA image can exceed the reach of PC-relative host
+    # relocations. Not all ELF linkers support augmenting the layout.
+    include(CheckLinkerFlag)
+    set(_fatbin_script "${CMAKE_CURRENT_SOURCE_DIR}/cuda_fatbin.ld")
+    check_linker_flag(CXX "LINKER:-T,${_fatbin_script}"
+                      DEEPMD_HAS_FATBIN_SCRIPT)
+    if(DEEPMD_HAS_FATBIN_SCRIPT)
+      target_link_options(deepmd_op_pt PRIVATE "LINKER:-T,${_fatbin_script}")
+      set_property(
+        TARGET deepmd_op_pt
+        APPEND
+        PROPERTY LINK_DEPENDS "${_fatbin_script}")
+    endif()
   endif()
 endif()
 if(${OP_CXX_ABI_PT} EQUAL ${OP_CXX_ABI})
