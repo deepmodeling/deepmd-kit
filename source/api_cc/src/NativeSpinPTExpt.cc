@@ -1584,7 +1584,7 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
       key.push_back(ptexpt::address_key(d_force_mag));
       key.push_back(ptexpt::address_key(d_spin));
       execution.run(std::move(key), nall_nodes, edge_storage, index_width,
-                    gpu_id, evaluate);
+                    gpu_id, d_atom_virial != nullptr, evaluate);
     }
     execution.copy_energy(d_atom_energy, nloc);
     if (stream == nullptr) {

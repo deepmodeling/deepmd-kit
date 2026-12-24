@@ -999,8 +999,9 @@ class DeepPot : public DeepBaseModel {
    * on which the inputs were produced and the outputs will be consumed; a
    * non-null stream requires a CUDA build. The evaluation is enqueued on it
    * without a synchronization of the stream. A graph without halo nodes is
-   * captured into a CUDA graph on the second consecutive call with the same
-   * buffers and extents and replayed while they stay the same, except where a
+   * captured separately for calls with and without per-atom virials. Each
+   * mode captures on its second call with the same buffers and extents
+   * and replays while they stay the same, except where a
    * model with a long-range module receives a communicator. A model whose
    * module serves periodic systems copies the cell into memory of its own,
    * which a replay reads, and the mesh size of the cell counts as an extent: a

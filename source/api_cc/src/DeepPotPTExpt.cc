@@ -3097,7 +3097,7 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
         key.insert(key.end(), mesh.begin(), mesh.end());
       }
       execution.run(std::move(key), nall_nodes, edge_storage, index_width,
-                    gpu_id, evaluate);
+                    gpu_id, d_atom_virial != nullptr, evaluate);
     }
     execution.copy_energy(d_atom_energy, nloc);
     if (long_range_periodic_) {

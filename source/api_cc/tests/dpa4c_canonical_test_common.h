@@ -910,6 +910,11 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
       this->run_device_entry(nullptr);
       EXPECT_EQ(launch_rows, owned_rows);
     }
+    // Alternate ordinary and per-atom virial steps. Both output sets
+    // must still replay after the other has run, even as ownership changes.
+    for (int call = 0; call < 2; ++call) {
+      this->run_device_entry(nullptr, /*source_csr=*/false);
+    }
     for (const int count : {full - 1, full}) {
       const int before = replays;
       this->natoms = count;
@@ -923,6 +928,14 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
       this->expect_agreement(actual, count == full ? large : small,
                              "owned count");
       EXPECT_GT(replays, before) << "expected same-key CUDA graph replay";
+      const int with_virial = replays;
+      this->reset_outputs();
+      this->run_device_entry(nullptr, /*source_csr=*/false);
+      auto ordinary = this->read_back(/*source_csr=*/false);
+      ordinary.atom_energy.resize(count);
+      this->expect_agreement(ordinary, count == full ? large : small,
+                             "ordinary step");
+      EXPECT_GT(replays, with_virial) << "expected ordinary step to replay";
     }
   }
   // A failed C API call stores its error on the handle, so rejection is

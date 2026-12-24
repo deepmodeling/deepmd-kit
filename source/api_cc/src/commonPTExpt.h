@@ -528,7 +528,9 @@ class CanonicalExecution {
     rows = domain_ ? bucket_.update(local, total) : local;
     if (domain_) {
       if (!count_.defined() || stream_ != stream || energy_.numel() != rows) {
-        domain_graph_.invalidate();
+        for (auto& graph : domain_graph_) {
+          graph.invalidate();
+        }
         count_ = torch::empty({1}, options);
         energy_ = torch::empty({rows}, options.dtype(torch::kFloat64));
         stream_ = stream;
@@ -576,8 +578,12 @@ class CanonicalExecution {
   }
 
   void invalidate() {
-    full_graph_.invalidate();
-    domain_graph_.invalidate();
+    for (auto& graph : full_graph_) {
+      graph.invalidate();
+    }
+    for (auto& graph : domain_graph_) {
+      graph.invalidate();
+    }
   }
 
   bool domain() const { return domain_; }
@@ -594,9 +600,11 @@ class CanonicalExecution {
            std::int64_t edges,
            int index_width,
            int device,
+           bool atomic_virial,
            Evaluate&& evaluate) {
     key.insert(key.end(), {rows, total, edges, index_width});
-    (domain_ ? domain_graph_ : full_graph_).run(key, device, evaluate);
+    auto& graphs = domain_ ? domain_graph_ : full_graph_;
+    graphs[atomic_virial].run(key, device, evaluate);
   }
 
   std::int64_t rows = 0;
@@ -606,7 +614,8 @@ class CanonicalExecution {
   CanonicalNodeBucket bucket_;
   const void* stream_ = nullptr;
   torch::Tensor count_, energy_;
-  GraphReplay full_graph_, domain_graph_;
+  // A periodic stress tally must not evict the ordinary force graph.
+  GraphReplay full_graph_[2], domain_graph_[2];
 };
 
 // ============================================================================
