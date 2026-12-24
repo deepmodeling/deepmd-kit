@@ -60,21 +60,38 @@ class TensorTester(ModelTester):
     ) -> dict[str, tuple[float, float]]:
         """Evaluate one chunk of a tensor test."""
         nframes = test_data["box"].shape[0]
+        natoms = test_data["type"].shape[-1]
         coord = test_data["coord"].reshape([nframes, -1])
         box = test_data["box"] if data.pbc else None
-        atype = test_data["type"][0]
-        prediction = self.dp.eval(coord, box, atype).reshape([nframes, -1])
+        mixed_type = data.mixed_type
+        # A mixed-type system stores the real atom types of every frame
+        # separately; the types of the first frame do not describe the others.
+        if mixed_type:
+            atype = test_data["type"].reshape([nframes, -1])
+        else:
+            atype = test_data["type"][0]
+        prediction = self.dp.eval(coord, box, atype, mixed_type=mixed_type).reshape(
+            [nframes, -1]
+        )
 
-        sel_mask = np.isin(atype, self.dp.get_sel_type())
-        sel_natoms = int(np.count_nonzero(sel_mask))
+        sel_mask = np.broadcast_to(
+            np.isin(atype, self.dp.get_sel_type()), (nframes, natoms)
+        )
+        frame_sel_natoms = np.count_nonzero(sel_mask, axis=1)
+        sel_natoms = int(frame_sel_natoms[0]) if nframes else 0
 
         if self.atomic:
-            prediction = prediction.reshape((nframes, -1, self.ndof))[
-                :, sel_mask, :
-            ].reshape((nframes, -1))
+            if np.any(frame_sel_natoms != sel_natoms):
+                raise ValueError(
+                    "Testing per-atom tensors of a mixed-type system requires "
+                    "the same number of selected atoms in every frame."
+                )
+            prediction = prediction.reshape((nframes, -1, self.ndof))[sel_mask].reshape(
+                (nframes, -1)
+            )
             reference = (
                 test_data[self.atomic_label]
-                .reshape((nframes, -1, self.ndof))[:, sel_mask, :]
+                .reshape((nframes, -1, self.ndof))[sel_mask]
                 .reshape((nframes, -1))
             )
         else:
@@ -84,13 +101,21 @@ class TensorTester(ModelTester):
         if self.atomic and sel_natoms == 0:
             return {}
 
-        rmse_tensor = rmse(prediction - reference)
+        diff = prediction - reference
+        rmse_tensor = rmse(diff)
         errors: dict[str, tuple[float, float]] = {
             "rmse": (rmse_tensor, prediction.size)
         }
-        if not self.atomic and sel_natoms:
-            errors["rmse_sqrtn"] = (rmse_tensor / np.sqrt(sel_natoms), prediction.size)
-            errors["rmse_n"] = (rmse_tensor / sel_natoms, prediction.size)
+        has_sel = frame_sel_natoms > 0
+        if not self.atomic and np.any(has_sel):
+            # Normalize every frame by its own number of selected atoms.
+            sel_diff = diff.reshape((nframes, -1))[has_sel]
+            frame_natoms = frame_sel_natoms[has_sel, None]
+            errors["rmse_sqrtn"] = (
+                rmse(sel_diff / np.sqrt(frame_natoms)),
+                sel_diff.size,
+            )
+            errors["rmse_n"] = (rmse(sel_diff / frame_natoms), sel_diff.size)
 
         if context.detail_path is not None:
             width = self.ndof * (sel_natoms if self.atomic else 1)
