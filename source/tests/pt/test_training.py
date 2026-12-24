@@ -429,21 +429,55 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                     DeepPot(path, nlist_backend="vesin")
 
     def test_direct_force_incompatible_inputs(self):
-        for key in ("start_pref_e", "limit_pref_v", "se_e3"):
+        for key in (
+            "start_pref_e",
+            "limit_pref_v",
+            "start_pref_h",
+            "se_e3",
+            "se_e3_tebd",
+        ):
             with self.subTest(key=key):
                 config = deepcopy(self.config)
                 config["model"]["fitting_net"] = {"type": "direct_force", "neuron": [8]}
                 config["loss"].update(
                     start_pref_v=0, limit_pref_v=0, start_pref_e=0, limit_pref_e=0
                 )
-                if key == "se_e3":
-                    config["model"]["descriptor"] = {"type": key, "sel": [10, 10]}
+                if key in ("se_e3", "se_e3_tebd"):
+                    config["model"]["descriptor"] = {
+                        "type": key,
+                        "sel": [10, 10] if key == "se_e3" else 20,
+                    }
                     message = "rotation matrix"
                 else:
                     config["loss"][key] = 1.0
                     message = key
                 with self.assertRaisesRegex(ValueError, message):
                     get_trainer(normalize(config))
+
+    def test_direct_force_incompatible_models(self):
+        from deepmd.pt.model.model import (
+            get_model,
+        )
+
+        for option, value in (("use_srtab", "table.txt"), ("hessian_mode", True)):
+            model = deepcopy(self.config["model"])
+            model["fitting_net"] = {"type": "direct_force_ener"}
+            model[option] = value
+            with self.assertRaisesRegex(ValueError, option):
+                get_model(model)
+
+        model = deepcopy(self.config["model"])
+        direct = deepcopy(model)
+        direct["fitting_net"] = {"type": "direct_force", "neuron": [16, 16]}
+        with self.assertRaisesRegex(ValueError, "linear_ener"):
+            get_model(
+                {
+                    "type": "linear_ener",
+                    "type_map": model["type_map"],
+                    "models": [model, direct],
+                    "weights": "sum",
+                }
+            )
 
     def test_yaml_input(self) -> None:
         import yaml

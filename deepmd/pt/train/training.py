@@ -2477,7 +2477,7 @@ def get_loss(
     if isinstance(fitting, EnergyFittingNetDirect):
         if loss_type != "ener":
             raise ValueError("Direct force fitting requires the ener loss")
-        unsupported = ("v",) if fitting.return_energy else ("v", "e", "ae")
+        unsupported = ("v", "h") if fitting.return_energy else ("v", "h", "e", "ae")
         for term in unsupported:
             if any(
                 loss_params.get(f"{end}_pref_{term}", 0) for end in ("start", "limit")

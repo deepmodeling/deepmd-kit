@@ -143,9 +143,17 @@ def _get_standard_model_components(model_params: dict, ntypes: int) -> tuple:
         from deepmd.pt.model.descriptor.se_t import (
             DescrptSeT,
         )
+        from deepmd.pt.model.descriptor.se_t_tebd import (
+            DescrptSeTTebd,
+        )
 
+        if model_params.get("hessian_mode") or "use_srtab" in model_params:
+            raise ValueError(
+                "Direct force fitting does not support hessian_mode or use_srtab"
+            )
         if any(
-            isinstance(part, (DescrptSeT, DescrptSeR)) for part in descriptor.modules()
+            isinstance(part, (DescrptSeT, DescrptSeR, DescrptSeTTebd))
+            for part in descriptor.modules()
         ):
             raise ValueError(
                 "Direct force fitting requires a descriptor with a rotation matrix"
@@ -264,7 +272,11 @@ def get_linear_model(model_params: dict) -> BaseModel:
         if "type_map" not in sub_model_params:
             sub_model_params["type_map"] = model_params["type_map"]
         if "descriptor" in sub_model_params:
-            # descriptor
+            if sub_model_params.get("fitting_net", {}).get("type") in {
+                "direct_force",
+                "direct_force_ener",
+            }:
+                raise ValueError("linear_ener does not support direct force fitting")
             sub_ntypes = len(sub_model_params["type_map"])
             sub_model_params["descriptor"]["ntypes"] = sub_ntypes
             descriptor, fitting, _ = _get_standard_model_components(
