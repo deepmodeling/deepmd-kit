@@ -35,8 +35,15 @@ from deepmd.pt.utils.utils import (
     ActivationFn,
 )
 from deepmd.utils.tabulate import (
-    BaseTabulate,
     _build_tabulate_grid,
+)
+
+from ..common.tabulate import (
+    DummyTabulate,
+    build_legacy_dummy_se_a_table,
+    build_legacy_se_a_grid,
+    build_legacy_se_a_hermite_table,
+    expected_extrapolated_values,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -46,11 +53,14 @@ pytestmark = pytest.mark.skipif(
 OP_NAMES = ("se_a", "se_atten", "se_t", "se_t_tebd", "se_r")
 
 
-def _inputs(op_name: str) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, ...]]:
+def _inputs(
+    op_name: str,
+    device: torch.device | str = env.DEVICE,
+) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, ...]]:
     """Use distinct buffers so a hook can identify every saved tensor."""
     tensors = {
         "table": torch.linspace(
-            0.1, 0.9, 96, dtype=torch.float64, device=env.DEVICE
+            0.1, 0.9, 96, dtype=torch.float64, device=device
         ).reshape(8, 12),
         "table_info": torch.tensor(
             [0.0, 1.0, 2.0, 0.5, 0.5], dtype=torch.float64, device="cpu"
@@ -59,7 +69,7 @@ def _inputs(op_name: str) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, 
 
     def data(shape: tuple[int, ...]) -> torch.Tensor:
         return torch.full(
-            shape, 0.3, dtype=torch.float64, device=env.DEVICE, requires_grad=True
+            shape, 0.3, dtype=torch.float64, device=device, requires_grad=True
         )
 
     if op_name == "se_r":
@@ -78,14 +88,18 @@ def _inputs(op_name: str) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, 
     return tensors, inputs
 
 
-def _forward(op_name: str, tensors: dict[str, torch.Tensor]) -> torch.Tensor:
-    args = [tensors["table"], tensors["table_info"]]
+def _forward(
+    op_name: str,
+    tensors: dict[str, torch.Tensor],
+    last_layer_size: int = 2,
+) -> torch.Tensor:
+    args: list[object] = [tensors["table"], tensors["table_info"]]
     if op_name != "se_r":
         args.append(tensors["em_x"])
     args.append(tensors["em"])
     if op_name == "se_atten":
         args.append(tensors["two_embed"])
-    args.append(2)
+    args.append(last_layer_size)
     if op_name == "se_atten":
         args.append(False)
     return getattr(torch.ops.deepmd, f"tabulate_fusion_{op_name}")(*args)[0]
@@ -205,46 +219,13 @@ def test_forward_rejects_mismatched_em_rank(op_name: str) -> None:
 def test_cpu_rejects_last_layer_size_above_int_max(op_name: str) -> None:
     """CPU forward, first-backward, and second-backward must reject widths > INT_MAX."""
     oversized = 2**31
-    cpu_tensors = {
-        "table": torch.zeros((8, 12), dtype=torch.float64, device="cpu"),
-        "table_info": torch.tensor(
-            [0.0, 1.0, 2.0, 0.5, 0.5], dtype=torch.float64, device="cpu"
-        ),
-    }
-
-    def cpu_data(shape: tuple[int, ...]) -> torch.Tensor:
-        return torch.full(
-            shape, 0.3, dtype=torch.float64, device="cpu", requires_grad=True
-        )
-
-    if op_name == "se_r":
-        cpu_tensors["em"] = cpu_data((2, 2))
-        inputs: tuple[torch.Tensor, ...] = (cpu_tensors["em"],)
-    else:
-        se_a = op_name in ("se_a", "se_atten")
-        cpu_tensors["em_x"] = cpu_data((2, 2 if se_a else 4))
-        cpu_tensors["em"] = cpu_data((2, 2, 4 if se_a else 2))
-        inputs = (cpu_tensors["em_x"],)
-        if op_name != "se_t_tebd":
-            inputs += (cpu_tensors["em"],)
-        if op_name == "se_atten":
-            cpu_tensors["two_embed"] = cpu_data((4, 2))
-            inputs += (cpu_tensors["two_embed"],)
+    cpu_tensors, inputs = _inputs(op_name, device="cpu")
 
     # Forward check on CPU with oversized last_layer_size (fails before allocation).
-    args: list[object] = [cpu_tensors["table"], cpu_tensors["table_info"]]
-    if op_name != "se_r":
-        args.append(cpu_tensors["em_x"])
-    args.append(cpu_tensors["em"])
-    if op_name == "se_atten":
-        args.append(cpu_tensors["two_embed"])
-    args.append(oversized)
-    if op_name == "se_atten":
-        args.append(False)
     with pytest.raises(
         RuntimeError, match="last_layer_size exceeds the supported 32-bit integer range"
     ):
-        getattr(torch.ops.deepmd, f"tabulate_fusion_{op_name}")(*args)
+        _forward(op_name, cpu_tensors, last_layer_size=oversized)
 
     # Backward & second-order backward checks via zero-atom oversized descriptor.
     for derivative_order in (1, 2):
@@ -365,97 +346,6 @@ def test_forward_rejects_flattened_descriptor_index_range_above_int_max() -> Non
         )
 
 
-class _DummyTabulate(BaseTabulate):
-    """Minimal concrete BaseTabulate for testing producer grid alignment."""
-
-    def __init__(
-        self,
-        descrpt_type: str,
-        lower: float,
-        upper: float,
-        data_type: type,
-        last_layer_size: int = 2,
-    ) -> None:
-        super().__init__(
-            descrpt=None, neuron=[last_layer_size], type_one_side=True, exclude_types=[]
-        )
-        self.descrpt_type = descrpt_type
-        self.ntypes = 1
-        self.sel_a = [1]
-        self.table_size = 1
-        self.data_type = data_type
-        self.last_layer_size = last_layer_size
-        self._lower_bound = lower
-        self._upper_bound = upper
-
-    def _get_env_mat_range(self, min_nbor_dist: float) -> tuple[np.ndarray, np.ndarray]:
-        return np.array([self._lower_bound], dtype=np.float64), np.array(
-            [self._upper_bound], dtype=np.float64
-        )
-
-    @staticmethod
-    def eval_embedding(xx: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Channel 0: identity x; channel 1: smooth nonlinear tanh(0.3x) + 0.1x.
-
-        Channel 0 catches any row-index shift at region boundaries immediately,
-        while channel 1 catches wrong Hermite step widths (``tt``) at interval
-        midpoints on both sides of each fine/coarse boundary.
-        """
-        x = np.asarray(xx, dtype=np.float64)
-        t = np.tanh(0.3 * x)
-        sech2 = 1.0 - t * t
-        v0, d1_0, d2_0 = x, np.ones_like(x), np.zeros_like(x)
-        v1 = t + 0.1 * x
-        d1_1 = 0.3 * sech2 + 0.1
-        d2_1 = -0.18 * t * sech2
-        vals = np.stack([v0, v1], axis=-1)
-        d1 = np.stack([d1_0, d1_1], axis=-1)
-        d2 = np.stack([d2_0, d2_1], axis=-1)
-        return vals, d1, d2
-
-    def _make_data(
-        self, xx: np.ndarray, idx: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        vals, d1, d2 = self.eval_embedding(xx)
-        return (
-            vals.astype(self.data_type, copy=True),
-            d1.astype(self.data_type, copy=True),
-            d2.astype(self.data_type, copy=True),
-        )
-
-    def _get_descrpt_type(self) -> str:
-        return self.descrpt_type
-
-    def _get_layer_size(self) -> int:
-        return 1
-
-    def _get_bias(self) -> dict:
-        return {}
-
-    def _get_matrix(self) -> dict:
-        return {}
-
-    def _convert_numpy_to_tensor(self) -> None:
-        self._convert_numpy_float_to_int()
-
-
-def _expected_extrapolated_values(
-    xs: np.ndarray, min_bound: float, max_bound: float
-) -> np.ndarray:
-    """Reference embedding values with C1 linear extrapolation outside [min, max]."""
-    vals, _, _ = _DummyTabulate.eval_embedding(xs)
-    v_min, d_min, _ = _DummyTabulate.eval_embedding(np.array([min_bound]))
-    v_max, d_max, _ = _DummyTabulate.eval_embedding(np.array([max_bound]))
-    out = vals.copy()
-    low_mask = xs < min_bound
-    if np.any(low_mask):
-        out[low_mask] = v_min[0] + d_min[0] * (xs[low_mask, None] - min_bound)
-    high_mask = xs >= max_bound
-    if np.any(high_mask):
-        out[high_mask] = v_max[0] + d_max[0] * (xs[high_mask, None] - max_bound)
-    return out
-
-
 def _eval_native_op_per_sample(
     op_name: str,
     table: torch.Tensor,
@@ -526,7 +416,7 @@ def test_producer_rejects_misaligned_grids(
     dtype: type,
 ) -> None:
     """BaseTabulate.build must reject grids that collide under native locators."""
-    tab = _DummyTabulate(descrpt_type, lower, upper, dtype, last_layer_size=2)
+    tab = DummyTabulate(descrpt_type, lower, upper, dtype, last_layer_size=2)
     with pytest.raises(ValueError, match="Unsupported tabulation grid"):
         tab.build(
             min_nbor_dist=0.5,
@@ -579,7 +469,7 @@ def test_producer_to_native_op_boundary_accuracy(
     """Compressed tables must agree numerically across every region boundary."""
     stride1 = 10.0 * stride0
     symmetric = descrpt_type in ("T", "T_TEBD")
-    tab = _DummyTabulate(descrpt_type, lower, upper, dtype, last_layer_size=2)
+    tab = DummyTabulate(descrpt_type, lower, upper, dtype, last_layer_size=2)
     lowers, uppers = tab.build(
         min_nbor_dist=0.5, extrapolate=extrapolate, stride0=stride0, stride1=stride1
     )
@@ -626,7 +516,7 @@ def test_producer_to_native_op_boundary_accuracy(
             ]
         )
     xs = np.array(probes, dtype=dtype)
-    expected_np = _expected_extrapolated_values(xs, min_bound, max_bound)
+    expected_np = expected_extrapolated_values(xs, min_bound, max_bound)
     expected_op_np = (
         expected_np * xs.astype(np.float64)[:, None]
         if op_name == "se_t"
@@ -794,71 +684,6 @@ def test_dpmodel_float32_compression_step_001_and_nondivisible() -> None:
     np.testing.assert_allclose(comp, ref, atol=1e-4, rtol=1e-4)
 
 
-def _build_legacy_se_a_hermite_table(
-    vv: np.ndarray,
-    dd: np.ndarray,
-    d2: np.ndarray,
-    lower: float,
-    upper: float,
-    extrapolate: float,
-    stride0: float,
-    stride1: float,
-    last_layer_size: int,
-    data_type: type,
-) -> np.ndarray:
-    """Assemble fifth-order Hermite spline coefficients using the legacy formula.
-
-    Reproduces the pre-PR #5932 ``BaseTabulate`` row-count and interval-width
-    calculation without calling ``_build_tabulate_grid`` or
-    ``_resolve_aligned_stride`` so tests can construct genuine legacy compressed
-    artifacts.
-    """
-    nspline = int((upper - lower) / stride0 + (extrapolate * upper - upper) / stride1)
-    coeffs = np.zeros([nspline, 6 * last_layer_size], dtype=data_type)
-    tt = np.full((nspline, last_layer_size), stride1, dtype=np.float64)
-    tt[: int((upper - lower) / stride0), :] = stride0
-    hh = vv[1 : nspline + 1, :last_layer_size] - vv[:nspline, :last_layer_size]
-
-    coeffs[:, : 6 * last_layer_size : 6] = vv[:nspline, :last_layer_size]
-    coeffs[:, 1 : 6 * last_layer_size : 6] = dd[:nspline, :last_layer_size]
-    coeffs[:, 2 : 6 * last_layer_size : 6] = 0.5 * d2[:nspline, :last_layer_size]
-    coeffs[:, 3 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**3)) * (
-        20.0 * hh
-        - (
-            8.0 * dd[1 : nspline + 1, :last_layer_size]
-            + 12.0 * dd[:nspline, :last_layer_size]
-        )
-        * tt
-        - (3.0 * d2[:nspline, :last_layer_size] - d2[1 : nspline + 1, :last_layer_size])
-        * tt
-        * tt
-    )
-    coeffs[:, 4 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**4)) * (
-        -30.0 * hh
-        + (
-            14.0 * dd[1 : nspline + 1, :last_layer_size]
-            + 16.0 * dd[:nspline, :last_layer_size]
-        )
-        * tt
-        + (
-            3.0 * d2[:nspline, :last_layer_size]
-            - 2.0 * d2[1 : nspline + 1, :last_layer_size]
-        )
-        * tt
-        * tt
-    )
-    coeffs[:, 5 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**5)) * (
-        12.0 * hh
-        - 6.0
-        * (dd[1 : nspline + 1, :last_layer_size] + dd[:nspline, :last_layer_size])
-        * tt
-        + (d2[1 : nspline + 1, :last_layer_size] - d2[:nspline, :last_layer_size])
-        * tt
-        * tt
-    )
-    return coeffs
-
-
 def _build_legacy_pt_se_a_tables(
     descrpt: torch.nn.Module,
     min_nbor_dist: float,
@@ -866,7 +691,12 @@ def _build_legacy_pt_se_a_tables(
     stride0: float,
     stride1: float,
 ) -> tuple[dict[str, torch.Tensor], dict[str, int], dict[str, int]]:
-    """Build legacy pre-PR #5932 SE-A tables for a PyTorch descriptor."""
+    """Build legacy SE-A Hermite tables for a PyTorch descriptor.
+
+    Uses the raw ``np.arange`` sample grid and truncated row-count formula
+    without grid alignment or stride adjustment so ``.pth`` round-trip tests
+    exercise genuine legacy compressed archives.
+    """
     data = descrpt.serialize()
     tab = DPTabulate(
         descrpt,
@@ -891,13 +721,11 @@ def _build_legacy_pt_se_a_tables(
         ]
         ll = int(np.min(lower[idx]))
         uu = int(np.max(upper[idx]))
-        xx = np.arange(ll, uu, stride0, dtype=tab.data_type)
-        xx = np.append(
-            xx, np.arange(uu, extrapolate * uu, stride1, dtype=tab.data_type)
+        xx = build_legacy_se_a_grid(
+            ll, uu, extrapolate, stride0, stride1, tab.data_type
         )
-        xx = np.append(xx, np.array([extrapolate * uu], dtype=tab.data_type))
         vv, dd, d2 = tab._make_data(xx, ii)
-        coeffs = _build_legacy_se_a_hermite_table(
+        coeffs = build_legacy_se_a_hermite_table(
             vv,
             dd,
             d2,
@@ -1064,21 +892,8 @@ def test_legacy_locator_unchanged_for_adequate_float32_step_001_table() -> None:
     """
     stride0 = 0.001
     stride1 = 0.01
-    xx = np.arange(0.0, 1.0, stride0, dtype=np.float32)
-    xx = np.append(xx, np.arange(1.0, 5.0, stride1, dtype=np.float32))
-    xx = np.append(xx, np.array([5.0], dtype=np.float32))
-    vv, dd, d2 = _DummyTabulate.eval_embedding(xx)
-    legacy_table = _build_legacy_se_a_hermite_table(
-        vv.astype(np.float32),
-        dd.astype(np.float32),
-        d2.astype(np.float32),
-        0.0,
-        1.0,
-        5.0,
-        stride0,
-        stride1,
-        last_layer_size=2,
-        data_type=np.float32,
+    legacy_table = build_legacy_dummy_se_a_table(
+        0.0, 1.0, 5.0, stride0, stride1, np.float32
     )
     assert legacy_table.shape == (1400, 12)
 
@@ -1092,7 +907,7 @@ def test_legacy_locator_unchanged_for_adequate_float32_step_001_table() -> None:
 
     # Fine-region probes match the analytic embedding.
     fine_expected = torch.tensor(
-        _expected_extrapolated_values(xs[:2], 0.0, 5.0),
+        expected_extrapolated_values(xs[:2], 0.0, 5.0),
         dtype=torch.float32,
         device=env.DEVICE,
     )
@@ -1112,7 +927,7 @@ def test_producer_large_float32_bounds_resolves_divisible_stride_and_rejects_raw
     with pytest.raises(ValueError, match="Unsupported tabulation grid"):
         _build_tabulate_grid(10000.0, 10001.0, 10005.0, 0.001, 0.01, False, np.float32)
 
-    tab = _DummyTabulate("A", 10000.0, 10001.0, np.float32, last_layer_size=2)
+    tab = DummyTabulate("A", 10000.0, 10001.0, np.float32, last_layer_size=2)
     lowers, uppers = tab.build(
         min_nbor_dist=0.5,
         extrapolate=1.001,
@@ -1141,7 +956,7 @@ def test_producer_large_float32_bounds_resolves_divisible_stride_and_rejects_raw
         "se_a", table, table_info, probes, torch.float32
     )
     expected = torch.tensor(
-        _expected_extrapolated_values(probes, 10000.0, max_bound),
+        expected_extrapolated_values(probes, 10000.0, max_bound),
         dtype=torch.float32,
         device=env.DEVICE,
     )

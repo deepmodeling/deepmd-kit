@@ -12,70 +12,14 @@ from deepmd.tf.env import (
     tf,
 )
 from deepmd.utils.tabulate import (
-    BaseTabulate,
     _build_tabulate_grid,
 )
 
-
-class _TfDummyTabulate(BaseTabulate):
-    """Minimal concrete BaseTabulate for TF producer-to-op numerical tests."""
-
-    def __init__(
-        self,
-        descrpt_type: str,
-        lower: float,
-        upper: float,
-        data_type: type = np.float64,
-    ) -> None:
-        super().__init__(descrpt=None, neuron=[2], type_one_side=True, exclude_types=[])
-        self.descrpt_type = descrpt_type
-        self.ntypes = 1
-        self.sel_a = [1]
-        self.table_size = 1
-        self.data_type = data_type
-        self.last_layer_size = 2
-        self._lower_bound = lower
-        self._upper_bound = upper
-
-    def _get_env_mat_range(self, min_nbor_dist: float) -> tuple[np.ndarray, np.ndarray]:
-        return np.array([self._lower_bound], dtype=np.float64), np.array(
-            [self._upper_bound], dtype=np.float64
-        )
-
-    @staticmethod
-    def eval_embedding(xx: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        x = np.asarray(xx, dtype=np.float64)
-        t = np.tanh(0.3 * x)
-        sech2 = 1.0 - t * t
-        vals = np.stack([x, t + 0.1 * x], axis=-1)
-        d1 = np.stack([np.ones_like(x), 0.3 * sech2 + 0.1], axis=-1)
-        d2 = np.stack([np.zeros_like(x), -0.18 * t * sech2], axis=-1)
-        return vals, d1, d2
-
-    def _make_data(
-        self, xx: np.ndarray, idx: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        vals, d1, d2 = self.eval_embedding(xx)
-        return (
-            vals.astype(self.data_type, copy=True),
-            d1.astype(self.data_type, copy=True),
-            d2.astype(self.data_type, copy=True),
-        )
-
-    def _get_descrpt_type(self) -> str:
-        return self.descrpt_type
-
-    def _get_layer_size(self) -> int:
-        return 1
-
-    def _get_bias(self) -> dict:
-        return {}
-
-    def _get_matrix(self) -> dict:
-        return {}
-
-    def _convert_numpy_to_tensor(self) -> None:
-        self._convert_numpy_float_to_int()
+from ..common.tabulate import (
+    DummyTabulate,
+    build_legacy_dummy_se_a_table,
+    expected_extrapolated_values,
+)
 
 
 class TestTabulateShapeValidation(unittest.TestCase):
@@ -665,7 +609,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
             symmetric = descrpt_type == "T"
             tf_dtype = tf.float32 if dtype is np.float32 else tf.float64
             fp = np.dtype(dtype).type
-            tab = _TfDummyTabulate(descrpt_type, lower, upper, dtype)
+            tab = DummyTabulate(descrpt_type, lower, upper, dtype)
             lowers, uppers = tab.build(
                 min_nbor_dist=0.5,
                 extrapolate=extrapolate,
@@ -697,20 +641,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
             if max_bound > upper:
                 probes.extend([upper + 0.35 * stride1, max_bound - 0.35 * stride1])
             xs = np.array(probes, dtype=dtype)
-            v, _, _ = _TfDummyTabulate.eval_embedding(xs)
-            v_min, d_min, _ = _TfDummyTabulate.eval_embedding(np.array([min_bound]))
-            v_max, d_max, _ = _TfDummyTabulate.eval_embedding(np.array([max_bound]))
-            expected = v.copy()
-            low_mask = xs < min_bound
-            if np.any(low_mask):
-                expected[low_mask] = v_min[0] + d_min[0] * (
-                    xs[low_mask, None] - min_bound
-                )
-            high_mask = xs >= max_bound
-            if np.any(high_mask):
-                expected[high_mask] = v_max[0] + d_max[0] * (
-                    xs[high_mask, None] - max_bound
-                )
+            expected = expected_extrapolated_values(xs, min_bound, max_bound)
 
             n = len(xs)
             table_tf = tf.constant(tab.data[net], dtype=tf_dtype)
@@ -759,7 +690,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
                 np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
 
     def test_producer_rejects_nondivisible_grid_in_float32(self) -> None:
-        tab = _TfDummyTabulate("A", 0.0, 1.0, np.float32)
+        tab = DummyTabulate("A", 0.0, 1.0, np.float32)
         with self.assertRaisesRegex(ValueError, "Unsupported tabulation grid"):
             tab.build(
                 min_nbor_dist=0.5,
@@ -789,7 +720,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
                 self.subTest(lower=lower, upper=upper, stride0=stride0),
                 self.assertRaisesRegex(ValueError, "Unsupported tabulation grid"),
             ):
-                tab = _TfDummyTabulate("A", lower, upper, np.float32)
+                tab = DummyTabulate("A", lower, upper, np.float32)
                 tab.build(
                     min_nbor_dist=0.5,
                     extrapolate=2.0,
@@ -800,7 +731,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
         # Divisible [10000, 10001] with stride0=0.001 in float32 must trigger
         # the 1-ULP downward resolution (not falsely pass raw 0.001f) and map
         # the fine/coarse boundary without row collision.
-        tab = _TfDummyTabulate("A", 10000.0, 10001.0, np.float32)
+        tab = DummyTabulate("A", 10000.0, 10001.0, np.float32)
         lowers, uppers = tab.build(
             min_nbor_dist=0.5,
             extrapolate=1.001,
@@ -819,7 +750,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
             ],
             dtype=np.float32,
         )
-        expected, _, _ = _TfDummyTabulate.eval_embedding(probes)
+        expected, _, _ = DummyTabulate.eval_embedding(probes)
         em_np = np.zeros((len(probes), 1, 4), dtype=np.float32)
         em_np[:, 0, 0] = 1.0
         op = op_module.tabulate_fusion_se_a(
@@ -836,79 +767,11 @@ class TestTabulateShapeValidation(unittest.TestCase):
             actual = sess.run(op)
         np.testing.assert_allclose(actual, expected, atol=2e-3, rtol=1e-5)
 
-    @staticmethod
-    def _build_legacy_se_a_table(
-        lower: float,
-        upper: float,
-        extrapolate: float,
-        stride0: float,
-        stride1: float,
-        dtype: type,
-    ) -> np.ndarray:
-        """Build an SE-A table using the pre-PR #5932 legacy ``np.arange`` formula."""
-        xx = np.arange(lower, upper, stride0, dtype=dtype)
-        xx = np.append(xx, np.arange(upper, extrapolate * upper, stride1, dtype=dtype))
-        xx = np.append(xx, np.array([extrapolate * upper], dtype=dtype))
-        vv, dd, d2 = _TfDummyTabulate.eval_embedding(xx)
-        vv = vv.astype(dtype)
-        dd = dd.astype(dtype)
-        d2 = d2.astype(dtype)
-
-        nspline = int(
-            (upper - lower) / stride0 + (extrapolate * upper - upper) / stride1
-        )
-        last_layer_size = 2
-        coeffs = np.zeros([nspline, 6 * last_layer_size], dtype=dtype)
-        tt = np.full((nspline, last_layer_size), stride1, dtype=np.float64)
-        tt[: int((upper - lower) / stride0), :] = stride0
-        hh = vv[1 : nspline + 1, :last_layer_size] - vv[:nspline, :last_layer_size]
-
-        coeffs[:, : 6 * last_layer_size : 6] = vv[:nspline, :last_layer_size]
-        coeffs[:, 1 : 6 * last_layer_size : 6] = dd[:nspline, :last_layer_size]
-        coeffs[:, 2 : 6 * last_layer_size : 6] = 0.5 * d2[:nspline, :last_layer_size]
-        coeffs[:, 3 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**3)) * (
-            20.0 * hh
-            - (
-                8.0 * dd[1 : nspline + 1, :last_layer_size]
-                + 12.0 * dd[:nspline, :last_layer_size]
-            )
-            * tt
-            - (
-                3.0 * d2[:nspline, :last_layer_size]
-                - d2[1 : nspline + 1, :last_layer_size]
-            )
-            * tt
-            * tt
-        )
-        coeffs[:, 4 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**4)) * (
-            -30.0 * hh
-            + (
-                14.0 * dd[1 : nspline + 1, :last_layer_size]
-                + 16.0 * dd[:nspline, :last_layer_size]
-            )
-            * tt
-            + (
-                3.0 * d2[:nspline, :last_layer_size]
-                - 2.0 * d2[1 : nspline + 1, :last_layer_size]
-            )
-            * tt
-            * tt
-        )
-        coeffs[:, 5 : 6 * last_layer_size : 6] = (1.0 / (2.0 * tt**5)) * (
-            12.0 * hh
-            - 6.0
-            * (dd[1 : nspline + 1, :last_layer_size] + dd[:nspline, :last_layer_size])
-            * tt
-            + (d2[1 : nspline + 1, :last_layer_size] - d2[:nspline, :last_layer_size])
-            * tt
-            * tt
-        )
-        return coeffs
-
     def test_legacy_compressed_pb_loading_and_numerical_parity(self) -> None:
         """Pin loading and parity for adequate legacy frozen ``.pb`` tables.
 
-        Serializes legacy pre-PR #5932 tables into a frozen TensorFlow ``.pb``
+        Serializes legacy SE-A tables (raw ``np.arange`` grid, unadjusted
+        strides, and truncated row count) into a frozen TensorFlow ``.pb``
         GraphDef, reloads the archive into a fresh Graph, and verifies:
         - adequate legacy tables (``extrapolate=5, step=0.01``, 140 rows) load
           and match the analytic embedding across fine, coarse, boundary, and
@@ -924,7 +787,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
             for dtype in (np.float64, np.float32):
                 tf_dtype = tf.float32 if dtype is np.float32 else tf.float64
                 fp = np.dtype(dtype).type
-                legacy_table = self._build_legacy_se_a_table(
+                legacy_table = build_legacy_dummy_se_a_table(
                     0.0, 1.0, 5.0, 0.01, 0.1, dtype
                 )
                 self.assertEqual(legacy_table.shape, (140, 12))
@@ -962,18 +825,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
                     ],
                     dtype=dtype,
                 )
-                v, _, _ = _TfDummyTabulate.eval_embedding(probes)
-                v_min, d_min, _ = _TfDummyTabulate.eval_embedding(np.array([0.0]))
-                v_max, d_max, _ = _TfDummyTabulate.eval_embedding(np.array([5.0]))
-                expected = v.copy()
-                low_mask = probes < 0.0
-                expected[low_mask] = v_min[0] + d_min[0] * (
-                    probes[low_mask, None] - 0.0
-                )
-                high_mask = probes >= 5.0
-                expected[high_mask] = v_max[0] + d_max[0] * (
-                    probes[high_mask, None] - 5.0
-                )
+                expected = expected_extrapolated_values(probes, 0.0, 5.0)
 
                 em_np = np.zeros((len(probes), 1, 4), dtype=dtype)
                 em_np[:, 0, 0] = 1.0
@@ -999,7 +851,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
                         )
 
             # Negative control: inadequate legacy extrapolate=1 .pb (100 rows < 101).
-            short_table = self._build_legacy_se_a_table(
+            short_table = build_legacy_dummy_se_a_table(
                 0.0, 1.0, 1.0, 0.01, 0.1, np.float64
             )
             self.assertEqual(short_table.shape, (100, 12))
@@ -1047,7 +899,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
             # Unchanged legacy locator check: legacy float32 step=0.001 (1400 rows
             # >= 1399 required, raw float32(0.001) stride) executes and maps x=1.0
             # to row int(1.0f / 0.001f) == 999.
-            legacy_f32_001 = self._build_legacy_se_a_table(
+            legacy_f32_001 = build_legacy_dummy_se_a_table(
                 0.0, 1.0, 5.0, 0.001, 0.01, np.float32
             )
             self.assertEqual(legacy_f32_001.shape, (1400, 12))
@@ -1067,7 +919,7 @@ class TestTabulateShapeValidation(unittest.TestCase):
                 )[:, 0, :]
                 with tf.Session(graph=graph) as sess:
                     actual = sess.run(op)
-                fine_expected, _, _ = _TfDummyTabulate.eval_embedding(xs[:2])
+                fine_expected, _, _ = DummyTabulate.eval_embedding(xs[:2])
                 np.testing.assert_allclose(
                     actual[:2], fine_expected, atol=2e-4, rtol=1e-5
                 )
