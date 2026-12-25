@@ -61,8 +61,8 @@ class TestNeighborTypeGrouping(unittest.TestCase):
     def test_npu_topk_matches_stable_sort(self) -> None:
         try:
             torch_npu = import_module("torch_npu")
-        except ImportError:
-            self.skipTest("torch_npu is unavailable")
+        except ImportError as exc:
+            raise unittest.SkipTest("torch_npu is unavailable") from exc
         if not torch_npu.npu.is_available():
             self.skipTest("No Ascend NPU is available")
 
