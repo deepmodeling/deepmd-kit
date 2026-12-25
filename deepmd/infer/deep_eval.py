@@ -117,6 +117,26 @@ def _standardize_fparam_aparam(
     return fparam, aparam
 
 
+def _update_ase_neighbors(
+    nl: "ase.neighborlist.NewPrimitiveNeighborList",
+    positions: np.ndarray,
+    cell: np.ndarray | None,
+) -> np.ndarray:
+    """Refresh the supplied list and return the cell for image shifts."""
+    cell_3x3 = (
+        cell.reshape(3, 3) if cell is not None else np.zeros((3, 3), dtype=np.float64)
+    )
+    pbc = np.repeat(cell is not None, 3)
+
+    rebuild = not nl.bothways or nl.self_interaction
+    nl.bothways = True
+    nl.self_interaction = False
+    if not nl.update(pbc, cell_3x3, positions) and rebuild:
+        nl.build(pbc, cell_3x3, positions)
+
+    return cell_3x3
+
+
 class DeepEvalBackend(ABC):
     """Low-level Deep Evaluator interface.
 
@@ -133,8 +153,7 @@ class DeepEvalBackend(ABC):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        External ASE neighbor list. See :class:`deepmd.infer.deep_eval.DeepEval` for supported models.
     **kwargs : dict
         Keyword arguments.
     """
@@ -168,6 +187,14 @@ class DeepEvalBackend(ABC):
         "wfc": "wfc",
         "energy_derv_r_derv_r": "hessian",
     }
+
+    def set_external_neighbor_list(
+        self, neighbor_list: object, nlist_backend: str
+    ) -> None:
+        """Attach a supplied ASE list to an already loaded evaluator."""
+        raise NotImplementedError(
+            "This backend does not support an external ASE neighbor_list."
+        )
 
     @abstractmethod
     def __init__(
@@ -648,8 +675,10 @@ class DeepEval(ABC):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        External ASE neighbor lists are supported by TensorFlow frozen
+        graphs (``.pb``, one frame at a time) and PyTorch Exportable models with neighbor-list or
+        supported edge inputs. For graph exports, use ``neighbor_graph_method="ase"``
+        instead. TensorFlow 2 SavedModels do not accept external lists.
     **kwargs : dict
         Keyword arguments.
     """

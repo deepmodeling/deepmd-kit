@@ -202,6 +202,7 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     class FileEvaluator:
         def __init__(self, model_file: str) -> None:
             self.model_path = model_file
+            self.set_external_neighbor_list = mock.Mock()
 
         def serialize(self) -> str:
             return Path(self.model_path).read_text()
@@ -226,6 +227,15 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     monkeypatch.setattr(calculator_module, "DeepPot", load)
     monkeypatch.setattr(calculator_module, "_checkpoint_freezer", select)
     return freezer
+
+
+def test_graph_checkpoint_rejects_external_list_before_export(tmp_path, monkeypatch):
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4c")
+    exporter = mock.Mock(side_effect=AssertionError("unexpected export"))
+    monkeypatch.setattr("deepmd.pt_expt.entrypoints.main.freeze", exporter)
+    with pytest.raises(ValueError, match="graph-routed"):
+        DP(checkpoint, freeze=True, neighbor_list=mock.sentinel.neighbors)
+    exporter.assert_not_called()
 
 
 def test_automatic_freeze_retains_owned_artifact(
@@ -619,6 +629,25 @@ def test_ineligible_checkpoint_keeps_eager_inference(
     with caplog.at_level(logging.WARNING, logger="deepmd.calculator"):
         calculator = DP(checkpoint, freeze=freeze)
     assert calculator.dp.deep_eval.model_path == str(checkpoint)
+    if freeze and kind != "pt-dense":
+        from ase.neighborlist import (
+            NewPrimitiveNeighborList,
+        )
+
+        neighbors = NewPrimitiveNeighborList(cutoffs=5.0)
+        atoms = Atoms(
+            "OH2",
+            positions=[[0, 0, 0], [0.9, 0, 0], [0, 0.8, 0]],
+            cell=[10, 10, 10],
+            pbc=True,
+        )
+        with mock.patch.object(
+            calculator_module, "DeepPot", wraps=calculator_module.DeepPot
+        ) as loader:
+            atoms.calc = DP(checkpoint, freeze=True, neighbor_list=neighbors)
+        assert loader.call_count == 1
+        assert np.isfinite(atoms.get_potential_energy())
+        assert neighbors.nupdates > 0
     assert not any(record.name == "deepmd.calculator" for record in caplog.records)
     assert not checkpoint.with_name("model-ase_single.pt2").exists()
 
@@ -694,6 +723,13 @@ def test_automatic_freeze_single_artifact_matches_eager(
         monkeypatch.setattr(
             auto_neighbor_list, "is_vesin_torch_available", lambda: False
         )
+    use_ase = kind == "pt" and inference_device == "cpu"
+    if use_ase:
+        from ase.neighborlist import (
+            NewPrimitiveNeighborList,
+        )
+
+        options["neighbor_list"] = NewPrimitiveNeighborList(cutoffs=5.0)
     caplog.clear()
     with mock.patch(
         "torch._inductor.aoti_compile_and_package",
@@ -724,6 +760,20 @@ def test_automatic_freeze_single_artifact_matches_eager(
         record.name == "deepmd.calculator" and record.levelno >= logging.WARNING
         for record in caplog.records
     )
+    if use_ase:
+        small = atoms.copy()
+        small.set_cell([2, 2, 2])
+        small.calc = atoms.calc
+        external = (
+            small.get_potential_energy(),
+            small.get_forces(),
+            small.get_stress(),
+        )
+        assert options["neighbor_list"].nupdates > 0
+        small.calc = DP(frozen, nlist_backend="native")
+        native = (small.get_potential_energy(), small.get_forces(), small.get_stress())
+        for a, b in zip(external, native, strict=True):
+            np.testing.assert_allclose(a, b, rtol=rtol, atol=atol)
     atoms.calc = DP(frozen, freeze=True)
     reload_tol = 1e-6 if fp32 else 1e-12
     np.testing.assert_allclose(
