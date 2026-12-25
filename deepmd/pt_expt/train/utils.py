@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import time
 from contextlib import (
     contextmanager,
 )
@@ -13,6 +14,7 @@ from typing import (
 )
 
 import torch
+import torch.distributed as dist
 
 from deepmd.dpmodel.train.inference import (
     infer_compile_enabled as infer_compile_enabled,
@@ -27,6 +29,19 @@ if TYPE_CHECKING:
     from collections.abc import (
         Generator,
     )
+
+
+def wait_for_compilation(world_size: int) -> None:
+    """Rendezvous after local compilation without starting a timed collective."""
+    store = dist.distributed_c10d._get_default_store()
+    key = "deepmd/precompile_ready"
+    ready = int(store.add(key, 1))
+    # Each rank arrives once per round. The last arrival may already have
+    # joined the next round by the time a slower peer reads the counter.
+    target = ((ready - 1) // world_size + 1) * world_size
+    while ready < target:
+        time.sleep(0.1)
+        ready = int(store.add(key, 0))
 
 
 def count_parameters(module: torch.nn.Module) -> tuple[int, int]:

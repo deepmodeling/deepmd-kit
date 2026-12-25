@@ -465,6 +465,9 @@ def _worker_gradient_slots(rank: int, port: int) -> None:
     from deepmd.pt_expt.train.graph_gradients import (
         GraphGradients,
     )
+    from deepmd.pt_expt.train.utils import (
+        wait_for_compilation,
+    )
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
@@ -481,12 +484,19 @@ def _worker_gradient_slots(rank: int, port: int) -> None:
         mismatch = (value, None) if rank == 0 else (None, value)
         with case.assertRaisesRegex(RuntimeError, "gradient slots differ"):
             joint._reduce(mismatch, (0,))
-        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+        with (
+            patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce,
+            patch(
+                "deepmd.pt_expt.train.graph_gradients.wait_for_compilation",
+                wraps=wait_for_compilation,
+            ) as rendezvous,
+        ):
             for _ in range(2):
                 first, second = joint._reduce((value, None), (1,))
                 case.assertEqual(first.item(), 4.0)
                 case.assertIsNone(second)
             case.assertEqual(reduce.call_count, 3)
+            rendezvous.assert_called_once_with(2)
         first, second = joint._reduce((value, 2 * value), (2,))
         case.assertEqual(first.item(), 4.0)
         case.assertEqual(second.item(), 8.0)

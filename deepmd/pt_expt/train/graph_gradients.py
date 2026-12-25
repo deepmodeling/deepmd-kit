@@ -18,6 +18,9 @@ from deepmd.pt.utils.compile_compat import (
     relax_views_to_reshapes,
     replace_sym_numel_with_method,
 )
+from deepmd.pt_expt.train.utils import (
+    wait_for_compilation,
+)
 
 
 def graph_loss(wrapper: torch.nn.Module, values: dict, rate: torch.Tensor) -> tuple:
@@ -92,6 +95,9 @@ class GraphGradients:
     def _reduce(self, grads: tuple, signature: tuple) -> tuple:
         """Check gradient positions once, before capturing the flat reduction."""
         if signature not in self.checked:
+            # An unpadded singleton can compile on just one rank. Wait for
+            # every local trace before even the gradient-slot collective.
+            wait_for_compilation(self.world_size)
             present = torch.tensor(
                 [g is not None for g in grads],
                 device=self.params[0].device,

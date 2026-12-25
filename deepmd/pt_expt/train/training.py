@@ -182,6 +182,7 @@ from deepmd.pt_expt.train.utils import (
     infer_compile_enabled,
     infer_env_defaults,
     scoped_env_defaults,
+    wait_for_compilation,
 )
 from deepmd.pt_expt.train.validation import (
     FullValidator,
@@ -3701,13 +3702,8 @@ class Trainer(AbstractTrainer):
             time.time() - start,
             extra={"rank_scope": "all"},
         )
-        store = dist.distributed_c10d._get_default_store()
-        key = "deepmd/precompile_ready"
         world_size = dist.get_world_size()
-        ready = int(store.add(key, 1))
-        while ready < world_size:
-            time.sleep(2)
-            ready = int(store.add(key, 0))
+        wait_for_compilation(world_size)
         log.info("All %d ranks compiled; entering the optimization loop.", world_size)
 
     def run(self) -> None:
