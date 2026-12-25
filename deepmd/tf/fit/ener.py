@@ -1046,6 +1046,12 @@ def change_energy_bias_lower(
     ]
     old_bias = bias_atom_e[idx_type_map]
     fixed = None if assigned_bias is None else assigned_bias[idx_type_map]
+    subtract_vacuum = (
+        bias_adjust_mode == "change-by-statistic"
+        and fixed is not None
+        and np.isnan(fixed).any()
+        and not dp.get_model_def_script()["fitting_net"].get("atom_ener")
+    )
     mixed_type = data.mixed_type
     numb_type = len(full_type_map)
     for sys in data.data_systems:
@@ -1093,7 +1099,7 @@ def change_energy_bias_lower(
                 aparam = None
             options = {"mixed_type": mixed_type, "fparam": fparam, "aparam": aparam}
             prediction = dp.eval(coord, box, atype, **options)[0].reshape(-1, 1)
-            if fixed is not None and np.isnan(fixed).any():
+            if subtract_vacuum:
                 # With atom_ener the shared fitting network subtracts the
                 # isolated-atom output for every type, including free types.
                 isolated = np.zeros_like(coord)

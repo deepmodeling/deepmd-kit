@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 
 def _set_davg_zero(descriptor: dict[str, Any]) -> bool:
-    return descriptor.get("set_davg_zero", descriptor["type"] == "se_atten")
+    return descriptor.get("set_davg_zero", descriptor["type"] in ("se_atten", "dpa1"))
 
 
 def replace_model_params_with_pretrained_model(
@@ -50,9 +50,10 @@ def replace_model_params_with_pretrained_model(
     # Check the model type
     assert pretrained_jdata["model"]["descriptor"]["type"] in [
         "se_atten",
+        "dpa1",
         "se_atten_v2",
     ] and pretrained_jdata["model"]["fitting_net"]["type"] in ["ener"], (
-        "The finetune process only supports models pretrained with 'se_atten' or 'se_atten_v2' descriptor and 'ener' fitting_net!"
+        "The finetune process only supports models pretrained with 'se_atten', 'dpa1' or 'se_atten_v2' descriptor and 'ener' fitting_net!"
     )
 
     # Check the type map
@@ -79,6 +80,15 @@ def replace_model_params_with_pretrained_model(
             raise ValueError(
                 "Fine-tuning requires the same set_davg_zero as the pretrained descriptor."
             )
+        fitting = jdata["model"].get("fitting_net", {})
+        if pretrained_jdata["model"]["fitting_net"].get(
+            "atom_ener"
+        ) and not fitting.get("atom_ener"):
+            raise ValueError(
+                "Keep atom_ener when fine-tuning this model. Use null for each atomic energy to fit freely."
+            )
+        if fitting.get("atom_ener") and not _set_davg_zero(descriptor):
+            raise ValueError("Fine-tuning with atom_ener requires set_davg_zero=true.")
         if cur_type_map and cur_type_map != pretrained_type_map:
             if descriptor.get("exclude_types"):
                 if any(
@@ -95,7 +105,6 @@ def replace_model_params_with_pretrained_model(
                         descriptor["exclude_types"], indices
                     )
                 ]
-            fitting = jdata["model"].get("fitting_net", {})
             if fitting.get("atom_ener"):
                 energies = fitting["atom_ener"]
                 by_type = dict(zip(cur_type_map, energies, strict=True))

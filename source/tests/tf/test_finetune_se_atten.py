@@ -23,6 +23,9 @@ from deepmd.tf.utils.compat import (
 from deepmd.tf.utils.data_system import (
     DeepmdDataSystem,
 )
+from deepmd.tf.utils.finetune import (
+    replace_model_params_with_pretrained_model,
+)
 from deepmd.tf.utils.graph import (
     get_tensor_by_name,
 )
@@ -335,6 +338,11 @@ def test_finetune_input_script(tmp_path, monkeypatch):
     assert result["fitting_net"]["atom_ener"] == [-0.5, None, None, -1.0]
     assert result["type_map"] == types
     run_dp("dp --tf freeze -o tuned.pb")
+    model["fitting_net"].pop("atom_ener")
+    with pytest.raises(ValueError, match="Keep atom_ener"):
+        replace_model_params_with_pretrained_model(
+            {"model": model.copy()}, "tuned.pb", use_pretrain_script=False
+        )
     tuned = DeepPotential("tuned.pb")
     for index, value in [(0, -0.5), (3, -1.0)]:
         energy, _, _ = tuned.eval(np.zeros((1, 3)), None, [index])
@@ -363,10 +371,6 @@ def test_finetune_input_script(tmp_path, monkeypatch):
 
 
 def test_finetune_rejects_changed_descriptor_mean(tmp_path, monkeypatch):
-    from deepmd.tf.utils.finetune import (
-        replace_model_params_with_pretrained_model,
-    )
-
     monkeypatch.chdir(tmp_path)
     config = j_loader(str(tests_path / "finetune/input_pretrain.json"))
     for key in ("training_data", "validation_data"):
@@ -377,6 +381,11 @@ def test_finetune_rejects_changed_descriptor_mean(tmp_path, monkeypatch):
     run_dp("dp --tf train input.json")
     run_dp("dp --tf freeze -o pre.pb")
     assert np.any(get_tensor_by_name("pre.pb", "descrpt_attr/t_avg") != 0)
+    config["model"]["fitting_net"]["atom_ener"] = [1.0, None, None, None]
+    with pytest.raises(ValueError, match="atom_ener requires"):
+        replace_model_params_with_pretrained_model(
+            config, "pre.pb", use_pretrain_script=False
+        )
     descriptor["set_davg_zero"] = True
     with np.testing.assert_raises_regex(ValueError, "set_davg_zero"):
         replace_model_params_with_pretrained_model(
@@ -385,7 +394,7 @@ def test_finetune_rejects_changed_descriptor_mean(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("kind", "default"), [("se_atten", True), ("se_atten_v2", False)]
+    ("kind", "default"), [("se_atten", True), ("dpa1", True), ("se_atten_v2", False)]
 )
 def test_finetune_descriptor_default(monkeypatch, kind, default):
     from deepmd.tf.utils import (
@@ -413,7 +422,8 @@ def test_finetune_descriptor_default(monkeypatch, kind, default):
         )
 
 
-def test_partial_atomic_energy_assignment():
+@pytest.mark.parametrize("inherited", [True, False])
+def test_partial_atomic_energy_assignment(inherited):
     from unittest.mock import (
         Mock,
     )
@@ -432,7 +442,10 @@ def test_partial_atomic_energy_assignment():
     model = Mock()
     model.get_dim_fparam.return_value = model.get_dim_aparam.return_value = 0
     model.get_rcut.return_value = 6.0
-    model.eval.return_value = (np.array([[10.0]]),)
+    model.get_model_def_script.return_value = {
+        "fitting_net": {"atom_ener": [None] * 3 if inherited else []}
+    }
+    model.eval.return_value = (np.array([[7.0 if inherited else 10.0]]),)
     bias = change_energy_bias_lower(
         Mock(data_systems=[system], mixed_type=False),
         model,
@@ -441,4 +454,5 @@ def test_partial_atomic_energy_assignment():
         np.array([2.0, 8.0, 3.0]),
         assigned_bias=np.array([4.0, 6.0, np.nan]),
     )
+    assert model.eval.call_count == (1 if inherited else 2)
     np.testing.assert_allclose(bias, [4.0, 6.0, 5.0])
