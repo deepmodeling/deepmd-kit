@@ -164,7 +164,7 @@ void PairDeepMDKokkos<DeviceType>::unpack_reverse_comm_kokkos(
 
 template <class DeviceType>
 void PairDeepMDKokkos<DeviceType>::init_style() {
-  // Base setup and the full neighbor-list request.
+  compact_graph.check_newton("deepmd/kk");
   PairDeepMD::init_style();
 
   // The constructor runs before LAMMPS confirms that KOKKOS is enabled, so
@@ -731,13 +731,8 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   }
 
   if (vflag_global) {
-    // Map the 9-component virial to the LAMMPS global 6 (xx, yy, zz, xy, xz,
-    // yz), matching the standalone pair's index map.
-    const std::vector<double> model_virial = output_virial();
-    const int comp[6] = {0, 4, 8, 3, 6, 7};
-    for (int k = 0; k < 6; ++k) {
-      virial[k] += scale[1][1] * model_virial[comp[k]] * ener_unit_cvt_factor;
-    }
+    compact_graph.add_global_virial(output_virial(),
+                                    scale[1][1] * ener_unit_cvt_factor, virial);
   }
 
   if (eflag_atom) {

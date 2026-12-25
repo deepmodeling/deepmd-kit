@@ -1,27 +1,22 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Exercise a nonzero Kokkos CUDA device from MPI rank zero."""
 
-import json
 import os
-import subprocess
 import warnings
-import zipfile
 from pathlib import (
     Path,
 )
 
 import numpy as np
 import pytest
-
-
-@pytest.mark.parametrize(
-    ("style", "filename"),
-    [
-        ("deepmd/kk", "deeppot_dpa4c_canonical.pt2"),
-        ("dpa4spin/kk", "deeppot_dpa4c_spin_lmp_kokkos.pt2"),
-    ],
+from kokkos_test_utils import (
+    dpa4c_model,
+    run_lammps,
 )
-def test_explicit_cuda_device(tmp_path: Path, style: str, filename: str) -> None:
+
+
+@pytest.mark.parametrize("style", ["deepmd/kk", "dpa4spin/kk"])
+def test_explicit_cuda_device(tmp_path: Path, style: str) -> None:
     require_two = os.environ.get("DEEPMD_KOKKOS_TWO_GPUS_REQUIRED") == "1"
     if not require_two and os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
         pytest.skip("requires the matching Kokkos LAMMPS build")
@@ -37,16 +32,8 @@ def test_explicit_cuda_device(tmp_path: Path, style: str, filename: str) -> None
             stacklevel=1,
         )
         pytest.skip("requires two visible CUDA devices")
-    executable = Path(os.environ["DEEPMD_KOKKOS_LMP"])
-    infer = Path(__file__).resolve().parents[2] / "tests/infer"
-    model = infer / filename
-    assert executable.is_absolute() and executable.is_file(), (
-        "Kokkos LAMMPS executable is required"
-    )
-    assert model.is_file(), model
-    with zipfile.ZipFile(model) as archive:
-        species = json.loads(archive.read("model/extra/metadata.json"))["type_map"][0]
     spin = style == "dpa4spin/kk"
+    model, species = dpa4c_model(spin)
     energies = []
     forces = []
     for device in (0, 1):
@@ -62,34 +49,10 @@ def test_explicit_cuda_device(tmp_path: Path, style: str, filename: str) -> None
             'run 0\nprint "ENERGY $(pe:%.17g)"\n'
             f"write_dump all custom {dump} id fx fy fz modify sort id format float %.17g\n"
         )
-        run = subprocess.run(
-            [
-                executable,
-                "-k",
-                "on",
-                "g",
-                "1",
-                "d",
-                str(device),
-                "-sf",
-                "kk",
-                "-pk",
-                "kokkos",
-                "gpu/aware",
-                "off",
-                "-log",
-                "none",
-                "-in",
-                str(script),
-            ],
-            cwd=tmp_path,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=120,
-        )
-        assert run.returncode == 0, run.stdout
-        assert f"to gpu {device}" in run.stdout, run.stdout
+        run = run_lammps(script, device=device)
+        output = run.stdout + run.stderr
+        assert run.returncode == 0, output
+        assert f"to gpu {device}" in output, output
         energies.append(
             float(
                 next(

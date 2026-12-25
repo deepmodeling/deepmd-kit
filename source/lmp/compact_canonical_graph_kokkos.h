@@ -27,6 +27,7 @@
 #include "atom_masks.h"
 #include "comm_kokkos.h"
 #include "error.h"
+#include "force.h"
 #include "kokkos_type.h"
 #include "neigh_list_kokkos.h"
 #include "neighbor.h"
@@ -1168,6 +1169,13 @@ class CompactCanonicalGraphKokkos : protected Pointers {
         extended_nodes(false),
         edge_capacity(0) {}
 
+  // Ghost forces are folded locally. Newton communication would add them twice.
+  void check_newton(const char* style) const {
+    if (comm->nprocs > 1 && force->newton) {
+      error->all(FLERR, "Multi-rank {} requires newton off", style);
+    }
+  }
+
   // Cache the LAMMPS type (1-based) -> model type map on the device and select
   // the node-set mode; ``extended`` gives every real ghost a node of its own.
   // The map comes from the pair style's coeff(), so this runs once the styles
@@ -1270,6 +1278,16 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     k_model2loc.template modify<LMPHostType>();
     k_model2loc.template sync<DeviceType>();
     d_model2loc = k_model2loc.template view<DeviceType>();
+  }
+
+  // Accumulate xx, yy, zz, xy, xz and yz in LAMMPS order.
+  static void add_global_virial(const std::vector<double>& model_virial,
+                                const double scale,
+                                double* virial) {
+    constexpr int components[] = {0, 4, 8, 3, 6, 7};
+    for (int k = 0; k < 6; ++k) {
+      virial[k] += scale * model_virial[components[k]];
+    }
   }
 
   // Scale the per-node virial into the host centroid tally in LAMMPS order.

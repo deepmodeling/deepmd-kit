@@ -11,6 +11,7 @@
 #include "atom_masks.h"
 #include "comm.h"
 #include "error.h"
+#include "force.h"
 #include "kokkos.h"
 #include "neigh_list_kokkos.h"
 #include "neigh_request.h"
@@ -143,7 +144,7 @@ void PairDPA4SpinKokkos<DeviceType>::unpack_reverse_comm_kokkos(
 
 template <class DeviceType>
 void PairDPA4SpinKokkos<DeviceType>::init_style() {
-  // Full neighbor-list request and the shared native-spin contract.
+  compact_graph.check_newton("dpa4spin/kk");
   PairDPA4Spin::init_style();
 
   // Spatial and spin fields must have independent DualView ownership flags.
@@ -425,13 +426,8 @@ void PairDPA4SpinKokkos<DeviceType>::compute(int eflag, int vflag) {
   }
 
   if (vflag_global) {
-    // Map the 9-component virial of the graph to the LAMMPS global 6 (xx, yy,
-    // zz, xy, xz, yz), matching the standalone pair's index map.
-    const std::vector<double> model_virial = output_virial();
-    const int comp[6] = {0, 4, 8, 3, 6, 7};
-    for (int k = 0; k < 6; ++k) {
-      virial[k] += scale[1][1] * model_virial[comp[k]] * ener_unit_cvt_factor;
-    }
+    compact_graph.add_global_virial(output_virial(),
+                                    scale[1][1] * ener_unit_cvt_factor, virial);
   }
 
   if (eflag_atom) {

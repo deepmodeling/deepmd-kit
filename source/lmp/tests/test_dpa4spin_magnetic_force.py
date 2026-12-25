@@ -30,6 +30,10 @@ from pathlib import (
 
 import numpy as np
 import pytest
+from kokkos_test_utils import (
+    dpa4c_model,
+    run_lammps,
+)
 from lammps_test_utils import (
     run_pressure,
 )
@@ -222,29 +226,14 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
     required = "DPA4SPIN_KOKKOS_REQUIRED" if kokkos else "DPA4SPIN_LMP_REQUIRED"
     if os.environ.get(required) != "1":
         pytest.skip(f"requires the matching LAMMPS build ({required}=1)")
-    model = _MODEL.with_name("deeppot_dpa4c_spin_lmp_kokkos.pt2") if kokkos else _MODEL
-    lmp = os.environ["DEEPMD_KOKKOS_LMP"] if kokkos else shutil.which("lmp")
-    assert lmp and model.is_file()
-    args = [lmp]
+    executable = None
     if kokkos:
-        args.extend(
-            [
-                "-k",
-                "on",
-                "g",
-                "1",
-                "-sf",
-                "kk",
-                "-pk",
-                "kokkos",
-                "newton",
-                "on",
-                "neigh",
-                "half",
-                "gpu/aware",
-                "off",
-            ]
-        )
+        model, _ = dpa4c_model(spin=True)
+    else:
+        model = _MODEL
+        lmp = shutil.which("lmp")
+        assert lmp and model.is_file()
+        executable = Path(lmp)
     script = tmp_path / "units.in"
     style = "dpa4spin/kk" if kokkos else "dpa4spin"
     script.write_text(
@@ -253,13 +242,7 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
         "region box block 0 10 0 10 0 10\ncreate_box 2 box\n"
         "create_atoms 1 single 3 3 3\nmass * 12\npair_coeff * * Ni O\nrun 0\n"
     )
-    run = subprocess.run(
-        [*args, "-in", str(script), "-log", "none"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    run = run_lammps(script, executable=executable, kokkos=kokkos)
     assert run.returncode != 0
     assert "requires units metal" in run.stdout + run.stderr
 
