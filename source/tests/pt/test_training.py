@@ -484,6 +484,17 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                 with self.assertRaisesRegex(ValueError, message):
                     get_trainer(normalize(config))
 
+    def test_direct_force_distributed_lkf(self):
+        config = deepcopy(self.config)
+        config["optimizer"] = {"type": "LKF"}
+        config["model"]["fitting_net"] = {"type": "direct_force_ener", "neuron": [8]}
+        config["loss"].update(start_pref_v=0, limit_pref_v=0)
+        with patch("deepmd.pt.train.training.dist") as dist:
+            dist.get_rank.return_value = 0
+            dist.get_world_size.return_value = 2
+            with self.assertRaisesRegex(ValueError, "Distributed LKF"):
+                get_trainer(normalize(config))
+
     def test_direct_force_incompatible_models(self):
         from deepmd.pt.model.model import (
             get_model,

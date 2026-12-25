@@ -455,14 +455,19 @@ class Trainer:
                 len(model_params["type_map"]),
                 self.model,
             )
-            if (
-                self.opt_type == "LKF"
-                and isinstance(self.loss, EnergyStdLoss)
-                and not self.loss.has_e
-            ):
-                raise ValueError(
-                    "LKF requires total energy supervision. Use Adam or AdamW for force-only training."
-                )
+            if self.opt_type == "LKF" and isinstance(self.loss, EnergyStdLoss):
+                if not self.loss.has_e:
+                    raise ValueError(
+                        "LKF requires total energy supervision. Use Adam or AdamW for force-only training."
+                    )
+                if (
+                    self.is_distributed
+                    and model_params.get("fitting_net", {}).get("type")
+                    == "direct_force_ener"
+                ):
+                    raise ValueError(
+                        "Distributed LKF cannot train direct_force_ener. Use Adam or AdamW, or run LKF in a single process."
+                    )
         else:
             self.loss = {}
             for model_key in self.model_keys:
