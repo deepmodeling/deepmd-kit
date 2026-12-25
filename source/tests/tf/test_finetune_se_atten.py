@@ -4,6 +4,7 @@ import os
 import unittest
 
 import numpy as np
+import pytest
 from packaging.version import parse as parse_version
 
 from deepmd.tf.env import (
@@ -359,6 +360,57 @@ def test_finetune_input_script(tmp_path, monkeypatch):
     partial = DeepPotential("partial.pb")
     energy, _, _ = partial.eval(np.zeros((1, 3)), None, [0])
     np.testing.assert_allclose(energy, 9.0, atol=1e-6)
+
+
+def test_finetune_rejects_changed_descriptor_mean(tmp_path, monkeypatch):
+    from deepmd.tf.utils.finetune import (
+        replace_model_params_with_pretrained_model,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    config = j_loader(str(tests_path / "finetune/input_pretrain.json"))
+    for key in ("training_data", "validation_data"):
+        config["training"][key]["systems"] = str(tests_path / "finetune/data")
+    descriptor = config["model"]["descriptor"]
+    descriptor["set_davg_zero"] = False
+    (tmp_path / "input.json").write_text(json.dumps(config))
+    run_dp("dp --tf train input.json")
+    run_dp("dp --tf freeze -o pre.pb")
+    assert np.any(get_tensor_by_name("pre.pb", "descrpt_attr/t_avg") != 0)
+    descriptor["set_davg_zero"] = True
+    with np.testing.assert_raises_regex(ValueError, "set_davg_zero"):
+        replace_model_params_with_pretrained_model(
+            config, "pre.pb", use_pretrain_script=False
+        )
+
+
+@pytest.mark.parametrize(
+    ("kind", "default"), [("se_atten", True), ("se_atten_v2", False)]
+)
+def test_finetune_descriptor_default(monkeypatch, kind, default):
+    from deepmd.tf.utils import (
+        finetune,
+    )
+
+    model = {
+        "type_map": ["H"],
+        "descriptor": {"type": kind},
+        "fitting_net": {"type": "ener"},
+    }
+    pretrained = {
+        "model": {**model, "descriptor": {"type": kind, "set_davg_zero": default}}
+    }
+    monkeypatch.setattr(
+        finetune, "get_tensor_by_name", lambda *_: json.dumps(pretrained)
+    )
+    finetune.replace_model_params_with_pretrained_model(
+        {"model": model}, "pre.pb", use_pretrain_script=False
+    )
+    pretrained["model"]["descriptor"]["set_davg_zero"] = not default
+    with pytest.raises(ValueError, match="set_davg_zero"):
+        finetune.replace_model_params_with_pretrained_model(
+            {"model": model}, "pre.pb", use_pretrain_script=False
+        )
 
 
 def test_partial_atomic_energy_assignment():

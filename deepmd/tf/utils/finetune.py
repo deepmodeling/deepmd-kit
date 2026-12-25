@@ -18,6 +18,10 @@ from deepmd.utils.finetune import (
 log = logging.getLogger(__name__)
 
 
+def _set_davg_zero(descriptor: dict[str, Any]) -> bool:
+    return descriptor.get("set_davg_zero", descriptor["type"] == "se_atten")
+
+
 def replace_model_params_with_pretrained_model(
     jdata: dict[str, Any], pretrained_model: str, *, use_pretrain_script: bool = True
 ) -> tuple[dict[str, Any], list[str]]:
@@ -69,8 +73,13 @@ def replace_model_params_with_pretrained_model(
         jdata["model"]["type_map"] = pretrained_type_map
 
     if not use_pretrain_script:
+        descriptor = jdata["model"]["descriptor"]
+        pretrained_descriptor = pretrained_jdata["model"]["descriptor"]
+        if _set_davg_zero(descriptor) != _set_davg_zero(pretrained_descriptor):
+            raise ValueError(
+                "Fine-tuning requires the same set_davg_zero as the pretrained descriptor."
+            )
         if cur_type_map and cur_type_map != pretrained_type_map:
-            descriptor = jdata["model"]["descriptor"]
             if descriptor.get("exclude_types"):
                 if any(
                     not 0 <= index < len(cur_type_map)
