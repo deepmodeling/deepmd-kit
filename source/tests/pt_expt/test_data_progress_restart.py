@@ -1361,12 +1361,17 @@ def test_restart_preserves_legacy_best_directory(tmp_path, monkeypatch):
     get_trainer(deepcopy(config)).run()
     best = next(tmp_path.glob("best.ckpt-3.t-*.pt"))
     saved = best.read_bytes()
+    previous = (tmp_path / "model.ckpt.pt").read_bytes()
     config["training"].update(numb_steps=4, save_dir=str(tmp_path / "new"))
     config["validating"]["save_best_dir"] = str(tmp_path)
     resumed = get_trainer(config, restart_model=str(best))
     assert resumed.start_step == 3
     resumed.run()
     assert best.read_bytes() == saved
+    assert (tmp_path / "model.ckpt.pt").read_bytes() == previous
+    assert (tmp_path / "new/model.ckpt.pt").read_bytes() == (
+        tmp_path / "new/model.ckpt-4.pt"
+    ).read_bytes()
 
 
 def test_empty_save_dir_preserves_best_on_restart(tmp_path, monkeypatch):

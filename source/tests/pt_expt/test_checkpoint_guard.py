@@ -551,3 +551,58 @@ def test_checkpoint_publication_survives_interrupted_save(
     assert unrelated.read_bytes() == b"unrelated"
     assert not explicit.exists()
     assert latest.read_bytes() == store.path_for(2).read_bytes()
+
+
+def test_checkpoint_pointer_lock(tmp_path, monkeypatch):
+    from filelock import (
+        FileLock,
+        Timeout,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    manager = TorchCheckpointManager({"save_ckpt": "run/model.ckpt"}, 3, 0)
+    pointer_lock = FileLock(
+        str(tmp_path / ".deepmd-checkpoints" / "checkpoint.lock"), timeout=0
+    )
+    with patch("torch.save") as write:
+
+        def save(state, staged):
+            with pytest.raises(Timeout):
+                with pointer_lock:
+                    pass
+            staged.write_bytes(b"checkpoint")
+
+        write.side_effect = save
+        manager.save({}, 1, ema=False)
+    with pointer_lock:
+        assert Path("checkpoint").is_file()
+
+
+def test_checkpoint_alias_ownership(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    first = TorchCheckpointManager({"save_ckpt": "a/model.ckpt", "save_dir": "b"}, 3, 0)
+    second = TorchCheckpointManager(
+        {"save_ckpt": "b/model.ckpt", "save_dir": "c"}, 3, 0
+    )
+    with caplog.at_level("INFO"):
+        first.save({"step": 1}, 1, ema=False)
+    assert f"Saved model to {first.regular.path_for(1)}" in caplog.messages
+    with (
+        patch("torch.save") as write,
+        pytest.raises(ValueError, match="Checkpoint alias"),
+    ):
+        second.save({"step": 2}, 2, ema=False)
+    write.assert_not_called()
+    assert not second.regular.path_for(2).exists()
+    for alias in first.regular.aliases:
+        assert torch.load(alias, weights_only=True)["step"] == 1
+
+    if os.name != "nt":
+        # Legacy prefix aliases point directly at the numbered checkpoint.
+        first.regular.latest.unlink()
+        prefix = first.regular.aliases[1]
+        prefix.unlink()
+        prefix.symlink_to(first.regular.path_for(1).resolve())
+    first.save({"step": 3}, 3, ema=False)
+    for alias in first.regular.aliases:
+        assert torch.load(alias, weights_only=True)["step"] == 3

@@ -11,6 +11,7 @@ from __future__ import (
     annotations,
 )
 
+import filecmp
 import logging
 import os
 import shutil
@@ -185,6 +186,27 @@ class CheckpointStore:
             return (self.latest,)
         return self.latest, legacy
 
+    def _owns_alias(self, alias: Path) -> bool:
+        """Recognize both direct numbered links and links via the canonical alias."""
+        if alias.is_symlink():
+            target = alias.parent / alias.readlink()
+            return self.holds(target) or (
+                alias != self.latest
+                and target.parent.resolve() == self.directory.resolve()
+                and target.name == self.latest.name
+            )
+        if not alias.exists():
+            return True
+        # Windows publishes copies instead of symbolic links.
+        return (
+            os.name == "nt"
+            and alias.is_file()
+            and any(
+                self.holds(path) and filecmp.cmp(alias, path, shallow=False)
+                for path in self.directory.iterdir()
+            )
+        )
+
     def validate_family(self) -> None:
         """Reserve numbered names for steps, including copied aliases on Windows."""
         stem, separator, step = self.prefix.name.rpartition("-")
@@ -194,9 +216,17 @@ class CheckpointStore:
             )
 
     @contextmanager
-    def publication(self, step: int) -> Iterator[Path]:
+    def publication(self, step: int, *, restarting: bool = False) -> Iterator[Path]:
         """Stage a single-file checkpoint and restore prior references on failure."""
         self.validate_family()
+        aliases = []
+        for alias in self.aliases:
+            if self._owns_alias(alias):
+                aliases.append(alias)
+            elif not restarting or alias == self.latest:
+                raise ValueError(
+                    f"Checkpoint alias {alias} belongs to another checkpoint family"
+                )
         path = self.path_for(step)
         with ExitStack() as cleanup, ExitStack() as rollback:
 
@@ -220,7 +250,7 @@ class CheckpointStore:
             with staged_checkpoint(path, family=self.latest.name) as staged:
                 yield staged
                 protect(path, "step")
-            for alias in self.aliases:
+            for alias in aliases:
                 with staged_checkpoint(alias, family=self.latest.name) as staged:
                     if os.name == "nt":
                         shutil.copyfile(path, staged)

@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Serialize PyTorch Exportable checkpoints on the chief rank."""
 
+import logging
+from contextlib import (
+    ExitStack,
+)
 from pathlib import (
     Path,
 )
@@ -22,12 +26,17 @@ from deepmd.pt_expt.train.ema import (
     get_ema_checkpoint_prefix,
 )
 
+log = logging.getLogger(__name__)
+
 
 class TorchCheckpointManager:
     """Own periodic, EMA and validation checkpoint publication."""
 
-    def __init__(self, training: dict, num_steps: int, rank: int) -> None:
+    def __init__(
+        self, training: dict, num_steps: int, rank: int, *, restarting: bool = False
+    ) -> None:
         self.rank = rank
+        self.restarting = restarting
         self.regular, self.ema = build_checkpoint_stores(
             training,
             num_steps=num_steps,
@@ -70,15 +79,30 @@ class TorchCheckpointManager:
             return
         store = self.ema if ema else self.regular
         publication = (
-            store.publication(step)
+            store.publication(step, restarting=self.restarting)
             if destination is None
             else staged_checkpoint(destination, family=store.latest.name)
         )
-        directory = store.directory if destination is None else destination.parent
-        workspace = directory / CHECKPOINT_WORKSPACE
-        workspace.mkdir(parents=True, exist_ok=True)
-        with (
-            FileLock(str(workspace / (store.latest.name + ".lock"))),
-            publication as staged,
-        ):
-            torch.save(state, staged)
+        targets = store.aliases if destination is None else (destination,)
+        lock_paths = {
+            target.parent.resolve()
+            / CHECKPOINT_WORKSPACE
+            / (store.latest.name + ".lock")
+            for target in targets
+        }
+        if destination is None and store.pointer_file is not None:
+            pointer = store.pointer_file
+            lock_paths.add(
+                pointer.parent.resolve()
+                / CHECKPOINT_WORKSPACE
+                / (pointer.name + ".lock")
+            )
+        with ExitStack() as locks:
+            # Consistent ordering prevents deadlock for overlapping output sets.
+            for lock in sorted(lock_paths):
+                lock.parent.mkdir(parents=True, exist_ok=True)
+                locks.enter_context(FileLock(str(lock)))
+            with publication as staged:
+                torch.save(state, staged)
+        if destination is None and not ema:
+            log.info("Saved model to %s", store.path_for(step))

@@ -2265,7 +2265,7 @@ class Trainer(AbstractTrainer):
         # num_steps is final here, so a retention ratio can be converted into an
         # absolute keep count once.
         self.checkpoints = TorchCheckpointManager(
-            training_params, self.num_steps, self.rank
+            training_params, self.num_steps, self.rank, restarting=self.restart_training
         )
 
         self.default_best_dir = self.checkpoints.best_dir
