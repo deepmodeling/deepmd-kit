@@ -228,10 +228,8 @@ def _do_work(
     model = DPTrainer(jdata, run_opt=run_opt, is_compress=is_compress)
     rcut = model.model.get_rcut()
     type_map = model.model.get_type_map()
-    if len(type_map) == 0:
-        ipt_type_map = None
-    else:
-        ipt_type_map = type_map
+    ipt_type_map = type_map or None
+    min_ntypes = model.model.get_ntypes() if jdata["model"].get("spin") else 0
 
     # init random seed of data systems
     seed = jdata["training"].get("seed", None)
@@ -266,7 +264,11 @@ def _do_work(
     if not is_compress:
         # init data
         train_data = get_data(
-            jdata["training"]["training_data"], rcut, ipt_type_map, modifier
+            jdata["training"]["training_data"],
+            rcut,
+            ipt_type_map,
+            modifier,
+            min_ntypes=min_ntypes,
         )
         train_data.add_data_requirements(model.data_requirements)
         train_data.print_summary("training")
@@ -276,6 +278,7 @@ def _do_work(
                 rcut,
                 train_data.type_map,
                 modifier,
+                min_ntypes=min_ntypes,
             )
             valid_data.add_data_requirements(model.data_requirements)
             valid_data.print_summary("validation")

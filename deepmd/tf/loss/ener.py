@@ -728,8 +728,11 @@ class EnerSpinLoss(Loss):
         l2_force_r_loss = tf.reduce_mean(
             tf.square(force_r_pred - force_r_label), name="l2_force_real_" + suffix
         )
-        l2_force_m_loss = tf.reduce_mean(
-            tf.square(force_m_pred - force_m_label), name="l2_force_mag_" + suffix
+        magnetic_error = tf.square(force_m_pred - force_m_label)
+        l2_force_m_loss = tf.math.divide_no_nan(
+            tf.reduce_sum(magnetic_error),
+            tf.cast(tf.size(magnetic_error), magnetic_error.dtype),
+            name="l2_force_mag_" + suffix,
         )
 
         virial_pred_reshape = tf.reshape(virial_pred, [-1])
@@ -836,7 +839,8 @@ class EnerSpinLoss(Loss):
             "l2_force_r_loss", tf.sqrt(l2_force_r_loss)
         )
         self.l2_loss_force_m_summary = tf.summary.scalar(
-            "l2_force_m_loss", tf.sqrt(l2_force_m_loss)
+            "l2_force_m_loss",
+            self.display_if_exist(tf.sqrt(l2_force_m_loss), virt_nloc),
         )
         self.l2_loss_virial_summary = tf.summary.scalar(
             "l2_virial_loss", tf.sqrt(l2_virial_loss) / global_cvt_2_tf_float(natoms[0])
@@ -867,7 +871,8 @@ class EnerSpinLoss(Loss):
         if self.has_fr:
             results["rmse_fr"] = np.sqrt(error_fr)
         if self.has_fm:
-            results["rmse_fm"] = np.sqrt(error_fm)
+            magnetic = natoms[0] - sum(natoms[2 : 2 + len(self.use_spin)])
+            results["rmse_fm"] = np.sqrt(error_fm) if magnetic else None
         if self.has_v:
             results["rmse_v"] = np.sqrt(error_v) / natoms[0]
         return results

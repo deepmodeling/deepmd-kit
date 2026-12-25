@@ -192,6 +192,8 @@ set.*/force.npy
 set.*/virial.npy
 ```
 
+For TensorFlow, list magnetic elements first in `type_map`. In `type.raw`, number the real types in that order, then append the virtual types in the same order as their magnetic elements. Omit `type_map.raw`. For example, with magnetic Ni and nonmagnetic O, use 0 for Ni, 1 for O and 2 for virtual Ni.
+
 This system contains `Nframes` frames with the same atom number `Natoms` and magnetic atom number `Nspins`, the total number of element and virtual types contained in all frames is `Ntypes`. The `box` and `energy` files are the same as those in [standard formats](../data/system.md). The `type` file contains the types of both real atoms and virtual atoms. In `coord` and `force` files, virtual atomic coordinates are integrated with real atomic coordinates, and magnetic forces are combined with atomic forces. Specifically, magnetic forces are obtained from [DeltaSpin](https://github.com/caizefeng/DeltaSpin) and virtual atomic coordinates are given by:
 
 $$\bm{R}_{i^p} = \bm{R}_i + \frac{\eta_{\zeta_i}}{\mu_{\vert \bm{S}_i \vert}} \cdot \bm{S}_i$$

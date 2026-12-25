@@ -4,6 +4,7 @@ import os
 import unittest
 
 import numpy as np
+import pytest
 
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
@@ -206,3 +207,81 @@ class TestInitFrzModelR(unittest.TestCase):
         np.testing.assert_almost_equal(
             ckpt_rmse_ckpt["rmse_v"], ckpt_rmse_frz["rmse_v"], default_places
         )
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_spin_validation_without_magnetic_atoms(tmp_path, monkeypatch, mixed):
+    """Validation can omit every magnetic and virtual atom type."""
+    monkeypatch.chdir(tmp_path)
+    system = tests_path / "model_spin"
+    types = np.loadtxt(system / "type.raw", dtype=int)
+    keep = types == 1
+    validation = tmp_path / "validation"
+    data = validation / "set.000"
+    data.mkdir(parents=True)
+    np.savetxt(validation / "type.raw", types[keep], fmt="%d")
+    for key in ("box", "coord", "energy", "force"):
+        array = np.load(system / "set.000" / f"{key}.npy")[:1]
+        if key in ("coord", "force"):
+            array = array.reshape(1, -1, 3)[:, keep].reshape(1, -1)
+        np.save(data / f"{key}.npy", array)
+    config = j_loader(str(tests_path / "test_model_spin.json"))
+    training = config["training"]
+    training["training_data"]["systems"] = [str(system if mixed else validation)]
+    training["validation_data"]["systems"] = [str(validation)]
+    if mixed:
+        # Include the training frame as the only magnetic validation reference.
+        validate = DPTrainer.valid_on_the_fly
+
+        def validate_mixed(self, fp, train_batches, valid_batches, **kwargs):
+            validate(self, fp, train_batches, valid_batches + train_batches, **kwargs)
+
+        monkeypatch.setattr(DPTrainer, "valid_on_the_fly", validate_mixed)
+    training.update(numb_steps=1, disp_freq=1)
+    config["loss"]["type"] = "ener_spin"
+    (tmp_path / "input.json").write_text(json.dumps(config))
+    run_dp("dp --tf train input.json")
+    curve = np.genfromtxt("lcurve.out", names=True, ndmin=1)
+    for key in ("rmse_val", "rmse_trn"):
+        assert np.isfinite(curve[key]).all()
+    if mixed:
+        assert np.isfinite(curve["rmse_fm_trn"]).all()
+        np.testing.assert_array_equal(curve["rmse_fm_val"], curve["rmse_fm_trn"])
+    else:
+        assert np.isnan(curve["rmse_fm_val"]).all()
+        assert np.isnan(curve["rmse_fm_trn"]).all()
+
+
+@pytest.mark.parametrize("virtual", [0, 1])
+def test_magnetic_force_summary(virtual):
+    from deepmd.tf.loss.ener import (
+        EnerSpinLoss,
+    )
+
+    with tf.Graph().as_default(), tf.Session() as session:
+        count = 1 + virtual
+        loss = EnerSpinLoss(starter_learning_rate=1.0, use_spin=[True])
+        outputs = {
+            key: tf.zeros([1, width], dtype=GLOBAL_NP_FLOAT_PRECISION)
+            for key, width in (
+                ("energy", 1),
+                ("force", 3 * count),
+                ("virial", 9),
+                ("atom_ener", count),
+            )
+        }
+        labels = {
+            **outputs,
+            "atom_pref": outputs["force"],
+            **{f"find_{key}": 1.0 for key in outputs},
+        }
+        objective, _ = loss.build(
+            1.0, tf.constant([count, count, 1, virtual]), outputs, labels, "train"
+        )
+        value, summary = session.run([objective, loss.l2_loss_force_m_summary])
+        assert value == 0
+        rmse = tf.Summary.FromString(summary).value[0].simple_value
+        if virtual:
+            assert rmse == 0
+        else:
+            assert np.isnan(rmse)
