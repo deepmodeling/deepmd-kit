@@ -76,7 +76,9 @@ def to_face_distance(
 
 
 def b_to_face_distance(cell: paddle.Tensor) -> paddle.Tensor:
-    volume = paddle.linalg.det(cell)
+    # The cell volume must be positive regardless of the handedness of the
+    # lattice vectors; a left-handed cell has a negative determinant.
+    volume = paddle.abs(paddle.linalg.det(cell))
     c_yz = paddle.cross(cell[:, 1], cell[:, 2], axis=-1)
     _h2yz = volume / paddle.linalg.norm(c_yz, axis=-1)
     c_zx = paddle.cross(cell[:, 2], cell[:, 0], axis=-1)

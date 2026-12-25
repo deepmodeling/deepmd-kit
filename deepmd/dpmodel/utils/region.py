@@ -104,7 +104,9 @@ def to_face_distance(
 
 def b_to_face_distance(cell: Array) -> Array:
     xp = array_api_compat.array_namespace(cell)
-    volume = xp.linalg.det(cell)
+    # The cell volume must be positive regardless of the handedness of the
+    # lattice vectors; a left-handed cell has a negative determinant.
+    volume = xp.abs(xp.linalg.det(cell))
     c_yz = xp.linalg.cross(cell[:, 1, ...], cell[:, 2, ...], axis=-1)
     _h2yz = volume / xp.linalg.vector_norm(c_yz, axis=-1)
     c_zx = xp.linalg.cross(cell[:, 2, ...], cell[:, 0, ...], axis=-1)

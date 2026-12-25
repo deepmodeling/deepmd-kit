@@ -97,6 +97,29 @@ class TestNeighList(unittest.TestCase):
             torch.sort(self.ref_nlist, descending=True, dim=-1)[0],
         )
 
+    def test_build_notype_left_handed_cell(self) -> None:
+        # same lattice as self.cell with the first two vectors swapped, so the
+        # determinant is negative; the neighbor list must not change
+        cell = self.cell.view([self.nf, 3, 3])[:, [1, 0, 2], :].reshape([self.nf, 9])
+        ecoord, eatype, mapping = extend_coord_with_ghosts(
+            self.coord, self.atype, cell, self.rcut
+        )
+        nlist = build_neighbor_list(
+            ecoord,
+            eatype,
+            self.nloc,
+            self.rcut,
+            sum(self.nsel),
+            distinguish_types=False,
+        )
+        nlist_mask = nlist[0] == -1
+        nlist_loc = mapping[0][nlist[0]]
+        nlist_loc[nlist_mask] = -1
+        torch.testing.assert_close(
+            torch.sort(nlist_loc, dim=-1)[0],
+            torch.sort(self.ref_nlist, dim=-1)[0],
+        )
+
     def test_build_type(self) -> None:
         ecoord, eatype, mapping = extend_coord_with_ghosts(
             self.coord, self.atype, self.cell, self.rcut

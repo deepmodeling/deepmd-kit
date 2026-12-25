@@ -60,3 +60,18 @@ class TestRegion(unittest.TestCase):
                     rtol=self.prec,
                     atol=self.prec,
                 )
+
+    def test_to_face_dist_left_handed(self):
+        # swapping two lattice vectors describes the same lattice with a
+        # negative determinant; the face distances must stay positive
+        perm = paddle.to_tensor([1, 0, 2], place="cpu")
+        expected = to_face_distance(self.cell)
+        left_handed = paddle.index_select(self.cell, perm, axis=2)
+        self.assertLess(np.linalg.det(left_handed[0][0].numpy()), 0.0)
+        dists = to_face_distance(left_handed)
+        np.testing.assert_allclose(
+            dists.numpy(),
+            paddle.index_select(expected, perm, axis=2).numpy(),
+            rtol=self.prec,
+            atol=self.prec,
+        )

@@ -69,7 +69,9 @@ def to_face_distance(
 
 
 def b_to_face_distance(cell: torch.Tensor) -> torch.Tensor:
-    volume = torch.linalg.det(cell)
+    # The cell volume must be positive regardless of the handedness of the
+    # lattice vectors; a left-handed cell has a negative determinant.
+    volume = torch.abs(torch.linalg.det(cell))
     c_yz = torch.cross(cell[:, 1], cell[:, 2], dim=-1)
     _h2yz = volume / torch.linalg.norm(c_yz, dim=-1)
     c_zx = torch.cross(cell[:, 2], cell[:, 0], dim=-1)

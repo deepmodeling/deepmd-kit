@@ -17,6 +17,9 @@ from deepmd.tf.env import (
 from deepmd.tf.utils.nlist import (
     extend_coord_with_ghosts,
 )
+from deepmd.tf.utils.region import (
+    to_face_distance,
+)
 
 
 class TestNeighList(unittest.TestCase):
@@ -134,3 +137,58 @@ class TestNeighList(unittest.TestCase):
             rtol=self.prec,
             atol=self.prec,
         )
+
+    def test_to_face_dist_left_handed(self) -> None:
+        # swapping two lattice vectors describes the same lattice with a
+        # negative determinant; the face distances must stay positive
+        cell = self.cell.reshape([self.nf, 3, 3])
+        left_handed = cell[:, [1, 0, 2], :]
+        self.assertLess(np.linalg.det(left_handed[0]), 0.0)
+        t_cell = tf.placeholder(GLOBAL_TF_FLOAT_PRECISION, [None, 3, 3])
+        t_dist = to_face_distance(t_cell)
+        with tf.Session(config=default_tf_session_config) as sess:
+            dist = sess.run(t_dist, feed_dict={t_cell: cell})
+            dist_lh = sess.run(t_dist, feed_dict={t_cell: left_handed})
+        self.assertTrue(np.all(dist > 0.0))
+        np.testing.assert_allclose(
+            dist_lh, dist[:, [1, 0, 2]], rtol=self.prec, atol=self.prec
+        )
+
+    def test_extend_coord_left_handed(self) -> None:
+        # the ghost images of a left-handed cell must be the same set of
+        # positions as those of the equivalent right-handed cell
+        left_handed = self.cell.reshape([self.nf, 3, 3])[:, [1, 0, 2], :].reshape(
+            [self.nf, 9]
+        )
+        t_coord = tf.placeholder(GLOBAL_TF_FLOAT_PRECISION, [None, None])
+        t_atype = tf.placeholder(tf.int32, [None, None])
+        t_cell = tf.placeholder(GLOBAL_TF_FLOAT_PRECISION, [None, None])
+        t_ecoord, _, _ = extend_coord_with_ghosts(
+            t_coord, t_atype, t_cell, self.rcut, tf.constant(True)
+        )
+        with tf.Session(config=default_tf_session_config) as sess:
+            ecoord = sess.run(
+                t_ecoord,
+                feed_dict={t_coord: self.coord, t_atype: self.atype, t_cell: self.cell},
+            )
+            ecoord_lh = sess.run(
+                t_ecoord,
+                feed_dict={
+                    t_coord: self.coord,
+                    t_atype: self.atype,
+                    t_cell: left_handed,
+                },
+            )
+        self.assertEqual(list(ecoord_lh.shape), [self.nf, self.nall * 3])
+
+        def sorted_rows(xx: np.ndarray) -> np.ndarray:
+            xx = np.round(xx.reshape([-1, 3]), 8)
+            return xx[np.lexsort(xx.T[::-1])]
+
+        for ff in range(self.nf):
+            np.testing.assert_allclose(
+                sorted_rows(ecoord_lh[ff]),
+                sorted_rows(ecoord[ff]),
+                rtol=self.prec,
+                atol=self.prec,
+            )
