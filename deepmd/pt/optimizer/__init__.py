@@ -11,10 +11,14 @@ from .KFWrapper import (
 from .LKF import (
     LKFOptimizer,
 )
+from .phys_muon import (
+    PhysMuonOptimizer,
+)
 
 __all__ = [
     "AdaMuonOptimizer",
     "HybridMuonOptimizer",
     "KFOptimizerWrapper",
     "LKFOptimizer",
+    "PhysMuonOptimizer",
 ]

@@ -111,16 +111,21 @@ from __future__ import (
 )
 
 import math
+from contextlib import (
+    contextmanager,
+)
 from dataclasses import (
     dataclass,
 )
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
 )
 
 import torch
 import torch._dynamo.config as _dynamo_config
+import torch.distributed as dist
 from torch.optim.optimizer import (
     Optimizer,
 )
@@ -135,6 +140,8 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterable,
+        Iterator,
+        Mapping,
         Sequence,
     )
 
@@ -225,6 +232,88 @@ MAGMA_EPS: float = 1e-12
 MAGMA_SIGMOID_MIN: float = 1.0 / (1.0 + math.exp(1.0 / MAGMA_TAU))
 MAGMA_SIGMOID_MAX: float = 1.0 / (1.0 + math.exp(-1.0 / MAGMA_TAU))
 CUDA_GRAPH_WARMUP_STEPS: int = 2
+
+_ProtectedState = dict[torch.Tensor, dict[str, torch.Tensor | float | int]]
+
+
+def _replicate_for_param(tensor: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+    """Place a rank-identical tensor on the same device mesh as a sharded parameter."""
+    if hasattr(reference, "device_mesh") and not hasattr(tensor, "device_mesh"):
+        from torch.distributed.tensor import (
+            DTensor,
+            Replicate,
+        )
+
+        mesh = reference.device_mesh
+        return DTensor.from_local(tensor, mesh, [Replicate()] * mesh.ndim)
+    return tensor
+
+
+def _split_fp32_state(
+    state_dict: dict[str, Any],
+    param_groups: Sequence[dict[str, Any]],
+    fp32_keys: frozenset[str],
+) -> tuple[dict[str, Any], _ProtectedState]:
+    """Detach FP32 state entries before PyTorch casts loaded state to parameter dtype."""
+    states = state_dict["state"].copy()
+    protected: _ProtectedState = {}
+    for saved, live in zip(state_dict["param_groups"], param_groups, strict=True):
+        powers = (saved.get("beta1_pow_device"), saved.get("beta2_pow_device"))
+        group_clock = [
+            1.0 - power for power in powers if isinstance(power, torch.Tensor)
+        ]
+        for index, param in zip(saved["params"], live["params"], strict=True):
+            state = states.get(index)
+            if state and (keys := fp32_keys.intersection(state)):
+                remaining = state.copy()
+                values = {key: remaining.pop(key) for key in keys}
+                # Direct checkpoints export per-owner corrections alongside the
+                # group clock. Retain the uniform multiply-by-beta fast path
+                # when every owner matches the saved group clock.
+                if (
+                    len(group_clock) == 2
+                    and "beta1_pow" not in values
+                    and "beta2_pow" not in values
+                ):
+                    corrections = (
+                        values.get("bias_correction1"),
+                        values.get("bias_correction2"),
+                    )
+                    if all(
+                        isinstance(value, torch.Tensor)
+                        and torch.equal(value, expected.to(value.device))
+                        for value, expected in zip(
+                            corrections, group_clock, strict=True
+                        )
+                    ):
+                        del values["bias_correction1"], values["bias_correction2"]
+                protected[param] = values
+                states[index] = remaining
+    return {**state_dict, "state": states}, protected
+
+
+def _restore_fp32_state(
+    optimizer: Optimizer,
+    protected: _ProtectedState,
+    replicated_keys: frozenset[str],
+) -> None:
+    """Restore protected FP32 state entries on their owning devices and meshes."""
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            if param not in protected:
+                continue
+            for key, value in protected[param].items():
+                if isinstance(value, torch.Tensor):
+                    tensor = value.detach().to(
+                        device=param.device, dtype=torch.float32, copy=True
+                    )
+                else:
+                    tensor = torch.tensor(
+                        value, device=param.device, dtype=torch.float32
+                    )
+                if key in replicated_keys:
+                    tensor = _replicate_for_param(tensor, param)
+                optimizer.state[param][key] = tensor
 
 
 _GradientSignature = tuple[int, ...]
@@ -582,6 +671,7 @@ class _GramNewtonSchulzOrthogonalizer:
             .contiguous()
         )
         transform = None
+        identity = _replicate_for_param(identity, X)
 
         for idx, (coef_a, coef_b, coef_c) in enumerate(self.ns_coefficients):
             # === Step 2. Apply the configured restart boundary ===
@@ -1005,9 +1095,11 @@ class HybridMuonOptimizer(Optimizer):
         # Name patterns, like the names themselves, are routing configuration
         # of this run and stay out of ``defaults`` and the optimizer state.
         self._adam_patterns = tuple(str(p).lower() for p in adam_patterns)
+        self._has_param_names = False
         self._param_name_map: dict[int, str] = {}
         if named_parameters is not None:
             self.set_param_names(named_parameters)
+        self._defer_state_finalize = False
 
         # Static parameter routing: built once on first step() call.
         self._routing_built = False
@@ -1053,6 +1145,238 @@ class HybridMuonOptimizer(Optimizer):
         self._per_parameter_adam_clock = False
         self._bias_corrections_migrated = False
 
+    _GROUP_TENSOR_DTYPES: ClassVar[dict[str, torch.dtype]] = {
+        "lr_device": torch.float32,
+        "beta1_pow_device": torch.float32,
+        "beta2_pow_device": torch.float32,
+    }
+    _FP32_STATE_KEYS: ClassVar[frozenset[str]] = frozenset(
+        (
+            "exp_avg",
+            "exp_avg_sq",
+            "beta1_pow",
+            "beta2_pow",
+            "bias_correction1",
+            "bias_correction2",
+            "magma_score",
+        )
+    )
+    _REPLICATED_STATE_KEYS: ClassVar[frozenset[str]] = frozenset(("magma_score",))
+    _PARAMETER_MOMENT_KEYS: ClassVar[frozenset[str]] = frozenset(
+        ("momentum_buffer", "exp_avg", "exp_avg_sq")
+    )
+
+    @classmethod
+    def kwargs_from_config(
+        cls,
+        optimizer_params: Mapping[str, Any],
+        *,
+        adam_patterns: Sequence[str] = (),
+        use_foreach: bool | None = None,
+    ) -> dict[str, Any]:
+        """Build constructor kwargs from a normalized DeePMD optimizer config."""
+        get = optimizer_params.get
+        return {
+            "adam_betas": (
+                float(get("adam_beta1", 0.9)),
+                float(get("adam_beta2", 0.95)),
+            ),
+            "adam_patterns": tuple(adam_patterns),
+            "momentum": float(get("momentum", 0.95)),
+            "lr_adjust": float(get("lr_adjust", 0.0)),
+            "lr_adjust_coeff": float(get("lr_adjust_coeff", 0.18)),
+            "muon_mode": str(get("muon_mode", "slice")),
+            "enable_gram": bool(get("enable_gram", True)),
+            "flash_muon": bool(get("flash_muon", True)),
+            "magma_muon": bool(get("magma_muon", True)),
+            "use_foreach": use_foreach,
+        }
+
+    def attach_trainer(
+        self,
+        wrapper: torch.nn.Module,
+        *,
+        outer_optimizer: Optimizer | None = None,
+        state_dict: dict[str, Any] | None = None,
+        load_fn: Callable[[dict[str, Any]], None] | None = None,
+        resume_step: int = 0,
+        restart_training: bool = False,
+        base_comm_hook: Callable | None = None,
+        base_comm_state: Any = None,
+    ) -> None:
+        """Bind parameter routing, restore optimizer state, and install DDP hooks."""
+        self.set_param_names(wrapper.named_parameters())
+        self.load_checkpoint_state(
+            state_dict,
+            outer_optimizer=outer_optimizer,
+            load_fn=load_fn,
+            resume_step=resume_step,
+            restart_training=restart_training,
+        )
+        self._attach_runtime_hooks(
+            wrapper,
+            outer_optimizer=outer_optimizer,
+            base_comm_hook=base_comm_hook,
+            base_comm_state=base_comm_state,
+        )
+
+    def _attach_runtime_hooks(
+        self,
+        wrapper: torch.nn.Module,
+        *,
+        outer_optimizer: Optimizer | None = None,
+        base_comm_hook: Callable | None = None,
+        base_comm_state: Any = None,
+    ) -> None:
+        """Install any model-level DDP communication hook."""
+        del outer_optimizer
+        if base_comm_hook is not None:
+            wrapper.register_comm_hook(base_comm_state, base_comm_hook)
+
+    def _snapshot_pre_load_state(self) -> Any:
+        """Optional pre-load snapshot consumed by :meth:`_finalize_state_load`."""
+        return None
+
+    def _load_fsdp_checkpoint(
+        self,
+        state_dict: dict[str, Any],
+        load_fn: Callable[[dict[str, Any]], None],
+    ) -> None:
+        """Supply DCP with parameter names and shard placements for cross-topology resume."""
+        groups = state_dict.get("param_groups", [])
+        states = state_dict.get("state", {})
+        schema = [
+            [
+                (tuple(g), {name: tuple(states.get(name, {})) for name in g["params"]})
+                for g in groups
+            ]
+        ]
+        dist.broadcast_object_list(schema, src=0)
+
+        if not any(keys for _, fields in schema[0] for keys in fields.values()):
+            saved_groups = [groups]
+            dist.broadcast_object_list(saved_groups, src=0)
+            self.load_state_dict({"param_groups": saved_groups[0], "state": {}})
+            return
+
+        names: dict[Any, str] = {}
+        for (_, fields), live in zip(schema[0], self.param_groups, strict=True):
+            for key, param in zip(fields, live["params"], strict=True):
+                if isinstance(key, int):
+                    param_name = self._param_name(param)
+                    if param_name is None:
+                        raise ValueError(
+                            "Call set_param_names before migrating a DDP checkpoint to FSDP2."
+                        )
+                    names[key] = param_name
+                else:
+                    names[key] = key
+
+        if groups:
+            state_dict = {
+                **state_dict,
+                "param_groups": [
+                    {**g, "params": [names[key] for key in g["params"]]} for g in groups
+                ],
+                "state": {name: states.get(key, {}) for key, name in names.items()},
+            }
+
+        def checkpoint_template(
+            opt: Optimizer, local: dict[str, Any]
+        ) -> dict[str, Any]:
+            local_states = {}
+            local_groups = []
+            for group, live, (keys, fields) in zip(
+                local["param_groups"], opt.param_groups, schema[0], strict=True
+            ):
+                local_groups.append({key: group.get(key, 0) for key in keys})
+                for pid, param, saved_name in zip(
+                    group["params"], live["params"], fields, strict=True
+                ):
+                    name = self._param_name(param)
+                    state_keys = fields.get(name, fields[saved_name])
+                    local_state = local["state"].get(pid, {})
+                    if state_keys:
+                        slots: dict[str, Any] = {}
+                        for key in state_keys:
+                            if key in local_state:
+                                slots[key] = local_state[key]
+                            elif key in self._PARAMETER_MOMENT_KEYS:
+                                dtype = (
+                                    torch.float32
+                                    if key in ("exp_avg", "exp_avg_sq")
+                                    else param.dtype
+                                )
+                                slots[key] = torch.empty_like(param, dtype=dtype)
+                            else:
+                                slots[key] = 0
+                        local_states[pid] = slots
+            return {**local, "state": local_states, "param_groups": local_groups}
+
+        handle = self.register_state_dict_post_hook(checkpoint_template)
+        try:
+            load_fn(state_dict)
+        finally:
+            handle.remove()
+
+    def load_checkpoint_state(
+        self,
+        state_dict: dict[str, Any] | None,
+        *,
+        outer_optimizer: Optimizer | None = None,
+        load_fn: Callable[[dict[str, Any]], None] | None = None,
+        resume_step: int = 0,
+        restart_training: bool = False,
+    ) -> None:
+        """Restore optimizer state across Direct, ZeRO-1, and FSDP2 topologies."""
+        if not restart_training and state_dict is None:
+            return
+        prior = self._snapshot_pre_load_state()
+        if state_dict is None and prior is None:
+            return
+
+        outer = self if outer_optimizer is None else outer_optimizer
+        wrapped = outer is not self
+        loader = outer.load_state_dict if load_fn is None else load_fn
+
+        if state_dict is not None:
+            if wrapped:
+                ordinary, protected = _split_fp32_state(
+                    state_dict, outer.param_groups, self._FP32_STATE_KEYS
+                )
+                loader(ordinary)
+                _restore_fp32_state(self, protected, self._REPLICATED_STATE_KEYS)
+                for group in self.param_groups:
+                    for p in group["params"]:
+                        if p not in self.state:
+                            continue
+                        state = self.state[p]
+                        for key, value in state.items():
+                            if (
+                                isinstance(value, torch.Tensor)
+                                and value.ndim == 0
+                                and key != "step"
+                            ):
+                                state[key] = value.to(p.device)
+                        outer.state[p] = state
+            else:
+                with self._state_dict_template_mode():
+                    if loader != self.load_state_dict and any(
+                        hasattr(p, "device_mesh")
+                        for group in self.param_groups
+                        for p in group["params"]
+                    ):
+                        self._load_fsdp_checkpoint(state_dict, loader)
+                    else:
+                        loader(state_dict)
+
+        self._finalize_state_load(
+            prior,
+            wrapper_param_groups=outer.param_groups if wrapped else None,
+            resume_step=resume_step if restart_training else None,
+            has_saved_state=state_dict is not None,
+        )
+
     def _matches_adam_pattern(self, param_name: str | None) -> bool:
         """Return whether the full parameter name contains one of ``adam_patterns``."""
         if param_name is None or not self._adam_patterns:
@@ -1071,10 +1395,110 @@ class HybridMuonOptimizer(Optimizer):
         ``(name, Parameter)`` tuples. Under ZeRO-1 this avoids gathering a
         duplicate model-sized object graph during ``consolidate_state_dict``.
         """
+        self._has_param_names = True
         self._param_name_map = {
             id(param): str(name) for name, param in named_parameters
         }
         self._routing_built = False
+
+    def _param_name(self, param: torch.Tensor) -> str | None:
+        """Return the registered runtime name of ``param``, if any."""
+        return self._param_name_map.get(id(param))
+
+    def _iter_muon_param_specs(
+        self,
+        param_groups: Sequence[dict[str, Any]],
+        module_param_names: Mapping[int, str] | None = None,
+    ) -> list[tuple[torch.nn.Parameter, tuple[int, int, int]]]:
+        """Return ``(param, (batch, rows, cols))`` for trainable Muon-routed parameters."""
+        specs: list[tuple[torch.nn.Parameter, tuple[int, int, int]]] = []
+        for group in param_groups:
+            mode = str(group.get("muon_mode", self.defaults["muon_mode"]))
+            for param in group["params"]:
+                pid = id(param)
+                if not param.requires_grad:
+                    continue
+                if module_param_names is not None and pid not in module_param_names:
+                    continue
+                if self._has_param_names:
+                    fallback = (
+                        f"module.{module_param_names[pid]}"
+                        if module_param_names is not None
+                        else None
+                    )
+                    name = self._param_name_map.get(pid, fallback)
+                else:
+                    name = None
+                if get_adam_route(name) != "muon" or self._matches_adam_pattern(name):
+                    continue
+                shape = get_effective_shape(param.shape)
+                spec = get_matrix_view_shape(shape, mode)
+                if spec is not None:
+                    specs.append((param, spec))
+        return specs
+
+    @contextmanager
+    def _state_dict_template_mode(self) -> Iterator[None]:
+        """Defer post-load finalization and suppress synthetic clock keys during DCP setup."""
+        prev = self._defer_state_finalize
+        self._defer_state_finalize = True
+        try:
+            yield
+        finally:
+            self._defer_state_finalize = prev
+
+    def state_dict(self) -> dict[str, Any]:
+        """Save each Adam owner's clock before ZeRO consolidates the shards."""
+        saved = super().state_dict()
+        if self._defer_state_finalize:
+            return saved
+        for group in saved["param_groups"]:
+            if "beta1_pow_device" not in group or "beta2_pow_device" not in group:
+                continue
+            for pid in group["params"]:
+                state = saved["state"].get(pid, {})
+                if "exp_avg" in state and "bias_correction1" not in state:
+                    saved["state"][pid] = {
+                        **state,
+                        "bias_correction1": (1.0 - group["beta1_pow_device"])
+                        .detach()
+                        .clone(),
+                        "bias_correction2": (1.0 - group["beta2_pow_device"])
+                        .detach()
+                        .clone(),
+                    }
+        return saved
+
+    def _finalize_state_load(
+        self,
+        prior_configs: Any = None,
+        *,
+        wrapper_param_groups: list[dict[str, Any]] | None = None,
+        resume_step: int | None = None,
+        has_saved_state: bool = True,
+    ) -> None:
+        """Synchronize group device tensors and invalidate captured runtime state."""
+        del prior_configs, resume_step, has_saved_state
+        for idx, group in enumerate(self.param_groups):
+            full_group = (
+                group if wrapper_param_groups is None else wrapper_param_groups[idx]
+            )
+            if full_group["params"]:
+                device = full_group["params"][0].device
+                for key, dtype in self._GROUP_TENSOR_DTYPES.items():
+                    if key in group:
+                        group[key] = torch.as_tensor(
+                            group[key], device=device, dtype=dtype
+                        ).clone()
+            if wrapper_param_groups is not None:
+                full_group.update(
+                    {key: value for key, value in group.items() if key != "params"}
+                )
+        self._routing_built = False
+        self._adam_signature = None
+        self._per_parameter_adam_clock = False
+        self._bias_corrections_migrated = False
+        self._clear_cuda_graphs()
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """
@@ -1085,11 +1509,13 @@ class HybridMuonOptimizer(Optimizer):
         state_dict : dict[str, Any]
             Optimizer state returned by :meth:`state_dict`.
         """
-        super().load_state_dict(state_dict)
-        self._adam_signature = None
-        self._per_parameter_adam_clock = False
-        self._bias_corrections_migrated = False
-        self._clear_cuda_graphs()
+        ordinary, protected = _split_fp32_state(
+            state_dict, self.param_groups, self._FP32_STATE_KEYS
+        )
+        super().load_state_dict(ordinary)
+        _restore_fp32_state(self, protected, self._REPLICATED_STATE_KEYS)
+        if not self._defer_state_finalize:
+            self._finalize_state_load()
 
     def _clear_cuda_graphs(self) -> None:
         """Discard captures whose tensor addresses or routing may be stale."""
@@ -1179,9 +1605,7 @@ class HybridMuonOptimizer(Optimizer):
                 or magma_score.numel() != bs
                 or magma_score.device != param.device
             ):
-                magma_score = torch.full(
-                    (bs,), 0.5, dtype=torch.float32, device=param.device
-                )
+                magma_score = param.new_full((bs,), 0.5, dtype=torch.float32)
                 state["magma_score"] = magma_score
             elif magma_score.dtype != torch.float32:
                 magma_score = magma_score.to(dtype=torch.float32, device=param.device)
@@ -1284,12 +1708,7 @@ class HybridMuonOptimizer(Optimizer):
             or magma_score.numel() != batch_size
             or magma_score.device != param.device
         ):
-            magma_score = torch.full(
-                (batch_size,),
-                0.5,
-                dtype=torch.float32,
-                device=param.device,
-            )
+            magma_score = param.new_full((batch_size,), 0.5, dtype=torch.float32)
             state["magma_score"] = magma_score
         elif magma_score.dtype != torch.float32:
             magma_score = magma_score.to(dtype=torch.float32, device=param.device)
@@ -1399,12 +1818,7 @@ class HybridMuonOptimizer(Optimizer):
                 or magma_score.numel() != batch_size
                 or magma_score.device != param.device
             ):
-                magma_score = torch.full(
-                    (batch_size,),
-                    0.5,
-                    dtype=torch.float32,
-                    device=param.device,
-                )
+                magma_score = param.new_full((batch_size,), 0.5, dtype=torch.float32)
                 state["magma_score"] = magma_score
             elif magma_score.dtype != torch.float32:
                 magma_score = magma_score.to(dtype=torch.float32, device=param.device)
@@ -1469,6 +1883,7 @@ class HybridMuonOptimizer(Optimizer):
         magma_scales_map: dict[int, torch.Tensor],
         out_params: list[torch.Tensor],
         out_deltas: list[torch.Tensor],
+        group_ctx: Any = None,
     ) -> None:
         """Column-pad merge across rectangular buckets sharing the same min_dim.
 
@@ -1585,6 +2000,8 @@ class HybridMuonOptimizer(Optimizer):
                 # Un-transpose back to original (rows, cols) orientation.
                 if was_transposed:
                     orth_slice = orth_slice.transpose(-2, -1)
+
+                orth_slice = self._postprocess_muon_orth(entry, orth_slice, group_ctx)
 
                 # Per-entry scale (depends on original max(rows, cols)).
                 orig_rows, orig_cols = entry["rows"], entry["cols"]
@@ -1933,23 +2350,32 @@ class HybridMuonOptimizer(Optimizer):
             self._step_impl(None)
             return loss
 
+        self._run_graph_step(signature, grads, device)
+        return loss
+
+    def _run_graph_step(
+        self,
+        signature: _GradientSignature,
+        grads: tuple[torch.Tensor, ...],
+        device: torch.device,
+    ) -> None:
+        """Execute one CUDA-graph-accelerated step for ``signature``."""
         graph_step = self._graphs.get(signature)
         if graph_step is not None:
             torch._foreach_copy_(graph_step.static_grads, grads)
             graph_step.graph.replay()
-            return loss
+            return
 
         warmups = self._graph_warmups.get(signature, 0)
         if warmups < CUDA_GRAPH_WARMUP_STEPS:
             self._graph_warmups[signature] = warmups + 1
             self._step_impl(None)
-            return loss
+            return
 
         graph_step = self._capture_cuda_graph(signature, grads, device)
         self._graphs[signature] = graph_step
         self._graph_warmups.pop(signature)
         graph_step.graph.replay()
-        return loss
 
     def _graph_supported(self, device: torch.device) -> bool:
         """Whether the whole-step CUDA graph serves this configuration."""
@@ -2052,7 +2478,7 @@ class HybridMuonOptimizer(Optimizer):
                 )
                 if has_adam_state and beta1_pow is None:
                     raise RuntimeError("HybridMuon Adam state is missing its clock")
-                if beta1_pow is not None:
+                if beta1_pow is not None and group["params"]:
                     device = group["params"][0].device
                     group["beta1_pow_device"] = torch.as_tensor(
                         beta1_pow, dtype=torch.float32, device=device
@@ -2165,6 +2591,35 @@ class HybridMuonOptimizer(Optimizer):
                 self._step_impl(grad_map)
 
         return _CudaGraphStep(graph=graph, static_grads=static_grads_tuple)
+
+    def _before_muon_group(self, group: dict[str, Any]) -> Any:
+        """Optional per-group hook executed before active Muon updates."""
+        return None
+
+    def _compute_group_muon_updates(
+        self,
+        group: dict[str, Any],
+        active_entries: list[tuple[dict[str, Any], torch.Tensor]],
+        muon_grads: list[torch.Tensor],
+        muon_momentum_buffers: list[torch.Tensor],
+        group_ctx: Any,
+    ) -> list[torch.Tensor]:
+        """Compute Muon pre-orthogonalization updates for one parameter group."""
+        return _compute_muon_nesterov_updates(
+            gradients=muon_grads,
+            momentum_buffers=muon_momentum_buffers,
+            momentum=float(group["momentum"]),
+            use_foreach=self._use_foreach,
+        )
+
+    def _postprocess_muon_orth(
+        self,
+        entry: dict[str, Any],
+        orth_slice: torch.Tensor,
+        group_ctx: Any,
+    ) -> torch.Tensor:
+        """Optional post-orthogonalization transform for one Muon entry."""
+        return orth_slice
 
     def _step_impl(self, grad_map: dict[int, torch.Tensor] | None) -> None:
         """Run one optimization update over every parameter group.
@@ -2306,15 +2761,18 @@ class HybridMuonOptimizer(Optimizer):
                     muon_params_for_decay, 1.0 - lr_device * weight_decay
                 )
 
+            group_ctx = self._before_muon_group(group)
+
             if not active_entries:
                 continue
 
             # === Step 3.3. Momentum update (Nesterov) ===
-            muon_updates = _compute_muon_nesterov_updates(
-                gradients=muon_grads,
-                momentum_buffers=muon_momentum_buffers,
-                momentum=momentum,
-                use_foreach=self._use_foreach,
+            muon_updates = self._compute_group_muon_updates(
+                group=group,
+                active_entries=active_entries,
+                muon_grads=muon_grads,
+                muon_momentum_buffers=muon_momentum_buffers,
+                group_ctx=group_ctx,
             )
 
             # === Step 3.4. Bucket by (rows, cols, device, dtype) ===
@@ -2399,6 +2857,7 @@ class HybridMuonOptimizer(Optimizer):
                     magma_scales_map=magma_scales_map,
                     out_params=muon_apply_params,
                     out_deltas=muon_apply_deltas,
+                    group_ctx=group_ctx,
                 )
 
             # --- 3.6b  Square buckets → standard / flash NS path ---
@@ -2440,11 +2899,13 @@ class HybridMuonOptimizer(Optimizer):
                 else:
                     orthogonalized = _batched_newton_schulz_orth(all_updates)
 
-                orthogonalized.mul_(scale)
-
                 for idx, (entry, _, _, _) in enumerate(bucket_entries):
                     off, bs = entry_slices[idx]
                     orth_slice = orthogonalized[off : off + bs]
+                    orth_slice = self._postprocess_muon_orth(
+                        entry, orth_slice, group_ctx
+                    )
+                    orth_slice = orth_slice * scale
                     magma_scale = magma_scales_map.get(id(entry["param"]))
                     if magma_scale is not None:
                         orth_slice = orth_slice * magma_scale.view(bs, 1, 1).to(

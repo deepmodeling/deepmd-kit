@@ -484,6 +484,22 @@ class DistributedTraining:
 
         return place(labels, label_axes), place(inputs, input_axes)
 
+    def prepare_per_device_batch(
+        self,
+        labels: dict[str, Any],
+        inputs: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Shard axis-0 stacked per-device graph batches across ``self.mesh``."""
+        sharding = self.data_sharding(0)
+
+        def place(values: dict[str, Any]) -> dict[str, Any]:
+            return {
+                key: None if value is None else jax.device_put(value, sharding)
+                for key, value in values.items()
+            }
+
+        return place(labels), place(inputs)
+
     def _pad_graph_batch(
         self,
         labels: dict[str, Any],
