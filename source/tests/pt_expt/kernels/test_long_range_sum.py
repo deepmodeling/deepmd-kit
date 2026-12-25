@@ -387,6 +387,73 @@ def test_mesh_virial_is_the_strain_derivative(kernel_name: str) -> None:
     )
 
 
+@pytest.mark.parametrize("mesh_backend", ["bspline", "midtown", "slab"])
+def test_rows_without_charge_change_nothing(
+    mesh_backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows the caller does not own carry no charge and change no output.
+
+    A decomposed frame hands the operator its ghost rows too, marked with
+    ``node_mask == False`` and a zero charge.  The total-charge constraint
+    counts the charged nodes and divides by that count, the frame moment sum
+    runs over them, and the share of the k-space virial belongs to them, so
+    appending such rows must leave every output unchanged -- in particular the
+    frame virial, which the caller forms by summing the per-node shares over
+    every row of the node axis.  The slab solve takes the same arrays, with the
+    frame boundaries of the caller, so the environment switch runs it here on
+    one domain.
+    """
+    system = _system([120], 1, 0, 21, -1.0)
+    coord, charge, node_mask, n_node, total_charge = system
+    # An orthogonal cell: the slab solve of one domain takes those only.
+    box = torch.eye(3, dtype=torch.float64).reshape(1, 9) * 12.0
+    kernel = KERNELS["sog"]()
+    if mesh_backend == "slab":
+        monkeypatch.setenv("SOG_MIDTOWN_SLAB", "1")
+        mesh = "midtown"
+    else:
+        monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+        mesh = mesh_backend
+    kwargs = {
+        "kernel": kernel,
+        "channel": 0,
+        "prefactor": COULOMB_CONSTANT,
+        "box": box,
+        "order": 6,
+        "spacing": 0.6,
+        "mesh_backend": mesh,
+    }
+    plain = latent_charge_sum(*system, **kwargs)
+
+    ghosts = 37
+    extra_coord = (
+        torch.rand(
+            ghosts, 3, generator=torch.Generator().manual_seed(3), dtype=torch.float64
+        )
+        * 12.0
+        - 1.0
+    )
+    mixed = (
+        torch.cat([coord, extra_coord.to(coord.device)]),
+        torch.cat([charge, torch.zeros(ghosts, 1, dtype=charge.dtype, device="cuda")]),
+        torch.cat([node_mask, torch.zeros(ghosts, dtype=torch.bool, device="cuda")]),
+        torch.tensor([n_node[0].item() + ghosts], dtype=torch.int64, device="cuda"),
+        total_charge,
+    )
+    haunted = latent_charge_sum(*mixed, **kwargs)
+
+    n = coord.shape[0]
+    for name, before, after in zip(NAMES, plain, haunted, strict=True):
+        before = before.detach().to(torch.float64)
+        after = after.detach().to(torch.float64)
+        scale = max(float(before.abs().max()), 1e-12)
+        error = float((after[:n] - before).abs().max()) / scale
+        assert error < 1e-6, f"{mesh_backend}: {name} moved by {error:.3e}"
+    # The rows without charge own nothing: their energy and virial are zero.
+    assert torch.all(haunted[0][n:] == 0)
+    assert torch.all(haunted[3][n:] == 0)
+
+
 @pytest.mark.parametrize("order", [2, 3, 5, 7, 9, 10, 11, 12])
 def test_mesh_orders(order: int) -> None:
     """Every B-spline order agrees with the mesh evaluation of training.
@@ -549,3 +616,314 @@ def test_mixed_frames_are_rejected() -> None:
     box[1] = 0.0
     with pytest.raises(RuntimeError, match="periodic"):
         latent_charge_sum(*system, KERNELS["les"](), 0, COULOMB_CONSTANT, box=box)
+
+
+@pytest.mark.parametrize(
+    ("mesh_backend", "force_mode"),
+    [
+        ("midtown", "ad"),
+        ("midtown", "ik"),
+        ("quads", "ad"),
+        ("quads", "ik"),
+    ],
+)
+def test_midtown_variable_cell_cache_has_no_history_dependence(
+    mesh_backend: str,
+    force_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Fixed-mesh variable-cell calls rebuild on cell change and reuse on exact match.
+
+    Warm-priming at 23.988 A or 24.012 A (5e-4 drift, same 24^3 grid at
+    1.08 A spacing) and then evaluating the identical 24.0 A cube must match
+    a fresh 24.0 A evaluation bit for bit in energy, forces, charge gradient,
+    and virial, while a repeated identical 24.0 A call reuses the cache.
+    """
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    monkeypatch.setenv("SOG_MIDTOWN_DEBUG", "1")
+    length = 24.0
+    spacing = 1.08
+    n_atoms = 192
+    gen = torch.Generator(device="cpu").manual_seed(42)
+    coord = (torch.rand(n_atoms, 3, generator=gen, dtype=torch.float64) * length).cuda()
+    charge = torch.randn(n_atoms, 1, generator=gen, dtype=torch.float32).cuda()
+    charge = charge - charge.mean()
+    mask = torch.ones(n_atoms, dtype=torch.bool, device="cuda")
+    n_node = torch.tensor([n_atoms], dtype=torch.long, device="cuda")
+    total = torch.zeros(1, dtype=torch.float64, device="cuda")
+    kernel = SOGKernel(
+        amplitude=[0.7, -0.2, 0.1], width=[1.2, 2.2, 4.0], precision="float32"
+    ).to("cuda")
+
+    def cube(side: float) -> torch.Tensor:
+        return torch.tensor(
+            [[side, 0.0, 0.0, 0.0, side, 0.0, 0.0, 0.0, side]], dtype=torch.float64
+        )
+
+    for side in (23.988, length, 24.012):
+        assert _mesh_sizes(cube(side), spacing) == [(24, 24, 24)]
+
+    def run(side: float) -> tuple[torch.Tensor, ...]:
+        return latent_charge_sum(
+            coord,
+            charge,
+            mask,
+            n_node,
+            total,
+            kernel,
+            0,
+            COULOMB_CONSTANT,
+            box=cube(side),
+            order=6,
+            spacing=spacing,
+            mesh_backend=mesh_backend,
+            force_mode=force_mode,
+        )
+
+    # Force a fresh rebuild at 24.0 A by resetting the cached grid to 20^3 first.
+    run(20.0)
+    capfd.readouterr()
+    fresh = run(length)
+    assert "rebuild grid 24x24x24" in capfd.readouterr().err
+
+    # Repeated identical 24.0 A cell must reuse the cached table (no rebuild).
+    repeated = run(length)
+    assert "rebuild grid" not in capfd.readouterr().err
+    for got, ref in zip(repeated, fresh, strict=True):
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    # Warm-priming at 23.988 A and 24.012 A (same 24^3 mesh) must rebuild on
+    # returning to 24.0 A and match the fresh evaluation bit for bit.
+    for prime_length in (23.988, 24.012):
+        run(20.0)
+        run(prime_length)
+        capfd.readouterr()
+        warm = run(length)
+        assert "rebuild grid 24x24x24" in capfd.readouterr().err
+        for got, ref in zip(warm, fresh, strict=True):
+            torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mesh_backend", ["midtown", "quads"])
+def test_midtown_multiframe_virial_is_per_frame(
+    mesh_backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a multi-frame batch, ``virial[f]`` equals frame ``f``'s atomic virial sum."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    n_node = [48, 72]
+    system = _system(n_node, 1, 0, 17, 0.0)
+    coord, charge, node_mask, n_node_t, total_charge = system
+    box = torch.tensor(
+        [
+            [12.0, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 12.0],
+            [14.0, 0.0, 0.0, 0.0, 14.0, 0.0, 0.0, 0.0, 14.0],
+        ],
+        dtype=torch.float64,
+    )
+    kernel = KERNELS["sog"]().to("cuda")
+    kwargs = {
+        "kernel": kernel,
+        "channel": 0,
+        "prefactor": COULOMB_CONSTANT,
+        "order": 6,
+        "spacing": 0.6,
+        "mesh_backend": mesh_backend,
+    }
+    batched = latent_charge_sum(*system, box=box, **kwargs)
+    offsets = [(0, n_node[0]), (n_node[0], sum(n_node))]
+    for f, (begin, end) in enumerate(offsets):
+        single = latent_charge_sum(
+            coord[begin:end],
+            charge[begin:end],
+            node_mask[begin:end],
+            n_node_t[f : f + 1],
+            total_charge[f : f + 1],
+            box=box[f : f + 1],
+            **kwargs,
+        )
+        torch.testing.assert_close(
+            batched[4][f : f + 1].double(),
+            single[4].double(),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        torch.testing.assert_close(
+            batched[4][f].double(),
+            batched[3][begin:end].double().sum(0),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+
+@pytest.mark.parametrize("mesh_backend", ["midtown", "quads"])
+def test_midtown_single_frame_ignores_trailing_padding(
+    mesh_backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Trailing padding rows past ``n_node_per_frame[0]`` are excluded even if masked True."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    n_real = 48
+    padding = 8
+    system = _system([n_real], 1, padding, 23, 0.0)
+    coord, charge, node_mask, n_node_t, total_charge = system
+    # Mark trailing padding rows True so only n_node_per_frame[0] excludes them.
+    node_mask = node_mask.clone()
+    node_mask[n_real:] = True
+    box = torch.tensor(
+        [[12.0, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 12.0]], dtype=torch.float64
+    )
+    kernel = KERNELS["sog"]().to("cuda")
+    kwargs = {
+        "kernel": kernel,
+        "channel": 0,
+        "prefactor": COULOMB_CONSTANT,
+        "box": box,
+        "order": 6,
+        "spacing": 0.6,
+        "mesh_backend": mesh_backend,
+    }
+    padded = latent_charge_sum(
+        coord, charge, node_mask, n_node_t, total_charge, **kwargs
+    )
+    plain = latent_charge_sum(
+        coord[:n_real],
+        charge[:n_real],
+        node_mask[:n_real],
+        n_node_t,
+        total_charge,
+        **kwargs,
+    )
+    for got, ref in zip(padded[:4], plain[:4], strict=True):
+        torch.testing.assert_close(got[:n_real], ref, rtol=0, atol=0)
+        assert torch.all(got[n_real:] == 0)
+    torch.testing.assert_close(padded[4], plain[4], rtol=0, atol=0)
+
+
+def test_midtown_cuda_coefficient_mutation_rebuilds_green(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-place mutation of CUDA kernel coefficients updates midtown Green tables."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    system = _system([64], 1, 0, 29, 0.0)
+    box = torch.tensor(
+        [[12.0, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 12.0]], dtype=torch.float64
+    )
+    kernel = SOGKernel(
+        amplitude=[0.7, -0.2, 0.1], width=[1.0, 2.0, 3.5], precision="float32"
+    ).to("cuda")
+    first = latent_charge_sum(
+        *system,
+        kernel,
+        0,
+        COULOMB_CONSTANT,
+        box=box,
+        order=6,
+        spacing=0.6,
+        mesh_backend="midtown",
+    )
+    with torch.no_grad():
+        kernel.amplitude.mul_(2.0)
+    second = latent_charge_sum(
+        *system,
+        kernel,
+        0,
+        COULOMB_CONSTANT,
+        box=box,
+        order=6,
+        spacing=0.6,
+        mesh_backend="midtown",
+    )
+    torch.testing.assert_close(
+        second[0].double(), 2.0 * first[0].double(), rtol=1e-5, atol=1e-5
+    )
+
+
+@pytest.mark.parametrize("mesh_backend", ["midtown", "quads"])
+def test_midtown_non_periodic_accepts_cpu_coefficient(
+    mesh_backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-periodic calls with midtown/quads move CPU kernel coefficients to CUDA."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    system = _system([32], 1, 0, 31, 0.0)
+    kernel = KERNELS["sog"]()  # CPU parameters
+    actual = latent_charge_sum(
+        *system,
+        kernel,
+        0,
+        COULOMB_CONSTANT,
+        box=None,
+        order=6,
+        spacing=0.6,
+        mesh_backend=mesh_backend,
+    )
+    expected = _reference_of(system, kernel, 0, box=None, order=6, spacing=0.6)
+    _assert_close(actual, expected)
+
+
+def test_non_periodic_stays_on_direct_path_when_slab_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-periodic calls ignore SOG_MIDTOWN_SLAB=1 and evaluate via direct_sum."""
+    monkeypatch.setenv("SOG_MIDTOWN_SLAB", "1")
+    system = _system([32], 1, 0, 37, 0.0)
+    kernel = KERNELS["sog"]().to("cuda")
+    actual = latent_charge_sum(
+        *system,
+        kernel,
+        0,
+        COULOMB_CONSTANT,
+        box=None,
+        order=6,
+        spacing=0.6,
+        mesh_backend="midtown",
+    )
+    expected = _reference_of(system, kernel, 0, box=None, order=6, spacing=0.6)
+    _assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("force_mode", ["ad", "ik"])
+def test_slab_path_ignores_trailing_padding(
+    force_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-rank slab (AD/ik) path excludes trailing padding rows."""
+    monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
+    monkeypatch.delenv("SOG_MIDTOWN_DIST", raising=False)
+    monkeypatch.delenv("SOG_SLAB_IK", raising=False)
+    monkeypatch.setenv("SOG_MIDTOWN_SLAB", "1")
+    if force_mode == "ik":
+        monkeypatch.setenv("SOG_SLAB_IK", "1")
+    n_real = 48
+    padding = 8
+    system = _system([n_real], 1, padding, 41, 0.0)
+    coord, charge, node_mask, n_node_t, total_charge = system
+    node_mask = node_mask.clone()
+    node_mask[n_real:] = True
+    box = torch.tensor(
+        [[12.0, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 12.0]], dtype=torch.float64
+    )
+    kernel = KERNELS["sog"]().to("cuda")
+    kwargs = {
+        "kernel": kernel,
+        "channel": 0,
+        "prefactor": COULOMB_CONSTANT,
+        "box": box,
+        "order": 6,
+        "spacing": 0.6,
+        "mesh_backend": "midtown",
+        "force_mode": force_mode,
+    }
+    padded = latent_charge_sum(
+        coord, charge, node_mask, n_node_t, total_charge, **kwargs
+    )
+    plain = latent_charge_sum(
+        coord[:n_real],
+        charge[:n_real],
+        node_mask[:n_real],
+        n_node_t,
+        total_charge,
+        **kwargs,
+    )
+    for got, ref in zip(padded[:4], plain[:4], strict=True):
+        torch.testing.assert_close(got[:n_real], ref, rtol=1e-6, atol=1e-6)
+        assert torch.all(got[n_real:] == 0)
+    torch.testing.assert_close(padded[4], plain[4], rtol=1e-6, atol=1e-6)

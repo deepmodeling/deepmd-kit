@@ -2,6 +2,7 @@
 """Primitives of the long-range modules: pair topology, kernels and constraint."""
 
 import itertools
+import math
 import pathlib
 
 import numpy as np
@@ -22,6 +23,11 @@ from deepmd.dpmodel.long_range import (
     LatentChargeLongRange,
     LESKernel,
     SOGKernel,
+)
+from deepmd.dpmodel.long_range.kernel import (
+    SOG_DEFAULT_BASE_WIDTH,
+    SOG_DEFAULT_M,
+    SOG_DEFAULT_WIDTH_RATIO,
 )
 from deepmd.dpmodel.model.model import (
     get_model,
@@ -146,10 +152,21 @@ def test_sog_kernel_closed_form_and_defaults() -> None:
     np.testing.assert_allclose(
         default.amplitude, np.sqrt(2 / np.pi) * np.log(1.5) / np.array([2.0, 3.0, 4.5])
     )
-    # The default kernel exerts the Coulomb force, r^2 K'(r) = -1, between a
-    # few times its first width and a fraction of its widest one.
+    # The default ladder is the SOG library one: M bands from the canonical
+    # base width, each the previous one times b.
     default = SOGKernel()
-    r = np.geomspace(6.5, 150.0, 200)
+    widths = np.exp(default.log_width)
+    np.testing.assert_allclose(
+        widths,
+        SOG_DEFAULT_BASE_WIDTH * SOG_DEFAULT_WIDTH_RATIO ** np.arange(widths.size),
+    )
+    assert widths.size == SOG_DEFAULT_M
+    # The default kernel exerts the Coulomb force, r^2 K'(r) = -1, between a
+    # few times its first width and a fraction of its widest one.  The reach of
+    # the ladder grows with its band count, so the range is derived from the
+    # kernel rather than hard coded: at M = 7 it is [6.5, 14.3] A, at M = 12
+    # [6.5, 164] A.  Inside it the force matches 1/r to better than 0.4 %.
+    r = np.geomspace(3.0 * widths[0], 0.35 * widths[-1], 200)
     step = 1e-4 * r
     slope = (default((r + step) ** 2) - default((r - step) ** 2)) / (2 * step)
     np.testing.assert_allclose(r**2 * slope, -1.0, rtol=0, atol=5e-3)
@@ -969,9 +986,29 @@ def test_pme_mesh_follows_the_cells_of_the_batch() -> None:
         long_range, coord, np.array([4, 5]), 2.0 * _cells(), atype
     )
     spacing = long_range.mesh_spacing()
-    assert spacing == pytest.approx(
-        0.75 * np.pi / long_range.kernel.kspace_cutoff(long_range.kspace_tolerance)
+    # The module sizes the mesh from the measured error law of its own backend
+    # and spline order, not from the legacy ``0.75 pi / k_max`` fraction: assert
+    # it is exactly that law evaluated at the module's own parameters.
+    from deepmd.dpmodel.long_range import (
+        grid_rule,
     )
+
+    expected = grid_rule.spacing(
+        long_range.mesh_backend,
+        long_range.effective_order(),
+        long_range._sigma_min(),
+        long_range._k_max(),
+        grid_rule.DEFAULT_ACCURACY,
+        force_mode=long_range.force_mode,
+    )
+    if long_range.mesh_backend == "bspline" and long_range.effective_order() >= 8:
+        # The PME model applies a Nyquist-fraction cap to the order-8
+        # extrapolation of the measured law (see LatentChargeLongRange).
+        expected = min(expected, 0.75 * math.pi / long_range._k_max())
+    assert spacing == pytest.approx(expected)
+    # The spacing the rule selects is what an artifact records for the
+    # reciprocal-space topology; LAMMPS sizes its mesh from that metadata.
+    assert long_range.topology_params()["pme_mesh"]["spacing"] == pytest.approx(spacing)
     for topologies, box in ((small, _cells()[:1]), (large, 2.0 * _cells())):
         mesh = topologies["pme_mesh"]
         dims = tuple(m.shape[0] for m in (mesh.mode_1, mesh.mode_2, mesh.mode_3))
@@ -998,6 +1035,13 @@ def test_pme_mode_configuration() -> None:
             )
     # every periodic mode takes them: a frozen model evaluates on the mesh
     assert _periodic_long_range(pme_spacing=1.0).mesh_spacing() == 1.0
+    # An explicit accuracy wins over an explicit spacing: both requests go
+    # through the measured error law, and the spacing only stands in when the
+    # accuracy is left at its default.
+    accuracy_only = _periodic_long_range(pme_accuracy=2e-5).mesh_spacing()
+    both = _periodic_long_range(pme_accuracy=2e-5, pme_spacing=1.0).mesh_spacing()
+    assert both == pytest.approx(accuracy_only)
+    assert both < 1.0
     assert _periodic_long_range().pme_order == 8
     with pytest.raises(ValueError, match="pme_order"):
         _pme_long_range(pme_order=1)
@@ -1020,3 +1064,277 @@ def test_pme_round_trip() -> None:
     assert restored.pme_spacing == 1.0
     # the default order is recorded too, so that it survives a change of default
     assert _periodic_long_range().serialize()["pme_order"] == 8
+
+
+def test_mesh_spacing_threads_the_force_mode() -> None:
+    """Default energy sizing shares one grid across AD/ik; force sizing separates them.
+
+    Under the default ``pme_accuracy_metric="energy"`` (k-space-normalised
+    ``|dE| / |E_k|``), ``ad`` and ``ik`` receive the same grid spacing from
+    ``ENERGY_RULE``.  Under ``pme_accuracy_metric="force"``, the module sizes
+    from ``FORCE_RULE`` (AD) or ``IK_FORCE_RULE`` (ik), so AD is strictly finer
+    than ik and both differ from the energy-sized grid.
+    """
+    from deepmd.dpmodel.long_range import (
+        grid_rule,
+    )
+
+    ad_energy = _pme_long_range(mesh_backend="midtown", force_mode="ad")
+    ik_energy = _pme_long_range(mesh_backend="midtown", force_mode="ik")
+    expected_energy = grid_rule.spacing(
+        "midtown",
+        ad_energy.effective_order(),
+        ad_energy._sigma_min(),
+        ad_energy._k_max(),
+        grid_rule.DEFAULT_ACCURACY,
+        force_mode="ad",
+        metric="energy",
+    )
+    assert ad_energy.mesh_spacing() == pytest.approx(expected_energy)
+    assert ik_energy.mesh_spacing() == pytest.approx(ad_energy.mesh_spacing())
+
+    ad_force = _pme_long_range(
+        mesh_backend="midtown", force_mode="ad", pme_accuracy_metric="force"
+    )
+    ik_force = _pme_long_range(
+        mesh_backend="midtown", force_mode="ik", pme_accuracy_metric="force"
+    )
+    expected_ad_force = grid_rule.spacing(
+        "midtown",
+        ad_force.effective_order(),
+        ad_force._sigma_min(),
+        ad_force._k_max(),
+        grid_rule.DEFAULT_ACCURACY,
+        force_mode="ad",
+        metric="force",
+    )
+    expected_ik_force = grid_rule.spacing(
+        "midtown",
+        ik_force.effective_order(),
+        ik_force._sigma_min(),
+        ik_force._k_max(),
+        grid_rule.DEFAULT_ACCURACY,
+        force_mode="ik",
+        metric="force",
+    )
+    assert ad_force.mesh_spacing() == pytest.approx(expected_ad_force)
+    assert ik_force.mesh_spacing() == pytest.approx(expected_ik_force)
+    assert ad_force.mesh_spacing() < ik_force.mesh_spacing() < ad_energy.mesh_spacing()
+
+
+def test_model_config_distinguishes_energy_and_force_grid_metrics() -> None:
+    """Normal model configuration routes pme_accuracy_metric to ENERGY_RULE vs FORCE_RULE/IK_FORCE_RULE."""
+    from types import (
+        SimpleNamespace,
+    )
+
+    from deepmd.dpmodel.long_range import (
+        grid_rule,
+    )
+
+    args = long_range_args()
+    descriptor = SimpleNamespace(
+        get_dim_out=lambda: 4,
+        get_ntypes=lambda: 2,
+        get_rcut=lambda: 6.0,
+        mixed_types=lambda: False,
+    )
+    fitting = SimpleNamespace(
+        activation_function="tanh",
+        resnet_dt=True,
+        precision="float64",
+        dim_case_embd=0,
+        use_aparam_as_mask=False,
+        get_dim_fparam=lambda: 0,
+        get_dim_aparam=lambda: 0,
+        get_default_fparam=lambda: None,
+        get_type_map=lambda: ["O", "H"],
+    )
+
+    def build(force_mode: str, metric: str | None = None) -> LatentChargeLongRange:
+        raw: dict = {
+            "type": "latent_charge",
+            "periodic": True,
+            "mesh_backend": "midtown",
+            "force_mode": force_mode,
+            "pme_order": 6,
+            "pme_accuracy": 1e-4,
+            "kernel": {"type": "sog", "width": [1.2, 2.4], "amplitude": [0.7, 0.3]},
+        }
+        if metric is not None:
+            raw["pme_accuracy_metric"] = metric
+        cfg = args.normalize_value(raw, trim_pattern="_*")
+        return LatentChargeLongRange.from_config(cfg, descriptor, fitting)
+
+    ad_default = build("ad")
+    ik_default = build("ik")
+    ad_force = build("ad", "force")
+    ik_force = build("ik", "force")
+
+    assert ad_default.pme_accuracy_metric == "energy"
+    assert ad_default.mesh_spacing() == pytest.approx(ik_default.mesh_spacing())
+    assert ad_default.mesh_spacing() == pytest.approx(
+        grid_rule.spacing("midtown", 6, 1.2, ad_default._k_max(), 1e-4, metric="energy")
+    )
+    assert ad_force.mesh_spacing() == pytest.approx(
+        grid_rule.spacing(
+            "midtown", 6, 1.2, ad_force._k_max(), 1e-4, force_mode="ad", metric="force"
+        )
+    )
+    assert ik_force.mesh_spacing() == pytest.approx(
+        grid_rule.spacing(
+            "midtown", 6, 1.2, ik_force._k_max(), 1e-4, force_mode="ik", metric="force"
+        )
+    )
+    assert ad_force.mesh_spacing() < ik_force.mesh_spacing() < ad_default.mesh_spacing()
+
+    # Round-trip preserves pme_accuracy_metric="force".
+    record = ad_force.serialize()
+    assert record["pme_accuracy_metric"] == "force"
+    restored = LatentChargeLongRange.deserialize(record)
+    assert restored.pme_accuracy_metric == "force"
+    assert restored.mesh_spacing() == pytest.approx(ad_force.mesh_spacing())
+
+    with pytest.raises(ValueError, match="pme_accuracy_metric"):
+        _periodic_long_range(pme_accuracy_metric="virial")
+
+
+@pytest.mark.parametrize("n", [6, 10, 20])
+def test_ellipsoid_grid_packs_fewer_slots_than_fixed(n: int) -> None:
+    """The packed ellipsoid holds the same sphere in at least 1.8x fewer slots."""
+    from deepmd.dpmodel.utils.neighbor_graph.reciprocal_graph import (
+        build_ellipsoid_k_grid,
+        build_fixed_k_grid,
+    )
+
+    cell = np.array([[[8.0, 0.0, 0.0], [0.0, 8.0, 0.0], [0.0, 0.0, 8.0]]])
+    coord = np.zeros((1, 3))
+    n_node = np.array([1])
+    k_max = 2.0 * np.pi * n / 8.0
+    fixed = build_fixed_k_grid(cell, [n, n, n], k_max, coord, n_node)
+    packed = build_ellipsoid_k_grid(cell, k_max, coord, n_node, [n, n, n])
+    # The same physical cutoff: both keep every point of the sphere.
+    assert int(np.sum(fixed.mask)) == int(np.sum(packed.mask))
+    # But the packed grid allocates far fewer slots.
+    assert fixed.mask.size / packed.mask.size >= 1.8
+
+
+def test_mesh_backend_force_mode_and_accuracy_round_trip() -> None:
+    """The mesh solver, force mode and accuracy reach the module and survive save/load."""
+    long_range = _pme_long_range(
+        mesh_backend="quads",
+        force_mode="ik",
+        pme_accuracy=2e-5,
+    )
+    assert long_range.effective_order() == 6
+    assert long_range.mesh_backend == "quads"
+    assert long_range.force_mode == "ik"
+    assert long_range.pme_accuracy == 2e-5
+
+    record = long_range.serialize()
+    assert record["mesh_backend"] == "quads"
+    assert record["force_mode"] == "ik"
+    assert record["pme_accuracy"] == 2e-5
+    restored = LatentChargeLongRange.deserialize(record)
+    assert restored.mesh_backend == "quads"
+    assert restored.force_mode == "ik"
+    assert restored.pme_accuracy == 2e-5
+    assert restored.mesh_spacing() == long_range.mesh_spacing()
+
+
+def test_force_mode_ik_requires_a_cubes2_mesh() -> None:
+    """The Fourier force is defined for the midtown and quads meshes only."""
+    with pytest.raises(ValueError, match=r"midtown.*quads"):
+        _periodic_long_range(force_mode="ik")
+
+
+@pytest.mark.parametrize("bad", [0.0, -1e-5, float("nan"), float("inf")])
+def test_pme_accuracy_rejects_a_non_positive_target(bad: float) -> None:
+    """The target of the grid rule is finite and positive."""
+    with pytest.raises(ValueError, match="pme_accuracy"):
+        _periodic_long_range(pme_accuracy=bad)
+
+
+def test_long_range_args_expose_the_mesh_options() -> None:
+    """The configuration schema accepts the mesh solver, force mode and accuracy."""
+    args = long_range_args()
+    config = args.normalize_value(
+        {
+            "type": "latent_charge",
+            "periodic": True,
+            "mesh_backend": "quads",
+            "force_mode": "ik",
+            "pme_accuracy": 1e-5,
+        },
+        trim_pattern="_*",
+    )
+    assert config["mesh_backend"] == "quads"
+    assert config["force_mode"] == "ik"
+    assert config["pme_accuracy"] == 1e-5
+
+
+def test_sog_args_leave_the_ladder_to_the_config_layer() -> None:
+    """A bare ``sog`` kernel keeps its ladder unset so the library rule applies."""
+    args = long_range_args()
+    config = args.normalize_value(
+        {"type": "latent_charge", "kernel": {"type": "sog"}},
+        trim_pattern="_*",
+    )
+    kernel = config["kernel"]
+    assert kernel["base_width"] is None
+    assert kernel["width_ratio"] is None
+
+
+def test_dpmodel_pme_call_graph_rejects_midtown_and_ik() -> None:
+    """The numpy/dpmodel reference PME evaluator rejects CUDA-only backends/modes."""
+    from deepmd.dpmodel.utils.neighbor_graph import (
+        build_topologies,
+    )
+
+    for kwargs in (
+        {"mesh_backend": "midtown", "force_mode": "ad"},
+        {"mesh_backend": "quads", "force_mode": "ik"},
+    ):
+        lr = _pme_long_range(**kwargs)
+        coord = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], dtype=np.float64)
+        atype = np.array([0, 1], dtype=np.int64)
+        box = np.eye(3, dtype=np.float64).reshape(1, 9) * 8.0
+        desc = np.zeros((2, 4), dtype=np.float64)
+        mask = np.ones(2, dtype=bool)
+        n_node = np.array([2], dtype=np.int64)
+        topos = build_topologies(
+            lr.required_topologies(),
+            coord,
+            n_node,
+            box,
+            node_mask=mask,
+            atype=atype,
+            topology_params=lr.topology_params(),
+        )
+        with pytest.raises(NotImplementedError, match="pt_expt"):
+            lr.call_graph(desc, atype, mask, n_node, topos)
+
+
+def test_ellipsoid_accepts_rotated_orthogonal_cell_and_packs_static_nk() -> None:
+    """Rotated orthogonal cells pass ellipsoid check and static nk does not depend on cell."""
+    from deepmd.dpmodel.utils.neighbor_graph.reciprocal_graph import (
+        build_ellipsoid_k_grid,
+    )
+
+    theta = np.pi / 4.0
+    rot = np.array(
+        [
+            [np.cos(theta), -np.sin(theta), 0.0],
+            [np.sin(theta), np.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    box1 = (np.diag([8.0, 8.0, 8.0]) @ rot.T)[None]
+    box2 = (np.diag([16.0, 16.0, 16.0]) @ rot.T)[None]
+    nk = np.array([4, 4, 4], dtype=np.int64)
+    g1 = build_ellipsoid_k_grid(box1, 1.5, np.zeros((2, 3)), np.array([2]), nk=nk)
+    g2 = build_ellipsoid_k_grid(box2, 1.5, np.zeros((2, 3)), np.array([2]), nk=nk)
+    assert g1.vec.shape == g2.vec.shape
+    # Active modes differ because box2 is larger (smaller reciprocal spacing).
+    assert int(g2.mask.sum()) > int(g1.mask.sum())
