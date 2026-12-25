@@ -460,6 +460,51 @@ class DeepEval(DeepEvalBackend):
             return coord, atom_type, idx_map, atom_type, idx_map
 
     @staticmethod
+    def _check_sel_layout(
+        atom_type: np.ndarray, sel_atoms: np.ndarray, same_types: bool = False
+    ) -> None:
+        """Reject frames whose selected atoms sit at different positions.
+
+        A tensor graph selects atoms from the per-type atom counts, which
+        describe the type layout of the first frame only, and its outputs are
+        mapped back with that layout. When per-frame (mixed) types select
+        different atom positions, later frames would be reported in the slots
+        of the first one. The selected positions are taken from the raw types,
+        as in ``sort_input`` and the output mapping, so virtual atoms (type -1)
+        are never selected.
+
+        Polarizability fittings also apply per-type scales and shifts laid out
+        from the first frame's atom counts, so for them the types at the
+        selected positions must match the first frame as well.
+
+        Parameters
+        ----------
+        atom_type
+            The atom types, of shape [nframes, natoms]
+        sel_atoms
+            The selected atom types
+        same_types
+            Whether the types at the selected positions must also match the
+            first frame
+
+        Raises
+        ------
+        NotImplementedError
+            If the selected positions, or with ``same_types`` their types,
+            differ between frames.
+        """
+        sel_mask = np.isin(atom_type, sel_atoms)
+        if np.any(sel_mask != sel_mask[:1]) or (
+            same_types
+            and np.any(atom_type[:, sel_mask[0]] != atom_type[:1, sel_mask[0]])
+        ):
+            raise NotImplementedError(
+                "The TensorFlow backend cannot evaluate tensor outputs of frames "
+                "whose selected atoms sit at different positions; evaluate such "
+                "frames separately or use another backend."
+            )
+
+    @staticmethod
     def reverse_map(vec: np.ndarray, imap: list[int]) -> np.ndarray:
         """Reverse mapping of a vector according to the index map.
 
@@ -949,6 +994,12 @@ class DeepEval(DeepEvalBackend):
             coords,
             atom_types,
         )
+        if self.sel_type is not None and natoms > 0:
+            self._check_sel_layout(
+                np.reshape(np.array(atom_types, dtype=int), [-1, natoms]),
+                self.get_sel_type(),
+                same_types=issubclass(self.model_type, (DeepPolar, DeepGlobalPolar)),
+            )
         (
             feed_dict_test,
             imap,
