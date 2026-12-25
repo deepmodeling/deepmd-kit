@@ -3713,8 +3713,8 @@ class Trainer(AbstractTrainer):
     def run(self) -> None:
         """Run pt_expt training through the backend-independent trainer loop."""
         log.info("Start to train %d steps.", self.num_steps)
-        self._precompile_outside_collectives()
         try:
+            self._precompile_outside_collectives()
             super().run(self.training_tasks)
             if self.change_bias_after_training and self.num_steps > self.start_step:
                 self._change_bias_after_training()
@@ -3897,7 +3897,11 @@ class Trainer(AbstractTrainer):
             self.wrapper.train()
 
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
-        """Run one pt_expt optimizer step."""
+        """Run one pt_expt optimizer step.
+
+        CUDA graph replay reuses the storage of the returned loss and metrics.
+        Consume them before the next step or clone the values to keep.
+        """
         task_key = task.key
         self.optimizer.zero_grad(set_to_none=True)
         input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)

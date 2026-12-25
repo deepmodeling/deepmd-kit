@@ -80,7 +80,9 @@ clipping, optimizer updates and checkpoints stay outside capture.
 Each trainer keeps up to 16 graphs sharing a memory pool and input storage.
 Ranks agree on a batch capacity before capture. Oversized batches release
 cached graphs and run without padding or capture. Restarting a checkpoint
-rebuilds the cache. Compare steady-state and total times on your own batches
+rebuilds the cache. When calling `train_step` directly, clone any loss or
+metric tensors you need to keep. The next replay may overwrite them.
+Compare steady-state and total times on your own batches
 because compilation and capture can dominate short runs.
 
 Freezing exports a `torch.export` model. The dense neighbor-list lower form

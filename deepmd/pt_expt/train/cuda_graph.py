@@ -141,6 +141,7 @@ class CudaGraphStep:
         self.compiled = trainer.enable_compile
         self.joint = GraphGradients(trainer) if self.compiled else None
         self.graphs: dict = {}
+        self.hits = 0
         self.warmed: set = set()
         self.pool = torch.cuda.graphs.graph_pool_handle()
         self.buffers: dict = {}
@@ -160,12 +161,25 @@ class CudaGraphStep:
             dist.all_reduce(limit, op=dist.ReduceOp.MIN)
         self.edge_limit = int(limit)
 
-    def release(self) -> None:
-        """Retire the graph pool before freeing any of its input addresses."""
+    def _retire_graphs(self) -> None:
         if self.graphs:
+            for capture, *_ in self.graphs.values():
+                capture.reset()
             self.graphs.clear()
             self.pool = torch.cuda.graphs.graph_pool_handle()
+
+    def release(self) -> None:
+        """Retire the graph pool before freeing any of its input addresses."""
+        self._retire_graphs()
         self.buffers.clear()
+
+    def close(self) -> None:
+        """Drop the last captured gradients and traces on trainer shutdown."""
+        self.wrapper.zero_grad(set_to_none=True)
+        self.release()
+        self.warmed.clear()
+        self.schemas.clear()
+        self.joint = None
 
     def _layout(
         self, atype: torch.Tensor, counts: torch.Tensor, edges: int, schema: tuple
@@ -182,7 +196,8 @@ class CudaGraphStep:
                 getattr(dist, "all_gather_single", None) or dist.all_gather_into_tensor
             )
             gather(self.ranks.view(-1), slot)
-            keys, sizes, frames, lengths = zip(*self.ranks.tolist(), strict=True)
+            self.rank_layouts = self.ranks.tolist()
+            keys, sizes, frames, lengths = zip(*self.rank_layouts, strict=True)
             n, minimum, nf, edges = max(sizes), min(sizes), max(frames), max(lengths)
         # Keep tiny batches together. Above 128 nodes use 64-row tiles
         # and grow the tile size geometrically for large systems.
@@ -226,10 +241,8 @@ class CudaGraphStep:
             flag = self.ranks.new_tensor(int(grow))
             dist.all_reduce(flag, op=dist.ReduceOp.MAX)
             grow = bool(flag.item())
-        if grow and self.graphs:
-            # The allocator retires a pool when its final graph is released.
-            self.graphs.clear()
-            self.pool = torch.cuda.graphs.graph_pool_handle()
+        if grow:
+            self._retire_graphs()
         staged = {}
         for name, value in templates.items():
             shape, size = specs[name]
@@ -266,9 +279,9 @@ class CudaGraphStep:
             mask[:frames].fill_(True)
             mask[frames:].zero_()
 
-    def _backward(self, values: dict) -> tuple:
+    def _backward(self, values: dict, signature: tuple) -> tuple:
         if self.joint is not None:
-            return self.joint(values, self.lr)
+            return self.joint(values, self.lr, signature)
         loss, metrics = graph_loss(self.wrapper, values, self.lr)
         loss.backward()
         return loss.detach(), metrics
@@ -304,7 +317,7 @@ class CudaGraphStep:
             atype.dtype,
             graph.edge_vec.dtype,
             tuple(
-                (k, v.dtype, v.shape[1:] if v.ndim else v.shape)
+                (k, v.dtype, v.ndim, v.shape[1:])
                 for k, v in labels.items()
                 if v is not None
             ),
@@ -312,9 +325,11 @@ class CudaGraphStep:
         key = self._layout(atype, counts, len(graph.edge_mask), schema)
         capacity = key[-1]
         large = capacity > self.edge_limit
+        hit = key in self.graphs
+        full = not hit and len(self.graphs) >= _MAX_GRAPHS
         if large:
             self.release()
-        elif key not in self.graphs and len(self.graphs) >= _MAX_GRAPHS:
+        elif full and self.joint is None:
             return None
         if not prepare:
             self.model.observe_contacts(graph, flat)
@@ -327,14 +342,25 @@ class CudaGraphStep:
             "edge_mask": graph.edge_mask,
             **{f"label:{k}": v for k, v in labels.items() if v is not None},
         }
-        if large:
-            # Execute the original unpadded batch without staging or capture.
+        if large or full:
+            # A full cache must keep both the existing input addresses and the
+            # warmed joint executor. The ordinary DDP model was never compiled.
+            if self.joint is not None and "label:frame_mask" not in values:
+                values["label:frame_mask"] = torch.ones_like(counts, dtype=torch.bool)
             if prepare:
                 assert self.joint is not None
                 return self.joint.local(values, self.lr)
+            # A singleton on any rank can select a different local FX trace.
+            # All ranks must agree on whether the gradient slots need checking.
+            signature = ()
+            if self.joint is not None and len(self.ranks) > 1:
+                signature = tuple(
+                    (s, min(n, 2), min(f, 2), min(e, 2))
+                    for s, n, f, e in self.rank_layouts
+                )
             with training_stream(self.stream if len(self.ranks) > 1 else None):
-                return self._backward(values)
-        if key in self.graphs:
+                return self._backward(values, signature)
+        if hit:
             capture, staged, result, grads = self.graphs[key]
             self._copy(staged, values)
             for param, grad in zip(self.wrapper.parameters(), grads, strict=True):
@@ -345,15 +371,17 @@ class CudaGraphStep:
             if prepare:
                 assert self.joint is not None
                 return self.joint.local(staged, self.lr)
+            # Compiled batches pad both node and frame counts above one.
+            signature = (key[0], min(capacity, 2))
             # Trigger lazy specialization outside capture, using a real step.
             if self.warmup or (self.compiled and key not in self.warmed):
                 self.warmed.add(key)
                 self.warmup = max(self.warmup - 1, 0)
                 with training_stream(self.stream):
-                    return self._backward(staged)
+                    return self._backward(staged, signature)
             capture = torch.cuda.CUDAGraph()
             with torch.cuda.graph(capture, pool=self.pool, stream=self.stream):
-                result = self._backward(staged)
+                result = self._backward(staged, signature)
             self.graphs[key] = (
                 capture,
                 staged,
@@ -361,6 +389,8 @@ class CudaGraphStep:
                 [p.grad for p in self.wrapper.parameters()],
             )
         capture.replay()
+        if hit:
+            self.hits += 1
         return result
 
 
@@ -381,8 +411,7 @@ class CudaGraphPolicy:
     @property
     def graphs(self) -> dict:
         """Expose capture statistics without owning them in the trainer."""
-        assert self.graph is not None
-        return self.graph.graphs
+        return self.graph.graphs if self.graph is not None else {}
 
     def distribute(self, distribute: Callable[[], None]) -> None:
         """Construct DDP on the stream used by later graph captures."""
@@ -422,4 +451,5 @@ class CudaGraphPolicy:
     def close(self) -> None:
         """Release captured collectives before the process group shuts down."""
         if self.graph is not None:
-            self.graph.release()
+            self.graph.close()
+            self.graph = None

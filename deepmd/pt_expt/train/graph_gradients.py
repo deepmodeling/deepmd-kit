@@ -48,6 +48,7 @@ class GraphGradients:
         self.options = self.wrapper.model["Default"]._compile_opts
         self.readout = trainer.model.atomic_model.descriptor.readout
         self.compiled: dict = {}
+        self.checked: set[tuple] = set()
 
     def _compile(self, values: dict, rate: torch.Tensor) -> torch.nn.Module:
         def joint(inputs: dict, lr: torch.Tensor) -> tuple:
@@ -88,18 +89,32 @@ class GraphGradients:
         with torch.no_grad():
             return self.compiled[schema](values, rate)
 
-    def __call__(self, values: dict, rate: torch.Tensor) -> tuple:
+    def _reduce(self, grads: tuple, signature: tuple) -> tuple:
+        """Check gradient positions once, before capturing the flat reduction."""
+        if signature not in self.checked:
+            present = torch.tensor(
+                [g is not None for g in grads],
+                device=self.params[0].device,
+                dtype=torch.int32,
+            )
+            dist.all_reduce(present)
+            if ((present != 0) & (present != self.world_size)).any().item():
+                raise RuntimeError("Parameter gradient slots differ across ranks")
+            self.checked.add(signature)
+        active = [g for g in grads if g is not None]
+        if not active:
+            return grads
+        flat = torch.cat([g.reshape(-1) for g in active])
+        flat.div_(self.world_size)
+        dist.all_reduce(flat)
+        pieces = iter(flat.split([g.numel() for g in active]))
+        return tuple(next(pieces).view_as(g) if g is not None else None for g in grads)
+
+    def __call__(self, values: dict, rate: torch.Tensor, signature: tuple) -> tuple:
         loss, metrics, grads = self.local(values, rate)
         with torch.no_grad():
             if self.world_size > 1:
-                active = [g for g in grads if g is not None]
-                flat = torch.cat([g.reshape(-1) for g in active])
-                flat.div_(self.world_size)
-                dist.all_reduce(flat)
-                pieces = iter(flat.split([g.numel() for g in active]))
-                grads = tuple(
-                    next(pieces).view_as(g) if g is not None else None for g in grads
-                )
+                grads = self._reduce(grads, signature)
             for param, grad in zip(self.params, grads, strict=True):
                 param.grad = grad
         return loss, metrics
