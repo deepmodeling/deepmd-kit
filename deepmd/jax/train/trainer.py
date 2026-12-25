@@ -81,6 +81,9 @@ from deepmd.dpmodel.train.inference import (
     infer_env_defaults,
     scoped_env_defaults,
 )
+from deepmd.dpmodel.train.metrics import (
+    metric_validity,
+)
 from deepmd.dpmodel.train.validation import (
     resolve_best_checkpoint_dir,
 )
@@ -1252,6 +1255,7 @@ class DPTrainer(AbstractTrainer):
                 natoms=_batch_atom_capacity(batch.inputs),
                 model_dict=model_dict,
                 label_dict=batch.labels,
+                grouped_metrics=self.metric_accumulator is not None,
             )
 
         @nnx.jit
@@ -1348,11 +1352,22 @@ class DPTrainer(AbstractTrainer):
             self._active_parameters[task_key],
             self.ema_models if self.enable_ema else None,
         )
+        validity = None
+        if self.metric_accumulator is not None:
+            labels = prepared.labels
+            if "data_group" in labels:
+                labels = {
+                    k.removeprefix("group_"): v
+                    for k, v in labels.items()
+                    if k.startswith("group_find_")
+                }
+            validity = metric_validity(metrics, labels, self.losses[task_key])
         return TrainStepResult(
             task_key=task_key,
             step=step,
             payload=prepared,
             train_results=metrics,
+            metric_validity=validity,
         )
 
     def evaluate_training(

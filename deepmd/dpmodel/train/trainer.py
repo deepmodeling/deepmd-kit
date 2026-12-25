@@ -331,6 +331,7 @@ class TrainStepResult:
     step: int
     payload: Any = None
     train_results: Mapping[str, Any] | None = None
+    metric_validity: Mapping[str, Any] | None = None
 
 
 class LearningCurveWriter:
@@ -611,10 +612,14 @@ class AbstractTrainer(ABC):
                         raise RuntimeError(
                             "Averaged display requires train_step to return metrics."
                         )
-                    self.metric_accumulator.add(task.key, step_result.train_results)
+                    self.metric_accumulator.add(
+                        task.key, step_result.train_results, step_result.metric_validity
+                    )
                 display_step = step + 1
 
                 if self._should_display(display_step):
+                    if self.metric_accumulator is not None:
+                        self.metric_accumulator.synchronize()
                     if self.rank_context.is_chief:
                         train_results, valid_results = self.collect_display_results(
                             tasks,
@@ -800,11 +805,11 @@ class AbstractTrainer(ABC):
         return open(disp_path, "a" if append else "w")
 
     def _should_display(self, display_step: int) -> bool:
-        if not self.trainer_config.display_in_training:
-            return False
-        return display_step == 1 or (
-            self.trainer_config.disp_freq > 0
-            and display_step % self.trainer_config.disp_freq == 0
+        return self.trainer_config.display_in_training and should_display_step(
+            display_step,
+            self.trainer_config.disp_freq,
+            self.trainer_config.num_steps,
+            average=self.metric_accumulator is not None,
         )
 
     def _participates_in_checkpoint(self) -> bool:
@@ -844,3 +849,12 @@ class AbstractTrainer(ABC):
         message = timer.format_average()
         if message is not None:
             log.info(message)
+
+
+def should_display_step(
+    step: int, frequency: int, final_step: int, *, average: bool
+) -> bool:
+    """Display the first step, regular intervals and a final partial average."""
+    return step == 1 or (
+        frequency > 0 and (step % frequency == 0 or (average and step == final_step))
+    )

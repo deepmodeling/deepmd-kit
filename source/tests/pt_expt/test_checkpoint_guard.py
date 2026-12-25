@@ -64,6 +64,7 @@ def _make_trainer(backend, directory, *, rank=0, stage=0, distributed=False):
         else (PTExptTrainer, PTExptModelWrapper)
     )
     trainer = trainer_class.__new__(trainer_class)
+    trainer.num_steps = 10
     trainer.rank = rank
     trainer.is_distributed = distributed
     if backend == "pt_expt":

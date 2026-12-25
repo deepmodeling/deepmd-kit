@@ -30,8 +30,9 @@ from typing import (
 )
 
 import torch
-from torch.optim.optimizer import (
-    Optimizer,
+
+from deepmd.pt.optimizer.muon import (
+    MuonOptimizer,
 )
 
 if TYPE_CHECKING:
@@ -152,7 +153,7 @@ def _prepare_muon_momentum(
     return update, original_shape
 
 
-class AdaMuonOptimizer(Optimizer):
+class AdaMuonOptimizer(MuonOptimizer):
     """
     AdaMuon optimizer with adaptive second-moment normalization and auxiliary Adam.
 

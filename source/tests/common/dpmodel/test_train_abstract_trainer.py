@@ -174,6 +174,25 @@ def test_single_task_averages_only_training_steps(tmp_path: Path) -> None:
     assert valid_data.index == 2
 
 
+def test_averaged_display_writes_final_partial_interval(tmp_path: Path) -> None:
+    path = tmp_path / "averages.out"
+    trainer = DummyTrainer(
+        TrainerConfig(num_steps=5, disp_freq=3, disp_file=str(path)),
+        metric_accumulator=TrainingMetricAccumulator({"Default": ("rmse",)}),
+    )
+    trainer.run(TrainingTaskCollection.single(DummyData([1.0, 2.0, 4.0, 6.0, 8.0])))
+    rows = [
+        line.split()
+        for line in path.read_text().splitlines()
+        if not line.startswith("#")
+    ]
+    assert [(int(row[0]), float(row[1])) for row in rows] == [
+        (1, 1.0),
+        (3, 3.0),
+        (5, 7.0),
+    ]
+
+
 def test_averaged_display_keeps_real_nan_guard(tmp_path: Path) -> None:
     trainer = DummyTrainer(
         TrainerConfig(num_steps=1, disp_file=str(tmp_path / "nan.out")),

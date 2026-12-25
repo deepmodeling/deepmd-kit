@@ -78,6 +78,9 @@ from deepmd.dpmodel.train.data_progress import (
     preserve_training_data_progress,
     restore_training_data_progress,
 )
+from deepmd.dpmodel.train.metrics import (
+    metric_validity,
+)
 from deepmd.dpmodel.train.task_sampling import (
     make_task_rng,
     restore_task_rng,
@@ -139,6 +142,9 @@ from deepmd.pt.utils.finetune import (
 from deepmd.pt.utils.spin_finetune import (
     compute_native_spin_input_stats,
     get_native_spin_finetune_state,
+)
+from deepmd.pt.utils.training_metrics import (
+    reduce_metric_sums,
 )
 from deepmd.pt_expt.loss import (
     DOSLoss,
@@ -2758,7 +2764,10 @@ class Trainer(AbstractTrainer):
                     {
                         key: loss.training_metric_names
                         for key, loss in self.losses.items()
-                    }
+                    },
+                    reduce_sum=(lambda values: reduce_metric_sums(values, DEVICE))
+                    if self.world_size > 1
+                    else None,
                 )
                 if training_params.get("disp_avg", False)
                 else None
@@ -3914,6 +3923,11 @@ class Trainer(AbstractTrainer):
         result = TrainStepResult(
             task_key=task_key,
             step=step,
+            metric_validity=metric_validity(
+                more_loss, label_dict, self.losses[task_key]
+            )
+            if self.metric_accumulator is not None
+            else None,
             train_results=(
                 {
                     key: value.detach() if torch.is_tensor(value) else value

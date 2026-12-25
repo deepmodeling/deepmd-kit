@@ -326,6 +326,7 @@ class DistributedTraining:
         label_dict: dict[str, Any],
         *,
         mae: bool = False,
+        grouped_metrics: bool = False,
     ) -> tuple[Any, dict[str, Any]]:
         """Average independently normalized device batches from one model call.
 
@@ -343,13 +344,15 @@ class DistributedTraining:
             Combined labels and optional logical-device group metadata.
         mae : bool
             Request additional absolute-error diagnostics.
+        grouped_metrics : bool
+            Retain one metric per logical device for interval averaging.
 
         Returns
         -------
         Any
             Scalar mean of the original device-batch objectives.
         dict
-            Diagnostic metrics from logical device zero.
+            Per-group diagnostics or diagnostics from logical device zero.
 
         Raises
         ------
@@ -362,8 +365,7 @@ class DistributedTraining:
         batch. ``group_find_*`` retains each batch's label availability.
         Padding frames have group ``-1``. Ungrouped batches retain the shared
         loss's ordinary global-array reduction, including validation batches.
-        Diagnostic metrics come from logical device zero, matching PyTorch's
-        chief-rank training curve; only the optimized objective is averaged.
+        Instantaneous diagnostics use logical device zero.
         """
         if "data_group" not in label_dict:
             return loss(learning_rate, natoms, model_dict, label_dict, mae=mae)
@@ -411,7 +413,9 @@ class DistributedTraining:
         values, metrics = jax.vmap(local_loss)(
             jnp.arange(self.device_count, dtype=jnp.int64)
         )
-        return jnp.mean(values), jax.tree.map(lambda value: value[0], metrics)
+        if not grouped_metrics:
+            metrics = jax.tree.map(lambda value: value[0], metrics)
+        return jnp.mean(values), metrics
 
     def _constrain_node(self, node: Any, *, optimizer: bool = False) -> None:
         sharding = (
