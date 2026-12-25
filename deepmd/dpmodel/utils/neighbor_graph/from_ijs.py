@@ -53,6 +53,8 @@ def neighbor_graph_from_ijs(
     n_node: Array,
     layout: GraphLayout | None = None,
     *,
+    flat_indices: bool = False,
+    node_mask: Array | None = None,
     with_csr: bool = False,
     canonicalize: bool = False,
     destination_sorted: bool = False,
@@ -84,6 +86,10 @@ def neighbor_graph_from_ijs(
         common width is the special case where every entry is that width.
     layout
         edge-axis length policy; ``None`` => dynamic (torch) with ``min_edges`` guards.
+    flat_indices
+        Whether both endpoints already index the flat node axis.
+    node_mask
+        Optional flat mask of valid nodes. Both edge endpoints must be valid.
     with_csr
         Whether to construct destination/source CSR views for a consumer that
         requires edge-grouped reductions.
@@ -114,12 +120,20 @@ def neighbor_graph_from_ijs(
     j = xp.astype(xp.asarray(j, device=dev), xp.int64)
     nframe_id = xp.astype(xp.asarray(nframe_id, device=dev), xp.int64)
     # Within-frame indices become node indices through the frame offsets.
-    if nf == 1:
+    if flat_indices or nf == 1:
         i_flat, j_flat = i, j
     else:
         offset = xp.take(xp.cumulative_sum(n_node) - n_node, nframe_id, axis=0)
         i_flat = i + offset
         j_flat = j + offset
+    if node_mask is not None:
+        keep = xp.take(node_mask, i_flat, axis=0) & xp.take(node_mask, j_flat, axis=0)
+        indices = xp.nonzero(keep)[0]
+        i_flat = xp.take(i_flat, indices, axis=0)
+        j_flat = xp.take(j_flat, indices, axis=0)
+        if box is not None:
+            nframe_id = xp.take(nframe_id, indices, axis=0)
+            S = xp.take(xp.asarray(S, device=dev), indices, axis=0)
     r_i = xp.take(coord_flat, i_flat, axis=0)
     r_j = xp.take(coord_flat, j_flat, axis=0)
     edge_vec = r_j - r_i

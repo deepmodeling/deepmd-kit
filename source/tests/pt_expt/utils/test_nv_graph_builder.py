@@ -99,6 +99,23 @@ def test_nv_edge_vec_is_differentiable():
     assert coord.grad is not None and torch.any(coord.grad != 0)
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_nv_all_virtual_exclusion(compact: bool) -> None:
+    graph = nv_builder.build_neighbor_graph_nv(
+        torch.zeros((1, 3), device="cuda", dtype=torch.float64),
+        torch.tensor([-1], device="cuda"),
+        None,
+        2.0,
+        n_node=torch.tensor([1], device="cuda"),
+        pair_excl=PairExcludeMask(1, [(0, 0)]),
+        compact=compact,
+        canonicalize=True,
+    )
+    assert graph.edge_mask.numel() == (0 if compact else 2)
+    assert not graph.edge_mask.any()
+    assert_csr_consistent(graph)
+
+
 def test_nv_excludes_virtual_atoms_like_dense():
     """Virtual atoms (atype < 0) excluded as center AND neighbor (dense contract)."""
     dev = torch.device("cuda")
@@ -148,3 +165,46 @@ def test_nv_pair_exclusion_matches_dense(csr_mode: str, exclude_pairs: bool) -> 
     assert _edge_multiset(actual) == _edge_multiset(expected)
     if csr_mode != "none":
         assert_csr_consistent(actual)
+
+
+def test_nv_search_empty_batch():
+    coord = torch.empty((0, 3), device="cuda", dtype=torch.float64)
+    cell = coord.reshape(0, 3, 3)
+    counts = torch.empty(0, device="cuda", dtype=torch.int64)
+    wrapped, box, matrix, neighbors, shifts = nv_builder.nv_search_matrix(
+        coord, cell, 2.0, 64, n_node=counts
+    )
+    assert wrapped.shape == coord.shape
+    assert box.shape == cell.shape
+    assert matrix.shape == (0, 64)
+    assert neighbors.shape == (0,)
+    assert shifts.shape == (0, 64, 3)
+
+
+@pytest.mark.parametrize("sizes", [(), (8, 7), (75000, 0, 1), (25000, 24999) * 4])
+def test_packed_periodic_gradients(sizes):
+    counts = torch.tensor(sizes, device="cuda", dtype=torch.int64)
+    coord = (
+        torch.linspace(-3.1, 4.7, sum(sizes) * 3, device="cuda", dtype=torch.float64)
+        .reshape(-1, 3)
+        .requires_grad_()
+    )
+    cell = (
+        torch.tensor(
+            [[2.0, 0.0, 0.0], [0.1, 2.3, 0.0], [0.0, 0.3, 1.9]],
+            device="cuda",
+            dtype=coord.dtype,
+        )
+        .repeat(len(sizes), 1, 1)
+        .requires_grad_()
+    )
+    frame = torch.arange(len(sizes), device="cuda").repeat_interleave(counts)
+    fractional = torch.bmm(coord[:, None], torch.linalg.inv(cell)[frame])
+    expected = torch.bmm(fractional.remainder(1.0), cell[frame]).squeeze(1)
+    actual = nv_builder._normalize_packed_coord(coord, cell, counts, frame, list(sizes))
+    torch.testing.assert_close(actual, expected)
+
+    def gradients(value):
+        return torch.autograd.grad(value.square().sum(), (coord, cell))
+
+    torch.testing.assert_close(gradients(actual), gradients(expected))

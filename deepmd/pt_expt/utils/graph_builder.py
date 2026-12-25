@@ -11,6 +11,9 @@ import torch
 from deepmd.dpmodel.utils.lmdb_data import (
     PHANTOM_ATOM_TYPE,
 )
+from deepmd.pt_expt.utils.packed_coord import (
+    pad_coordinates,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.utils.exclude_mask import (
@@ -195,13 +198,8 @@ def build_ragged_neighbor_graph(
 ) -> "NeighborGraph":
     """Build a carry-all graph over a batch whose node axis is already flat.
 
-    The searches all take a rectangular tensor -- ``dense`` compares every pair
-    of one, and the others derive their per-frame bounds from its shape -- so
-    the frames are widened to a common width here and the resulting graph is
-    narrowed back onto the flat axis. Widening is a scatter and narrowing a
-    renumbering that drops no edge, since no builder draws one to a padded
-    slot. ``nv`` additionally withholds the padded slots from the search
-    itself, so for that backend the widening does not reach the geometry.
+    ASE, Vesin and NV search the packed batch directly. Rectangular builders use a padded
+    batch and map the resulting graph back to the original node axis.
 
     Parameters
     ----------
@@ -228,9 +226,23 @@ def build_ragged_neighbor_graph(
         A graph whose node axis is the one described by ``n_node``.
     """
     from deepmd.dpmodel.utils.neighbor_graph import (
+        attach_edge_csr,
         compact_nodes,
     )
 
+    if method in ("dense", "cell"):
+        coord, atype = _pad_frames(coord, atype, n_node)
+        n_node = None
+    graph = build_neighbor_graph_for_method(
+        method, coord, atype, box, rcut, pair_excl, n_node=n_node
+    )
+    graph, kept = compact_nodes(graph, atype.reshape(-1) >= 0)
+    return attach_edge_csr(graph, kept.shape[0]) if with_csr else graph
+
+
+def _pad_frames(
+    coord: torch.Tensor, atype: torch.Tensor, n_node: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
     nf = int(n_node.shape[0])
     width = int(n_node.max()) if nf else 0
     # Position of each flat node in the padded batch, built without a pass over
@@ -238,27 +250,12 @@ def build_ragged_neighbor_graph(
     frame = torch.repeat_interleave(
         torch.arange(nf, dtype=n_node.dtype, device=n_node.device), n_node
     )
-    offset = torch.cumsum(n_node, 0) - n_node
-    # The node total is the leading axis of the flat coordinates, so it is read
-    # from the shape rather than from ``n_node.sum()``: summing on the device
-    # and reading the result back synchronizes the stream once per step.
-    slot = (
-        torch.arange(coord.shape[0], dtype=n_node.dtype, device=n_node.device)
-        - offset[frame]
-    )
-    padded_index = frame * width + slot
-
-    padded_coord = coord.new_zeros((nf * width, 3))
+    padded_coord, padded_index = pad_coordinates(coord, n_node, frame, width)
     padded_atype = atype.new_full((nf * width,), PHANTOM_ATOM_TYPE)
-    padded_coord[padded_index] = coord
     padded_atype[padded_index] = atype
-    padded_coord = padded_coord.reshape(nf, width, 3)
     padded_atype = padded_atype.reshape(nf, width)
 
-    graph = build_neighbor_graph_for_method(
-        method, padded_coord, padded_atype, box, rcut, pair_excl, with_csr=with_csr
-    )
-    return compact_nodes(graph, padded_atype.reshape(-1) >= 0)[0]
+    return padded_coord, padded_atype
 
 
 def build_neighbor_graph_for_method(
@@ -270,8 +267,13 @@ def build_neighbor_graph_for_method(
     pair_excl: "PairExcludeMask | None",
     *,
     with_csr: bool = False,
+    n_node: torch.Tensor | None = None,
 ) -> "NeighborGraph":
     """Build a carry-all graph with one concrete pt_expt backend."""
+    if n_node is not None and method in ("dense", "cell"):
+        raise ValueError(
+            f"{method} requires rectangular inputs. Use build_ragged_neighbor_graph for packed inputs."
+        )
     if method == "dense":
         from deepmd.dpmodel.utils.neighbor_graph import (
             build_neighbor_graph,
@@ -295,6 +297,7 @@ def build_neighbor_graph_for_method(
             atype,
             box,
             rcut,
+            n_node=n_node,
             with_csr=with_csr,
             pair_excl=pair_excl,
         )
@@ -321,6 +324,7 @@ def build_neighbor_graph_for_method(
             atype,
             box,
             rcut,
+            n_node=n_node,
             with_csr=with_csr,
             pair_excl=pair_excl,
         )
@@ -334,6 +338,7 @@ def build_neighbor_graph_for_method(
             atype,
             box,
             rcut,
+            n_node=n_node,
             with_csr=with_csr,
             pair_excl=pair_excl,
         )

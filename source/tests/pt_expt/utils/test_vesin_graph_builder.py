@@ -92,10 +92,18 @@ def test_vesin_outputs_on_input_device():
     assert ng.edge_vec.device.type == coord.device.type
 
 
-def test_vesin_empty_system():
+@pytest.mark.parametrize("packed", [False, True])
+def test_vesin_empty_system(packed):
     coord = torch.zeros((1, 0, 3), dtype=torch.float64)
     atype = torch.zeros((0,), dtype=torch.int64)
-    ng = vesin_builder.build_neighbor_graph_vesin(coord, atype, None, 2.0)
+    ng = vesin_builder.build_neighbor_graph_vesin(
+        coord.reshape(0, 3) if packed else coord,
+        atype,
+        None,
+        2.0,
+        n_node=torch.tensor([0, 0]) if packed else None,
+        pair_excl=PairExcludeMask(2, [(0, 1)]),
+    )
     assert bool(ng.edge_mask.any()) is False  # only min_edges guard edges
 
 
@@ -396,3 +404,15 @@ def test_cached_search_handles_empty_nonempty_transition(
         assert ii.numel() == (2 if distance < 2.0 else 0)
         expected = positions[jj] - positions[ii] if return_vectors else geometry * 0
         torch.testing.assert_close(geometry, expected)
+
+
+@pytest.mark.parametrize("counts", [[2, -1], [1], [1.0, 1.0]])
+def test_invalid_packed_counts(counts: list) -> None:
+    with pytest.raises(ValueError, match="n_node"):
+        vesin_builder.build_neighbor_graph_vesin(
+            torch.zeros((2, 3)),
+            torch.zeros(2, dtype=torch.long),
+            None,
+            1.5,
+            n_node=torch.tensor(counts),
+        )
