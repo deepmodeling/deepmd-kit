@@ -259,7 +259,9 @@ class TestTabulateShapeValidation(unittest.TestCase):
                 oversized_desc_r,
             ),
         }
-        with tf.Session() as sess:
+        # Select CPU explicitly so a visible GPU does not preempt the 32-bit
+        # INT_MAX guard with the earlier 1024-channel GPU width check.
+        with tf.Session(config=tf.ConfigProto(device_count={"GPU": 0})) as sess:
             for name, op in width_ops.items():
                 with (
                     self.subTest(op=name),
@@ -270,18 +272,21 @@ class TestTabulateShapeValidation(unittest.TestCase):
                 ):
                     sess.run(op)
 
-            oversized_em_op = op_module.tabulate_fusion_se_a(
-                self.table,
-                self.table_info,
-                tf.zeros((0, oversized), dtype=tf.float64),
-                tf.zeros((0, oversized, 4), dtype=tf.float64),
-                last_layer_size=2,
-            )
-            with self.assertRaisesRegex(
+        oversized_em_op = op_module.tabulate_fusion_se_a(
+            self.table,
+            self.table_info,
+            tf.zeros((0, oversized), dtype=tf.float64),
+            tf.zeros((0, oversized, 4), dtype=tf.float64),
+            last_layer_size=2,
+        )
+        with (
+            self.assertRaisesRegex(
                 tf.errors.InvalidArgumentError,
                 "em dimensions exceed the supported 32-bit integer range",
-            ):
-                sess.run(oversized_em_op)
+            ),
+            tf.Session() as sess,
+        ):
+            sess.run(oversized_em_op)
 
     def test_rejects_flattened_index_range_above_int_max(self) -> None:
         """Reject shapes whose dimensions fit int32 individually but overflow flattened int32 indexing."""
