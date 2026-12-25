@@ -134,14 +134,11 @@ make -j4
 make install
 ```
 
-For GPU-resident pair styles, build LAMMPS first. Add `-DPKG_KOKKOS=ON` and `-DKokkos_ENABLE_CUDA=ON` to the LAMMPS CMake command.
-Set `CMAKE_CXX_COMPILER` to the absolute path of `lib/kokkos/bin/nvcc_wrapper` in the LAMMPS source tree and select the architecture for your GPU (for example, `-DKokkos_ARCH_AMPERE80=ON` for A100).
+For GPU-resident pair styles, configure LAMMPS and the DeePMD plugin in separate, clean build directories.
+For both CMake commands, set `CMAKE_CXX_COMPILER` to the same absolute path to `lib/kokkos/bin/nvcc_wrapper` in the LAMMPS source tree.
 
-Then configure the DeePMD plugin with
-`DEEPMD_LAMMPS_KOKKOS=ON` and `Kokkos_DIR` pointing to the Kokkos package
-exported by the LAMMPS build. This registers the GPU-resident pair styles
-`deepmd/kk` and `dpa4spin/kk`; the plugin and built-in integrations use the same
-C API device-graph interface.
+1. Configure LAMMPS with `-DPKG_KOKKOS=ON`, `-DKokkos_ENABLE_CUDA=ON` and the architecture for your GPU (for example, `-DKokkos_ARCH_AMPERE80=ON` for A100). Build LAMMPS.
+1. Configure the DeePMD plugin with `-DDEEPMD_LAMMPS_KOKKOS=ON` and set `Kokkos_DIR` to the Kokkos package directory exported by the LAMMPS build. Build the plugin to use `deepmd/kk` and `dpa4spin/kk`.
 
 If everything works fine, you will end up with an executable `${deepmd_root}/bin/lmp`.
 
