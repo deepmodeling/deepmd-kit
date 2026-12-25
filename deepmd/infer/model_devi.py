@@ -15,6 +15,9 @@ from deepmd.infer.deep_pot import (
 from deepmd.utils.data import (
     DeepmdData,
 )
+from deepmd.utils.eval_metrics import (
+    real_atom_mask,
+)
 
 try:
     from typing import Literal  # python >=3.8
@@ -309,6 +312,10 @@ def calc_model_devi(
     forces = []
     virials = []
     natom = np.array(atype).shape[-1]
+    # virtual atoms (type -1) of mixed_type systems are padding
+    real_atoms = real_atom_mask(atype, coord.shape[0], natom)
+    # a frame can consist of virtual atoms only
+    natom_real = np.maximum(real_atoms.sum(axis=1, keepdims=True), 1)
     for dp in models:
         ret = dp.eval(
             coord,
@@ -318,9 +325,9 @@ def calc_model_devi(
             aparam=aparam,
             mixed_type=mixed_type,
         )
-        energies.append(ret[0] / natom)
+        energies.append(ret[0] / natom_real)
         forces.append(ret[1])
-        virials.append(ret[2] / natom)
+        virials.append(ret[2] / natom_real)
 
     energies = np.array(energies)
     forces = np.array(forces)
@@ -328,24 +335,28 @@ def calc_model_devi(
 
     devi = [np.arange(coord.shape[0], dtype=np.int64) * frequency]
     if real_data is None:
-        devi += list(calc_model_devi_v(virials, relative=relative_v))
-        devi_f = list(calc_model_devi_f(forces, relative=relative, atomic=atomic))
-        devi += devi_f[:3]
-        devi.append(calc_model_devi_e(energies))
+        devi_v = calc_model_devi_v(virials, relative=relative_v)
+        devi_f = calc_model_devi_f(forces, relative=relative, atomic=True)[3]
+        devi_e = calc_model_devi_e(energies)
     else:
-        devi += list(
-            calc_model_devi_v(virials, real_data["virial"], relative=relative_v)
-        )
-        devi_f = list(
-            calc_model_devi_f(
-                forces, real_data["force"], relative=relative, atomic=atomic
-            )
-        )
-        devi += devi_f[:3]
-        devi.append(calc_model_devi_e(energies, real_data["energy"]))
+        devi_v = calc_model_devi_v(virials, real_data["virial"], relative=relative_v)
+        devi_f = calc_model_devi_f(
+            forces, real_data["force"], relative=relative, atomic=True
+        )[3]
+        devi_e = calc_model_devi_e(energies, real_data["energy"])
+    has_real = real_atoms.any(axis=1)
+    max_devi_f = np.max(devi_f, axis=-1, where=real_atoms, initial=-np.inf)
+    min_devi_f = np.min(devi_f, axis=-1, where=real_atoms, initial=np.inf)
+    devi += [
+        *devi_v,
+        np.where(has_real, max_devi_f, 0.0),
+        np.where(has_real, min_devi_f, 0.0),
+        np.sum(devi_f, axis=-1, where=real_atoms) / natom_real[:, 0],
+        devi_e,
+    ]
     devi = np.vstack(devi).T
     if atomic:
-        devi = np.concatenate([devi, devi_f[3]], axis=1)
+        devi = np.concatenate([devi, devi_f], axis=1)
     if fname:
         write_model_devi_out(devi, fname, atomic=atomic)
     return devi
@@ -477,10 +488,12 @@ def make_model_devi(
                 aparam = None
             if real_error:
                 natoms = atype.shape[-1]
+                real_atoms = real_atom_mask(atype, coord.shape[0], natoms)
+                natoms_real = np.maximum(real_atoms.sum(axis=1, keepdims=True), 1)
                 real_data = {
-                    "energy": data["energy"] / natoms,
+                    "energy": data["energy"] / natoms_real,
                     "force": data["force"].reshape([-1, natoms, 3]),
-                    "virial": data["virial"] / natoms,
+                    "virial": data["virial"] / natoms_real,
                 }
             else:
                 real_data = None
