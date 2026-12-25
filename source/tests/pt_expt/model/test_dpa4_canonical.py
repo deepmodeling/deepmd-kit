@@ -32,7 +32,7 @@ from deepmd.pt_expt.model.get_model import (
     get_model,
 )
 from deepmd.pt_expt.model.graph_lower import (
-    canonical_lower_evaluator,
+    resolve_canonical_lower,
 )
 from deepmd.pt_expt.utils import (
     env,
@@ -305,7 +305,7 @@ def test_dpa4_is_eligible_for_the_compact_canonical_lower() -> None:
     applies and the compact graph does not carry, keeps the graph lower.
     """
     for variant in ("plain", "spin", "zbl"):
-        assert canonical_lower_evaluator(_model(variant)) == "graph"
+        assert resolve_canonical_lower(_model(variant)).evaluator == "graph"
     for region, key, value in (
         ("fitting_net", "numb_fparam", 2),
         ("descriptor", "precision", "float64"),
@@ -313,7 +313,7 @@ def test_dpa4_is_eligible_for_the_compact_canonical_lower() -> None:
     ):
         config = copy.deepcopy(_CONFIG)
         (config if region is None else config[region])[key] = value
-        assert canonical_lower_evaluator(get_model(config)) is None
+        assert resolve_canonical_lower(get_model(config)).evaluator is None
 
 
 @_CUDA

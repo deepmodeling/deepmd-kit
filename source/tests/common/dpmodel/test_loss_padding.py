@@ -852,7 +852,12 @@ class TestDPModelEnergyLossEnerGradAccum:
     Covers: mse (norm_exp=1 and 2), mae, huber; plus non-mixed no-op.
     """
 
-    def _make_loss(self, loss_func="mse", intensive=False, use_huber=False):
+    def _make_loss(
+        self,
+        loss_func: str = "mse",
+        intensive: bool = False,
+        **huber_options: bool | float,
+    ) -> EnergyLoss:
         return EnergyLoss(
             starter_learning_rate=1.0,
             start_pref_e=1.0,
@@ -867,7 +872,7 @@ class TestDPModelEnergyLossEnerGradAccum:
             limit_pref_pf=0.0,
             loss_func=loss_func,
             intensive_ener_virial=intensive,
-            use_huber=use_huber,
+            **huber_options,
         )
 
     def _loss_fn(self, loss_obj, model_pred, label, natoms):
@@ -947,6 +952,29 @@ class TestDPModelEnergyLossEnerGradAccum:
             e_B,
             e_B_hat,
         )
+
+    def test_huber_normalizes_each_frame_for_vector_and_column_energies(self) -> None:
+        """Each ragged frame uses its own atom count for both energy layouts."""
+        loss = self._make_loss(use_huber=True, huber_delta=0.5)
+        counts = np.array([2, 3, 2], dtype=np.int64)
+        energy = np.array([1.0, 2.5, -0.5])
+        target = np.array([1.2, 2.0, -0.4])
+
+        def evaluate(values: np.ndarray, labels: np.ndarray) -> float:
+            return self._loss_fn(
+                loss,
+                {"energy": values, "n_node": counts},
+                {"energy": labels, "find_energy": 1.0},
+                int(counts.sum()),
+            )
+
+        vector = evaluate(energy, target)
+        column = evaluate(energy[:, None], target[:, None])
+        assert np.isfinite(vector) and vector > 0
+        np.testing.assert_allclose(vector, column, rtol=0, atol=1e-14)
+        # All three per-atom residuals lie in the quadratic region.
+        expected = 0.5 * np.mean(((energy - target) / counts) ** 2)
+        np.testing.assert_allclose(vector, expected, rtol=0, atol=1e-14)
 
     def test_no_op_for_non_mixed(self):
         """All-ones mask gives same energy loss as no mask."""

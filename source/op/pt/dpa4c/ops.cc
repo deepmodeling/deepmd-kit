@@ -89,7 +89,8 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
       "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
       "bool canonical, int lmax, float table_stride, float table_max, "
-      "float rcut, float eps, float degree_floor, float contact_inner) "
+      "float rcut, float eps, float degree_floor, float contact_inner, "
+      "Tensor[]? split_tensors=None) "
       "-> (Tensor descriptor, Tensor state)");
   library.def(
       "dpa4c_graph_compress_backward(Tensor descriptor_gradient, "
@@ -103,7 +104,7 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor spin_type, Tensor contact_edges, bool canonical, int lmax, "
       "float table_stride, float table_max, float rcut, float eps, "
       "float degree_floor, float contact_inner, Tensor pair_table, "
-      "Tensor pair_seed) "
+      "Tensor pair_seed, Tensor[]? split_tensors=None) "
       "-> (Tensor edge_gradient, Tensor spin_gradient, "
       "Tensor edge_spin_gradient, Tensor pair_energy)");
   library.def(
@@ -115,7 +116,8 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
       "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
       "int lmax, float table_stride, float table_max, float rcut, float eps, "
-      "float degree_floor, float contact_inner) "
+      "float degree_floor, float contact_inner, "
+      "Tensor[]? split_tensors=None) "
       "-> (Tensor descriptor, Tensor state)");
   library.def(
       "dpa4c_canonical_compress_backward(Tensor descriptor_gradient, "
@@ -127,7 +129,8 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
       "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
       "int lmax, float table_stride, float table_max, float rcut, float eps, "
-      "float degree_floor, float contact_inner) "
+      "float degree_floor, float contact_inner, "
+      "Tensor[]? split_tensors=None) "
       "-> (Tensor edge_gradient, Tensor spin_gradient, "
       "Tensor edge_spin_gradient)");
   library.def(
@@ -140,7 +143,8 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, "
       "Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_edges, "
       "int lmax, float table_stride, float table_max, float rcut, float eps, "
-      "float degree_floor, float contact_inner) "
+      "float degree_floor, float contact_inner, "
+      "Tensor[]? split_tensors=None) "
       "-> (Tensor edge_gradient, Tensor spin_gradient, "
       "Tensor edge_spin_gradient)");
   library.def(
@@ -158,7 +162,8 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor w_head, Tensor b_head, Tensor bias_atom_e, int act, "
       "int tile, Tensor pair_table, int[]? fitting_routes=None, "
       "Tensor? blocks=None, Tensor? halo_send=None, Tensor? halo_swaps=None, "
-      "Tensor? communicator=None, float[]? block_rcut=None) "
+      "Tensor? communicator=None, float[]? block_rcut=None, "
+      "Tensor[]? split_tensors=None) "
       "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
       "Tensor atom_virial, Tensor force_mag, Tensor mask)");
   library.def(
@@ -181,7 +186,8 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "float prefactor, int order, float spacing, "
       "int[]? fitting_routes=None, int[]? charge_fitting_routes=None, "
       "Tensor? blocks=None, Tensor? halo_send=None, Tensor? halo_swaps=None, "
-      "float[]? block_rcut=None, Tensor? pair_table=None) "
+      "float[]? block_rcut=None, Tensor? pair_table=None, "
+      "Tensor[]? split_tensors=None) "
       "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
       "Tensor atom_virial, Tensor mask)");
 }

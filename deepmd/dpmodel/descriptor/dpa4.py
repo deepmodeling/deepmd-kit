@@ -182,31 +182,23 @@ def _graph_from_padded_nlist(
     nlist: Array,
     mapping: Array | None,
 ) -> tuple[NeighborGraph, Array]:
-    """Dense-topology extraction for DPA4: ``src_ok``-sanitized nlist -> graph.
+    """Build a sanitized neighbor graph from a padded dense neighbor list.
 
-    This is the ONE owner of DPA4's dense-nlist topology contract. It
-    reproduces the pt SeZM ``edge_keep`` semantics (pt's ``src_ok`` filter,
-    see ``deepmd.pt.model.descriptor.sezm_nn.edge_cache.build_edge_cache``):
-    beyond the native ``nlist == -1`` padding, a neighbor slot is also
-    invalid when its LOCAL source index falls outside ``[0, nloc)`` --
+    Beyond native ``nlist == -1`` padding, a neighbor slot is treated as
+    invalid whenever its local source index falls outside ``[0, nloc)``:
 
-    - ``mapping`` given: the mapped owner ``mapping[nlist]`` is out of range
-      (covers broken ghosts with ``mapping == -1``, which pt drops and the
-      retired dp dense builder masked);
-    - ``mapping is None`` (neighbor indices already local): the entry itself
-      is out of ``[0, nloc)``.
+    - when ``mapping`` is provided, the mapped owner ``mapping[nlist]`` is
+      out of range (including broken ghost entries with ``mapping == -1``);
+    - when ``mapping`` is ``None``, the neighbor index itself falls outside
+      ``[0, nloc)``.
 
-    Invalid slots are rewritten to ``-1`` BEFORE conversion, so
-    :func:`graph_from_dense_quartet` treats them as native padding (masked
-    edge, in-range placeholder indices, zero geometry) -- semantically
-    identical to the retired dense builder's masked slots. The gather that
-    tests the mapped source uses ``where(nlist >= 0, nlist, 0)`` clamping,
-    so no negative index is ever gathered. The ``mapping is None`` identity
-    case itself is owned by :func:`graph_from_dense_quartet` (applied after
-    this sanitization). This contract is pinned by
-    ``source/tests/pt/model/test_dpa4_dpmodel_parity.py``
-    (``TestEdgeCacheParity`` and the descriptor-parity fixtures with a
-    broken ghost mapping).
+    Invalid slots are rewritten to ``-1`` before graph conversion so that
+    :func:`graph_from_dense_quartet` treats them identically to native
+    neighbor padding (masked edge, in-range placeholder indices, and zero
+    geometry). The lookup into ``mapping`` clamps negative entries with
+    ``where(nlist >= 0, nlist, 0)`` so no negative index is ever gathered,
+    and :func:`graph_from_dense_quartet` applies the identity mapping when
+    ``mapping`` is ``None``.
 
     Parameters
     ----------
@@ -256,6 +248,9 @@ def _graph_from_padded_nlist(
     return graph_from_dense_quartet(coord_ext, atype_ext, nlist_sane, mapping)
 
 
+# DPA4 options implemented by the ``pt_expt`` backend only, paired with their
+# neutral defaults. Non-``pt_expt`` backends call the helpers below so they
+# accept normalized configs at neutral defaults and reject enabled options.
 PT_EXPT_ONLY_DPA4_DEFAULTS: dict[str, Any] = {
     "env_seed_embed_dim": 0,
     "use_element_prior": False,
@@ -1415,6 +1410,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         # hooks unbound and always retains the dense Wigner matrices.
         self._cuda_radial_fn = None
         self._cuda_wigner_fn = None
+        self._canonical_slot_csr = None
         self._wigner_free_conv = False
 
         # === Optional descriptor-level attention residuals ===
@@ -1572,8 +1568,30 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         NotImplementedError
             When ``comm_dict`` is provided.
         """
+        return self.call_with_energy(
+            coord_ext,
+            atype_ext,
+            nlist,
+            mapping=mapping,
+            force_embedding=force_embedding,
+            comm_dict=comm_dict,
+            charge_spin=charge_spin,
+            spin=spin,
+        )[:5]
+
+    def call_with_energy(
+        self,
+        coord_ext: Array,
+        atype_ext: Array,
+        nlist: Array,
+        mapping: Array | None = None,
+        force_embedding: Array | None = None,
+        comm_dict: dict[str, Array] | None = None,
+        charge_spin: Array | None = None,
+        spin: Array | None = None,
+    ) -> tuple[Array, None, None, None, None, Array | None]:
+        """Evaluate :meth:`call` and return the additive per-atom site energy."""
         xp = array_api_compat.array_namespace(coord_ext, atype_ext)
-        device = array_api_compat.device(coord_ext)
         if coord_ext.ndim == 2:
             coord_ext = xp.reshape(coord_ext, (coord_ext.shape[0], -1, 3))
         elif coord_ext.ndim != 3:
@@ -1581,41 +1599,25 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
 
         # === Dense-nlist adapter over the graph-native core ===
         # ``graph_from_dense_quartet`` enumerates edges row-major over
-        # (frame, center, slot) -- the exact accumulation order of the old
-        # padded builder -- so the destination scatters reassociate identically
-        # and existing parity tolerances hold. The dense body is no longer a
-        # second copy of the edge math: ``call`` and ``call_graph`` share the
-        # one graph-native owner via ``_run_graph``.
+        # (frame, center, slot) -- the exact accumulation order of the
+        # padded builder -- so the destination scatters reassociate identically.
         nf, nloc, _ = nlist.shape
-        # Geometry enters in compute precision, as the old dense Step 1 did:
-        # edge vectors must be SUBTRACTED in compute precision (inside the
-        # converter), not computed in fp64 and cast after -- the two round
-        # differently for fp32 models.
         coord_ext = xp.astype(coord_ext, get_xp_precision(xp, self.compute_precision))
         charge_spin = self._canonicalize_charge_spin(
             charge_spin,
             nf=nf,
             ref=coord_ext,
         )
-        # The dense (nlist) lower has no comm implementation of its own and
-        # never will: it is the one owner of that rejection, so it raises
-        # here, before the graph build, instead of forwarding ``comm_dict``
-        # into the shared trunk (which now threads comm through to the
-        # graph-native leaf for the graph route).
         if comm_dict is not None:
             raise NotImplementedError(
                 "the DPA4 dense (nlist) lower does not implement comm_dict "
                 "multi-rank exchange; freeze with the graph lower for "
                 "multi-rank inference"
             )
-        # ``_graph_from_padded_nlist`` owns the dense-topology contract: the
-        # pt-mirroring ``src_ok`` sanitization (out-of-range / broken-mapping
-        # sources masked) and, via ``graph_from_dense_quartet``, the
-        # ``mapping is None`` identity case (neighbor indices already local).
         graph, atype_flat = _graph_from_padded_nlist(
             coord_ext, atype_ext, nlist, mapping
         )
-        x_scalar, _ = self._run_graph(
+        x_scalar, _, site_energy = self._run_graph(
             graph,
             atype_flat,
             n_out_nodes=nf * nloc,
@@ -1623,10 +1625,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             charge_spin=charge_spin,
             spin=spin,
         )
-        # ``_run_graph`` returns (nf*nloc, 1, 1, channels) already in
-        # global precision; flatten the SO(3) singleton axes to (nf, nloc, C).
-        descriptor = xp.reshape(x_scalar, (nf, nloc, self.channels))
-        return descriptor, None, None, None, None
+        descriptor = xp.reshape(x_scalar, (nf, nloc, self.get_dim_out()))
+        if site_energy is not None:
+            site_energy = xp.reshape(site_energy, (nf, nloc, 1))
+        return descriptor, None, None, None, None, site_energy
 
     def get_l1_channels(self) -> int:
         """Number of Cartesian vector channels on each output node."""
@@ -1704,7 +1706,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             nf=nf,
             ref=graph.edge_vec,
         )
-        x_scalar, latent = self._run_graph(
+        x_scalar, latent, site_energy = self._run_graph(
             graph,
             atype,
             charge_spin=charge_spin,
@@ -1723,7 +1725,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             vectors = math.sqrt(4 * math.pi / 3) * xp.stack(
                 [block[:, 2], -block[:, 0], -block[:, 1]], axis=1
             )
-        return GraphFeatures(x_scalar, l1=vectors)
+        return GraphFeatures(x_scalar, site_energy=site_energy, l1=vectors)
 
     def _run_graph(
         self,
@@ -1736,7 +1738,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         spin: Array | None = None,
         comm_dict: dict[str, Array] | None = None,
         condition: ExpertCondition | None = None,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[Array, Array, Array | None]:
         """Graph-native descriptor forward shared by both descriptor entries.
 
         Both public entries -- the dense-nlist ``call`` adapter and the
@@ -1817,8 +1819,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             self.type_embedding(atype_flat), (-1, self.channels)
         )  # (N, C)
         if self.charge_spin_embedding is not None:
+            frame_id = frame_id_from_n_node(graph.n_node, n_total=type_ebed.shape[0])
+            charge_spin = xp.astype(charge_spin, type_ebed.dtype)
             type_ebed = self._apply_charge_spin_embedding(
-                type_ebed, charge_spin, graph.n_node
+                type_ebed, charge_spin, frame_id
             )
         n_nodes = type_ebed.shape[0]
 
@@ -1868,6 +1872,8 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             build_wigner=self._build_full_wigner(),
         )
 
+        if self._canonical_slot_csr is not None and inference:
+            edge_cache.csr_cache = self._canonical_slot_csr(graph)
         edge_caches = self._prepare_block_edge_caches(edge_cache, atype_flat, spin)
         edge_cache = edge_caches[0]
 
@@ -2006,7 +2012,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
                 route = self._expert_route(atype_flat, condition, n_out_nodes)
             readout_routes = self._unit_routes(route, first=self._n_block_units())
         x_scalar = self._apply_readout(x, n_out_nodes, readout_routes)
-        return xp.astype(x_scalar, get_xp_precision(xp, "global")), x
+        return xp.astype(x_scalar, get_xp_precision(xp, "global")), x, None
 
     def _use_fused_edge_geometry(self, edge_vec: Array) -> bool:
         """Whether the execution target supports fused radial and Wigner operators."""
@@ -2409,7 +2415,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         self,
         type_ebed: Array,
         charge_spin: Array,
-        n_node: Array,
+        frame_id: Array,
     ) -> Array:
         """
         Add frame-level charge and spin conditions to scalar type features.
@@ -2419,10 +2425,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         type_ebed
             Flattened type embeddings with shape (N, channels).
         charge_spin
-            Frame-level charge and spin conditions with shape (nf, 2).
-        n_node
-            Node count of every frame with shape (nf,); the frames occupy
-            consecutive blocks of the node axis.
+            Frame-level charge and spin conditions with shape (nf, 2), in the
+            dtype of ``type_ebed``.
+        frame_id
+            Frame index of every node with shape (N,).
 
         Returns
         -------
@@ -2430,8 +2436,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             Conditioned type embeddings with shape (N, channels).
         """
         xp = array_api_compat.array_namespace(type_ebed, charge_spin)
-        condition = self.charge_spin_embedding(xp.astype(charge_spin, type_ebed.dtype))
-        frame_id = frame_id_from_n_node(n_node, n_total=type_ebed.shape[0])
+        condition = self.charge_spin_embedding(charge_spin)
         return type_ebed + xp.take(condition, frame_id, axis=0)
 
     def _apply_spin_embedding(
@@ -3091,10 +3096,17 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
 
         The native-spin switches are left out: the replica of a spin-free task
         shares the spin-capable modules of its base and never passes moments,
-        so the spin paths stay inactive for it. The seed is left out as well.
+        so the spin paths stay inactive for it. The initialization seed and
+        the contact clamp of each task are independent of the shared weights.
         """
         config = self._config()
-        for key in ("use_spin", "spin_mode", "seed"):
+        for key in (
+            "use_spin",
+            "spin_mode",
+            "seed",
+            "contact_clamp",
+            "contact_support",
+        ):
             config.pop(key, None)
         return config
 

@@ -302,3 +302,33 @@ class TestDescrptDPA4:
             DescrptDPA4.deserialize({"@class": "NotDescriptor", "type": "SeZM"})
         with pytest.raises(ValueError):  # wrong type tag
             DescrptDPA4.deserialize({"@class": "Descriptor", "type": "se_e2_a"})
+
+    def test_dpa4_nn_does_not_import_torch(self) -> None:
+        """Importing the dpmodel DPA4 modules never pulls in PyTorch."""
+        import subprocess
+        import sys
+
+        code = (
+            "import sys; "
+            "import deepmd.dpmodel.descriptor.dpa4_nn.indexing, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.utils, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.norm, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.radial, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.so3, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.activation, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.wignerd, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.projection, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.grid_net, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.so2, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.attention, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.edge_cache, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.embedding, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.ffn, "
+            "deepmd.dpmodel.descriptor.dpa4_nn.block, "
+            "deepmd.dpmodel.descriptor.dpa4; "
+            "print('torch' in sys.modules)"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=True
+        )
+        assert out.stdout.strip() == "False"

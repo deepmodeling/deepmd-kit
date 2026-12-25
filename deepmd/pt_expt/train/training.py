@@ -114,6 +114,7 @@ from deepmd.dpmodel.utils.multi_task import (
     get_case_embd_config as _get_case_embd_config,
 )
 from deepmd.dpmodel.utils.neighbor_graph import (
+    NeighborGraph,
     flatten_topologies,
     unflatten_topologies,
 )
@@ -130,20 +131,10 @@ from deepmd.pt.optimizer import (
     HybridMuonOptimizer,
 )
 from deepmd.pt.utils.compile_compat import (
-    apply_global_compile_patches,
-    build_inductor_compile_options,
     build_make_fx_decompositions,
     check_compile_torch_version,
 )
 from deepmd.pt.utils.compile_compat import next_safe_prime as _next_safe_prime
-from deepmd.pt.utils.compile_compat import rebuild_graph_module as _rebuild_graph_module
-from deepmd.pt.utils.compile_compat import (
-    relax_views_to_reshapes,
-    replace_sym_numel_with_method,
-)
-from deepmd.pt.utils.compile_compat import (
-    strip_saved_tensor_detach as _strip_saved_tensor_detach,
-)
 from deepmd.pt.utils.compile_compat import trace_pad_dim as _trace_pad_dim
 from deepmd.pt.utils.finetune import (
     _learned_part_path,
@@ -170,17 +161,23 @@ from deepmd.pt_expt.model import (
 from deepmd.pt_expt.model.batch_graph import (
     use_batch_graph,
 )
-from deepmd.pt_expt.model.edge_transform_output import (
-    releaf_topologies,
-)
 from deepmd.pt_expt.model.graph_lower import (
+    CompileScope,
     model_uses_graph_lower,
+    requested_outputs,
+    resolve_training_engine,
+    training_outputs,
 )
 from deepmd.pt_expt.train.batches import (
     Batch,
     BatchPlanner,
     BatchPrefetch,
     to_device,
+)
+from deepmd.pt_expt.train.compiled import (
+    compile_lower,
+    pme_mesh_regime,
+    topology_inputs,
 )
 from deepmd.pt_expt.train.element_rows import (
     ElementRowReduction,
@@ -198,6 +195,7 @@ from deepmd.pt_expt.train.gradient import (
 )
 from deepmd.pt_expt.train.graph import (
     GraphInputs,
+    compile_scope,
     forward_graph,
     frame_parameters,
 )
@@ -380,7 +378,7 @@ def _branch_local_names(model: torch.nn.Module) -> list[str]:
 
 
 def _get_model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
-    """Identify branches that can share the same compiled lower.
+    """Identify energy branches that can share the same compiled lower.
 
     FX captures parameter objects, the spin masks and cutoff schedule,
     the reference convention, and analytical terms. Contact edges and
@@ -389,7 +387,9 @@ def _get_model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     its own graph, since its weights and type mappings affect the trace.
     """
     atomic = getattr(model, "atomic_model", None)
-    parts = atomic.fused_decomposition() if atomic is not None else None
+    if atomic is None or "energy" not in atomic.atomic_output_def().keys():
+        return (id(model),)
+    parts = atomic.fused_decomposition()
     if parts is None or parts[0] is None:
         return (id(model),)
     learned, pair = parts
@@ -724,57 +724,7 @@ def _trace_and_compile(
         *task_buf_vals_trace,
     )
 
-    return _finalize_compiled_lower(traced_lower, compile_opts)
-
-
-def _finalize_compiled_lower(
-    traced_lower: "torch.fx.GraphModule",
-    compile_opts: dict[str, Any] | None,
-    extra_options: dict[str, Any] | None = None,
-) -> torch.nn.Module:
-    """Shared post-``make_fx`` tail: strip detach, rebuild, inductor-compile.
-
-    Used by both the dense :func:`_trace_and_compile` and the graph
-    :func:`_trace_and_compile_graph` so the second-order-gradient handling
-    (detach removal) and inductor options stay identical on both paths.
-    """
-    # make_fx inserts aten.detach.default for saved tensors used in the
-    # decomposed autograd.grad backward ops.  These detach nodes break
-    # second-order gradient flow (d(force)/d(params) for force training).
-    # The tracer differentiates with respect to geometry leaves. Removing
-    # the detach nodes restores the path to every trainable parameter.
-    _strip_saved_tensor_detach(traced_lower, remove_all=True)
-    # Fake strides can make make_fx specialize a reshape to an aten.view that
-    # is invalid for a runtime transpose. Keep view-compatible cases free and
-    # permit a materializing reshape only when the runtime layout requires it.
-    relax_views_to_reshapes(traced_lower)
-    # Dynamo breaks the graph at an aten.sym_numel of a tensor whose shape it
-    # has specialized, which happens in a batch of one frame. Tensor.numel is
-    # traced within the frame for every shape.
-    replace_sym_numel_with_method(traced_lower)
-    # Rebuild into a fresh graph to eliminate stale C-level node pointers
-    # left by erase_node(), which can cause segfaults during dynamo re-trace.
-    traced_lower = _rebuild_graph_module(traced_lower)
-
-    # This is the common boundary immediately before every pt_expt
-    # ``torch.compile`` call. Applying the idempotent process-global patches
-    # here leaves eager-only imports untouched while still preceding all
-    # Dynamo and Inductor configuration reads.
-    apply_global_compile_patches()
-
-    # Keep pt_expt training on the same compiler contract as the PT SeZM path.
-    inductor_options = build_inductor_compile_options(inference=False)
-    if extra_options:
-        inductor_options.update(extra_options)
-    if compile_opts:
-        inductor_options.update(compile_opts)
-
-    return torch.compile(
-        traced_lower,
-        backend="inductor",
-        dynamic=True,
-        options=inductor_options,
-    )
+    return compile_lower(traced_lower, compile_opts)
 
 
 def _trace_and_compile_graph(
@@ -787,6 +737,7 @@ def _trace_and_compile_graph(
     task_buffers: tuple[_TaskBuffer, ...] = (),
     num_probes: int = 0,
     force_only: bool = False,
+    mesh_regime: str | None = None,
 ) -> torch.nn.Module:
     """Symbolic-trace ``forward_common_lower_graph`` and inductor-compile it.
 
@@ -828,6 +779,9 @@ def _trace_and_compile_graph(
         ordinary energy and force graph.
     force_only
         Displaced evaluations need only forces and their parameter pullbacks.
+    mesh_regime
+        PME mesh regime (``"contact"``, ``"full_fft"``, ``"spectral"``, or
+        ``None``) selecting the synthetic mesh sample.
     """
     from torch.fx.experimental.proxy_tensor import (
         make_fx,
@@ -931,6 +885,7 @@ def _trace_and_compile_graph(
         device=_trace_device,
         nframes=trace_nf,
         forbidden=_forbidden | {e_max},
+        mesh_regime=mesh_regime,
     )
     topology_names = tuple(s_topologies)
     s_topology_vals = flatten_topologies(s_topologies)
@@ -960,9 +915,7 @@ def _trace_and_compile_graph(
     # scalar index (``index.is_vec``).  Disable CPU SIMD for the graph lower so
     # the scatter is emitted scalar — numerically this only removes a
     # reduction-order source, keeping eager==compiled within fp64 tolerance.
-    return _finalize_compiled_lower(
-        traced_lower, compile_opts, extra_options={"cpp.simdlen": 0}
-    )
+    return compile_lower(traced_lower, compile_opts, extra_options={"cpp.simdlen": 0})
 
 
 class _CompiledModel(torch.nn.Module):
@@ -973,8 +926,9 @@ class _CompiledModel(torch.nn.Module):
     ``get_data()`` call is needed during ``__init__``.  Tasks that share the
     same model structure reuse the compiled graph via ``compiled_by_structure``.
 
-    Training always gets a compiled graph. Evaluation delegates to the
-    original eager model unless compiled inference is enabled, in which case it
+    A CUDA training engine bypasses the model trace and can compile its
+    long-range subgraph independently. Evaluation delegates to the original
+    model unless compiled inference is enabled, in which case it
     gets a separate graph keyed by ``self.training``. The two compiled modes
     differ in more than speed. The force ``autograd.grad`` is decomposed with
     ``create_graph=self.training``, so a training graph carries the
@@ -1001,8 +955,8 @@ class _CompiledModel(torch.nn.Module):
         # deliberately held in a plain dict rather than as submodules: a
         # registered graph copies its baked-in constants (``_param_constant*``,
         # duplicates of the real weights) into every checkpoint, once per
-        # compiled mode. Projected objectives also specialize on the number
-        # of directions differentiated inside the trace.
+        # compiled mode. Projected objectives and non-standard PME mesh regimes
+        # also specialize on their path suffix.
         self._compiled_lower_by_mode: dict[
             bool | tuple[bool, str], torch.nn.Module
         ] = {}
@@ -1014,6 +968,7 @@ class _CompiledModel(torch.nn.Module):
         self._task_key = task_key
         self._compile_opts = compile_opts
         self._compile_eval = compile_eval
+        self._subgraph = None
         # Shared dict across all _CompiledModel instances in the same Trainer.
         # A cache hit lets a second task with the same structure reuse the
         # already-traced graph without re-running make_fx.
@@ -1073,6 +1028,8 @@ class _CompiledModel(torch.nn.Module):
 
     def discard_training_graph(self) -> None:
         """Evict the training lower from both task and shared caches."""
+        if self._subgraph is not None:
+            self._subgraph.clear()
         for mode in tuple(self._compiled_lower_by_mode):
             training = mode[0] if isinstance(mode, tuple) else mode
             if training:
@@ -1156,7 +1113,7 @@ class _CompiledModel(torch.nn.Module):
         charge_spin: torch.Tensor | None = None,
         spin: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        if not self.training and not self._compile_eval:
+        if do_atomic_virial or (not self.training and not self._compile_eval):
             return self._forward_eager(
                 coord,
                 atype,
@@ -1368,7 +1325,7 @@ class _CompiledModel(torch.nn.Module):
             If the model reads a rectangular node axis, which cannot represent
             frames of unequal atom count without padding.
         """
-        if not self.training and not self._compile_eval:
+        if do_atomic_virial or (not self.training and not self._compile_eval):
             return self._forward_eager(
                 coord,
                 atype,
@@ -1380,7 +1337,6 @@ class _CompiledModel(torch.nn.Module):
                 spin,
                 n_node,
             )
-        del do_atomic_virial
         if self._graph_eligible is None:
             self._graph_eligible = model_uses_graph_lower(self.original_model)
         if not self._graph_eligible:
@@ -1403,6 +1359,7 @@ class _CompiledModel(torch.nn.Module):
 
     def compiled_graph_lower(
         self,
+        graph: NeighborGraph,
         inputs: GraphInputs,
         topologies: dict[str, Any],
         probes: torch.Tensor | None,
@@ -1410,10 +1367,48 @@ class _CompiledModel(torch.nn.Module):
         force_only: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Compile the graph once for each derivative contract and execution mode."""
+        model = self.original_model
         if not self.training and not self._compile_eval:
-            return inputs.evaluate(
-                self.original_model, topologies, probes, force_only=force_only
-            )
+            return inputs.evaluate(model, topologies, probes, force_only=force_only)
+        route = resolve_training_engine(
+            model,
+            device=inputs.edge_vec.device,
+            spin=inputs.spin,
+            fparam=inputs.fparam,
+            aparam=inputs.aparam,
+            topologies=topologies,
+            hvp_probes=probes,
+        )
+        if route is not None:
+            if route.scope is CompileScope.LONG_RANGE and self._subgraph is None:
+                from deepmd.pt_expt.train.long_range import (
+                    CompiledLongRange,
+                )
+
+                self._subgraph = CompiledLongRange(model, self._compile_opts)
+            elif route.scope is CompileScope.PROPERTY and self._subgraph is None:
+                from deepmd.pt_expt.train.property import (
+                    CompiledProperty,
+                )
+
+                self._subgraph = CompiledProperty(model, self._compile_opts)
+            with (
+                self._subgraph.activate()
+                if self._subgraph is not None
+                else nullcontext()
+            ):
+                result = route.evaluate(
+                    model,
+                    graph,
+                    inputs.atype,
+                    charge_spin=inputs.charge_spin,
+                    fparam=inputs.fparam,
+                    aparam=inputs.aparam,
+                    spin=inputs.spin,
+                    topologies=topologies,
+                    compute_virial=not force_only,
+                )
+            return inputs.translate(model, result, force_only=force_only)
         num_probes = 0 if probes is None else probes.shape[-1]
         mode: bool | tuple[bool, str] = self.training
         path = "neighbor-graph"
@@ -1423,6 +1418,12 @@ class _CompiledModel(torch.nn.Module):
             path = f"hvp-{num_probes}"
         elif hvp_method() is not None:
             path = "center-force"
+        request = requested_outputs() if self.training else None
+        if request is not None:
+            path += "/" + ",".join(sorted(request))
+        regime = pme_mesh_regime(topologies)
+        if regime in ("contact", "full_fft"):
+            path += f"/pme-{regime}"
         if path != "neighbor-graph":
             mode = (self.training, path)
         compiled_lower = self._compiled_lower_by_mode.get(mode)
@@ -1437,13 +1438,14 @@ class _CompiledModel(torch.nn.Module):
                     inputs.spin,
                     num_probes=num_probes,
                     force_only=force_only,
+                    mesh_regime=regime,
                     task_buffers=self._task_buffers,
                     compile_opts=self._compile_opts,
                 ),
             )
             self._compiled_lower_by_mode[mode] = compiled_lower
 
-        topology_vals = flatten_topologies(releaf_topologies(topologies))
+        topology_vals = topology_inputs(topologies)
         with nullcontext() if self.training else torch.no_grad():
             result = compiled_lower(
                 *inputs,
@@ -2255,7 +2257,6 @@ class Trainer(AbstractTrainer):
 
         # torch.compile -------------------------------------------------------
         if self.enable_compile:
-            check_compile_torch_version()
             compile_opts = training_params.get("compile_options", {})
             if compile_opts:
                 log.info("torch.compile options: %s", compile_opts)
@@ -2459,7 +2460,7 @@ class Trainer(AbstractTrainer):
             if requested != "auto":
                 raise ValueError(
                     "training.neighbor_graph_method applies only to "
-                    "graph-eligible energy models"
+                    "models with graph-native training"
                 )
             return
 
@@ -2471,55 +2472,51 @@ class Trainer(AbstractTrainer):
         for key in self._graph_tasks:
             self.models[key].neighbor_graph_method = resolved
 
+    def _training_scope(self, task_key: str) -> CompileScope:
+        """Resolve the region that requires compilation for the task's objective."""
+        if task_key not in self._graph_tasks:
+            return CompileScope.MODEL
+        with self._training_context(task_key):
+            return compile_scope(self.models[task_key], DEVICE)
+
+    def _compilation_plan(self) -> dict[str, set[CompileScope]]:
+        """Keep a stable wrapper for every task with at least one compiled phase."""
+        plan = {}
+        for key in self.model_keys:
+            scopes = {self._training_scope(key)}
+            if self.compile_infer:
+                scopes.add(CompileScope.MODEL)
+            scopes.discard(CompileScope.NONE)
+            if scopes:
+                plan[key] = scopes
+        return plan
+
     def _compile_model(self, compile_opts: dict[str, Any]) -> None:
-        """Replace ``self.model`` with a compiled version.
+        """Share traces across compatible tasks, leaving direct CUDA tasks untouched."""
+        plan = self._compilation_plan()
+        if not plan:
+            return
+        check_compile_torch_version()
+        models = self._unwrapped.model
+        # Only whole-model traces capture descriptor parameters. The local
+        # long-range compiler receives its own parameters and buffers as inputs.
+        keys = {}
+        groups: dict[tuple[Any, ...], list[torch.nn.Module]] = {}
+        for task_key, scopes in plan.items():
+            if CompileScope.MODEL not in scopes:
+                continue
+            model = models[task_key]
+            key = _get_model_structure_key(model)
+            keys[task_key] = key
+            groups.setdefault(key, []).append(model)
+            _warn_compiled_attention(model, task_key)
 
-        The model's ``forward`` uses ``torch.autograd.grad`` (for force
-        computation) with ``create_graph=True``, which creates a "double
-        backward" that ``torch.compile`` cannot handle.
-
-        Solution: use ``make_fx`` in ``tracing_mode="symbolic"`` to trace
-        ``forward_lower``, decomposing ``torch.autograd.grad`` into
-        primitive ops.  The symbolic trace keeps the extended-atom
-        dimension (``nall``) and batch dimension (``nframes``) as
-        symbolic shapes, so no padding or recompile-on-growth logic is
-        needed.  The coord extension + nlist build (data-dependent
-        control flow) are kept outside the compiled region.
-        """
-        # Under DDP, self.wrapper is a DistributedDataParallel wrapper;
-        # access the underlying ModelWrapper via .module.
-        wrapper_mod = (
-            self.wrapper.module
-            if isinstance(self.wrapper, torch.nn.parallel.DistributedDataParallel)
-            else self.wrapper
-        )
-
-        from collections import (
-            defaultdict,
-        )
-
-        # Pre-pass: group tasks by structure key and auto-detect per-task buffers.
-        # Grouping is needed so _detect_task_buffers can diff buffer identities
-        # across all tasks that share the same compiled graph.
-        _key_for: dict[str, tuple[Any, ...]] = {}
-        _groups: defaultdict[tuple[Any, ...], list[torch.nn.Module]] = defaultdict(list)
-        for task_key in self.model_keys:
-            model = wrapper_mod.model[task_key]
-            sk = _get_model_structure_key(model)
-            _key_for[task_key] = sk
-            _groups[sk].append(model)
-
-        # Reject partial descriptor sharing (shared_level > 0) with torch.compile.
-        # The compiled graph bakes the first task's descriptor constants, so tasks
-        # sharing a graph must have identical descriptor parameters.  partial sharing
-        # (e.g. shared_level=1, type_embedding shared but main block task-local)
-        # violates this invariant.  Check directly from the config rather than
-        # via parameter-identity heuristics.
         if self._shared_links is not None:
             for info in self._shared_links.values():
                 for link_item in info["links"]:
                     if (
-                        "descriptor" in link_item["shared_type"]
+                        link_item["model_key"] in keys
+                        and "descriptor" in link_item["shared_type"]
                         and int(link_item["shared_level"]) > 0
                     ):
                         raise RuntimeError(
@@ -2530,28 +2527,20 @@ class Trainer(AbstractTrainer):
                             f"or set 'enable_compile: false'."
                         )
 
-        # Each graph is traced lazily by the first compatible branch.
-        _compiled_by_structure: dict[tuple[Any, ...], torch.nn.Module] = {}
-
-        for task_key in self.model_keys:
-            model = wrapper_mod.model[task_key]
-
-            _warn_compiled_attention(model, task_key)
-
-            structure_key = _key_for[task_key]
-            wrapper_mod.model[task_key] = _CompiledModel(
+        shared: dict[tuple[Any, ...], torch.nn.Module] = {}
+        for task_key in plan:
+            model = models[task_key]
+            key = keys.get(task_key)
+            models[task_key] = _CompiledModel(
                 model,
-                structure_key=structure_key,
-                task_buffers=_detect_task_buffers(model, _groups[structure_key]),
+                structure_key=key if key is not None else (id(model),),
+                task_buffers=_detect_task_buffers(model, groups[key])
+                if key is not None
+                else (),
                 compile_opts=compile_opts,
-                compiled_by_structure=_compiled_by_structure,
+                compiled_by_structure=shared,
                 task_key=task_key,
                 compile_eval=self.compile_infer,
-            )
-            log.info(
-                "Compilation enabled (task=%s); the graph is traced and compiled "
-                "on the first training step.",
-                task_key,
             )
 
     # ------------------------------------------------------------------
@@ -2687,7 +2676,12 @@ class Trainer(AbstractTrainer):
             kwargs: dict[str, Any] = {
                 "find_unused_parameters": self.multi_task
                 or (
-                    getattr(self.loss, "hvp", None) is not None and not self.loss.has_e
+                    isinstance(self.loss, EnergyLoss)
+                    and not (self.loss.has_e or self.loss.has_ae)
+                )
+                or (
+                    isinstance(self.loss, PropertyLoss)
+                    and self.model.get_descriptor().has_additive_energy()
                 ),
                 "gradient_as_bucket_view": True,
             }
@@ -3118,20 +3112,22 @@ class Trainer(AbstractTrainer):
             self.matmul_precision.train_precision = "highest"
 
     @contextmanager
-    def _training_precision(self, task_key: str) -> Iterator[None]:
-        """Keep the precision policy active through the parameter pullback."""
-        hvp = getattr(self.losses[task_key], "hvp", None)
-        if hvp is not None:
-            with self.matmul_precision.projected(hvp.method):
+    def _training_context(self, task_key: str) -> Iterator[None]:
+        """Bind the optimizer step's objective and precision through its pullback."""
+        objective = self.losses[task_key]
+        hvp = getattr(objective, "hvp", None)
+        with training_outputs(getattr(objective, "required_outputs", None)):
+            if hvp is not None:
+                with self.matmul_precision.projected(hvp.method):
+                    yield
+            elif self.training_amp.dtype is None:
                 yield
-        elif self.training_amp.dtype is None:
-            yield
-        else:
-            with (
-                self.training_amp.applied(),
-                self.matmul_precision.applied(training=True),
-            ):
-                yield
+            else:
+                with (
+                    self.training_amp.applied(),
+                    self.matmul_precision.applied(training=True),
+                ):
+                    yield
 
     def _switch_training_precision(self, step: int) -> None:
         self._set_training_precision(step)
@@ -3139,11 +3135,17 @@ class Trainer(AbstractTrainer):
             self._planner = BatchPlanner(self.model)
         if not self.enable_compile:
             return
-        for model in self._unwrapped.model.values():
-            model.discard_training_graph()
-        gc.collect()
-        torch.cuda.empty_cache()
-        self._precompile_outside_collectives(step)
+        compiled = [
+            model
+            for model in self._unwrapped.model.values()
+            if isinstance(model, _CompiledModel)
+        ]
+        if compiled:
+            for model in compiled:
+                model.discard_training_graph()
+            gc.collect()
+            torch.cuda.empty_cache()
+            self._precompile_outside_collectives(step)
 
     @torch.compiler.disable
     def _optimizer_step(self) -> bool:
@@ -3255,6 +3257,13 @@ class Trainer(AbstractTrainer):
             return
         if self.opt_type not in ("Adam", "AdamW", "HybridMuon"):
             return
+        tasks = [
+            task
+            for task in self.training_tasks
+            if self._training_scope(task.key) is not CompileScope.NONE
+        ]
+        if not tasks:
+            return
         log.info(
             "Compiling training graphs before the first collective.",
             extra={"rank_scope": "all"},
@@ -3265,9 +3274,9 @@ class Trainer(AbstractTrainer):
             parameter for parameter in inner.parameters() if parameter.requires_grad
         )
         with self._warmup_context():
-            for task in self.training_tasks:
+            for task in tasks:
                 input_dict, label_dict = self.get_data(is_train=True, task_key=task.key)
-                with self._training_precision(task.key):
+                with self._training_context(task.key):
                     _, loss, _ = inner(
                         **input_dict,
                         cur_lr=self.scheduler.get_last_lr()[0],
@@ -3546,7 +3555,7 @@ class Trainer(AbstractTrainer):
             and self._can_prefetch(step)
         ):
             self._prefetch.submit()
-        with self._training_precision(task_key), use_batch_graph(model, geometry):
+        with self._training_context(task_key), use_batch_graph(model, geometry):
             _, loss, more_loss = self.wrapper(
                 **batch.inputs,
                 cur_lr=cur_lr_sched,

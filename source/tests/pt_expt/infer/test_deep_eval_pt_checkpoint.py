@@ -18,6 +18,9 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
 from unittest import (
     mock,
 )
@@ -33,6 +36,7 @@ from deepmd.dpmodel.output_def import (
     ModelOutputDef,
 )
 from deepmd.infer import (
+    DeepEval,
     DeepPot,
 )
 from deepmd.pt_expt.descriptor.se_e2_a import (
@@ -54,6 +58,9 @@ from deepmd.pt_expt.train.wrapper import (
 )
 from deepmd.pt_expt.utils.env import (
     DEVICE,
+)
+from deepmd.utils.model_preset import (
+    expand_model_preset,
 )
 from deepmd.utils.pt_checkpoint import (
     detect_pt_checkpoint_backend,
@@ -155,7 +162,7 @@ def _build_graph_dpa1_model_and_params() -> tuple[EnergyModel, dict]:
 
 
 def _save_pt_checkpoint(
-    model: EnergyModel,
+    model: torch.nn.Module,
     model_params: dict,
     path: str,
 ) -> None:
@@ -643,6 +650,51 @@ class TestCellGraphDeviceRouting(unittest.TestCase):
         self.assertIs(actual, expected)
         for value in builder.call_args.args[:3]:
             self.assertEqual(value.device.type, "cpu")
+
+
+@pytest.mark.parametrize("preset", ["dpa4.5-nano", "dpa4c-mini"])
+def test_property_checkpoint_graph(preset: str, tmp_path: Path) -> None:
+    """The checkpoint preserves every neighbor and excludes padded atoms."""
+    descriptor = {"use_amp": False, "seed": GLOBAL_SEED, "add_chg_spin_ebd": True}
+    if preset == "dpa4.5-nano":
+        descriptor.update(sel=4, random_gamma=False)
+    params = expand_model_preset(
+        {
+            "preset": f"{preset}-v20261111",
+            "type": "standard",
+            "type_map": ["O", "H"],
+            "descriptor": descriptor,
+            "fitting_net": {
+                "type": "property",
+                "property_name": "gap",
+                "task_dim": 2,
+                "intensive": True,
+                "seed": GLOBAL_SEED,
+            },
+        }
+    )
+    model = get_model(params).to(DEVICE).eval()
+    model.atomic_model.out_bias[0, 1].fill_(0.5)
+    path = str(tmp_path / "property.pt")
+    _save_pt_checkpoint(model, params, path)
+    coords = np.random.default_rng(GLOBAL_SEED).uniform(0, 3, (2, 8, 3))
+    types = np.tile(np.arange(8) % 2, (2, 1))
+    types[1, 2:] = -1
+    states = np.array([[0.0, 1.0], [1.0, 2.0]])
+    reference = model(
+        torch.as_tensor(coords, device=DEVICE),
+        torch.as_tensor(types, device=DEVICE),
+        charge_spin=torch.as_tensor(states, device=DEVICE),
+    )
+    evaluator = DeepEval(path, auto_batch_size=False)
+    assert evaluator.deep_eval.metadata["lower_input_kind"] == "graph"
+    results = evaluator.eval(
+        coords, None, types, mixed_type=True, atomic=True, charge_spin=states
+    )
+    for result, key in zip(results, ("gap", "atom_gap"), strict=True):
+        np.testing.assert_allclose(
+            result, reference[key].detach().cpu().numpy(), atol=2e-6, rtol=2e-5
+        )
 
 
 class TestPtExptLoadPtGraphDPA1(unittest.TestCase):

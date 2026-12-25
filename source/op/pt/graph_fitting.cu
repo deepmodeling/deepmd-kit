@@ -2922,6 +2922,63 @@ void fitting_fused_transpose(cudaStream_t stream,
   FITTING_CHECK_LAUNCH("graph_fitting weight transpose");
 }
 
+FittingChunkPlan fitting_chunk_plan(const FittingLayerPlan& plan,
+                                    const std::vector<torch::Tensor>& ws,
+                                    long nodes,
+                                    long run,
+                                    const std::vector<int64_t>& routes) {
+  TORCH_CHECK(nodes >= 0, "fitting_chunk_plan: node count must be non-negative",
+              ", got ", nodes);
+  if (nodes == 0) {
+    return {};
+  }
+  TORCH_CHECK(run > 0, "fitting_chunk_plan: run size must be positive, got ",
+              run);
+  FittingChunkPlan chunk{};
+  chunk.run = run;
+  chunk.full_count = nodes / run;
+  chunk.tail = nodes % run;
+  if (chunk.full_count > 0) {
+    chunk.full_route = fitting_route(plan, ws, run, routes);
+  }
+  if (chunk.tail > 0) {
+    chunk.tail_route = fitting_route(plan, ws, chunk.tail, routes);
+    if (chunk.full_count == 0) {
+      chunk.full_route = chunk.tail_route;
+    }
+  } else {
+    chunk.tail_route = chunk.full_route;
+  }
+  chunk.per_layer_nodes = std::max(
+      chunk.full_count > 0 && chunk.full_route == kFittingPerLayer ? run : 0L,
+      chunk.tail > 0 && chunk.tail_route == kFittingPerLayer ? chunk.tail : 0L);
+  chunk.needs_transpose =
+      (chunk.full_count > 0 && chunk.full_route != kFittingPerLayer) ||
+      (chunk.tail > 0 && chunk.tail_route != kFittingPerLayer);
+  return chunk;
+}
+
+const float* fitting_validate_transposed_weights(
+    const torch::Tensor& packed,
+    const std::vector<torch::Tensor>& ws,
+    const char* context) {
+  if (!packed.defined() || packed.numel() == 0) {
+    return nullptr;
+  }
+  TORCH_CHECK(!ws.empty(), context,
+              ": fitting weights must be non-empty when validating packed "
+              "transposed weights");
+  const long elements = fitting_fused_transposed_floats(ws);
+  TORCH_CHECK(packed.dim() == 1 && packed.scalar_type() == torch::kFloat32 &&
+                  packed.device() == ws.front().device() &&
+                  packed.is_contiguous() && packed.numel() == elements &&
+                  reinterpret_cast<std::uintptr_t>(packed.data_ptr()) % 16 == 0,
+              context, ": packed fitting transpose must be a 1-D contiguous, ",
+              "16-byte aligned float32 tensor of ", elements,
+              " elements on the weight device");
+  return packed.data_ptr<float>();
+}
+
 deepmd::FusedNetwork fitting_parameters(const FittingLayerPlan& plan,
                                         const std::vector<torch::Tensor>& ws,
                                         const std::vector<torch::Tensor>& bs,
@@ -3201,24 +3258,21 @@ torch::Tensor fitting_energy_gradient(torch::Tensor x,
   auto saved = torch::empty({run * plan.saved_width()}, f32);
   auto stream = at::cuda::getCurrentCUDAStream();
   if (fitting_fused_serves(plan, ws, run)) {
-    const auto size = fitting_fused_transposed_floats(ws);
-    auto transposed = packed;
-    if (!packed.defined() || !packed.numel()) {
-      transposed = torch::empty({size}, f32);
+    torch::Tensor transposed;
+    const float* wt = fitting_validate_transposed_weights(
+        packed, ws, "graph_fitting_energy_gradient");
+    if (wt == nullptr) {
+      transposed = torch::empty({fitting_fused_transposed_floats(ws)}, f32);
+      wt = transposed.data_ptr<float>();
       fitting_fused_transpose(stream, plan, ws, transposed.data_ptr<float>());
     }
-    TORCH_CHECK(transposed.numel() == size &&
-                    transposed.device() == x.device() &&
-                    transposed.is_contiguous(),
-                "Invalid packed fitting transpose");
     for (long begin = 0; begin < n_node; begin += run) {
       const long count = std::min(run, n_node - begin);
       fitting_energy_gradient_range(
           stream, plan, x.data_ptr<float>() + begin * input_width, input_width,
           atype.data_ptr<long>() + begin, ws, bs, resnets, w_head, b_head,
-          bias_atom_e, act, transposed.data_ptr<float>(),
-          seed_c.data_ptr<double>() + begin, count, saved.data_ptr<float>(),
-          e.data_ptr<double>() + begin,
+          bias_atom_e, act, wt, seed_c.data_ptr<double>() + begin, count,
+          saved.data_ptr<float>(), e.data_ptr<double>() + begin,
           x.data_ptr<float>() + begin * input_width,
           plan.gated() ? fitting_route(plan, ws, count, routes)
                        : kFittingRules);

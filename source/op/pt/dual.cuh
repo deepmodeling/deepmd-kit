@@ -11,6 +11,9 @@ struct Dual {
   using Scalar = T;
   T v;
   T d;
+
+  Dual() = default;
+  __device__ Dual(T value, T tangent = T{}) : v(value), d(tangent) {}
 };
 
 template <typename T>
@@ -123,5 +126,39 @@ template <class T>
 __device__ inline Dual<T>& operator/=(Dual<T>& a, typename Dual<T>::Scalar b) {
   return a = a / b;
 }
+
+#ifdef __CUDACC__
+__device__ inline float reciprocal_norm(float a) { return rsqrtf(a); }
+__device__ inline double reciprocal_norm(double a) { return rsqrt(a); }
+
+template <class T>
+__device__ Dual<T> reciprocal_norm(Dual<T> a) {
+  const T inv = reciprocal_norm(a.v);
+  return {inv, T(-0.5) * inv * inv * inv * a.d};
+}
+
+template <class T>
+__device__ T reciprocal(T a) {
+  return T(1) / a;
+}
+
+template <class T>
+__device__ Dual<T> reciprocal(Dual<T> a) {
+  const T inv = reciprocal(a.v);
+  return {inv, T(-1) * inv * inv * a.d};
+}
+
+template <class T>
+__device__ Dual<T> exp(Dual<T> a) {
+  const T y = ::exp(a.v);
+  return {y, a.d * y};
+}
+
+template <class T>
+__device__ Dual<T> tanh(Dual<T> a) {
+  const T y = ::tanh(a.v);
+  return {y, a.d * (T(1) - y * y)};
+}
+#endif
 
 }  // namespace deepmd

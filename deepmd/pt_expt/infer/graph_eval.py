@@ -604,6 +604,11 @@ class GraphEvaluator(LoadedModel):
                 or self._pair_excl is not None
             ):
                 validate_reciprocal_canonical_graph(graph)
+        n_global = (
+            self._physical_frame_counts(atom_types, nframes, self._device)
+            if self.metadata.get("graph_reads_n_global")
+            else None
+        )
         tail = self._graph_tail(
             atype_t,
             graph.n_node,
@@ -613,8 +618,26 @@ class GraphEvaluator(LoadedModel):
             aparam,
             charge_spin,
             spins,
+            n_global=n_global,
         )
         return (*graph_inputs(graph, atype_t), *tail), nframes, natoms
+
+    @staticmethod
+    def _physical_frame_counts(
+        atom_types: np.ndarray, nframes: int, device: torch.device
+    ) -> torch.Tensor | None:
+        """Return per-frame physical atom counts when host types carry padding."""
+        if not (atom_types < 0).any():
+            return None
+        if atom_types.ndim == 1:
+            counts = np.full(
+                nframes, int(np.count_nonzero(atom_types >= 0)), dtype=np.int64
+            )
+        else:
+            counts = np.count_nonzero(atom_types >= 0, axis=1).astype(
+                np.int64, copy=False
+            )
+        return torch.as_tensor(counts, dtype=torch.int64, device=device)
 
     def _graph_tail(
         self,
@@ -627,6 +650,8 @@ class GraphEvaluator(LoadedModel):
         charge_spin: np.ndarray | None,
         spins: np.ndarray | None,
         session: GraphSession | None = None,
+        *,
+        n_global: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
         """Assemble the same model inputs for direct execution and CUDA replay."""
         canonical = self.metadata.get("lower_input_kind") == CANONICAL_LOWER_KIND
@@ -645,7 +670,16 @@ class GraphEvaluator(LoadedModel):
             if ap is not None:
                 ap = ap.flatten(0, 1)
         return self.graph_arguments(
-            atype, counts, positions, cells, fp, ap, charge_spin, moment, session
+            atype,
+            counts,
+            positions,
+            cells,
+            fp,
+            ap,
+            charge_spin,
+            moment,
+            session,
+            n_global=n_global,
         )
 
     def graph_arguments(
@@ -659,6 +693,8 @@ class GraphEvaluator(LoadedModel):
         charge_spin: np.ndarray | None,
         moments: torch.Tensor | None,
         session: GraphSession | None,
+        *,
+        n_global: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
         """Pack auxiliary inputs in the order required by the graph archive."""
         canonical = self.metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
@@ -701,15 +737,17 @@ class GraphEvaluator(LoadedModel):
                     self._device,
                 )
             )
-        if self.metadata.get("has_message_passing") and (
-            canonical or moments is not None
+        if (
+            not self.eager
+            and self.metadata.get("has_message_passing")
+            and (canonical or moments is not None)
         ):
             # The long-range topology already supplies the communicator.
             if not topologies:
                 tail.append(self._border.communicator)
             tail.extend((self._border.send_nodes, self._border.swaps))
         if self.metadata.get("graph_reads_n_global"):
-            tail.append(counts)
+            tail.append(counts if n_global is None else n_global)
         return tuple(tail)
 
     def _long_range_inputs(

@@ -44,9 +44,6 @@ from deepmd.pt_expt.infer.charge_state import (
 from deepmd.pt_expt.utils.canonical_graph import (
     CANONICAL_LOWER_KIND,
 )
-from deepmd.utils.charge_state import (
-    CHARGE_STATE_TABLE_RANGES,
-)
 from deepmd.utils.pt_checkpoint import (
     detect_pt_checkpoint_backend,
 )
@@ -178,11 +175,15 @@ class LoadedModel(FeatureEvaluator):
 
     def graph_freezer(self, compress: bool) -> Callable[..., None] | None:
         """Bind a single-domain export without retaining the eager evaluator."""
-        if self.metadata["lower_input_kind"] != "graph":
-            return None
         from deepmd.pt_expt.entrypoints.compress import (
             can_auto_compress,
         )
+        from deepmd.pt_expt.model.graph_lower import (
+            model_exports_graph_lower,
+        )
+
+        if not model_exports_graph_lower(self._model):
+            return None
 
         with _export_target(self._device):
             automatic = compress and can_auto_compress(self._dpmodel)
@@ -203,6 +204,9 @@ class LoadedModel(FeatureEvaluator):
             DEVICE,
         )
 
+        # Ensure every loaded instance owns its output-key map rather than
+        # mutating the class-level default (e.g. DeepProperty.change_output_def).
+        self._OUTDEF_DP2BACKEND = dict(type(self)._OUTDEF_DP2BACKEND)
         self.model_path = model_file if isinstance(model_file, str) else None
         self._device = torch.device(device) if device is not None else DEVICE
         if self._device.type == "cuda" and self._device.index is None:
@@ -217,7 +221,7 @@ class LoadedModel(FeatureEvaluator):
             if head is not None:
                 raise ValueError("A head can only be selected on a checkpoint")
             self._selected_head = None
-            self._init_eager(model_file, {})
+            self._init_eager(getattr(model_file, "original_model", model_file), {})
         elif self._is_pt2:
             self._load_pt2(model_file)
         elif model_file.endswith(".pte"):
@@ -244,9 +248,11 @@ class LoadedModel(FeatureEvaluator):
         self._model = model
 
     def _init_archive(self, model_json: str | bytes) -> None:
-        """Prefer the frozen ABI for energy models with complete metadata."""
+        """Prefer the frozen ABI for differentiable energy models with complete metadata."""
         defs = self.metadata.get("fitting_output_defs", ())
-        if model_json and not any(d["name"] == "energy" for d in defs):
+        if model_json and not any(
+            d["name"] == "energy" and d.get("r_differentiable", False) for d in defs
+        ):
             self._init_from_model_json(model_json)
         else:
             self._init_from_metadata()
@@ -590,8 +596,12 @@ class LoadedModel(FeatureEvaluator):
         from deepmd.pt_expt.model.graph_lower import (
             model_uses_graph_lower,
         )
+        from deepmd.pt_expt.utils.serialization import (
+            collect_common_graph_metadata,
+        )
 
         use_graph_lower = model_uses_graph_lower(model)
+        lower_kind = "graph" if use_graph_lower else "nlist"
         topology_names = model.atomic_model.required_topologies()
         self._dpmodel = model
         self._is_spin = bool(model.has_spin())
@@ -620,49 +630,20 @@ class LoadedModel(FeatureEvaluator):
         # Keep every branch for show/model-branch; inference still uses only
         # the selected model and its branch-specific metadata below.
         self._model_def_script = deepcopy(params)
-        # Populate metadata so eval helpers (e.g. default_fparam fallback)
-        # behave the same as the .pt2/.pte path.  Mirrors the fields that
-        # `_collect_metadata` writes into metadata.json.
-        self.metadata = {
-            "type_map": model.get_type_map(),
-            # via the model API, not the descriptor: compositions
-            # (LinearEnergyAtomicModel) have no single descriptor to reach for
-            "ntypes": len(model.get_type_map()),
-            "rcut": model.get_rcut(),
-            "sel": model.get_sel(),
-            "dim_fparam": model.get_dim_fparam(),
-            "dim_aparam": model.get_dim_aparam(),
-            "dim_chg_spin": model.get_dim_chg_spin(),
-            "mixed_types": model.mixed_types(),
-            "has_default_fparam": model.has_default_fparam(),
-            "default_fparam": model.get_default_fparam(),
-            "has_chg_spin_ebd": model.has_chg_spin_ebd(),
-            "has_default_chg_spin": model.get_default_chg_spin() is not None,
-            "default_chg_spin": model.get_default_chg_spin(),
-            "chg_spin_table_ranges": (
-                [list(bounds) for bounds in CHARGE_STATE_TABLE_RANGES]
-                if model.has_chg_spin_ebd()
-                else None
-            ),
-            "is_spin": self._is_spin,
-            "lower_input_kind": "graph" if use_graph_lower else "nlist",
-        }
-        if topology_names:
-            self.metadata["topologies"] = list(topology_names)
-            self.metadata["topology_params"] = model.atomic_model.topology_params()
+        self.metadata = collect_common_graph_metadata(
+            model, lower_kind=lower_kind, is_spin=self._is_spin
+        )
+        reads_global = bool(self.metadata.get("graph_reads_n_global", False))
         if use_graph_lower:
-            from deepmd.pt_expt.model.graph_lower import (
-                graph_edge_dtype,
-            )
+            self._OUTDEF_DP2BACKEND = {
+                definition.name: key
+                for key, definition in model.translated_output_def().items()
+            }
+        else:
+            self._OUTDEF_DP2BACKEND = dict(type(self)._OUTDEF_DP2BACKEND)
 
-            self.metadata["graph_edge_dtype"] = graph_edge_dtype(model, "graph")
-        if self._is_spin:
-            self.metadata["ntypes_spin"] = model.spin.get_ntypes_spin()
-            self.metadata["use_spin"] = [bool(v) for v in model.spin.use_spin]
-
-        # Eager runners use the same ABI as the corresponding exported lower.
-        # Graph-eligible checkpoints preserve the source model's default
-        # graph-forward semantics; all other checkpoints use the dense lower.
+        # The live model supplies its own graph output translation. Export
+        # support is independent of the neighborhood used for evaluation.
         # The dense runner emits internal keys consumed by
         # ``communicate_extended_output``, while the graph runner emits local
         # public keys consumed directly by ``_eval_model_graph``.
@@ -673,100 +654,47 @@ class LoadedModel(FeatureEvaluator):
         # Nlist:      (ext_coord, ext_atype, nlist, mapping, fparam, aparam)
         # Nlist spin: (ext_coord, ext_atype, ext_spin, nlist, mapping, fparam, aparam)
         if use_graph_lower:
-            if self._is_spin:
+            magnetic = self._is_spin
 
-                def _eager_runner_graph_spin(
-                    atype: torch.Tensor,
-                    n_node: torch.Tensor,
-                    n_local: torch.Tensor,
-                    edge_index: torch.Tensor,
-                    edge_vec: torch.Tensor,
-                    edge_mask: torch.Tensor,
-                    destination_order: torch.Tensor,
-                    destination_row_ptr: torch.Tensor,
-                    source_order: torch.Tensor,
-                    source_row_ptr: torch.Tensor,
-                    spin: torch.Tensor,
-                    fparam: torch.Tensor | None,
-                    aparam: torch.Tensor | None,
-                    charge_spin: torch.Tensor | None = None,
-                ) -> dict[str, torch.Tensor]:
-                    model_ret = model.forward_common_lower_graph(
-                        atype,
-                        n_node,
-                        n_local,
-                        edge_index,
-                        edge_vec,
-                        edge_mask,
-                        destination_order,
-                        destination_row_ptr,
-                        source_order,
-                        source_row_ptr,
-                        destination_sorted=True,
-                        do_atomic_virial=True,
-                        fparam=fparam,
-                        aparam=aparam,
-                        charge_spin=charge_spin,
-                        spin=spin,
-                    )
-                    return model._translate_eager_call(
-                        model_ret,
-                        atype,
-                        do_atomic_virial=True,
-                    )
-
-                self.exported_module = _eager_runner_graph_spin
-            else:
-                from deepmd.pt_expt.model.ener_model import (
-                    _translate_energy_keys,
+            def _eager_runner_graph(
+                atype: torch.Tensor,
+                n_node: torch.Tensor,
+                n_local: torch.Tensor,
+                edge_index: torch.Tensor,
+                edge_vec: torch.Tensor,
+                edge_mask: torch.Tensor,
+                destination_order: torch.Tensor,
+                destination_row_ptr: torch.Tensor,
+                source_order: torch.Tensor,
+                source_row_ptr: torch.Tensor,
+                *tail: torch.Tensor | None,
+            ) -> dict[str, torch.Tensor]:
+                spin = tail[0] if magnetic else None
+                fparam, aparam, charge_spin, *values = tail[1:] if magnetic else tail
+                n_global = values.pop() if reads_global else None
+                result = model.forward_common_lower_graph(
+                    atype,
+                    n_node,
+                    n_local,
+                    edge_index,
+                    edge_vec,
+                    edge_mask,
+                    destination_order,
+                    destination_row_ptr,
+                    source_order,
+                    source_row_ptr,
+                    destination_sorted=True,
+                    do_atomic_virial=True,
+                    fparam=fparam,
+                    aparam=aparam,
+                    charge_spin=charge_spin,
+                    spin=spin,
+                    n_global=n_global,
+                    topologies=unflatten_topologies(topology_names, tuple(values)),
                 )
+                return model._translate_eager_call(result, atype, do_atomic_virial=True)
 
-                do_grad_r = model.do_grad_r("energy")
-                do_grad_c = model.do_grad_c("energy")
-
-                def _eager_runner_graph(
-                    atype: torch.Tensor,
-                    n_node: torch.Tensor,
-                    n_local: torch.Tensor,
-                    edge_index: torch.Tensor,
-                    edge_vec: torch.Tensor,
-                    edge_mask: torch.Tensor,
-                    destination_order: torch.Tensor,
-                    destination_row_ptr: torch.Tensor,
-                    source_order: torch.Tensor,
-                    source_row_ptr: torch.Tensor,
-                    fparam: torch.Tensor | None,
-                    aparam: torch.Tensor | None,
-                    charge_spin: torch.Tensor | None = None,
-                    *topology_vals: torch.Tensor,
-                ) -> dict[str, torch.Tensor]:
-                    model_ret = model.forward_common_lower_graph(
-                        atype,
-                        n_node,
-                        n_local,
-                        edge_index,
-                        edge_vec,
-                        edge_mask,
-                        destination_order,
-                        destination_row_ptr,
-                        source_order,
-                        source_row_ptr,
-                        destination_sorted=True,
-                        do_atomic_virial=True,
-                        fparam=fparam,
-                        aparam=aparam,
-                        charge_spin=charge_spin,
-                        topologies=unflatten_topologies(topology_names, topology_vals),
-                    )
-                    return _translate_energy_keys(
-                        model_ret,
-                        do_grad_r=do_grad_r,
-                        do_grad_c=do_grad_c,
-                        do_atomic_virial=True,
-                        local=True,
-                    )
-
-                self.exported_module = _eager_runner_graph
+            self.exported_module = _eager_runner_graph
         else:
             if self._is_spin:
 

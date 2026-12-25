@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -472,7 +473,11 @@ std::tuple<torch::Tensor, torch::Tensor> forward(
     double rcut,
     double eps,
     double degree_floor,
-    double contact_inner) {
+    double contact_inner,
+    std::optional<std::vector<torch::Tensor>> split_tensors) {
+  TORCH_CHECK(!split_tensors.has_value() || split_tensors->empty(),
+              "dpa4c_graph_compress: the CPU kernel does not support "
+              "non-empty split_tensors");
   TORCH_CHECK(spin.dim() != 2,
               "dpa4c_graph_compress: the CPU kernel has no native spin "
               "branch; evaluate a spin-conditioned descriptor eagerly");
@@ -534,7 +539,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
     double degree_floor,
     double contact_inner,
     torch::Tensor pair_table,
-    torch::Tensor pair_seed) {
+    torch::Tensor pair_seed,
+    std::optional<std::vector<torch::Tensor>> split_tensors) {
+  TORCH_CHECK(!split_tensors.has_value() || split_tensors->empty(),
+              "dpa4c_graph_compress_backward: the CPU kernel does not support "
+              "non-empty split_tensors");
   TORCH_CHECK(spin.dim() != 2,
               "dpa4c_graph_compress_backward: the CPU kernel has no native "
               "spin branch");

@@ -9,6 +9,9 @@ descriptor with the pt_expt backend.
 """
 
 import warnings
+from types import (
+    ModuleType,
+)
 from typing import (
     Any,
     ClassVar,
@@ -47,10 +50,6 @@ from deepmd.pt_expt.utils.update_sel import (
 _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
     "SeZMTypeEmbedding": ("adam_type_embedding",),
     "RadialBasis": ("adam_freqs",),
-    "OrderedPairFiLM": (
-        "adam_spin_scale_anchor",
-        "adam_spin_shift_anchor",
-    ),
     "SpinChannels": (
         "adam_spin_vector_weight",
         "adam_spin_quadrupole_weight",
@@ -60,6 +59,7 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
 }
 
 
+@BaseDescriptor.register("DPA4C")
 @BaseDescriptor.register("dpa4c")
 @torch_module
 class DescrptDPA4C(DescrptDPA4CDP):
@@ -115,18 +115,17 @@ class DescrptDPA4C(DescrptDPA4CDP):
         # once, so a traced graph cannot depend on a later mutation.
         self.use_amp_infer = use_amp_infer()
         self._apply_autocast_policy()
-        self.register_load_state_dict_post_hook(self._refresh_contact_edges)
+        self.register_load_state_dict_post_hook(self._refresh_compression_tables)
 
-    def _refresh_contact_edges(
+    def _refresh_compression_tables(
         self, module: torch.nn.Module, incompatible_keys: Any
     ) -> None:
-        """Refresh the frozen copy of the contact edges once a state load ends.
+        """Rebuild derived tables after loading all of the descriptor's children."""
+        if self.compress:
+            self._cache_compression_tables()
 
-        The clamp loads after the tensors of its parent, so the copy of its edges
-        that the kernels read is rebuilt after the whole subtree is loaded.
-        """
-        if not self.compress:
-            return
+    def _cache_compression_tables(self) -> None:
+        """Cache the contact edges after loading the clamp parameters."""
         from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
             contact_edges_input,
         )
@@ -231,6 +230,15 @@ class DescrptDPA4C(DescrptDPA4CDP):
             return_l1=return_l1,
         )
 
+    @staticmethod
+    def canonical_engine() -> ModuleType:
+        """Return the compact canonical deployment kernels for this descriptor family."""
+        from deepmd.pt_expt.kernels.dpa4c import (
+            canonical,
+        )
+
+        return canonical
+
     def require_charge_spin(
         self,
         charge_spin: torch.Tensor | None,
@@ -298,9 +306,8 @@ class DescrptDPA4C(DescrptDPA4CDP):
         ``NativeLayer`` restores the dtype of its input after the affine map,
         which would undo autocast at every layer of the radial network. Only
         the radial trunk and the mode head sit inside the region, so only they
-        are opted out of that restoration, and only when mixed precision can
-        actually engage. A descriptor with neither switch set, and every
-        spin-conditioned descriptor, keeps the default behavior exactly.
+        are opted out of that restoration. The per-call precision policy
+        selects whether autocast is active.
         """
         enabled = self.spin is None
         for layer in self.radial_embedding.layers:
@@ -504,10 +511,6 @@ class DescrptDPA4C(DescrptDPA4CDP):
         state of the descriptor rather than weights of the snapshot, so the
         buffer they land in stays out of the state dict.
         """
-        from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
-            contact_edges_input,
-        )
-
         device = self.stddev.device
         info = torch.as_tensor(artifacts["info"])
         self._compression_scalars = (
@@ -518,9 +521,7 @@ class DescrptDPA4C(DescrptDPA4CDP):
             dtype = self._COMPRESSION_BUFFER_DTYPES.get(name, torch.float32)
             value = artifacts[name].to(device=device, dtype=dtype).contiguous()
             self._store_compression_buffer(name, value)
-        self._store_compression_buffer(
-            "contact_edges", contact_edges_input(self), persistent=False
-        )
+        self._cache_compression_tables()
         self.compress = True
 
     def _store_compression_buffer(
@@ -608,19 +609,13 @@ class DescrptDPA4C(DescrptDPA4CDP):
         """Update output calibration and its compressed snapshot."""
         super().set_stat_mean_and_stddev(mean, stddev)
         if self.compress:
-            device = self.compress_output_mean.device
-            self._buffers["compress_output_mean"] = torch.as_tensor(
-                mean,
-                dtype=torch.float32,
-                device=device,
-            ).contiguous()
-            self._buffers["compress_output_inv_std"] = torch.reciprocal(
-                torch.as_tensor(
-                    stddev,
-                    dtype=torch.float32,
-                    device=device,
-                )
-            ).contiguous()
+            from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+                output_calibration,
+            )
+
+            mu, inv_std = output_calibration(self, self.compress_output_mean.device)
+            self._buffers["compress_output_mean"] = mu
+            self._buffers["compress_output_inv_std"] = inv_std
 
     def train(self, mode: bool = True) -> "DescrptDPA4C":
         """Set training mode while preserving compression immutability."""

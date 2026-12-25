@@ -647,6 +647,20 @@ def descrpt_dpa4c_args() -> list[Argument]:
             ),
         ),
         Argument(
+            "degree_channels",
+            [list[int], None],
+            optional=True,
+            default=None,
+            doc="Per-degree channel widths `[C_0, C_1, ..., C_lmax]` (`C_0 >= 8` and divisible by 8). When omitted, derived from `channels` and `lmax`.",
+        ),
+        Argument(
+            "swiglu_width_multiple",
+            int,
+            optional=True,
+            default=8,
+            doc="Alignment multiple for SwiGLU hidden widths.",
+        ),
+        Argument(
             "seed",
             [int, None],
             optional=True,
@@ -3982,34 +3996,13 @@ def charge_target_args() -> list[Argument]:
     ]
 
 
-@long_range_args_plugin.register(
-    "latent_charge",
-    doc="Interaction of latent charges predicted from the descriptor. "
-    "For a non-periodic system the kernel is summed directly over every pair "
-    "of atoms; for a periodic system (``periodic: true``) it is summed over "
-    "the images of the cell in reciprocal space. Every channel interacts "
-    "through the same kernel; every atom carries half of the interaction of "
-    "its charges with all others.",
-)
-def long_range_latent_charge() -> list[Argument]:
-    doc_channels = "The number of latent charge channels predicted per atom."
-    doc_charge_net = (
-        "The network predicting the latent charges, in units of the elementary "
-        "charge, from the descriptor; it takes the frame and atomic parameters "
-        "of the energy fitting."
-    )
-    doc_charge_constraint = (
-        "Shift one latent charge channel uniformly over the atoms of every frame "
-        "so that it sums to the total charge of the frame. Unconstrained if not "
-        "set."
-    )
+def periodic_interaction_args() -> list[Argument]:
+    """Reciprocal-space settings shared by periodic long-range modules."""
     doc_periodic = (
-        "Evaluate the module on periodic systems as well: the kernel is summed "
-        "over the images of the cell in reciprocal space, with the "
-        "zero-wave-number mode dropped (the tin-foil convention, which places "
-        "a uniform neutralizing background under a channel with a net "
-        "charge), less the interaction of every charge with itself. "
-        "Non-periodic systems keep the direct sum."
+        "Include periodic images for frames with a cell. The reciprocal sum "
+        "omits the zero mode and the free-space self interaction of each "
+        "source. A uniform background neutralizes any net charge. Frames "
+        "without a cell use the direct sum."
     )
     doc_kspace_tolerance = (
         "The relative weight of the slowest-decaying kernel mode at the "
@@ -4049,36 +4042,10 @@ def long_range_latent_charge() -> list[Argument]:
         "wave-number cutoff, 0.75 pi / k_max. Requires `periodic: true`."
     )
     doc_pme_order = (
-        "The order of the B-splines that spread the charges to the mesh, 8 "
+        "The order of the B-splines that spread the sources to the mesh, 8 "
         "by default. Requires `periodic: true`."
     )
     return [
-        Argument("channels", int, optional=True, default=1, doc=doc_channels),
-        Argument(
-            "charge_net",
-            dict,
-            latent_charge_net_args(),
-            optional=True,
-            doc=doc_charge_net,
-        ),
-        interaction_kernel_arg(),
-        Argument(
-            "charge_constraint",
-            dict,
-            [
-                *charge_target_args(),
-                Argument(
-                    "channel",
-                    int,
-                    optional=True,
-                    default=0,
-                    doc="The latent charge channel constrained to the total charge.",
-                ),
-            ],
-            optional=True,
-            default=None,
-            doc=doc_charge_constraint,
-        ),
         Argument("periodic", bool, optional=True, default=False, doc=doc_periodic),
         Argument(
             "kspace_tolerance",
@@ -4124,6 +4091,58 @@ def long_range_latent_charge() -> list[Argument]:
             default=None,
             doc=doc_pme_order,
         ),
+    ]
+
+
+@long_range_args_plugin.register(
+    "latent_charge",
+    doc="Interaction of latent charges predicted from the descriptor. "
+    "For a non-periodic system the kernel is summed directly over every pair "
+    "of atoms; for a periodic system (``periodic: true``) it is summed over "
+    "the images of the cell in reciprocal space. Every channel interacts "
+    "through the same kernel; every atom carries half of the interaction of "
+    "its charges with all others.",
+)
+def long_range_latent_charge() -> list[Argument]:
+    doc_channels = "The number of latent charge channels predicted per atom."
+    doc_charge_net = (
+        "The network predicting the latent charges, in units of the elementary "
+        "charge, from the descriptor; it takes the frame and atomic parameters "
+        "of the energy fitting."
+    )
+    doc_charge_constraint = (
+        "Shift one latent charge channel uniformly over the atoms of every frame "
+        "so that it sums to the total charge of the frame. Unconstrained if not "
+        "set."
+    )
+    return [
+        Argument("channels", int, optional=True, default=1, doc=doc_channels),
+        Argument(
+            "charge_net",
+            dict,
+            latent_charge_net_args(),
+            optional=True,
+            doc=doc_charge_net,
+        ),
+        interaction_kernel_arg(),
+        Argument(
+            "charge_constraint",
+            dict,
+            [
+                *charge_target_args(),
+                Argument(
+                    "channel",
+                    int,
+                    optional=True,
+                    default=0,
+                    doc="The latent charge channel constrained to the total charge.",
+                ),
+            ],
+            optional=True,
+            default=None,
+            doc=doc_charge_constraint,
+        ),
+        *periodic_interaction_args(),
     ]
 
 
@@ -7906,6 +7925,65 @@ def _apply_density_env_protection_default(data: dict[str, Any]) -> None:
         _fix(model)
 
 
+def resolve_property_model(model: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve an invariant property head when the descriptor supplies defaults.
+
+    The property and energy tasks share the descriptor contact statistics.
+    Only the energy model adds a pair potential. Explicit fitting settings
+    take precedence over the defaults for newly constructed heads.
+    """
+    fitting = model.get("fitting_net")
+    descriptor = model.get("descriptor")
+    if not isinstance(fitting, dict) or fitting.get("type") != "property":
+        return None
+    if not isinstance(descriptor, dict):
+        return None
+    model_type = str(model.get("type", "standard")).lower()
+    family = str(descriptor.get("type", model.get("type", ""))).lower()
+    if model_type in ("dpa4", "sezm") and family not in ("dpa4", "sezm"):
+        raise ValueError(f"Model type {model_type!r} requires a DPA4 descriptor.")
+    import deepmd.dpmodel.descriptor  # noqa: F401
+    from deepmd.dpmodel.descriptor.base_descriptor import (
+        BaseDescriptor,
+    )
+
+    desc_cls = BaseDescriptor.get_plugins().get(family)
+    if desc_cls is None:
+        return None
+    defaults = desc_cls.property_head_defaults(descriptor)
+    if defaults is None:
+        return None
+    if model_type not in ("standard", "dpa4", "sezm"):
+        raise ValueError(
+            "A graph property requires a descriptor and a property fitting."
+        )
+    method = str(model.get("bridging_method", "none")).lower()
+    if method not in ("none", "", "nlh"):
+        raise ValueError("A graph property accepts bridging_method 'nlh' or 'none'.")
+    if model.get("spin") is not None or model.get("long_range") is not None:
+        raise ValueError("A graph property does not support spin or long-range energy.")
+    if fitting.get("vacuum_ref") or "energy" in (model.get("preset_out_bias") or {}):
+        raise ValueError("A graph property cannot use vacuum energy or an energy bias.")
+    if fitting.get("property_name") in {"energy", "mask", "n_node"}:
+        raise ValueError("property_name must not duplicate energy, mask or n_node.")
+    if fitting.get("task_dim", 1) < 1:
+        raise ValueError("A property model requires task_dim >= 1.")
+    head = {
+        "precision": descriptor.get("precision", "float32"),
+        **defaults,
+        **fitting,
+    }
+    if "neuron" not in head:
+        width = fitting_args_plugin.get_argument("property").sub_fields["neuron"]
+        head["neuron"] = head.pop("n_neuron", list(width.default))
+    return {
+        **model,
+        "type": "standard",
+        "descriptor": {"type": family, **descriptor},
+        "fitting_net": head,
+    }
+
+
 def normalize(
     data: dict[str, Any],
     multi_task: bool = False,
@@ -7924,6 +8002,21 @@ def normalize(
         validate_model_prob_policy_backend(training, backend)
         if not multi_task or len(data.get("model", {}).get("model_dict", {})) < 2:
             raise ValueError("training.model_prob_policy requires at least two tasks")
+    if backend in (None, "pt_expt") and isinstance(data.get("model"), dict):
+        model = data["model"]
+        if multi_task and isinstance(model.get("model_dict"), dict):
+            model = {
+                **model,
+                "model_dict": {
+                    key: (resolve_property_model(branch) or branch)
+                    if isinstance(branch, dict)
+                    else branch
+                    for key, branch in model["model_dict"].items()
+                },
+            }
+        else:
+            model = resolve_property_model(model) or model
+        data = {**data, "model": model}
     base = Argument("base", dict, gen_args(multi_task=multi_task))
     data = base.normalize_value(data, trim_pattern="_*")
     if backend is not None:

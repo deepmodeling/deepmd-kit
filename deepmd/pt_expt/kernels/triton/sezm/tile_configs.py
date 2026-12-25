@@ -110,6 +110,7 @@ from .tile_config_data import (
 
 __all__ = [
     "GATE_BMM_MIN_FOCUS_DIM",
+    "ROTATE_MIX_BWD_BLOCK_MAX_RANK",
     "TILE_CONFIG_FAMILIES",
     "flash_bwd_block_config",
     "flash_bwd_edge_config",
@@ -131,6 +132,11 @@ __all__ = [
 # Per-focus channel width at or above which the gate sigmoid projection and
 # the gate-logit contraction are delegated to cuBLAS batched matmuls.
 GATE_BMM_MIN_FOCUS_DIM = 96
+
+# Highest mixer rank the shape-keyed ``rotate_mix_bwd_block`` entries cover.
+# The sweep of that family ran at rank one and re-judged the recorded entries
+# at rank two; a wider mixer is looked up under its own rank-bearing key.
+ROTATE_MIX_BWD_BLOCK_MAX_RANK = 2
 
 TILE_CONFIG_FAMILIES = (
     "gate",
@@ -454,7 +460,9 @@ def flash_bwd_edge_config(c_wide: int, lmax: int) -> tuple[int, int] | None:
     return _lookup("flash_bwd_edge", (c_wide, lmax))
 
 
-def rotate_mix_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] | None:
+def rotate_mix_bwd_block_config(
+    c_wide: int, lmax: int, rank: int | None = None
+) -> tuple[int, int, int] | None:
     """Return the edge-block rotate+mix backward config, or ``None``.
 
     Parameters
@@ -463,6 +471,13 @@ def rotate_mix_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] 
         Full hidden width ``n_focus * focus_dim``.
     lmax : int
         Maximum spherical harmonic degree.
+    rank : int or None
+        Channel-basis rank of the mixer that reaches the key. Entries of the
+        shape key ``(c_wide, lmax)`` were swept at every rank up to
+        :data:`ROTATE_MIX_BWD_BLOCK_MAX_RANK`; a wider mixer changes both the
+        reduction count of a slot and the register footprint of a program, so
+        it is looked up under its own ``(c_wide, lmax, rank)`` key instead and
+        keeps the per-edge kernel when that key is absent.
 
     Returns
     -------
@@ -470,7 +485,12 @@ def rotate_mix_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] 
         ``(BLOCK_E, num_warps, num_stages)`` when the edge-block schedule won
         the sweep for this key; ``None`` keeps the per-edge kernel.
     """
-    return _lookup("rotate_mix_bwd_block", (c_wide, lmax))
+    key = (
+        (c_wide, lmax)
+        if rank is None or int(rank) <= ROTATE_MIX_BWD_BLOCK_MAX_RANK
+        else (c_wide, lmax, int(rank))
+    )
+    return _lookup("rotate_mix_bwd_block", key)
 
 
 def stack_fp32_configs(

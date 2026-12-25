@@ -83,6 +83,24 @@ def silu(value: Array) -> Array:
     return value * xp_sigmoid(value)
 
 
+def septic_step(t: Array, xp: Any) -> Array:
+    """Evaluate the gradient-safe C^3 septic step ``t^4 (35 - 84t + 70t^2 - 20t^3)`` on ``[0, 1]``."""
+    high = t >= 1.0
+    interior = (t > 0.0) & (t < 1.0)
+    s = xp.where(interior, t, xp.zeros_like(t))
+    s2 = s * s
+    val = (s2 * s2) * (35.0 + s * (-84.0 + s * (70.0 - 20.0 * s)))
+    return xp.where(interior, val, xp.where(high, xp.ones_like(t), xp.zeros_like(t)))
+
+
+def hill6(x: Array, scale: float) -> Array:
+    """Evaluate the smooth Hill-6 gate ``(x / scale)^6 / (1 + (x / scale)^6)``."""
+    u = x * (1.0 / scale)
+    u2 = u * u
+    u6 = u2 * u2 * u2
+    return u6 / (1.0 + u6)
+
+
 def rms_norm(value: Array, eps: float = 1.0e-6) -> Array:
     """Apply root-mean-square normalization along the trailing axis."""
     xp = array_api_compat.array_namespace(value)

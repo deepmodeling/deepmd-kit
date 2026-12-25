@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Shared graph inputs and energy predictions for eager and compiled training."""
+"""Graph inputs and physical predictions for eager and compiled training."""
 
 from typing import (
     Any,
@@ -11,12 +11,19 @@ import torch
 from deepmd.dpmodel.utils.neighbor_graph import (
     expand_node_values,
 )
+from deepmd.pt_expt.kernels.utils import (
+    hvp_method,
+)
 from deepmd.pt_expt.model.batch_graph import (
     build_batch_graph,
     forward_batch_graph,
 )
-from deepmd.pt_expt.model.make_model import (
-    _translate_energy_keys,
+from deepmd.pt_expt.model.graph_lower import (
+    CompileScope,
+    requested_outputs,
+    resolve_training_engine,
+    select_outputs,
+    training_outputs,
 )
 from deepmd.utils.loss import (
     HVPConfig,
@@ -38,21 +45,22 @@ def frame_parameters(
     """
 
     def broadcast(
-        default: torch.Tensor | list[float] | None, dim: int
+        value: torch.Tensor | list[float] | None, dim: int
     ) -> torch.Tensor | None:
-        if default is None:
+        if value is None:
             return None
-        row = torch.as_tensor(default, dtype=coord.dtype, device=coord.device)
-        return row.reshape(1, dim).expand(nframes, -1).contiguous()
+        rows = torch.as_tensor(value, dtype=coord.dtype, device=coord.device)
+        return rows.reshape(-1, dim).expand(nframes, -1).contiguous()
 
-    if fparam is None and hasattr(model, "get_dim_fparam"):
-        dim = model.get_dim_fparam()
-        if dim > 0:
-            fparam = broadcast(model.get_default_fparam(), dim)
-    if charge_spin is None:
-        dim = model.get_dim_chg_spin()
-        if dim > 0:
-            charge_spin = broadcast(model.get_default_chg_spin(), dim)
+    if hasattr(model, "get_dim_fparam") and (dim := model.get_dim_fparam()) > 0:
+        fparam = broadcast(
+            fparam if fparam is not None else model.get_default_fparam(), dim
+        )
+    if (dim := model.get_dim_chg_spin()) > 0:
+        charge_spin = broadcast(
+            charge_spin if charge_spin is not None else model.get_default_chg_spin(),
+            dim,
+        )
     return fparam, charge_spin
 
 
@@ -102,22 +110,29 @@ class GraphInputs(NamedTuple):
             hvp_probes=probes,
             compute_virial=not force_only,
         )
-        if force_only:
-            return {"force": result["energy_derv_r"].squeeze(-2)}
-        if self.spin is not None:
-            return model._translate_eager_call(
-                result, self.atype, do_atomic_virial=False
-            )
-        out = _translate_energy_keys(
-            result,
-            do_grad_r=model.do_grad_r("energy"),
-            do_grad_c=model.do_grad_c("energy"),
-            do_atomic_virial=False,
-            local=True,
-        )
+        out = self.translate(model, result, force_only=force_only)
         if probes is not None:
             out["hvp"] = result["hvp"]
         return out
+
+    def translate(
+        self,
+        model: torch.nn.Module,
+        result: dict[str, torch.Tensor],
+        *,
+        force_only: bool,
+    ) -> dict[str, torch.Tensor]:
+        """Translate physical outputs from either execution path to the trainer ABI."""
+        if force_only:
+            return {"force": result["energy_derv_r"].squeeze(-2)}
+        out = model._translate_eager_call(result, self.atype, do_atomic_virial=False)
+        return select_outputs(out, requested_outputs() if model.training else None)
+
+
+def compile_scope(model: torch.nn.Module, device: torch.device) -> CompileScope:
+    """Plan compilation before the trainer has sampled a batch."""
+    route = resolve_training_engine(model, device=device)
+    return CompileScope.MODEL if route is None else route.scope
 
 
 def forward_graph(
@@ -163,12 +178,31 @@ def forward_graph(
     fparam, charge_spin = frame_parameters(
         model, coord_3d, nframes, fparam, charge_spin
     )
-    pair_excl = model.atomic_model.pair_excl
     method = getattr(model, "neighbor_graph_method", "dense")
     # Only the measured geometry updates contact statistics. A displaced
     # frame needs its own neighbors, including pairs crossing the cutoff.
     build = build_batch_graph if displaced else forward_batch_graph
-    ng, atype_flat, node_index = build(model, method, coord_3d, atype, box_flat, n_node)
+    batch = build(model, method, coord_3d, atype, box_flat, n_node)
+    ng, atype_flat, node_index = batch
+    # A finite-difference objective without center labels uses only the
+    # measured contacts and the mask that defines the Hessian normalization.
+    if (
+        not displaced
+        and model.training
+        and hvp_method() == "finite_difference"
+        and requested_outputs() == {"hvp"}
+    ):
+        _, live = model.atomic_model._prepare_graph_nodes(
+            ng.n_node, ng.n_local, atype_flat, ng.edge_vec
+        )
+        mask = live.int()
+        if ragged:
+            return {"mask": mask, "n_node": ng.n_node}
+        return {
+            "mask": expand_node_values(mask, node_index, n_padded).reshape(
+                nframes, nloc
+            )
+        }
     if probes is not None:
         probes = probes.reshape(atype.numel(), 3, probes.shape[-1])
     if node_index is not None:
@@ -178,15 +212,7 @@ def forward_graph(
             aparam = aparam[node_index]
         if spin is not None:
             spin = spin[node_index]
-    # The topologies the atomic model declares are built here as well,
-    # outside the compiled region, on the node axis of the graph.
-    topologies = model.atomic_model.build_topologies(
-        coord_3d if ragged else coord_3d.reshape(n_padded, 3)[node_index],
-        ng.n_node,
-        box_flat,
-        atype=atype_flat,
-        pair_excl=pair_excl,
-    )
+    topologies = batch.topologies(model.atomic_model, coord_3d, box_flat)
 
     # make_fx traces the geometry derivatives. Only parameter gradients
     # traverse the compiled graph from the outer optimization step.
@@ -210,7 +236,7 @@ def forward_graph(
     result = (
         inputs.evaluate(model, topologies, probes, force_only=displaced)
         if lower is None
-        else lower(inputs, topologies, probes, force_only=displaced)
+        else lower(ng, inputs, topologies, probes, force_only=displaced)
     )
 
     if ragged:
@@ -219,14 +245,10 @@ def forward_graph(
     # Node and frame counts coincide in single-atom systems. Only node
     # fields return to the rectangular layout, with zeros at phantom slots.
     node_level_keys = {
-        "atom_energy",
-        "hvp",
-        "force",
-        "force_mag",
-        "atom_virial",
-        "mask",
-        "mask_mag",
+        key for key, field in model.translated_output_def().items() if field.atomic
     }
+    if probes is not None:
+        node_level_keys.add("hvp")
     out: dict[str, torch.Tensor] = {}
     for key, val in result.items():
         if key in node_level_keys and val is not None:
@@ -258,10 +280,15 @@ def forward_hvp(
     h = config.displacement
     assert h is not None
     products = []
-    for direction in probes.unbind(-1):
-        delta = h * direction.reshape_as(coord)
-        minus = forward_graph(model, coord - delta, displaced=True, **tensors)["force"]
-        plus = forward_graph(model, coord + delta, displaced=True, **tensors)["force"]
-        products.append((minus - plus) / (2 * h))
+    with training_outputs(frozenset({"force"})):
+        for direction in probes.unbind(-1):
+            delta = h * direction.reshape_as(coord)
+            minus = forward_graph(model, coord - delta, displaced=True, **tensors)[
+                "force"
+            ]
+            plus = forward_graph(model, coord + delta, displaced=True, **tensors)[
+                "force"
+            ]
+            products.append((minus - plus) / (2 * h))
     result["hvp"] = torch.stack(products, dim=-1)
     return result

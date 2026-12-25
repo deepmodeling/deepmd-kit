@@ -101,18 +101,7 @@ class LinearEnergyModel(DPModelCommon, DPLinearModel_):
             charge_spin=charge_spin,
             do_atomic_virial=do_atomic_virial,
         )
-        model_predict = {}
-        model_predict["atom_energy"] = model_ret["energy"]
-        model_predict["energy"] = model_ret["energy_redu"]
-        if self.do_grad_r("energy") and model_ret["energy_derv_r"] is not None:
-            model_predict["force"] = model_ret["energy_derv_r"].squeeze(-2)
-        if self.do_grad_c("energy") and model_ret["energy_derv_c_redu"] is not None:
-            model_predict["virial"] = model_ret["energy_derv_c_redu"].squeeze(-2)
-            if do_atomic_virial and model_ret["energy_derv_c"] is not None:
-                model_predict["atom_virial"] = model_ret["energy_derv_c"].squeeze(-2)
-        if "mask" in model_ret:
-            model_predict["mask"] = model_ret["mask"]
-        return model_predict
+        return self._to_public_keys(model_ret, do_atomic_virial)
 
     def forward_lower(
         self,

@@ -151,7 +151,7 @@ def test_graph_lower_output_keeps_min_nbor_dist(monkeypatch: Any) -> None:
         model_mod.BaseModel, "deserialize", staticmethod(lambda _: _Model(None))
     )
     monkeypatch.setattr(tabulate_ops_mod, "ensure_fake_registered", lambda: None)
-    monkeypatch.setattr(graph_lower_mod, "model_uses_graph_lower", lambda _: True)
+    monkeypatch.setattr(graph_lower_mod, "model_exports_graph_lower", lambda _: True)
     monkeypatch.setattr(
         compress_mod,
         "deserialize_to_file",
@@ -232,7 +232,7 @@ def _run_compression(
         model_mod.BaseModel, "deserialize", staticmethod(lambda _: model)
     )
     monkeypatch.setattr(tabulate_ops_mod, "ensure_fake_registered", lambda: None)
-    monkeypatch.setattr(graph_lower_mod, "model_uses_graph_lower", lambda _: True)
+    monkeypatch.setattr(graph_lower_mod, "model_exports_graph_lower", lambda _: True)
     monkeypatch.setattr(
         compress_mod,
         "deserialize_to_file",

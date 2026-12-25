@@ -281,7 +281,8 @@ _DPA4C_FITTING: dict[str, Any] = {
     "activation_function": "silu",
     "precision": "float32",
 }
-_DPA4C_GRADES: dict[str, dict[str, dict[str, Any]]] = {
+# Single-block grades.
+_DPA4C_SINGLE_GRADES: dict[str, dict[str, dict[str, Any]]] = {
     "nano": {
         "descriptor": {"channels": 8, "lmax": 2, "radial_modes": 0},
         "fitting_net": {"neuron": [96, 96, 96]},
@@ -303,32 +304,29 @@ _DPA4C_GRADES: dict[str, dict[str, dict[str, Any]]] = {
         "fitting_net": {"neuron": [384, 384, 384]},
     },
 }
-# A two-block grade ``<grade>-duo`` adds one message-passing block to its
-# single-block grade. Nano has none, since the single-block Mini is more
-# accurate at the same cost.
-_DPA4C_DUO_BASES = ("mini", "neo", "air", "plus")
-_DPA4C_GRADES.update(
-    {
-        f"{grade}-duo": {
-            **_DPA4C_GRADES[grade],
-            "descriptor": {**_DPA4C_GRADES[grade]["descriptor"], "n_blocks": 2},
-        }
-        for grade in _DPA4C_DUO_BASES
-    }
-)
+
+
+def _with_duo_grades(
+    singles: dict[str, dict[str, dict[str, Any]]], *, single_only: str
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Add a second message-passing block to each eligible compact grade."""
+    grades = singles.copy()
+    for grade, spec in singles.items():
+        if grade != single_only:
+            grades[f"{grade}-duo"] = {
+                **spec,
+                "descriptor": {**spec["descriptor"], "n_blocks": 2},
+            }
+    return grades
+
+
+_DPA4C_GRADES = _with_duo_grades(_DPA4C_SINGLE_GRADES, single_only="nano")
 _DPA4C_VERSIONS: dict[str, dict[str, Any]] = {
-    "v20260901": {"grades": ("nano", "mini", "neo", "air", "plus")},
+    "v20260901": {"grades": tuple(_DPA4C_SINGLE_GRADES)},
     # Fixed Gaussian centres in place of trainable Bessel frequencies.
     "v20260911": {
         "descriptor": {"basis_type": "gaussian/fix"},
-        "grades": (
-            "nano",
-            "mini",
-            "neo",
-            "air",
-            "plus",
-            *(f"{grade}-duo" for grade in _DPA4C_DUO_BASES),
-        ),
+        "grades": tuple(_DPA4C_GRADES),
     },
     # The neighborhood floor of DPA4.5, set in units of the mean envelope mass
     # of the training data, and its fitting, which references every atom to
@@ -357,24 +355,27 @@ def _build_family(
     the family (the model ``type`` for DPA4, nothing for DPA4C). ``descriptor``
     and ``fitting_net`` hold the options shared by every grade and version.
     Each grade in ``grades`` adds its own ``descriptor`` and ``fitting_net``
-    options, and each version in ``versions`` defines its ``descriptor`` and
-    ``fitting_net`` options and available grades.
+    options, and each version in ``versions`` defines optional ``model``,
+    ``descriptor`` and ``fitting_net`` options and available grades.
     """
     presets: dict[str, dict[str, Any]] = {}
     for version, spec in versions.items():
+        version_model = spec.get("model", {})
         for grade in spec["grades"]:
+            grade_spec = grades[grade]
             presets[f"{family}-{grade}-{version}"] = {
                 **model_options,
+                **version_model,
                 "type_map": list(PERIODIC_TABLE),
                 "descriptor": {
                     **descriptor,
                     **spec.get("descriptor", {}),
-                    **grades[grade].get("descriptor", {}),
+                    **grade_spec.get("descriptor", {}),
                 },
                 "fitting_net": {
                     **fitting_net,
                     **spec.get("fitting_net", {}),
-                    **grades[grade].get("fitting_net", {}),
+                    **grade_spec.get("fitting_net", {}),
                 },
             }
     return presets
@@ -398,7 +399,12 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         _DPA45_VERSIONS,
     ),
     **_build_family(
-        "dpa4c", {}, _DPA4C_DESCRIPTOR, _DPA4C_FITTING, _DPA4C_GRADES, _DPA4C_VERSIONS
+        "dpa4c",
+        {},
+        _DPA4C_DESCRIPTOR,
+        _DPA4C_FITTING,
+        _DPA4C_GRADES,
+        _DPA4C_VERSIONS,
     ),
 }
 """All presets keyed by name; each value holds the regions the preset defines."""

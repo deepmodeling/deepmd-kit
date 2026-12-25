@@ -26,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -750,6 +751,12 @@ torch::Tensor scan_node_types(const torch::Tensor& atype,
   return words;
 }
 
+void check_split_tensors(
+    const std::optional<std::vector<torch::Tensor>>& split_tensors) {
+  TORCH_CHECK(!split_tensors.has_value() || split_tensors->empty(),
+              "DPA4C CUDA operators do not support non-empty split_tensors");
+}
+
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> dpa4c_graph_compress(
@@ -782,7 +789,9 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4c_graph_compress(
     double rcut,
     double eps,
     double degree_floor,
-    double contact_inner) {
+    double contact_inner,
+    std::optional<std::vector<torch::Tensor>> split_tensors) {
+  check_split_tensors(split_tensors);
   const Payload payload{edge_index,          edge_mask,      destination_order,
                         destination_row_ptr, atype,          table,
                         basis_table,         basis_matrix,   pair_film,
@@ -832,41 +841,44 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4c_graph_compress(
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-dpa4c_graph_compress_backward_impl(torch::Tensor descriptor_gradient,
-                                   torch::Tensor state,
-                                   torch::Tensor edge_vec,
-                                   torch::Tensor edge_index,
-                                   torch::Tensor edge_mask,
-                                   torch::Tensor destination_order,
-                                   torch::Tensor destination_row_ptr,
-                                   torch::Tensor atype,
-                                   torch::Tensor table,
-                                   torch::Tensor basis_table,
-                                   torch::Tensor basis_matrix,
-                                   torch::Tensor pair_film,
-                                   torch::Tensor pair_mixing,
-                                   torch::Tensor type_embedding,
-                                   torch::Tensor readout_matrices,
-                                   torch::Tensor coupling_meta,
-                                   torch::Tensor coupling_entry,
-                                   torch::Tensor coupling_value,
-                                   torch::Tensor output_mean,
-                                   torch::Tensor output_inv_std,
-                                   torch::Tensor spin,
-                                   torch::Tensor spin_pair,
-                                   torch::Tensor spin_type,
-                                   torch::Tensor contact_edges,
-                                   bool canonical,
-                                   int64_t lmax,
-                                   double table_stride,
-                                   double table_max,
-                                   double rcut,
-                                   double eps,
-                                   double degree_floor,
-                                   double contact_inner,
-                                   torch::Tensor pair_table,
-                                   torch::Tensor pair_seed,
-                                   bool reuse_state) {
+dpa4c_graph_compress_backward_impl(
+    torch::Tensor descriptor_gradient,
+    torch::Tensor state,
+    torch::Tensor edge_vec,
+    torch::Tensor edge_index,
+    torch::Tensor edge_mask,
+    torch::Tensor destination_order,
+    torch::Tensor destination_row_ptr,
+    torch::Tensor atype,
+    torch::Tensor table,
+    torch::Tensor basis_table,
+    torch::Tensor basis_matrix,
+    torch::Tensor pair_film,
+    torch::Tensor pair_mixing,
+    torch::Tensor type_embedding,
+    torch::Tensor readout_matrices,
+    torch::Tensor coupling_meta,
+    torch::Tensor coupling_entry,
+    torch::Tensor coupling_value,
+    torch::Tensor output_mean,
+    torch::Tensor output_inv_std,
+    torch::Tensor spin,
+    torch::Tensor spin_pair,
+    torch::Tensor spin_type,
+    torch::Tensor contact_edges,
+    bool canonical,
+    int64_t lmax,
+    double table_stride,
+    double table_max,
+    double rcut,
+    double eps,
+    double degree_floor,
+    double contact_inner,
+    torch::Tensor pair_table,
+    torch::Tensor pair_seed,
+    std::optional<std::vector<torch::Tensor>> split_tensors,
+    bool reuse_state) {
+  check_split_tensors(split_tensors);
   const Payload payload{edge_index,          edge_mask,      destination_order,
                         destination_row_ptr, atype,          table,
                         basis_table,         basis_matrix,   pair_film,
@@ -969,40 +981,42 @@ dpa4c_graph_compress_backward_impl(torch::Tensor descriptor_gradient,
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-dpa4c_graph_compress_backward(torch::Tensor descriptor_gradient,
-                              torch::Tensor state,
-                              torch::Tensor edge_vec,
-                              torch::Tensor edge_index,
-                              torch::Tensor edge_mask,
-                              torch::Tensor destination_order,
-                              torch::Tensor destination_row_ptr,
-                              torch::Tensor atype,
-                              torch::Tensor table,
-                              torch::Tensor basis_table,
-                              torch::Tensor basis_matrix,
-                              torch::Tensor pair_film,
-                              torch::Tensor pair_mixing,
-                              torch::Tensor type_embedding,
-                              torch::Tensor readout_matrices,
-                              torch::Tensor coupling_meta,
-                              torch::Tensor coupling_entry,
-                              torch::Tensor coupling_value,
-                              torch::Tensor output_mean,
-                              torch::Tensor output_inv_std,
-                              torch::Tensor spin,
-                              torch::Tensor spin_pair,
-                              torch::Tensor spin_type,
-                              torch::Tensor contact_edges,
-                              bool canonical,
-                              int64_t lmax,
-                              double table_stride,
-                              double table_max,
-                              double rcut,
-                              double eps,
-                              double degree_floor,
-                              double contact_inner,
-                              torch::Tensor pair_table,
-                              torch::Tensor pair_seed) {
+dpa4c_graph_compress_backward(
+    torch::Tensor descriptor_gradient,
+    torch::Tensor state,
+    torch::Tensor edge_vec,
+    torch::Tensor edge_index,
+    torch::Tensor edge_mask,
+    torch::Tensor destination_order,
+    torch::Tensor destination_row_ptr,
+    torch::Tensor atype,
+    torch::Tensor table,
+    torch::Tensor basis_table,
+    torch::Tensor basis_matrix,
+    torch::Tensor pair_film,
+    torch::Tensor pair_mixing,
+    torch::Tensor type_embedding,
+    torch::Tensor readout_matrices,
+    torch::Tensor coupling_meta,
+    torch::Tensor coupling_entry,
+    torch::Tensor coupling_value,
+    torch::Tensor output_mean,
+    torch::Tensor output_inv_std,
+    torch::Tensor spin,
+    torch::Tensor spin_pair,
+    torch::Tensor spin_type,
+    torch::Tensor contact_edges,
+    bool canonical,
+    int64_t lmax,
+    double table_stride,
+    double table_max,
+    double rcut,
+    double eps,
+    double degree_floor,
+    double contact_inner,
+    torch::Tensor pair_table,
+    torch::Tensor pair_seed,
+    std::optional<std::vector<torch::Tensor>> split_tensors) {
   return dpa4c_graph_compress_backward_impl(
       descriptor_gradient, state, edge_vec, edge_index, edge_mask,
       destination_order, destination_row_ptr, atype, table, basis_table,
@@ -1010,7 +1024,7 @@ dpa4c_graph_compress_backward(torch::Tensor descriptor_gradient,
       coupling_meta, coupling_entry, coupling_value, output_mean,
       output_inv_std, spin, spin_pair, spin_type, contact_edges, canonical,
       lmax, table_stride, table_max, rcut, eps, degree_floor, contact_inner,
-      pair_table, pair_seed, false);
+      pair_table, pair_seed, std::move(split_tensors), false);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> dpa4c_canonical_compress(
@@ -1040,7 +1054,8 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4c_canonical_compress(
     double rcut,
     double eps,
     double degree_floor,
-    double contact_inner) {
+    double contact_inner,
+    std::optional<std::vector<torch::Tensor>> split_tensors) {
   source = deepmd::canonical_index_view(source);
   TORCH_CHECK(source.dim() == 1 && source.numel() == edge_vec.size(0),
               "dpa4c_canonical_compress: source and edge_vec must share the "
@@ -1053,40 +1068,42 @@ std::tuple<torch::Tensor, torch::Tensor> dpa4c_canonical_compress(
       type_embedding, readout_matrices, coupling_meta, coupling_entry,
       coupling_value, output_mean, output_inv_std, spin, spin_pair, spin_type,
       contact_edges, true, lmax, table_stride, table_max, rcut, eps,
-      degree_floor, contact_inner);
+      degree_floor, contact_inner, std::move(split_tensors));
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-dpa4c_canonical_compress_backward_common(torch::Tensor descriptor_gradient,
-                                         torch::Tensor state,
-                                         torch::Tensor edge_vec,
-                                         torch::Tensor source,
-                                         torch::Tensor destination_row_ptr,
-                                         torch::Tensor atype,
-                                         torch::Tensor table,
-                                         torch::Tensor basis_table,
-                                         torch::Tensor basis_matrix,
-                                         torch::Tensor pair_film,
-                                         torch::Tensor pair_mixing,
-                                         torch::Tensor type_embedding,
-                                         torch::Tensor readout_matrices,
-                                         torch::Tensor coupling_meta,
-                                         torch::Tensor coupling_entry,
-                                         torch::Tensor coupling_value,
-                                         torch::Tensor output_mean,
-                                         torch::Tensor output_inv_std,
-                                         torch::Tensor spin,
-                                         torch::Tensor spin_pair,
-                                         torch::Tensor spin_type,
-                                         torch::Tensor contact_edges,
-                                         int64_t lmax,
-                                         double table_stride,
-                                         double table_max,
-                                         double rcut,
-                                         double eps,
-                                         double degree_floor,
-                                         double contact_inner,
-                                         bool reuse_state) {
+dpa4c_canonical_compress_backward_common(
+    torch::Tensor descriptor_gradient,
+    torch::Tensor state,
+    torch::Tensor edge_vec,
+    torch::Tensor source,
+    torch::Tensor destination_row_ptr,
+    torch::Tensor atype,
+    torch::Tensor table,
+    torch::Tensor basis_table,
+    torch::Tensor basis_matrix,
+    torch::Tensor pair_film,
+    torch::Tensor pair_mixing,
+    torch::Tensor type_embedding,
+    torch::Tensor readout_matrices,
+    torch::Tensor coupling_meta,
+    torch::Tensor coupling_entry,
+    torch::Tensor coupling_value,
+    torch::Tensor output_mean,
+    torch::Tensor output_inv_std,
+    torch::Tensor spin,
+    torch::Tensor spin_pair,
+    torch::Tensor spin_type,
+    torch::Tensor contact_edges,
+    int64_t lmax,
+    double table_stride,
+    double table_max,
+    double rcut,
+    double eps,
+    double degree_floor,
+    double contact_inner,
+    std::optional<std::vector<torch::Tensor>> split_tensors,
+    bool reuse_state) {
   source = deepmd::canonical_index_view(source);
   TORCH_CHECK(source.dim() == 1 && source.numel() == edge_vec.size(0),
               "dpa4c_canonical_compress_backward: source and edge_vec must "
@@ -1104,86 +1121,91 @@ dpa4c_canonical_compress_backward_common(torch::Tensor descriptor_gradient,
           readout_matrices, coupling_meta, coupling_entry, coupling_value,
           output_mean, output_inv_std, spin, spin_pair, spin_type,
           contact_edges, true, lmax, table_stride, table_max, rcut, eps,
-          degree_floor, contact_inner, no_pair, no_pair, reuse_state);
+          degree_floor, contact_inner, no_pair, no_pair,
+          std::move(split_tensors), reuse_state);
   return {edge_gradient, spin_gradient, edge_spin_gradient};
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-dpa4c_canonical_compress_backward(torch::Tensor descriptor_gradient,
-                                  torch::Tensor state,
-                                  torch::Tensor edge_vec,
-                                  torch::Tensor source,
-                                  torch::Tensor destination_row_ptr,
-                                  torch::Tensor atype,
-                                  torch::Tensor table,
-                                  torch::Tensor basis_table,
-                                  torch::Tensor basis_matrix,
-                                  torch::Tensor pair_film,
-                                  torch::Tensor pair_mixing,
-                                  torch::Tensor type_embedding,
-                                  torch::Tensor readout_matrices,
-                                  torch::Tensor coupling_meta,
-                                  torch::Tensor coupling_entry,
-                                  torch::Tensor coupling_value,
-                                  torch::Tensor output_mean,
-                                  torch::Tensor output_inv_std,
-                                  torch::Tensor spin,
-                                  torch::Tensor spin_pair,
-                                  torch::Tensor spin_type,
-                                  torch::Tensor contact_edges,
-                                  int64_t lmax,
-                                  double table_stride,
-                                  double table_max,
-                                  double rcut,
-                                  double eps,
-                                  double degree_floor,
-                                  double contact_inner) {
+dpa4c_canonical_compress_backward(
+    torch::Tensor descriptor_gradient,
+    torch::Tensor state,
+    torch::Tensor edge_vec,
+    torch::Tensor source,
+    torch::Tensor destination_row_ptr,
+    torch::Tensor atype,
+    torch::Tensor table,
+    torch::Tensor basis_table,
+    torch::Tensor basis_matrix,
+    torch::Tensor pair_film,
+    torch::Tensor pair_mixing,
+    torch::Tensor type_embedding,
+    torch::Tensor readout_matrices,
+    torch::Tensor coupling_meta,
+    torch::Tensor coupling_entry,
+    torch::Tensor coupling_value,
+    torch::Tensor output_mean,
+    torch::Tensor output_inv_std,
+    torch::Tensor spin,
+    torch::Tensor spin_pair,
+    torch::Tensor spin_type,
+    torch::Tensor contact_edges,
+    int64_t lmax,
+    double table_stride,
+    double table_max,
+    double rcut,
+    double eps,
+    double degree_floor,
+    double contact_inner,
+    std::optional<std::vector<torch::Tensor>> split_tensors) {
   return dpa4c_canonical_compress_backward_common(
       descriptor_gradient, state, edge_vec, source, destination_row_ptr, atype,
       table, basis_table, basis_matrix, pair_film, pair_mixing, type_embedding,
       readout_matrices, coupling_meta, coupling_entry, coupling_value,
       output_mean, output_inv_std, spin, spin_pair, spin_type, contact_edges,
       lmax, table_stride, table_max, rcut, eps, degree_floor, contact_inner,
-      false);
+      std::move(split_tensors), false);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-dpa4c_canonical_compress_backward_inplace(torch::Tensor descriptor_gradient,
-                                          torch::Tensor state,
-                                          torch::Tensor edge_vec,
-                                          torch::Tensor source,
-                                          torch::Tensor destination_row_ptr,
-                                          torch::Tensor atype,
-                                          torch::Tensor table,
-                                          torch::Tensor basis_table,
-                                          torch::Tensor basis_matrix,
-                                          torch::Tensor pair_film,
-                                          torch::Tensor pair_mixing,
-                                          torch::Tensor type_embedding,
-                                          torch::Tensor readout_matrices,
-                                          torch::Tensor coupling_meta,
-                                          torch::Tensor coupling_entry,
-                                          torch::Tensor coupling_value,
-                                          torch::Tensor output_mean,
-                                          torch::Tensor output_inv_std,
-                                          torch::Tensor spin,
-                                          torch::Tensor spin_pair,
-                                          torch::Tensor spin_type,
-                                          torch::Tensor contact_edges,
-                                          int64_t lmax,
-                                          double table_stride,
-                                          double table_max,
-                                          double rcut,
-                                          double eps,
-                                          double degree_floor,
-                                          double contact_inner) {
+dpa4c_canonical_compress_backward_inplace(
+    torch::Tensor descriptor_gradient,
+    torch::Tensor state,
+    torch::Tensor edge_vec,
+    torch::Tensor source,
+    torch::Tensor destination_row_ptr,
+    torch::Tensor atype,
+    torch::Tensor table,
+    torch::Tensor basis_table,
+    torch::Tensor basis_matrix,
+    torch::Tensor pair_film,
+    torch::Tensor pair_mixing,
+    torch::Tensor type_embedding,
+    torch::Tensor readout_matrices,
+    torch::Tensor coupling_meta,
+    torch::Tensor coupling_entry,
+    torch::Tensor coupling_value,
+    torch::Tensor output_mean,
+    torch::Tensor output_inv_std,
+    torch::Tensor spin,
+    torch::Tensor spin_pair,
+    torch::Tensor spin_type,
+    torch::Tensor contact_edges,
+    int64_t lmax,
+    double table_stride,
+    double table_max,
+    double rcut,
+    double eps,
+    double degree_floor,
+    double contact_inner,
+    std::optional<std::vector<torch::Tensor>> split_tensors) {
   return dpa4c_canonical_compress_backward_common(
       descriptor_gradient, state, edge_vec, source, destination_row_ptr, atype,
       table, basis_table, basis_matrix, pair_film, pair_mixing, type_embedding,
       readout_matrices, coupling_meta, coupling_entry, coupling_value,
       output_mean, output_inv_std, spin, spin_pair, spin_type, contact_edges,
       lmax, table_stride, table_max, rcut, eps, degree_floor, contact_inner,
-      true);
+      std::move(split_tensors), true);
 }
 
 namespace {
@@ -1246,24 +1268,10 @@ __global__ void energy_force_prologue_kernel(
     const long type = raw < 0 ? 0 : raw;
     node_type[node] = type;
     same &= deepmd::scan_node_type(raw < 0 ? raw : type, first, present);
-    long frame = 0;
-    long frame_begin = 0;
-    if (frame_count > 1) {
-      // Last frame whose span begins at or before the node.
-      long low = 0;
-      long high = frame_count - 1;
-      while (low < high) {
-        const long middle = (low + high + 1) / 2;
-        if (frame_row_ptr[middle] <= node) {
-          low = middle;
-        } else {
-          high = middle - 1;
-        }
-      }
-      frame = low;
-      frame_begin = frame_row_ptr[frame];
-    }
-    const bool owned = raw >= 0 && node - frame_begin < n_local[frame];
+    const auto span =
+        deepmd::resolve_node_frame_span(node, frame_count, frame_row_ptr);
+    const bool owned =
+        deepmd::node_is_local_owned(node, span, n_local, raw >= 0);
     seed[node] = owned ? 1.0 : 0.0;
     mask[node] = owned ? 1 : 0;
     if (charged != nullptr) {
@@ -1592,50 +1600,41 @@ class FittingRuns {
               std::optional<std::vector<int64_t>> table,
               const torch::TensorOptions& f32,
               bool deferred = false)
-      : fitting_(fitting), run_(run) {
-    const std::vector<int64_t> routes =
-        std::move(table).value_or(std::vector<int64_t>{});
-    const long tail = node_count % run;
-    const long full_count = node_count / run;
-    full_route_ = fitting_route(fitting.plan, fitting.ws, run, routes);
-    tail_route_ = tail > 0
-                      ? fitting_route(fitting.plan, fitting.ws, tail, routes)
-                      : full_route_;
-    const long per_layer_nodes =
-        std::max(full_count > 0 && full_route_ == kFittingPerLayer ? run : 0L,
-                 tail > 0 && tail_route_ == kFittingPerLayer ? tail : 0L);
-    if ((full_count > 0 && full_route_ != kFittingPerLayer) ||
-        (tail > 0 && tail_route_ != kFittingPerLayer)) {
-      const long elements = fitting_fused_transposed_floats(fitting.ws);
+      : fitting_(fitting),
+        plan_(fitting_chunk_plan(
+            fitting.plan,
+            fitting.ws,
+            node_count,
+            run,
+            std::move(table).value_or(std::vector<int64_t>{}))) {
+    if (plan_.needs_transpose) {
       if (fitting.wt) {
         transposed_ = *fitting.wt;
+        transposed_ptr_ = fitting_validate_transposed_weights(
+            transposed_, fitting.ws, "dpa4c fitting");
         TORCH_CHECK(
-            transposed_.device() == fitting.ws.front().device() &&
-                transposed_.scalar_type() == torch::kFloat32 &&
-                transposed_.is_contiguous() &&
-                transposed_.numel() == elements &&
-                reinterpret_cast<std::uintptr_t>(transposed_.data_ptr()) % 16 ==
-                    0,
-            "fitting transpose must have ", elements,
-            " contiguous, quad-aligned float32 elements on the weight device");
+            transposed_ptr_ != nullptr,
+            "dpa4c fitting: packed fitting transpose must not be empty");
       } else {
         // An eager fitting may change its weights between evaluations.
+        const long elements = fitting_fused_transposed_floats(fitting.ws);
         transposed_ = torch::empty({elements}, f32);
+        transposed_ptr_ = transposed_.data_ptr<float>();
         fitting_fused_transpose(stream, fitting.plan, fitting.ws,
                                 transposed_.data_ptr<float>());
       }
     }
-    if (per_layer_nodes > 0) {
+    if (plan_.per_layer_nodes > 0) {
       const int slots = fitting.plan.n_layer > 1 ? 2 : 1;
-      scratch_ =
-          torch::empty({slots, per_layer_nodes, fitting.plan.width_max}, f32);
+      scratch_ = torch::empty(
+          {slots, plan_.per_layer_nodes, fitting.plan.width_max}, f32);
       slot_[0] = scratch_[0].data_ptr<float>();
       slot_[1] = slots > 1 ? scratch_[1].data_ptr<float>() : slot_[0];
     }
     // The kept pre-activations of the run from node ``begin`` start at
     // ``begin * saved_width``, a 16-byte boundary, since every hidden width is
     // a multiple of four (check_weights of graph_fitting.cu).
-    kept_ = deferred && per_layer_nodes > 0;
+    kept_ = deferred && plan_.per_layer_nodes > 0;
     saved_ = torch::empty(
         {(kept_ ? node_count : run) * fitting.plan.saved_width()}, f32);
   }
@@ -1674,13 +1673,13 @@ class FittingRuns {
                double* output,
                long input_stride = -1) const {
     const FittingNetwork& fitting = fitting_;
-    const int64_t route = route_of(count);
+    const int64_t route = plan_.route_for(count);
     if (route != kFittingPerLayer) {
       fitting_energy_gradient_range(
           stream, fitting.plan, x, width, node_type, fitting.ws, fitting.bs,
           fitting.resnets, fitting.w_head, fitting.b_head, fitting.bias_atom_e,
-          fitting.act, transposed_.data_ptr<float>(), seed, count, saved(begin),
-          output, d_x, route, input_stride);
+          fitting.act, transposed_ptr_, seed, count, saved(begin), output, d_x,
+          route, input_stride);
       return;
     }
     fitting_forward_range(stream, fitting.plan, x, width, node_type, fitting.ws,
@@ -1699,7 +1698,7 @@ class FittingRuns {
                 const double* seed,
                 float* d_x,
                 long input_stride = -1) const {
-    if (route_of(count) != kFittingPerLayer) {
+    if (plan_.route_for(count) != kFittingPerLayer) {
       return;
     }
     const FittingNetwork& fitting = fitting_;
@@ -1710,21 +1709,16 @@ class FittingRuns {
   }
 
  private:
-  int64_t route_of(long count) const {
-    return count == run_ ? full_route_ : tail_route_;
-  }
-
   float* saved(long begin) const {
     return saved_.data_ptr<float>() +
            (kept_ ? begin * fitting_.plan.saved_width() : 0);
   }
 
   const FittingNetwork& fitting_;
-  long run_;
-  int64_t full_route_ = 0;
-  int64_t tail_route_ = 0;
+  FittingChunkPlan plan_;
   bool kept_ = false;
   torch::Tensor transposed_;
+  const float* transposed_ptr_ = nullptr;
   torch::Tensor scratch_;
   torch::Tensor saved_;
   float* slot_[2] = {nullptr, nullptr};
@@ -2721,7 +2715,9 @@ dpa4c_canonical_compress_energy_force(
     std::optional<torch::Tensor> halo_send,
     std::optional<torch::Tensor> halo_swaps,
     std::optional<torch::Tensor> communicator,
-    std::optional<std::vector<double>> block_rcut) {
+    std::optional<std::vector<double>> block_rcut,
+    std::optional<std::vector<torch::Tensor>> split_tensors) {
+  check_split_tensors(split_tensors);
   const bool atom_virial = deepmd::check_canonical_inputs(
       "dpa4c_canonical_compress_energy_force", edge_vec, source,
       destination_row_ptr, source_row_ptr, source_order, n_node, n_local,
@@ -3091,7 +3087,9 @@ dpa4c_canonical_compress_long_range_energy_force(
     std::optional<torch::Tensor> halo_send,
     std::optional<torch::Tensor> halo_swaps,
     std::optional<std::vector<double>> block_rcut,
-    std::optional<torch::Tensor> pair_table) {
+    std::optional<torch::Tensor> pair_table,
+    std::optional<std::vector<torch::Tensor>> split_tensors) {
+  check_split_tensors(split_tensors);
   constexpr const char* kOp =
       "dpa4c_canonical_compress_long_range_energy_force";
   const bool atom_virial = deepmd::check_canonical_inputs(

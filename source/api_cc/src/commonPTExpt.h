@@ -58,8 +58,8 @@ namespace ptexpt {
 
 /// The ``lower_input_kind`` of an archive whose program reads the compact
 /// canonical graph. Its ``canonical_evaluator`` names what evaluates the
-/// model. Fused DPA1 and DPA4C programs identify their descriptor
-/// family. The ordinary graph evaluation reports ``graph``.
+/// model: a fused evaluator identifies its descriptor family, while the
+/// ordinary graph evaluation reports ``graph``.
 constexpr char kCanonicalLowerKind[] = "dpa_canonical";
 
 /** Validate source width before wrapping caller buffers or replaying a graph.
@@ -431,6 +431,17 @@ struct HaloTensors {
             .findSchemaOrThrow("deepmd::border_accumulate_", "")
             .typed<Accumulate>();
     op.call(values, send_nodes, swaps, communicator);
+  }
+
+  void accumulate(const at::Tensor& force, const at::Tensor& magnetic) const {
+    using Accumulate =
+        void(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+             const at::Tensor&, const at::Tensor&);
+    static const auto op =
+        c10::Dispatcher::singleton()
+            .findSchemaOrThrow("deepmd::border_accumulate_", "fields")
+            .typed<Accumulate>();
+    op.call(force, magnetic, send_nodes, swaps, communicator);
   }
 };
 
@@ -1191,14 +1202,19 @@ class CanonicalExecution {
                const HaloTensors* force_exchange,
                double* force_mag = nullptr) const {
     auto values = output.at("force").reshape({total, 3}).contiguous();
+    const auto it = output.find("force_mag");
+    auto magnetic = it == output.end()
+                        ? torch::Tensor()
+                        : it->second.reshape({total, 3}).contiguous();
     if (force_exchange) {
       values = values.to(torch::kFloat64);
-      force_exchange->accumulate(values);
+      if (magnetic.defined()) {
+        magnetic = magnetic.to(torch::kFloat64);
+        force_exchange->accumulate(values, magnetic);
+      } else {
+        force_exchange->accumulate(values);
+      }
     }
-    const auto it = output.find("force_mag");
-    const auto magnetic = it == output.end()
-                              ? torch::Tensor()
-                              : it->second.reshape({total, 3}).contiguous();
     if (step) {
       DP_DeviceField fields[2] = {};
       fields[0] = {values.data_ptr(), static_cast<int>(values.element_size())};
@@ -1572,6 +1588,34 @@ class JsonParser {
 inline JsonValue parse_json(const std::string& s) {
   JsonParser parser(s);
   return parser.parse();
+}
+
+struct CanonicalMetadata {
+  bool requires_source_csr = false;
+  bool requires_reciprocal = false;
+  bool replicated_domain = false;
+};
+
+inline bool canonical_evaluator_allows_replicated_domain(
+    const JsonValue& metadata) {
+  return metadata.has("canonical_evaluator") &&
+         metadata["canonical_evaluator"].type == JsonValue::String &&
+         metadata["canonical_evaluator"].as_string() == "dpa46";
+}
+
+inline CanonicalMetadata read_canonical_metadata(const JsonValue& metadata,
+                                                 bool is_canonical,
+                                                 bool long_range) {
+  CanonicalMetadata out;
+  if (!is_canonical) {
+    return out;
+  }
+  out.requires_source_csr = metadata["canonical_requires_source_csr"].as_bool();
+  out.requires_reciprocal = metadata["canonical_requires_reciprocal"].as_bool();
+  out.replicated_domain =
+      out.requires_source_csr && !long_range &&
+      canonical_evaluator_allows_replicated_domain(metadata);
+  return out;
 }
 
 inline std::unique_ptr<GlobalAtomCount> read_global_atom_count(

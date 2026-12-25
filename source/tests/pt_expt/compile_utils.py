@@ -18,3 +18,9 @@ REQUIRES_SUPPORTED_COMPILE = unittest.skipIf(
     bool(_COMPILE_SUPPORT_ERROR),
     _COMPILE_SUPPORT_ERROR,
 )
+
+
+def require_supported_compile() -> None:
+    """Skip only those parameters of a test that invoke the compiler."""
+    if _COMPILE_SUPPORT_ERROR:
+        raise unittest.SkipTest(_COMPILE_SUPPORT_ERROR)

@@ -22,6 +22,9 @@ from deepmd.pt_expt.kernels.utils import (
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
+from deepmd.pt_expt.model.make_model import (
+    fused_atom_bias,
+)
 from deepmd.pt_expt.model.model import (
     BaseModel,
 )
@@ -178,6 +181,36 @@ def test_cuda_export_folds_on_cpu_before_restoring_deployment_dispatch(
             _allow_non_fake_inputs=True,
         )()
     assert any(node.target == cuda_radial._opoverload for node in traced.graph.nodes)
+
+
+def test_eager_reference_tracks_model_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A repeated no-grad call reuses the reference until a model tensor changes."""
+    model = reference_model(monkeypatch)
+    atomic = model.atomic_model
+    fitting = atomic.fitting_net
+
+    def fail() -> None:
+        raise AssertionError("a static reference must not be rebuilt")
+
+    with torch.no_grad():
+        initial = fused_atom_bias(atomic, atomic)
+        with monkeypatch.context() as patch:
+            patch.setattr(atomic.descriptor, "serialize", fail)
+            torch.testing.assert_close(fused_atom_bias(atomic, atomic), initial)
+        traced = make_fx(
+            lambda: fused_atom_bias(atomic, atomic),
+            tracing_mode="fake",
+            _allow_non_fake_inputs=True,
+        )()
+        next(fitting.parameters()).add_(0.25)
+        current = fused_atom_bias(atomic, atomic)
+        assert not torch.equal(current, initial)
+
+    # The reference remains part of the gradient graph after eager evaluation.
+    bias = fused_atom_bias(atomic, atomic)
+    torch.testing.assert_close(traced(), bias, rtol=0, atol=0)
+    gradients = torch.autograd.grad(bias.sum(), tuple(fitting.parameters()))
+    assert any(torch.count_nonzero(gradient) for gradient in gradients)
 
 
 @pytest.mark.parametrize("failure", ["construction", "fold"])  # failing stage

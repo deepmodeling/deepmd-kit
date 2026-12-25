@@ -7,11 +7,10 @@ term is the ZBL series truncated at ``bridging_truncation`` times each pair's
 covalent bond length, and the learned part reads every pair separation through
 the contact clamp of its descriptor: below the data edge ``e`` of a pair the
 separation is frozen, so a pair that closes further changes the learned energy
-by nothing and the analytical term alone carries the repulsion. Eager values
-match pt's flag-architected ``SeZMModel`` on the same weights, and are pinned
-here together with the composition of the two terms, the clamp, force against
-finite differences, the state and record guards, the recording of the training
-contacts, native spin, the export and DeepEval path, and the training smoke.
+by nothing and the analytical term alone carries the repulsion. The tests pin
+the composition of the two terms, the clamp, force against finite differences,
+the state and record guards, the recording of the training contacts, native
+spin, the export and DeepEval path, and the training smoke.
 """
 
 import contextlib
@@ -34,12 +33,8 @@ import torch
 from deepmd.dpmodel.utils.contact_clamp import (
     ContactClamp,
 )
-from deepmd.pt.model.model import get_model as pt_get_model
 from deepmd.pt_expt.descriptor.dpa4 import (
     DescrptDPA4,
-)
-from deepmd.pt_expt.fitting.dpa4_ener import (
-    SeZMEnergyFittingNet,
 )
 from deepmd.pt_expt.model.dp_linear_model import (
     LinearEnergyModel,
@@ -202,22 +197,19 @@ def _make_sensitive_model(config: dict | None = None) -> torch.nn.Module:
     return model.to(torch.device("cpu")).eval()
 
 
-@pytest.mark.parametrize("backend", ["pt", "pt_expt"])
-def test_window_checkpoint_requires_retraining(tmp_path: Path, backend: str) -> None:
+def test_window_checkpoint_requires_retraining(tmp_path: Path) -> None:
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt.train.wrapper import ModelWrapper as PTWrapper
     from deepmd.pt_expt.train.wrapper import ModelWrapper as PTExptWrapper
 
     config = copy.deepcopy(ZBL_CONFIG)
     del config["bridging_clamp"], config["bridging_truncation"]
-    build, wrap = (
-        (pt_get_model, PTWrapper) if backend == "pt" else (get_model, PTExptWrapper)
-    )
-    state = wrap(build(copy.deepcopy(config)), model_params=config).state_dict()
+    state = PTExptWrapper(
+        get_model(copy.deepcopy(config)), model_params=config
+    ).state_dict()
     # A window-based checkpoint stores the learned weights at version 1.3
-    # but has no trained contact record in either parameter dialect.
+    # but has no trained contact record.
     for key in list(state):
         if ".contact_clamp." in key:
             del state[key]
@@ -235,59 +227,22 @@ class TestZBLBridgingPtExpt:
 
     def _build_models(self, config: dict) -> None:
         cpu = torch.device("cpu")
-        pt_model = pt_get_model(copy.deepcopy(config)).to(torch.float64)
-        # JITTER the reference weights, see ``_make_sensitive_model``.
-        from deepmd.pt.model.descriptor.sezm import (
-            DescrptSeZM,
-        )
-
-        jittered = jitter_zero_arrays(
-            pt_model.atomic_model.descriptor.serialize(), np.random.default_rng(3)
-        )
-        pt_model.atomic_model.descriptor = DescrptSeZM.deserialize(jittered).to(
-            torch.float64
-        )
-        self.pt_model = pt_model.eval().to(cpu)
-        assert self.pt_model.inter_potential is not None
-        _set_edges(self.pt_model.atomic_model.descriptor.contact_clamp, EDGES)
-
-        pt_expt_model = get_model(copy.deepcopy(config))
+        pt_expt_model = _make_sensitive_model(config)
         assert type(pt_expt_model) is LinearEnergyModel
-        dp_child = pt_expt_model.atomic_model.models[0]
-        # weight copy into the LEARNED child: pt DescrptSeZM / fitting
-        # serialize to the SAME backend-agnostic dict schema, including the
-        # recorded data edges of the contact clamp
-        dp_child.descriptor = DescrptDPA4.deserialize(
-            self.pt_model.atomic_model.descriptor.serialize()
-        )
-        dp_child.fitting_net = SeZMEnergyFittingNet.deserialize(
-            self.pt_model.atomic_model.fitting_net.serialize()
-        )
+        _set_edges(pt_expt_model.atomic_model.models[0].descriptor.contact_clamp, EDGES)
         self.pt_expt_model = pt_expt_model.to(cpu).eval()
         self.coord, self.atype, self.box = _close_pair_system(cpu)
 
-    def _descriptor(self, backend: str) -> torch.nn.Module:
-        """The descriptor of the learned model of either backend."""
-        if backend == "pt":
-            return self.pt_model.atomic_model.descriptor
+    def _descriptor(self) -> torch.nn.Module:
+        """The descriptor of the learned child."""
         return self.pt_expt_model.atomic_model.models[0].descriptor
 
-    def _learned_energy(
-        self, backend: str, coord: torch.Tensor, atype: torch.Tensor
-    ) -> float:
+    def _learned_energy(self, coord: torch.Tensor, atype: torch.Tensor) -> float:
         """Energy in eV of the learned model alone in an open box."""
-        if backend == "pt":
-            potential = self.pt_model.inter_potential
-            self.pt_model.inter_potential = None
-            try:
-                out = self.pt_model(coord, atype, box=None)
-            finally:
-                self.pt_model.inter_potential = potential
-        else:
-            learned = EnergyModel(
-                atomic_model_=self.pt_expt_model.atomic_model.models[0]
-            ).eval()
-            out = learned(coord, atype, box=None)
+        learned = EnergyModel(
+            atomic_model_=self.pt_expt_model.atomic_model.models[0]
+        ).eval()
+        out = learned(coord, atype, box=None)
         return float(out["energy"].detach().reshape(-1)[0])
 
     @pytest.mark.parametrize("scope", ["descriptor", "model", "both"])
@@ -301,36 +256,12 @@ class TestZBLBridgingPtExpt:
         self._build_models(config)
         coord, atype = _dimer(0.9)
         reference = _truncated_pair(0.9, 0, 1) if scope == "descriptor" else 0.0
-        pt = self.pt_model(coord, atype)
         expt = self.pt_expt_model(coord, atype)
-        learned = self._learned_energy("pt", coord, atype)
-        assert pt["energy"].item() - learned == pytest.approx(reference, abs=1e-9)
-        assert (pt["force"].abs().max().item() > 1.0) == (scope == "descriptor")
-        for key in ("energy", "force", "virial"):
-            torch.testing.assert_close(pt[key], expt[key], rtol=1e-10, atol=1e-9)
-
-    def test_parity_vs_pt_with_zbl(self) -> None:
-        """Composition == pt's flag architecture on the same weights (values).
-
-        pt adds the raw analytical term to the fitting energy; the composition
-        sums the same two per-atom terms -- identical math, pinned at 1e-12 for
-        energy/force/virial, with the data edges placing the pairs of the
-        fixture in the transition and frozen zones of their clamps.
-        """
-        out_pt = self.pt_model.forward(self.coord, self.atype, self.box)
-        out_pte = self.pt_expt_model.forward(self.coord, self.atype, box=self.box)
-        # anti-vacuity: the jittered network must produce nontrivial forces,
-        # else the parity would compare zeros with zeros ...
-        assert out_pte["force"].abs().max().item() > 1e-6
-        # ... and the clamp must act on the fixture, else it would not be
-        # part of what the two backends agree on.
-        with _without_clamp(self._descriptor("pt_expt")):
-            bare = self.pt_expt_model.forward(self.coord, self.atype, box=self.box)
-        assert (bare["energy"] - out_pte["energy"]).abs().max().item() > 1e-6
-        for key in ("energy", "force", "virial"):
-            torch.testing.assert_close(
-                out_pt[key], out_pte[key], rtol=1e-12, atol=1e-12, msg=key
-            )
+        # In all three scopes the Ni-O pair is excluded from the learned child,
+        # so its baseline is the isolated-atom (edge-free) dimer energy.
+        isolated = self._learned_energy(*_dimer(10.0))
+        assert expt["energy"].item() - isolated == pytest.approx(reference, abs=1e-9)
+        assert (expt["force"].abs().max().item() > 1.0) == (scope == "descriptor")
 
     def test_composition_is_learned_plus_truncated_zbl(self) -> None:
         """Composition energy == learned child + truncated ZBL of every pair.
@@ -355,8 +286,7 @@ class TestZBLBridgingPtExpt:
         e_box_learned = learned.forward(self.coord, self.atype, box=self.box)
         assert float((e_box["energy"] - e_box_learned["energy"]).sum().detach()) > 1e-3
 
-    @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
-    def test_a_dimer_below_the_freeze_reads_one_separation(self, backend) -> None:
+    def test_a_dimer_below_the_freeze_reads_one_separation(self) -> None:
         """The learned energy of a dimer is constant at and below ``a e``.
 
         The clamp freezes the separation the descriptor reads at ``(1 + a) e / 2``
@@ -370,31 +300,29 @@ class TestZBLBridgingPtExpt:
         edge = float(EDGES[0, 1])
         freeze = CLAMP * edge
         frozen = [0.3, 0.6, 1.0, freeze]
-        energies = [self._learned_energy(backend, *_dimer(r)) for r in frozen]
+        energies = [self._learned_energy(*_dimer(r)) for r in frozen]
         np.testing.assert_allclose(energies, energies[0], rtol=0.0, atol=1e-12)
 
         # anti-vacuity: the pair is read at one separation only because of the
         # clamp, and the transition zone and the edge are not frozen.
-        with _without_clamp(self._descriptor(backend)):
-            bare = [self._learned_energy(backend, *_dimer(r)) for r in frozen]
+        with _without_clamp(self._descriptor()):
+            bare = [self._learned_energy(*_dimer(r)) for r in frozen]
         assert max(abs(e - bare[0]) for e in bare) > 1e-4
         ramp = [0.5 * (freeze + edge), edge]
-        followed = [self._learned_energy(backend, *_dimer(r)) for r in ramp]
+        followed = [self._learned_energy(*_dimer(r)) for r in ramp]
         assert abs(followed[0] - followed[1]) > 1e-6
 
         # The analytical term is the only force along the bond in the frozen
         # zone; the learned model reads the same separation at every point.
-        if backend == "pt_expt":
-            r, step = 0.6, 1.0e-5
-            coord, atype = _dimer(r)
-            force = self.pt_expt_model(coord, atype, box=None)["force"]
-            expected = -(
-                _truncated_pair(r + step, 0, 1) - _truncated_pair(r - step, 0, 1)
-            ) / (2.0 * step)
-            assert force[0, 1, 0].item() == pytest.approx(expected, rel=1e-6)
+        r, step = 0.6, 1.0e-5
+        coord, atype = _dimer(r)
+        force = self.pt_expt_model(coord, atype, box=None)["force"]
+        expected = -(
+            _truncated_pair(r + step, 0, 1) - _truncated_pair(r - step, 0, 1)
+        ) / (2.0 * step)
+        assert force[0, 1, 0].item() == pytest.approx(expected, rel=1e-6)
 
-    @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
-    def test_contacts_at_or_beyond_the_edge_read_unchanged(self, backend) -> None:
+    def test_contacts_at_or_beyond_the_edge_read_unchanged(self) -> None:
         """With every contact at or beyond its edge the clamp is the identity.
 
         Lowering the edges below every contact of the fixture makes the learned
@@ -404,16 +332,16 @@ class TestZBLBridgingPtExpt:
         """
         coord = self.coord
         atype = self.atype
-        reference = self._learned_energy(backend, coord, atype)
-        with _without_clamp(self._descriptor(backend)):
-            unclamped = self._learned_energy(backend, coord, atype)
+        reference = self._learned_energy(coord, atype)
+        with _without_clamp(self._descriptor()):
+            unclamped = self._learned_energy(coord, atype)
         assert abs(reference - unclamped) > 1e-6
 
-        clamp = self._descriptor(backend).contact_clamp
+        clamp = self._descriptor().contact_clamp
         recorded = clamp.edges.detach().clone()
         try:
             _set_edges(clamp, np.full_like(EDGES, 0.5))
-            lowered = self._learned_energy(backend, coord, atype)
+            lowered = self._learned_energy(coord, atype)
         finally:
             _set_edges(clamp, recorded.cpu().numpy())
         assert lowered == pytest.approx(unclamped, abs=1e-12)
@@ -525,20 +453,6 @@ class TestZBLBridgingPtExpt:
         )
 
         assert _needs_with_comm_artifact(self.pt_expt_model, lower_kind="graph") is True
-
-    def test_pt_bridging_checkpoint_rejected(self) -> None:
-        """Reject pt's flag-serialized bridging checkpoints.
-
-        pt serializes bridging as a wrapper flag; our architecture is a
-        linear composition with a different dict shape -- fail fast instead
-        of a silent wrong conversion.
-        """
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
-        )
-
-        with pytest.raises(NotImplementedError, match="bridging_method"):
-            BaseModel.deserialize(self.pt_model.serialize())
 
     @pytest.mark.parametrize("support", [1, 3])
     def test_training_records_the_contacts(self, support: int) -> None:

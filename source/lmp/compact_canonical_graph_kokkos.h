@@ -1458,6 +1458,9 @@ class CompactCanonicalGraphKokkos : protected Pointers {
              bool extended,
              bool fold_images = false) {
     unique_sources = extended && fold_images;
+    if (unique_sources && atom->map_style == Atom::MAP_NONE) {
+      error->all(FLERR, "Canonical image folding requires atom_modify map yes");
+    }
     cached_nlocal_ = cached_nghost_ = longest_candidates = -1;
     check_capacity = false;
     nodes_refreshed_last_build = false;

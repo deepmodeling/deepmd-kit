@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import dataclasses
+from types import (
+    ModuleType,
+)
 from typing import (
     Any,
 )
@@ -372,6 +375,15 @@ class DescrptDPA1(DescrptDPA1DP):
             raw,
             requires_grad=bool(block.trainable),
         )
+
+    @staticmethod
+    def canonical_engine() -> ModuleType:
+        """Return the compact canonical deployment kernels for this descriptor family."""
+        from deepmd.pt_expt.kernels.cuda.dpa1 import (
+            canonical,
+        )
+
+        return canonical
 
     @classmethod
     def deserialize(cls, data: dict) -> "DescrptDPA1":

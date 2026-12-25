@@ -356,6 +356,8 @@ class DeepEval(GraphEvaluator):
                 d.name for d in self._model_output_def.def_outp.get_data().values()
             ]
             var_name = None
+        if var_name is not None and var_name in model_output_type:
+            return DeepProperty
         if "energy" in model_output_type:
             return DeepPot
         elif "dos" in model_output_type:
@@ -366,8 +368,6 @@ class DeepEval(GraphEvaluator):
             return DeepPolar
         elif "wfc" in model_output_type:
             return DeepWFC
-        elif var_name is not None and var_name in model_output_type:
-            return DeepProperty
         else:
             raise RuntimeError("Unknown model type")
 

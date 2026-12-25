@@ -52,10 +52,16 @@ from deepmd.pt_expt.model.native_spin_model import (
 from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
 )
+from deepmd.utils.argcheck import (
+    resolve_property_model,
+)
 from deepmd.utils.bridging import (
     composition_pairs_for_child,
     expand_bridging_method,
     resolve_sezm_pair_exclude_types,
+)
+from deepmd.utils.model_preset import (
+    expand_model_preset,
 )
 from deepmd.utils.spin import (
     Spin,
@@ -407,7 +413,14 @@ def get_model(data: dict) -> BaseModel:
     data : dict
         The data to construct the model.
     """
-    data = expand_bridging_method(data)
+    if "preset" in data:
+        data = expand_model_preset(data)
+    prop = resolve_property_model(data)
+    is_property = (
+        isinstance(data.get("fitting_net"), dict)
+        and data["fitting_net"].get("type") == "property"
+    )
+    data = expand_bridging_method(prop or data, add_potential=not is_property)
     if data.get("lora") is not None:
         # The expansion keeps trainer-owned `lora` at the composition top
         # level (the pt trainer reads it there); pt_expt has no LoRA

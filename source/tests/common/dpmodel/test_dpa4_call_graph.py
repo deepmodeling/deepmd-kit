@@ -935,20 +935,7 @@ _GOLDEN_CALL_DENSE_B = np.array(
 
 
 def test_call_dense_golden() -> None:
-    """Pin the dense ``call`` outputs across the Task 7 graph-adapter reroute.
-
-    Two fixtures exercise the two dense entry contracts on an edge-sensitive
-    (jittered zero-init) descriptor so the pin is not vacuous:
-
-    * Fixture A -- ``mapping=None`` gas-phase local indices (``nall == nloc``).
-    * Fixture B -- a real periodic ~4-atom box with ghosts folded through an
-      explicit extended->local ``mapping`` (``nall > nloc``), so the
-      ghost-source scatter is actually exercised.
-
-    The reroute (dense ``call`` -> ``graph_from_dense_quartet`` ->
-    ``_run_graph``) must preserve these values bit-for-bit within fp64
-    scatter-reassociation tolerance.
-    """
+    """Check dense local and periodic calls and the masking of invalid owners."""
     # Fixture A: mapping=None local indices
     ddA = make_message_sensitive_descriptor()
     coord, atype, nlist = make_inputs()
@@ -970,9 +957,26 @@ def test_call_dense_golden() -> None:
         mixed_types=ddB.mixed_types(),
         box=box,
     )
-    assert ext_atype.shape[1] > coord_b.shape[1]  # ghosts present
+    nloc = nlist_b.shape[1]
+    ghost = nlist_b >= nloc
+    assert ghost.any()
     outB = np.asarray(ddB.call(ext_coord, ext_atype, nlist_b, mapping=mapping)[0])
     np.testing.assert_allclose(outB, _GOLDEN_CALL_DENSE_B, rtol=1e-10, atol=1e-12)
+
+    # Invalid owners must have exactly the same effect as padding the
+    # corresponding neighbors. The valid periodic images affect the output.
+    padded = np.where(ghost, -1, nlist_b)
+    reference = ddB.call(ext_coord, ext_atype, padded, mapping=mapping)[0]
+    assert np.max(np.abs(reference - outB)) > 1e-6
+    for owner in (-1, nloc):
+        broken = mapping.copy()
+        broken[:, nloc:] = owner
+        result = ddB.call(ext_coord, ext_atype, nlist_b, mapping=broken)[0]
+        np.testing.assert_array_equal(result, reference)
+
+    # Without a mapping only local indices can identify an owner.
+    local = ddB.call(ext_coord, ext_atype, nlist_b)[0]
+    np.testing.assert_array_equal(local, reference)
 
 
 def test_dense_call_comm_dict_raises() -> None:

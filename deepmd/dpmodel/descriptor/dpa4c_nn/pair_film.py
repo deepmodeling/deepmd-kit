@@ -8,6 +8,7 @@ from __future__ import (
 import math
 from typing import (
     Any,
+    NamedTuple,
 )
 
 import array_api_compat
@@ -24,6 +25,10 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
+from deepmd.dpmodel.utils.parameters import (
+    restore_parameters,
+    serialize_parameters,
+)
 from deepmd.dpmodel.utils.seed import (
     child_seed,
 )
@@ -35,6 +40,28 @@ from ..dpa4_nn.mlp import (
     SwiGLUMLP,
     resolve_swiglu_hidden_width,
 )
+
+
+class PairHeads(NamedTuple):
+    """Ordered conditioning tables for scalar and spin channels."""
+
+    scale: Any
+    shift: Any
+    mixing: Any | None
+    spin_scale: Any | None
+    spin_shift: Any | None
+
+    def basic(self) -> tuple[Any, Any, Any | None, Any | None, Any | None]:
+        """Return the scalar tables and inline spin anchors."""
+        return self.scale, self.shift, self.mixing, self.spin_scale, self.spin_shift
+
+
+class PairConditioning(NamedTuple):
+    """Shared pair heads and the independent magnetic projections."""
+
+    heads: PairHeads
+    spin_mixing: Any | None
+    soc: Any | None
 
 
 class OrderedPairFiLM(NativeOP):
@@ -89,6 +116,15 @@ class OrderedPairFiLM(NativeOP):
     spin_channels
         Number :math:`C_s` of ordered spin scale and shift channels. Zero
         omits the spin tables.
+    decoupled_spin_head
+        Whether to project the spin tables independently of the scalar tables.
+    soc_channels
+        Number of ordered scale and shift pairs for spin-orbit profiles.
+        Zero omits the projection.
+    swiglu_width_multiple
+        Alignment of each hidden layer in the shared encoder.
+    n_layers
+        Number of hidden layers in the shared encoder.
     periodic_prior
         Optional fixed attributes for each type, including the zero padding row.
     precision
@@ -101,8 +137,7 @@ class OrderedPairFiLM(NativeOP):
     Raises
     ------
     ValueError
-        If ``channels`` is not positive, or if ``radial_modes`` or
-        ``spin_channels`` is negative.
+        If ``channels`` is not positive or a projection width is negative.
     """
 
     _OUTPUT_SCALE = 0.1
@@ -112,12 +147,23 @@ class OrderedPairFiLM(NativeOP):
     #: region of the bounding nonlinearity, whose derivative there is 0.75.
     _SPIN_ANCHOR_MAGNITUDE = 0.5
 
+    parameter_names = (
+        "adamw_spin_head",
+        "adamw_soc_pair_film",
+        "adam_spin_scale_anchor",
+        "adam_spin_shift_anchor",
+    )
+
     def __init__(
         self,
         channels: int,
         radial_modes: int = 0,
         spin_channels: int = 0,
         *,
+        decoupled_spin_head: bool = False,
+        soc_channels: int = 0,
+        swiglu_width_multiple: int = 8,
+        n_layers: int = 1,
         periodic_prior: np.ndarray | None = None,
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
@@ -131,9 +177,17 @@ class OrderedPairFiLM(NativeOP):
             raise ValueError(
                 f"`spin_channels` must be non-negative, got {spin_channels}"
             )
+        if soc_channels < 0:
+            raise ValueError(f"`soc_channels` must be non-negative, got {soc_channels}")
+        if not isinstance(n_layers, int) or isinstance(n_layers, bool) or n_layers < 1:
+            raise ValueError(f"`n_layers` must be a positive integer, got {n_layers}")
         self.channels = int(channels)
         self.radial_modes = int(radial_modes)
         self.spin_channels = int(spin_channels)
+        self.decoupled_spin_head = bool(decoupled_spin_head)
+        self.soc_channels = int(soc_channels)
+        self.swiglu_width_multiple = int(swiglu_width_multiple)
+        self.n_layers = int(n_layers)
         self.precision = str(precision)
         self.trainable = bool(trainable)
         precision_dtype = PRECISION_DICT[self.precision.lower()]
@@ -150,14 +204,36 @@ class OrderedPairFiLM(NativeOP):
             prior_dim = int(prior_arr.shape[1])
         self.prior_dim = prior_dim
         input_dim = 2 * (self.channels + self.prior_dim)
-        self.hidden_dim = resolve_swiglu_hidden_width(2 * self.channels)
-        output_dim = self.channels * (2 + self.radial_modes) + 2 * self.spin_channels
+        self.hidden_dim = resolve_swiglu_hidden_width(
+            2 * self.channels, multiple=self.swiglu_width_multiple
+        )
+        geo_output_dim = self.channels * (2 + self.radial_modes)
+        output_dim = (
+            geo_output_dim
+            if self.decoupled_spin_head
+            else geo_output_dim + 2 * self.spin_channels
+        )
         self.network = SwiGLUMLP(
-            [input_dim, self.hidden_dim, output_dim],
+            [input_dim, *([self.hidden_dim] * self.n_layers), output_dim],
             output_scale=self._OUTPUT_SCALE,
             precision=self.precision,
             trainable=self.trainable,
             seed=child_seed(seed, 0),
+        )
+
+        def projection(width: int, index: int) -> np.ndarray:
+            rng = np.random.default_rng(child_seed(seed, index))
+            return rng.normal(
+                0.0, self.hidden_dim**-0.5, (self.hidden_dim, width)
+            ).astype(precision_dtype)
+
+        self.adamw_spin_head = (
+            projection(self.spin_channels * (2 + self.radial_modes), 2)
+            if self.decoupled_spin_head and self.spin_channels
+            else None
+        )
+        self.adamw_soc_pair_film = (
+            projection(2 * self.soc_channels, 4) if self.soc_channels else None
         )
         if self.spin_channels == 0:
             # The anchors exist only alongside the spin head they bias.
@@ -230,6 +306,105 @@ class OrderedPairFiLM(NativeOP):
             ),
         )
 
+    def conditioning(
+        self,
+        pre_activation: Any,
+        base_shift: Any,
+        *,
+        include_soc: bool = False,
+    ) -> PairConditioning:
+        """Project the requested conditioning tables from a shared hidden state."""
+        xp = array_api_compat.array_namespace(pre_activation)
+        device = array_api_compat.device(pre_activation)
+
+        def anchored(anchor: Any, block: Any) -> Any:
+            """Bound one spin head around its learned per-channel offset."""
+            return xp.tanh(
+                block
+                + xp_asarray_nodetach(
+                    xp,
+                    anchor,
+                    dtype=block.dtype,
+                    device=device,
+                )
+            )
+
+        c_out = self.channels
+        shift_end = 2 * c_out
+        mixing_end = shift_end + c_out * self.radial_modes
+        need_hidden = self.decoupled_spin_head or (
+            include_soc and self.adamw_soc_pair_film is not None
+        )
+        hidden = (
+            self.network.call_hidden_from_affine(pre_activation)
+            if need_hidden
+            else None
+        )
+        logits = (
+            self.network.call_output(hidden)
+            if hidden is not None
+            else self.network.call_from_hidden_affine(pre_activation)
+        )
+
+        if self.decoupled_spin_head:
+            spin_scale = None
+            spin_shift = None
+            spin_mixing = None
+            if self.adamw_spin_head is not None:
+                spin_logits = (hidden @ self.adamw_spin_head) * self._OUTPUT_SCALE
+                c_spin = self.spin_channels
+                spin_scale = anchored(
+                    self.adam_spin_scale_anchor,
+                    spin_logits[..., :c_spin],
+                )
+                spin_shift = anchored(
+                    self.adam_spin_shift_anchor,
+                    spin_logits[..., c_spin : 2 * c_spin],
+                )
+                if self.radial_modes > 0:
+                    spin_mixing = xp.reshape(
+                        xp.tanh(spin_logits[..., 2 * c_spin :]),
+                        (-1, c_spin, self.radial_modes),
+                    )
+        else:
+            spin_scale_end = mixing_end + self.spin_channels
+            spin_scale = (
+                None
+                if self.spin_channels == 0
+                else anchored(
+                    self.adam_spin_scale_anchor,
+                    logits[..., mixing_end:spin_scale_end],
+                )
+            )
+            spin_shift = (
+                None
+                if self.spin_channels == 0
+                else anchored(
+                    self.adam_spin_shift_anchor,
+                    logits[..., spin_scale_end:],
+                )
+            )
+            spin_mixing = None
+
+        heads = PairHeads(
+            1.0 + xp.tanh(logits[..., :c_out]),
+            base_shift + xp.tanh(logits[..., c_out:shift_end]),
+            None
+            if self.radial_modes == 0
+            else xp.reshape(
+                xp.tanh(logits[..., shift_end:mixing_end]),
+                (-1, c_out, self.radial_modes),
+            ),
+            spin_scale,
+            spin_shift,
+        )
+        soc = (
+            hidden @ self.adamw_soc_pair_film
+            if include_soc and self.adamw_soc_pair_film is not None
+            else None
+        )
+        return PairConditioning(heads, spin_mixing, soc)
+
     def heads(
         self, pre_activation: Any, base_shift: Any
     ) -> tuple[Any, Any, Any | None, Any | None, Any | None]:
@@ -262,47 +437,7 @@ class OrderedPairFiLM(NativeOP):
         spin_shift
             Spin shifts with the same shape as ``spin_scale``.
         """
-        xp = array_api_compat.array_namespace(pre_activation)
-        device = array_api_compat.device(pre_activation)
-        logits = self.network.call_from_hidden_affine(pre_activation)
-
-        # The output splits into the scale, the shift residual, the flattened
-        # mixing matrix, and the two spin tables, in that order.
-        shift_end = 2 * self.channels
-        mixing_end = shift_end + self.channels * self.radial_modes
-        spin_scale_end = mixing_end + self.spin_channels
-
-        def anchored(anchor: Any, block: Any) -> Any:
-            """Bound one spin head around its learned per-channel offset."""
-            return xp.tanh(
-                block
-                + xp_asarray_nodetach(
-                    xp,
-                    anchor,
-                    dtype=block.dtype,
-                    device=device,
-                )
-            )
-
-        return (
-            1.0 + xp.tanh(logits[..., : self.channels]),
-            base_shift + xp.tanh(logits[..., self.channels : shift_end]),
-            None
-            if self.radial_modes == 0
-            else xp.reshape(
-                xp.tanh(logits[..., shift_end:mixing_end]),
-                (-1, self.channels, self.radial_modes),
-            ),
-            None
-            if self.spin_channels == 0
-            else anchored(
-                self.adam_spin_scale_anchor,
-                logits[..., mixing_end:spin_scale_end],
-            ),
-            None
-            if self.spin_channels == 0
-            else anchored(self.adam_spin_shift_anchor, logits[..., spin_scale_end:]),
-        )
+        return self.conditioning(pre_activation, base_shift).heads.basic()
 
     def call(
         self, type_embedding: Any, hidden_bias: Any = None
@@ -347,22 +482,24 @@ class OrderedPairFiLM(NativeOP):
         Returns
         -------
         dict[str, Any]
-            Versioned configuration, pair-encoder parameters, and the two spin
-            anchors, which are present only for a spin-conditioned cache.
+            Versioned configuration, pair-encoder parameters and optional
+            spin projections and anchors.
         """
-        variables = {}
-        if self.spin_channels:
-            variables["adam_spin_scale_anchor"] = to_numpy_array(
-                self.adam_spin_scale_anchor
-            )
-            variables["adam_spin_shift_anchor"] = to_numpy_array(
-                self.adam_spin_shift_anchor
-            )
+        variables = serialize_parameters(self)
         if self.periodic_prior is not None:
             variables["periodic_prior"] = to_numpy_array(self.periodic_prior)
-        return {
+        version = 1
+        if self.decoupled_spin_head or self.swiglu_width_multiple != 8:
+            version = 2
+        if (
+            self.n_layers != 1
+            or self.periodic_prior is not None
+            or self.adamw_soc_pair_film is not None
+        ):
+            version = 3
+        data: dict[str, Any] = {
             "@class": "OrderedPairFiLM",
-            "@version": 1 if self.periodic_prior is None else 3,
+            "@version": version,
             "channels": self.channels,
             "radial_modes": self.radial_modes,
             "spin_channels": self.spin_channels,
@@ -371,6 +508,15 @@ class OrderedPairFiLM(NativeOP):
             "network": self.network.serialize(),
             "@variables": variables,
         }
+        if self.decoupled_spin_head:
+            data["decoupled_spin_head"] = True
+        if self.swiglu_width_multiple != 8:
+            data["swiglu_width_multiple"] = self.swiglu_width_multiple
+        if self.n_layers != 1:
+            data["n_layers"] = self.n_layers
+        if self.soc_channels:
+            data["soc_channels"] = self.soc_channels
+        return data
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> OrderedPairFiLM:
@@ -397,9 +543,8 @@ class OrderedPairFiLM(NativeOP):
             raise ValueError("Invalid serialized class for OrderedPairFiLM")
         network = data.pop("network")
         variables = data.pop("@variables").copy()
-        obj = cls(**data, periodic_prior=variables.pop("periodic_prior", None))
+        periodic_prior = variables.pop("periodic_prior", None)
+        obj = cls(**data, periodic_prior=periodic_prior)
+        restore_parameters(obj, variables)
         obj.network = SwiGLUMLP.deserialize(network)
-        precision_dtype = PRECISION_DICT[obj.precision.lower()]
-        for name, value in variables.items():
-            setattr(obj, name, np.asarray(value, dtype=precision_dtype))
         return obj

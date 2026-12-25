@@ -26,10 +26,10 @@ if TYPE_CHECKING:
         NeighborGraph,
     )
 
-#: Lower kind of the programs that read the compact canonical graph. The fused
-#: operators of compressed DPA1 and compressed DPA4C evaluate their models on
-#: it, and the graph forward of the model evaluates any other model that it
-#: serves (see :func:`~deepmd.pt_expt.model.graph_lower.canonical_lower_evaluator`).
+#: Lower kind of the programs that read the compact canonical graph. Fused
+#: compact evaluators consume this schema directly, and the graph forward of
+#: the model evaluates any other eligible model (see
+#: :func:`~deepmd.pt_expt.model.graph_lower.resolve_canonical_lower`).
 CANONICAL_LOWER_KIND = "dpa_canonical"
 
 INT32_MAX = (1 << 31) - 1
@@ -503,11 +503,10 @@ def neighbor_graph_from_canonical(
 ) -> NeighborGraph:
     """View a compact canonical graph as a destination-major NeighborGraph.
 
-    Every storage slot becomes an edge. A physical edge keeps its source and
-    takes the destination of the CSR row that holds it. A guard slot past the
-    physical edges joins a node to itself and is masked, the nodes taken in
-    turn, so that an operator that groups the slots by endpoint finds them
-    spread over its rows; both CSR views hold the physical edges alone.
+    A physical edge keeps its source and takes the destination of its CSR
+    row. Masked guard slots form self edges distributed over the nodes.
+    A rank with no nodes has no valid endpoints and exposes an empty edge
+    axis. Both CSR views contain only physical edges.
 
     Parameters
     ----------
@@ -519,33 +518,45 @@ def neighbor_graph_from_canonical(
     Returns
     -------
     NeighborGraph
-        Graph over the storage axis of ``graph``, sharing its edge vectors.
+        Graph sharing the edge vectors and both CSR row pointers.
     """
     from deepmd.dpmodel.utils.neighbor_graph import (
         NeighborGraph,
     )
 
-    source = canonical_index_values(graph.source)
-    slot = torch.arange(source.shape[0], dtype=torch.int64, device=source.device)
-    physical = slot < graph.destination_row_ptr[-1:]
-    guard = slot % node_count
-    # Row i owns [row_ptr[i], row_ptr[i + 1]). Searching the full offsets
-    # keeps the boundary tensor at storage offset zero in the compiled graph.
-    destination = torch.where(
-        physical,
-        torch.searchsorted(graph.destination_row_ptr, slot, right=True) - 1,
-        guard,
-    )
+    if node_count == 0:
+        edge_vec = graph.edge_vec[:0]
+        source_order = graph.source_order[:0]
+        slot = source_order
+        physical = slot.new_empty(0, dtype=torch.bool)
+        edge_index = slot.new_empty((2, 0))
+    else:
+        edge_vec = graph.edge_vec
+        source_order = graph.source_order
+        source = canonical_index_values(graph.source)
+        slot = torch.arange(source.shape[0], dtype=torch.int64, device=source.device)
+        physical = slot < graph.destination_row_ptr[-1:]
+        guard = slot % node_count
+        # Searching the full CSR offsets keeps their storage offset zero.
+        destination = (
+            torch.searchsorted(graph.destination_row_ptr, slot, right=True) - 1
+        )
+        edge_index = torch.stack(
+            (
+                torch.where(physical, source, guard),
+                torch.where(physical, destination, guard),
+            )
+        )
     return NeighborGraph(
         n_node=graph.n_node,
-        edge_index=torch.stack((torch.where(physical, source, guard), destination)),
-        edge_vec=graph.edge_vec,
+        edge_index=edge_index,
+        edge_vec=edge_vec,
         edge_mask=physical,
         n_local=graph.n_local,
         n_global=graph.n_global,
         destination_order=slot,
         destination_row_ptr=graph.destination_row_ptr,
-        source_order=graph.source_order,
+        source_order=source_order,
         source_row_ptr=graph.source_row_ptr,
         destination_sorted=True,
     )

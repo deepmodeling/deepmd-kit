@@ -1813,6 +1813,14 @@ void border_exchange(BorderFields rows,
   execute(rows, send_nodes, swaps, communicator, reverse);
 }
 
+void border_exchange(BorderRows<double> rows,
+                     const Tensor& send_nodes,
+                     const Tensor& swaps,
+                     const Tensor& communicator,
+                     bool reverse) {
+  execute(rows, send_nodes, swaps, communicator, reverse);
+}
+
 std::int64_t check_border_plan(const Tensor& send_nodes,
                                const Tensor& swaps,
                                const Tensor& communicator,
@@ -1887,6 +1895,25 @@ void border_accumulate_op(const Tensor& rows,
   border_accumulate(rows, send_nodes, swaps, communicator);
 }
 
+/// Two physical fields share one reverse packet and the same owner indices.
+void border_accumulate_fields(const Tensor& force,
+                              const Tensor& magnetic,
+                              const Tensor& send_nodes,
+                              const Tensor& swaps,
+                              const Tensor& communicator) {
+  plan_rows(force, send_nodes, swaps, communicator,
+            "border_accumulate_.fields");
+  TORCH_CHECK(magnetic.sizes() == force.sizes() && force.size(1) == 3 &&
+                  magnetic.device() == force.device() &&
+                  force.is_contiguous() && magnetic.is_contiguous() &&
+                  force.scalar_type() == at::kDouble &&
+                  magnetic.scalar_type() == at::kDouble,
+              "Expected two contiguous FP64 force fields with shape (N, 3)");
+  const BorderRows<double> rows{
+      {{force.data_ptr<double>(), 3}, {magnetic.data_ptr<double>(), 3}}};
+  border_exchange(rows, send_nodes, swaps, communicator, true);
+}
+
 /// Add cotangents of refreshed rows to their owners and clear only the
 /// input rows that the exchange overwrites.
 torch::Tensor border_exchange_backward_op(const torch::Tensor& gradient,
@@ -1926,6 +1953,9 @@ TORCH_LIBRARY_FRAGMENT(deepmd, m) {
       "border_accumulate_(Tensor(a!) rows, Tensor send_nodes, Tensor swaps, "
       "Tensor communicator) -> ()");
   m.def(
+      "border_accumulate_.fields(Tensor(a!) force, Tensor(b!) magnetic, "
+      "Tensor send_nodes, Tensor swaps, Tensor communicator) -> ()");
+  m.def(
       "border_exchange_backward(Tensor gradient, Tensor send_nodes, "
       "Tensor swaps, Tensor communicator) -> Tensor");
 }
@@ -1936,6 +1966,7 @@ TORCH_LIBRARY_IMPL(deepmd, CPU, m) {
   m.impl("prepare_border_exchange", &deepmd::prepare_border_exchange);
   m.impl("border_exchange", &deepmd::border_exchange_op);
   m.impl("border_accumulate_", &deepmd::border_accumulate_op);
+  m.impl("border_accumulate_.fields", &deepmd::border_accumulate_fields);
   m.impl("border_exchange_backward", &deepmd::border_exchange_backward_op);
 }
 
@@ -1946,6 +1977,7 @@ TORCH_LIBRARY_IMPL(deepmd, CUDA, m) {
   m.impl("prepare_border_exchange", &deepmd::prepare_border_exchange);
   m.impl("border_exchange", &deepmd::border_exchange_op);
   m.impl("border_accumulate_", &deepmd::border_accumulate_op);
+  m.impl("border_accumulate_.fields", &deepmd::border_accumulate_fields);
   m.impl("border_exchange_backward", &deepmd::border_exchange_backward_op);
 }
 #endif

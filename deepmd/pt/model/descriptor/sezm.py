@@ -130,9 +130,9 @@ def _reject_exportable_options(options: dict[str, Any]) -> None:
     """Reject DPA4 options implemented by the pt_expt backend only.
 
     The PyTorch backend implements the base DPA4 architecture
-    (``dpa4-*-v20260911``). Options specific to PyTorch Exportable are accepted
-    at their neutral defaults so normalized configs load cleanly, and rejected
-    explicitly when enabled.
+    (``dpa4-*-v20260911``). Options implemented only in ``pt_expt`` are
+    accepted at their neutral defaults so normalized configs load cleanly,
+    and rejected explicitly when enabled.
 
     Raises
     ------
@@ -588,6 +588,7 @@ class DescrptSeZM(BaseDescriptor, nn.Module):
         _reject_exportable_options(
             {
                 "rcut": rcut,
+                "basis_type": basis_type,
                 "mixing_layers": mixing_layers,
                 "so2_layers": so2_layers,
                 "ffn_blocks": ffn_blocks,

@@ -9,9 +9,6 @@ Strategy tests are skipped when the backend is unavailable.
 """
 
 import copy
-from pathlib import (
-    Path,
-)
 from unittest import (
     mock,
 )
@@ -29,9 +26,6 @@ from deepmd.pt.model.model import (
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
-from deepmd.pt.utils.env import (
-    DEVICE,
-)
 from deepmd.pt.utils.nv_nlist import (
     NvNeighborList,
     is_nv_available,
@@ -39,10 +33,6 @@ from deepmd.pt.utils.nv_nlist import (
 from deepmd.pt_expt.utils.vesin_neighbor_list import (
     VesinNeighborList,
     is_vesin_torch_available,
-)
-
-from ...common.sezm_config import (
-    _tiny_sezm_model_params,
 )
 
 # Each O(N) strategy: (backend name, builder class, availability skip mark).
@@ -154,22 +144,6 @@ def test_invalid_backend_raises(pt_files) -> None:
         DeepPot(pt_files["se_e2_a"], nlist_backend="bogus")
 
 
-@pytest.mark.parametrize(
-    ("method", "backend", "message"),
-    [
-        ("dense", "auto", "PT SeZM/DPA4 supports neighbor_graph_method"),
-        ("vesin", "native", "Select only one"),
-    ],
-)
-def test_self_built_neighbor_options_rejected(
-    tmp_path: Path, method: str, backend: str, message: str
-) -> None:
-    path = str(tmp_path / "sezm.pt")
-    _save_pt(_tiny_sezm_model_params(), path)
-    with pytest.raises(ValueError, match=message):
-        DeepPot(path, neighbor_graph_method=method, nlist_backend=backend)
-
-
 def test_neighbor_graph_method_rejected_for_dense_model(
     pt_files: dict[str, str],
 ) -> None:
@@ -216,32 +190,6 @@ def test_auto_selects_backend_from_frame_count(
     else:
         vesin_build.assert_called_once()
         nv_build.assert_not_called()
-
-
-@pytest.mark.parametrize("backend", STRATEGIES)
-@pytest.mark.parametrize("option", ["nlist_backend", "neighbor_graph_method"])
-def test_self_built_model_uses_inference_strategy(
-    tmp_path: Path, backend: str, option: str
-) -> None:
-    path = str(tmp_path / "sezm.pt")
-    _save_pt(_tiny_sezm_model_params(), path)
-    dp = DeepPot(path, auto_batch_size=False, **{option: backend})
-    model = dp.deep_eval.dp.model["Default"]
-    builder = model._inference_neighbor_list
-    assert isinstance(builder, _BUILDER_CLS[backend])
-    coords = np.array([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [0.0, 1.1, 0.0]]])
-    atype = np.array([0, 1, 0])
-    with mock.patch.object(builder, "build", wraps=builder.build) as build:
-        dp.eval(coords, None, atype)
-        build.assert_called_once()
-        assert model._get_neighbor_builder() is builder
-        model.train()
-        model.build_neighbor_list(
-            torch.as_tensor(coords, dtype=torch.float64, device=DEVICE),
-            torch.as_tensor(atype.reshape(1, -1), device=DEVICE),
-            None,
-        )
-        build.assert_called_once()
 
 
 def test_self_built_model_forces_native(pt_files, monkeypatch) -> None:

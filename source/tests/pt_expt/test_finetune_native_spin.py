@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Spin-free checkpoint transfer through both native-spin training backends."""
+"""Spin-free checkpoint transfer through the native-spin pt_expt backend."""
 
 import json
 from copy import (
@@ -22,9 +22,6 @@ import torch
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
 )
-from deepmd.pt.entrypoints.main import main as pt_main
-from deepmd.pt.model.model import get_model as get_pt_model
-from deepmd.pt.train.wrapper import ModelWrapper as PTModelWrapper
 from deepmd.pt.utils.finetune import (
     _learned_part_path,
 )
@@ -65,7 +62,7 @@ from .test_finetune import (
     _native_spin_config,
 )
 
-_BACKENDS = [("pt", "dpa4"), ("pt_expt", "dpa4"), ("pt_expt", "dpa4c")]
+_DESCRIPTORS = ("dpa4", "dpa4c")
 
 
 def _config(descriptor: str, native: bool, bridged: bool = False) -> dict:
@@ -86,18 +83,17 @@ def _canonical_config(config: dict) -> dict:
     return config
 
 
-def _build(backend: str, config: dict) -> torch.nn.Module:
-    builder = get_pt_model if backend == "pt" else get_model
-    return builder(deepcopy(config)).to(DEVICE)
+def _build(config: dict) -> torch.nn.Module:
+    return get_model(deepcopy(config)).to(DEVICE)
 
 
 def _learned(model: torch.nn.Module) -> torch.nn.Module:
     return model.get_submodule(_learned_part_path(model).removesuffix("."))
 
 
-def _pretrained(backend: str, config: dict) -> torch.nn.Module:
+def _pretrained(config: dict) -> torch.nn.Module:
     """Build a geometric model whose nonzero forces make transfer observable."""
-    model = _build(backend, config)
+    model = _build(config)
     generator = torch.Generator(device=DEVICE).manual_seed(31)
     with torch.no_grad():
         for parameter in model.parameters():
@@ -138,13 +134,13 @@ def _inputs() -> dict[str, torch.Tensor]:
     }
 
 
-@pytest.mark.parametrize("backend, descriptor", _BACKENDS)
+@pytest.mark.parametrize("descriptor", _DESCRIPTORS)
 @pytest.mark.parametrize("bridged", [False, True])
 def test_spin_free_transfer_projects_geometry_and_trains_spin(
-    backend: str, descriptor: str, bridged: bool
+    descriptor: str, bridged: bool
 ) -> None:
-    source = _pretrained(backend, _config(descriptor, False, bridged))
-    target = _build(backend, _config(descriptor, True, bridged))
+    source = _pretrained(_config(descriptor, False, bridged))
+    target = _build(_config(descriptor, True, bridged))
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = _inputs()
     spin = inputs.pop("spin")
@@ -183,13 +179,13 @@ def test_spin_free_transfer_projects_geometry_and_trains_spin(
     assert torch.count_nonzero(trained["force_mag"][:, 1]) == 0
 
 
-@pytest.mark.parametrize("backend, descriptor", _BACKENDS)
+@pytest.mark.parametrize("descriptor", _DESCRIPTORS)
 @pytest.mark.parametrize("random_fitting", [False, True])
 def test_spin_free_transfer_preserves_target_bias_and_bridging(
-    backend: str, descriptor: str, random_fitting: bool
+    descriptor: str, random_fitting: bool
 ) -> None:
-    source = _pretrained(backend, _config(descriptor, False))
-    target = _build(backend, _config(descriptor, True, bridged=True))
+    source = _pretrained(_config(descriptor, False))
+    target = _build(_config(descriptor, True, bridged=True))
     initial = {key: value.clone() for key, value in target.state_dict().items()}
     with torch.no_grad():
         for key, value in source.state_dict().items():
@@ -212,15 +208,15 @@ def test_spin_free_transfer_preserves_target_bias_and_bridging(
     np.testing.assert_array_equal(target.spin.use_spin, [True, False])
 
 
-@pytest.mark.parametrize("backend, descriptor", _BACKENDS)
+@pytest.mark.parametrize("descriptor", _DESCRIPTORS)
 @pytest.mark.parametrize("width", [4, 16])
 def test_spin_free_transfer_rejects_unrelated_shape_change(
-    backend: str, descriptor: str, width: int
+    descriptor: str, width: int
 ) -> None:
-    source = _build(backend, _config(descriptor, False))
+    source = _build(_config(descriptor, False))
     config = _config(descriptor, True)
     config["fitting_net"]["neuron"] = [width]
-    target = _build(backend, config)
+    target = _build(config)
     with pytest.raises(ValueError, match="Incompatible spin-free transfer"):
         get_native_spin_finetune_state(target, source)
 
@@ -239,14 +235,14 @@ def test_spin_free_transfer_rejects_unrelated_shape_change(
 def test_spin_free_transfer_rejects_incompatible_models(
     invalid: str, message: str
 ) -> None:
-    source = _build("pt_expt", _config("dpa4", invalid == "native_source"))
+    source = _build(_config("dpa4", invalid == "native_source"))
     target_config = _config(
         "dpa4c" if invalid == "descriptor_family" else "dpa4",
         invalid != "spin_free_target",
     )
     if invalid == "type_map":
         target_config["type_map"] = ["C", "Fe"]
-    target = _build("pt_expt", target_config)
+    target = _build(target_config)
     if invalid.endswith("without_learned_part"):
         analytical = torch.nn.Module()
         analytical.add_module("atomic_model", torch.nn.Module())
@@ -260,8 +256,8 @@ def test_spin_free_transfer_rejects_incompatible_models(
 
 @pytest.mark.parametrize("magnitude", [0.0, 2.0])
 def test_native_spin_statistics_preserve_pretrained_geometry(magnitude: float) -> None:
-    source = _pretrained("pt_expt", _config("dpa4c", False))
-    target = _build("pt_expt", _config("dpa4c", True))
+    source = _pretrained(_config("dpa4c", False))
+    target = _build(_config("dpa4c", True))
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = {
         "coord": torch.tensor(
@@ -295,7 +291,7 @@ def test_native_spin_statistics_preserve_pretrained_geometry(magnitude: float) -
 
 
 def test_fresh_dpa4c_spin_statistics_keep_closed_gate_scale() -> None:
-    descriptor = _learned(_build("pt_expt", _config("dpa4c", True))).descriptor
+    descriptor = _learned(_build(_config("dpa4c", True))).descriptor
     descriptor.compute_input_stats([_inputs()])
     start = descriptor.readout.get_dim_out()
     stop = start + descriptor.spin.get_dim_out()
@@ -348,7 +344,7 @@ def test_dpa4c_auto_width_inherits_source_architecture(
         target_config = _canonical_config(target_config)
     original_source = deepcopy(source_config)
     original = deepcopy(target_config)
-    source = _pretrained("pt_expt", source_config)
+    source = _pretrained(source_config)
     config, _ = FinetuneRuleBuilder(
         source_config, target_config, change_model_params=False
     ).build()
@@ -358,7 +354,7 @@ def test_dpa4c_auto_width_inherits_source_architecture(
     )
     assert target_config == original
     assert source_config == original_source
-    target = _build("pt_expt", config)
+    target = _build(config)
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = _inputs()
     spin = inputs.pop("spin")
@@ -377,7 +373,7 @@ def test_dpa4c_width_aliases_preserve_explicit_config(
     source_config["fitting_net"].update(
         type="dpa4_ener", neuron=[0] if source_auto else [64]
     )
-    source = _build("pt_expt", source_config)
+    source = _build(source_config)
     source_script = deepcopy(source_config)
     source_script["descriptor"]["type"] = "DPA4C"
     source_script["fitting_net"]["n_neuron"] = source_script["fitting_net"].pop(
@@ -399,7 +395,7 @@ def test_dpa4c_width_aliases_preserve_explicit_config(
     assert model_config["fitting_net"]["neuron"] == expected
     assert "n_neuron" not in model_config["fitting_net"]
     assert target == original
-    model = _build("pt_expt", model_config)
+    model = _build(model_config)
     if expected == _learned(source).fitting_net.neuron:
         model.load_state_dict(get_native_spin_finetune_state(model, source))
 
@@ -413,13 +409,13 @@ def test_dpa4c_transfer_rejects_changed_input_residual(
     source_config = _config("dpa4c", False)
     target_config = _config("dpa4c", True)
     width_config = source_config if residual_side == "source" else target_config
-    width = _learned(_build("pt_expt", width_config)).descriptor.get_dim_out()
+    width = _learned(_build(width_config)).descriptor.get_dim_out()
     for config in (source_config, target_config):
         config["fitting_net"].update(
             neuron=[width_multiple * width], resnet_dt=resnet_dt
         )
-    source = _pretrained("pt_expt", source_config)
-    target = _build("pt_expt", target_config)
+    source = _pretrained(source_config)
+    target = _build(target_config)
     initial = {key: value.clone() for key, value in target.state_dict().items()}
     with pytest.raises(ValueError, match=r"residual.*input"):
         get_native_spin_finetune_state(target, source)
@@ -443,8 +439,8 @@ def test_dpa4c_transfer_fitting_input_projection(
     source_config["fitting_net"].update(type=fitting_type, neuron=neuron)
     target_config = deepcopy(source_config)
     target_config["spin"] = {"scheme": "native", "use_spin": [True, False]}
-    source = _pretrained("pt_expt", source_config)
-    target = _build("pt_expt", target_config)
+    source = _pretrained(source_config)
+    target = _build(target_config)
     # DPA4C's descriptor selects a shared fitting network at model construction.
     assert _learned(source).fitting_net.nets.ndim == 0
     assert _learned(target).fitting_net.nets.ndim == 0
@@ -479,21 +475,20 @@ def test_dpa4c_transfer_fitting_input_projection(
 
 
 @pytest.mark.parametrize(
-    "backend, descriptor, source_type, target_type",
+    "descriptor, source_type, target_type",
     [
-        ("pt", "dpa4", "property", "dpa4_ener"),
-        ("pt_expt", "dpa4", "ener", "dpa4_ener"),
-        ("pt_expt", "dpa4c", "ener", "dpa4_ener"),
-        ("pt_expt", "dpa4c", "dpa4_ener", "ener"),
+        ("dpa4", "property", "dpa4_ener"),
+        ("dpa4", "ener", "dpa4_ener"),
+        ("dpa4c", "ener", "dpa4_ener"),
+        ("dpa4c", "dpa4_ener", "ener"),
     ],
 )
 def test_spin_free_transfer_rejects_changed_fitting_family(
-    backend: str, descriptor: str, source_type: str, target_type: str
+    descriptor: str, source_type: str, target_type: str
 ) -> None:
     source_config = _config(descriptor, False)
     target_config = _config(descriptor, True)
-    if backend == "pt_expt":
-        source_config["type"] = target_config["type"] = "standard"
+    source_config["type"] = target_config["type"] = "standard"
     for config, fitting_type in (
         (source_config, source_type),
         (target_config, target_type),
@@ -503,8 +498,8 @@ def test_spin_free_transfer_rejects_changed_fitting_family(
         )
         if fitting_type == "property":
             config["fitting_net"].update(task_dim=1, property_name="energy")
-    source = _build(backend, source_config)
-    target = _build(backend, target_config)
+    source = _build(source_config)
+    target = _build(target_config)
     initial = {key: value.clone() for key, value in target.state_dict().items()}
     with pytest.raises(ValueError, match="matching fitting network types"):
         get_native_spin_finetune_state(target, source)
@@ -519,18 +514,16 @@ def test_spin_free_transfer_rejects_changed_fitting_family(
 
 
 @pytest.mark.parametrize(
-    "backend, descriptor, source_neuron, target_neuron, trainable",
+    "descriptor, source_neuron, target_neuron, trainable",
     [
-        ("pt", "dpa4", [8], [8, 8], True),
-        ("pt", "dpa4", [8, 8], [8], True),
-        ("pt_expt", "dpa4", [8], [8, 8], True),
-        ("pt_expt", "dpa4c", [8], [8, 8], True),
-        ("pt_expt", "dpa4c", [8, 8], [8], True),
-        ("pt_expt", "dpa4c", [8], [8, 8], False),
+        ("dpa4", [8], [8, 8], True),
+        ("dpa4", [8, 8], [8], True),
+        ("dpa4c", [8], [8, 8], True),
+        ("dpa4c", [8, 8], [8], True),
+        ("dpa4c", [8], [8, 8], False),
     ],
 )
 def test_spin_free_transfer_rejects_changed_fitting_layers(
-    backend: str,
     descriptor: str,
     source_neuron: list[int],
     target_neuron: list[int],
@@ -545,8 +538,8 @@ def test_spin_free_transfer_rejects_changed_fitting_layers(
         config["fitting_net"].update(
             type="dpa4_ener", neuron=neuron, trainable=trainable
         )
-    source = _build(backend, source_config)
-    target = _build(backend, target_config)
+    source = _build(source_config)
+    target = _build(target_config)
     initial = {key: value.clone() for key, value in target.state_dict().items()}
     with pytest.raises(ValueError, match="matching fitting network state keys"):
         get_native_spin_finetune_state(target, source)
@@ -566,8 +559,8 @@ def test_spin_free_transfer_preserves_target_default_fparam() -> None:
     target_config = deepcopy(source_config)
     target_config["spin"] = {"scheme": "native", "use_spin": [True, False]}
     target_config["fitting_net"]["default_fparam"] = [0.25]
-    source = _build("pt", source_config)
-    target = _build("pt", target_config)
+    source = _build(source_config)
+    target = _build(target_config)
     fitting = _learned(target).fitting_net
     expected = fitting.default_fparam_tensor.clone()
     target.load_state_dict(get_native_spin_finetune_state(target, source))
@@ -582,8 +575,8 @@ def test_dpa4c_spin_transfer_preserves_fitting_parameter_tail(
     source_config["fitting_net"].update(type=fitting_type, numb_fparam=2, numb_aparam=1)
     target_config = deepcopy(source_config)
     target_config["spin"] = {"scheme": "native", "use_spin": [True, False]}
-    source = _pretrained("pt_expt", source_config)
-    target = _build("pt_expt", target_config)
+    source = _pretrained(source_config)
+    target = _build(target_config)
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = _inputs()
     spin = inputs.pop("spin")
@@ -604,8 +597,8 @@ def test_dpa4c_preset_spin_free_transfer(grade: str) -> None:
     source_config["fitting_net"]["seed"] = 19
     target_config = deepcopy(source_config)
     target_config["spin"] = {"scheme": "native", "use_spin": ["Fe"]}
-    source = _pretrained("pt_expt", source_config)
-    target = _build("pt_expt", target_config)
+    source = _pretrained(source_config)
+    target = _build(target_config)
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = _inputs()
     spin = inputs.pop("spin")
@@ -621,18 +614,16 @@ def test_dpa4c_preset_spin_free_transfer(grade: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "backend, descriptor, fitting_type",
+    "descriptor, fitting_type",
     [
-        ("pt", "dpa4", "dpa4_ener"),
-        ("pt_expt", "dpa4", "dpa4_ener"),
-        ("pt_expt", "dpa4c", "ener"),
-        ("pt_expt", "dpa4c", "dpa4_ener"),
+        ("dpa4", "dpa4_ener"),
+        ("dpa4c", "ener"),
+        ("dpa4c", "dpa4_ener"),
     ],
 )
 @pytest.mark.parametrize("bridged", [False, True])
 @pytest.mark.parametrize("multitask", [False, True])
 def test_spin_free_native_finetune_cli(
-    backend: str,
     descriptor: str,
     fitting_type: str,
     bridged: bool,
@@ -641,7 +632,6 @@ def test_spin_free_native_finetune_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _run_spin_free_native_finetune_cli(
-        backend,
         descriptor,
         fitting_type,
         bridged,
@@ -652,11 +642,10 @@ def test_spin_free_native_finetune_cli(
     )
 
 
-@pytest.mark.parametrize("backend, descriptor", [("pt", "dpa4"), ("pt_expt", "dpa4c")])
+@pytest.mark.parametrize("descriptor", _DESCRIPTORS)
 @pytest.mark.parametrize("mode", ["random", "pretrain_script"])
 @pytest.mark.parametrize("multitask", [False, True])
 def test_spin_free_native_finetune_cli_options(
-    backend: str,
     descriptor: str,
     mode: str,
     multitask: bool,
@@ -664,7 +653,7 @@ def test_spin_free_native_finetune_cli_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _run_spin_free_native_finetune_cli(
-        backend, descriptor, "dpa4_ener", False, multitask, mode, tmp_path, monkeypatch
+        descriptor, "dpa4_ener", False, multitask, mode, tmp_path, monkeypatch
     )
 
 
@@ -673,7 +662,6 @@ def test_native_spin_new_task_with_moe(
     multitask: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _run_spin_free_native_finetune_cli(
-        "pt_expt",
         "dpa4",
         "dpa4_ener",
         False,
@@ -691,7 +679,6 @@ def test_dpa4c_auto_width_finetune_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, multitask: bool
 ) -> None:
     _run_spin_free_native_finetune_cli(
-        "pt_expt",
         "dpa4c",
         "dpa4_ener",
         False,
@@ -707,7 +694,6 @@ def test_dpa4c_canonical_auto_width_finetune_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _run_spin_free_native_finetune_cli(
-        "pt_expt",
         "dpa4c",
         "dpa4_ener",
         True,
@@ -721,7 +707,6 @@ def test_dpa4c_canonical_auto_width_finetune_cli(
 
 
 def _run_spin_free_native_finetune_cli(
-    backend: str,
     descriptor: str,
     fitting_type: str,
     bridged: bool,
@@ -741,9 +726,8 @@ def _run_spin_free_native_finetune_cli(
     if with_moe:
         for section in ("descriptor", "fitting_net"):
             source_config[section]["moe"] = {"n_experts": 2}
-    source = _pretrained(backend, source_config)
-    wrapper_cls = PTModelWrapper if backend == "pt" else ModelWrapper
-    wrapper = wrapper_cls(
+    source = _pretrained(source_config)
+    wrapper = ModelWrapper(
         {"magnetic": source} if multitask else source,
         model_params={"model_dict": {"magnetic": source_config}}
         if multitask
@@ -789,7 +773,7 @@ def _run_spin_free_native_finetune_cli(
             target_config[section]["moe"] = {"n_experts": 2}
     expected_bias_sum = torch.tensor(1.75, dtype=torch.float64, device=DEVICE)
     if descriptor == "dpa4" and not bridged and mode != "random":
-        projected = _build(backend, target_config)
+        projected = _build(target_config)
         projected.load_state_dict(get_native_spin_finetune_state(projected, source))
         projected_energy = projected(**inputs, spin=spin)["energy"]
         expected_bias_sum = expected_bias_sum + (
@@ -798,7 +782,7 @@ def _run_spin_free_native_finetune_cli(
     options = []
     if mode == "random":
         initial_fitting = dict(
-            _learned(_build(backend, target_config)).fitting_net.named_parameters()
+            _learned(_build(target_config)).fitting_net.named_parameters()
         )
         if multitask:
             target_config["finetune_head"] = "RANDOM"
@@ -836,10 +820,9 @@ def _run_spin_free_native_finetune_cli(
     input_path = tmp_path / "input.json"
     input_path.write_text(json.dumps(config))
     monkeypatch.chdir(tmp_path)
-    entrypoint = pt_main if backend == "pt" else main
     trainers = []
     if mode == "random":
-        entrypoints = import_module(f"deepmd.{backend}.entrypoints.main")
+        entrypoints = import_module("deepmd.pt_expt.entrypoints.main")
         get_trainer = entrypoints.get_trainer
 
         def capture_trainer(*args: Any, **kwargs: Any) -> Any:
@@ -848,7 +831,7 @@ def _run_spin_free_native_finetune_cli(
             return trainer
 
         monkeypatch.setattr(entrypoints, "get_trainer", capture_trainer)
-    entrypoint(
+    main(
         [
             "train",
             str(input_path),
@@ -900,14 +883,11 @@ def _run_spin_free_native_finetune_cli(
         learned_params["descriptor"]["channels"]
         == source_config["descriptor"]["channels"]
     )
-    # PT checkpoints record the zero-based step; pt_expt records the step count.
-    assert saved["model"]["_extra_state"]["train_infos"]["step"] == (
-        max(steps - 1, 0) if backend == "pt" else steps
-    )
+    assert saved["model"]["_extra_state"]["train_infos"]["step"] == steps
     assert "source_only" not in saved["optimizer"]
     assert "source_only" not in saved["ema"]
-    trained = _build(backend, model_params)
-    loaded = wrapper_cls(
+    trained = _build(model_params)
+    loaded = ModelWrapper(
         {"magnetic": trained} if multitask else trained, model_params=params
     )
     loaded.load_state_dict(saved["model"])
@@ -933,7 +913,7 @@ def _run_spin_free_native_finetune_cli(
     assert trained(**inputs, spin=spin)["force_mag"].abs().max() > 1e-10
 
 
-@pytest.mark.parametrize("descriptor", ["dpa4", "dpa4c"])
+@pytest.mark.parametrize("descriptor", _DESCRIPTORS)
 @pytest.mark.parametrize("spin_mode", ["exchange", "orbit"])
 def test_pretrain_script_keeps_target_spin_symmetry(
     descriptor: str, spin_mode: str
@@ -959,8 +939,8 @@ def test_dpa4_transfer_uses_target_parity_constants(edge_cartesian: bool) -> Non
         config["descriptor"].update(
             edge_cartesian=edge_cartesian, lebedev_quadrature=False
         )
-    source = _pretrained("pt_expt", source_config)
-    target = _build("pt_expt", target_config)
+    source = _pretrained(source_config)
+    target = _build(target_config)
     before = {
         key: value.clone()
         for key, value in target.state_dict().items()

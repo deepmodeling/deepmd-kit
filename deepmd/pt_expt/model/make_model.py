@@ -26,9 +26,9 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
 from deepmd.dpmodel.model.make_model import make_model as make_model_dp
 from deepmd.dpmodel.output_def import (
     OutputVariableDef,
+    get_deriv_name_mag,
 )
 from deepmd.dpmodel.utils.neighbor_graph import (
-    PME_MESH,
     expand_node_values,
     flatten_topologies,
     unflatten_topologies,
@@ -38,7 +38,6 @@ from deepmd.pt_expt.common import (
     torch_module,
 )
 from deepmd.pt_expt.kernels.utils import (
-    cuda_train_level,
     fused_energy_force_enabled,
     fused_operators_enabled,
     hvp_scope,
@@ -58,6 +57,11 @@ from .edge_transform_output import (
     edge_energy_deriv,
     fit_output_to_model_output_graph,
     releaf_topologies,
+)
+from .graph_lower import (
+    model_uses_graph_lower,
+    requested_outputs,
+    resolve_training_engine,
 )
 from .transform_output import (
     fit_output_to_model_output,
@@ -92,20 +96,23 @@ def _translate_energy_keys(
     ``communicate_extended_output`` at inference).
     """
     out: dict[str, torch.Tensor] = {}
-    out["atom_energy"] = model_ret["energy"]
-    out["energy"] = model_ret["energy_redu"]
-    if do_grad_r:
+    if "energy" in model_ret:
+        out["atom_energy"] = model_ret["energy"]
+    if "energy_redu" in model_ret:
+        out["energy"] = model_ret["energy_redu"]
+    if do_grad_r and model_ret.get("energy_derv_r") is not None:
         out["force" if local else "extended_force"] = model_ret[
             "energy_derv_r"
         ].squeeze(-2)
-    if do_grad_c:
+    if do_grad_c and model_ret.get("energy_derv_c_redu") is not None:
         out["virial"] = model_ret["energy_derv_c_redu"].squeeze(-2)
         if do_atomic_virial:
             out["atom_virial" if local else "extended_virial"] = model_ret[
                 "energy_derv_c"
             ].squeeze(-2)
-    if "mask" in model_ret:
-        out["mask"] = model_ret["mask"]
+    for key in ("mask", "n_node"):
+        if key in model_ret:
+            out[key] = model_ret[key]
     return out
 
 
@@ -150,14 +157,8 @@ def _fused_energy_force_graph(
     atype: torch.Tensor,
     do_atomic_virial: bool,
     spin: torch.Tensor | None = None,
-    charge_spin: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor] | None:
-    """Resolve the learned component and optional analytical potential once.
-
-    The descriptor owns the supported layouts and kernel dispatch. Training
-    consumes live weights and returns differentiable physical outputs.
-    Inference uses the atomic model's masks and folded reference bias.
-    """
+    """Evaluate fused inference with the atomic masks and folded reference bias."""
     am = model.atomic_model
     parts = am.fused_decomposition()
     if parts is None or parts[0] is None or parts[0].has_long_range():
@@ -165,11 +166,6 @@ def _fused_energy_force_graph(
         return None
     learned, pair_potential = parts
     desc, fit = learned.descriptor, learned.fitting_net
-    if model.training:
-        train = getattr(desc, "fused_energy_force_train_graph", None)
-        if train is None:
-            return None
-        return train(model, parts, graph, atype, charge_spin)
     fused = getattr(desc, "fused_energy_force_graph", None)
     if fused is None:
         return None
@@ -888,12 +884,7 @@ def make_model(
                 check_owned_frames(
                     n_node, n_local, periodic_marks=_reciprocal_masks(topologies)
                 )
-                # Every topology carries geometry leaves of its own.
-                topologies = releaf_topologies(topologies)
-            if spin is not None:
-                # Second autograd leaf: force_mag = -dE/dspin (native spin),
-                # differentiated by the backward of the force.
-                spin = spin.detach().requires_grad_(True)
+            request = requested_outputs() if self.training else None
             graph = NeighborGraph(
                 n_node=n_node,
                 edge_index=edge_index,
@@ -907,25 +898,59 @@ def make_model(
                 source_row_ptr=source_row_ptr,
                 destination_sorted=destination_sorted,
             )
-            if hvp_probes is None and (
-                (not self.training and fused_energy_force_enabled())
-                or (
-                    self.training
-                    and cuda_train_level() == 2
-                    and fparam is None
-                    and aparam is None
-                    and spin is None
-                    and comm_dict is None
-                    and not topologies
-                    and not do_atomic_virial
+            if self.training:
+                route = resolve_training_engine(
+                    self,
+                    device=edge_vec.device,
+                    do_atomic_virial=do_atomic_virial,
+                    spin=spin,
+                    comm_dict=comm_dict,
+                    hvp_probes=hvp_probes,
+                    fparam=fparam,
+                    aparam=aparam,
+                    topologies=topologies or {},
                 )
+                if route is not None:
+                    return route.evaluate(
+                        self,
+                        graph,
+                        atype,
+                        charge_spin=charge_spin,
+                        fparam=fparam,
+                        aparam=aparam,
+                        topologies=topologies,
+                        spin=spin,
+                        compute_virial=compute_virial,
+                    )
+            definition = self.atomic_output_def()
+            if (
+                not self.training
+                and "energy" in definition.keys()
+                and definition["energy"].r_differentiable
+                and hvp_probes is None
+                and fused_energy_force_enabled()
             ):
                 fused = _fused_energy_force_graph(
-                    self, graph, atype, do_atomic_virial, spin, charge_spin
+                    self, graph, atype, do_atomic_virial, spin
                 )
                 if fused is not None:
                     return fused
-            graph.edge_vec = edge_vec.detach().requires_grad_(True)
+            compute_force = any(
+                v.r_differentiable for v in definition.get_data().values()
+            ) and (hvp_probes is not None or request is None or "force" in request)
+            compute_virial = (
+                compute_virial
+                and any(v.c_differentiable for v in definition.get_data().values())
+                and (do_atomic_virial or request is None or "virial" in request)
+            )
+            if topologies and (compute_force or compute_virial):
+                topologies = releaf_topologies(topologies)
+            magnetic = spin is not None and (request is None or "force_mag" in request)
+            if spin is not None:
+                spin = spin.detach().requires_grad_(magnetic)
+            graph.edge_vec = edge_vec.detach().requires_grad_(
+                compute_force or compute_virial
+            )
             # Explicit directions also request a differentiable force field
             # when the lower is called outside a training wrapper.
             with hvp_scope("exact") if hvp_probes is not None else nullcontext():
@@ -943,13 +968,14 @@ def make_model(
             # Pass directly to the flat-N transform; no rectangular reshape needed.
             result = fit_output_to_model_output_graph(
                 atomic_ret,
-                self.atomic_output_def(),
+                definition,
                 graph,
                 do_atomic_virial=do_atomic_virial,
                 create_graph=self.training or hvp_probes is not None,
                 compute_virial=compute_virial,
                 mask=atomic_ret["mask"] if "mask" in atomic_ret else None,
-                spin_leaf=spin,
+                spin_leaf=spin if magnetic else None,
+                compute_force=compute_force,
                 # Assemble force / virial in the INPUT (edge leaf) precision,
                 # consistent with the dpmodel backend's graph path and free
                 # of any assumption about the atomic model's internals.
@@ -987,41 +1013,12 @@ def make_model(
         def _resolve_graph_method(
             self, neighbor_graph_method: str | None
         ) -> str | None:
-            """pt_expt default-flip (decision #17): ``None`` => carry-all graph for
-            graph-eligible mixed_types descriptors, else dense. Unlike dpmodel/jax,
-            pt_expt has the autograd ``forward_common_lower_graph`` that produces
-            force/virial on the graph, so the graph can be the DEFAULT here.
-            ``"legacy"`` forces dense; explicit ``"dense"``/``"ase"`` force the graph.
-
-            Parameters
-            ----------
-            neighbor_graph_method
-                The user-requested method: ``None`` (default-flip), ``"legacy"``
-                (force dense), or ``"dense"``/``"ase"`` (force the graph builder).
-
-            Returns
-            -------
-            method
-                The resolved method passed to :meth:`_call_common_graph`, or
-                ``None`` to take the dense path.
-            """
+            """Select the model's graph builder unless the caller requests dense lists."""
             if neighbor_graph_method == "legacy":
                 return None
             if neighbor_graph_method is not None:
                 return neighbor_graph_method
-            # The DEFAULT-flip is gated to ENERGY-output models: the graph
-            # lower itself is output-agnostic, but the compiled-training
-            # trace (``training._trace_and_compile_graph``) and the trainer's
-            # public-key translation are energy-specific, so a non-energy
-            # model (property/dos/dipole/polar) default-flipped here would
-            # route eager through the graph while its compiled twin raises
-            # ``KeyError('energy')`` -- and gating ONLY the compiled side
-            # would diverge eager (graph) from compiled (dense) instead.
-            # An EXPLICIT ``neighbor_graph_method=`` above stays available
-            # for non-energy models (eager-only, output-agnostic).
-            if "energy" not in self.atomic_output_def().keys():
-                return None
-            if self.mixed_types() and self.atomic_model.uses_graph_lower():
+            if model_uses_graph_lower(self):
                 return getattr(self, "neighbor_graph_method", "dense")
             return None
 
@@ -1102,15 +1099,9 @@ def make_model(
             method = getattr(self, "neighbor_graph_method", None)
             if method is None:
                 method = resolve_neighbor_graph_method("auto", coord.device)
-            pair_excl = getattr(self.atomic_model, "pair_excl", None)
-            graph = forward_batch_graph(self, method, coord, atype, box, n_node).graph
-            topologies = self.atomic_model.build_topologies(
-                coord.detach(),
-                graph.n_node,
-                box,
-                atype=atype,
-                pair_excl=pair_excl,
-            )
+            batch = forward_batch_graph(self, method, coord, atype, box, n_node)
+            graph = batch.graph
+            topologies = batch.topologies(self.atomic_model, coord, box)
             predict = self.forward_common_lower_graph(
                 atype,
                 graph.n_node,
@@ -1209,9 +1200,10 @@ def make_model(
                 and _desc.get_geo_compress()
             )
             pair_excl = self.atomic_model.pair_excl
-            ng, atype_flat, node_index = forward_batch_graph(
+            batch = forward_batch_graph(
                 self, method, cc, atype, bb, None, with_csr=with_csr
             )
+            ng, atype_flat, node_index = batch
             nf, nloc = atype.shape[:2]
             n_padded = nf * nloc
             # graph-lower ABI: aparam/spin are FLAT on the node axis, (N, nda)/(N, 3).
@@ -1223,13 +1215,7 @@ def make_model(
             spin_flat = (
                 spin.reshape(n_padded, 3)[node_index] if spin is not None else None
             )
-            topologies = self.atomic_model.build_topologies(
-                cc.detach().reshape(n_padded, 3)[node_index],
-                ng.n_node,
-                bb,
-                atype=atype_flat,
-                pair_excl=pair_excl,
-            )
+            topologies = batch.topologies(self.atomic_model, cc, bb)
             model_predict = self.forward_common_lower_graph(
                 atype_flat,
                 ng.n_node,
@@ -1255,17 +1241,24 @@ def make_model(
             # I/O boundary, so that callers receive the same shape as the dense
             # ``call_common``. A phantom slot reads zero, which is what a
             # masked-out atom contributed there before.
-            N = node_index.shape[0]
             # Only the rectangular entry reaches this scatter; the ragged
             # one keeps the flat axis its caller handed over.
-            for k in list(model_predict.keys()):
-                v = model_predict[k]
-                # per-frame reduced keys (..._redu) keep their (nf, *) shape; only node-level (N,*) keys unravel — guards the nloc==1 case where N == nf.
-                if (
-                    v is not None
-                    and not k.endswith("_redu")
-                    and v.shape[:1] == torch.Size([N])
-                ):
+            aod = self.atomic_output_def()
+            node_fields = {
+                k
+                for k, field in self.model_output_def().var_defs.items()
+                if field.atomic
+            }
+            # A direct backbone call can supply moments without the public
+            # spin wrapper. Its moment derivatives share the local node axis.
+            if spin is not None and not self.has_spin():
+                node_fields.update(
+                    get_deriv_name_mag(k)[0]
+                    for k, field in aod.get_data().items()
+                    if field.r_differentiable
+                )
+            for k, v in model_predict.items():
+                if v is not None and k in node_fields:
                     model_predict[k] = expand_node_values(
                         v, node_index, n_padded
                     ).reshape(nf, nloc, *v.shape[1:])
@@ -1277,7 +1270,6 @@ def make_model(
             # returned as-is.
             # Eager-only, like the dense Hessian (autograd.functional.hessian
             # does not export/compile).
-            aod = self.atomic_output_def()
             for kk in aod.keys():
                 vdef = aod[kk]
                 if vdef.reducible and vdef.r_hessian:
@@ -1548,18 +1540,6 @@ def make_model(
                 ) -> dict[str, torch.Tensor]:
                     fields = topology_vals[:-1] if reads_global else topology_vals
                     topologies = unflatten_topologies(topology_names, fields)
-                    if PME_MESH in topologies:
-                        # A real FFT on an even grid has one more frequency
-                        # than half the grid width. Expose the positive pair
-                        # count so that tracing its adjoint preserves this
-                        # relation through the half- and full-spectrum slices.
-                        mesh = topologies[PME_MESH]
-                        pairs = mesh.mode_3.reshape(-1, 2)
-                        torch.ops.aten._assert_scalar.default(
-                            pairs.shape[0] >= 1,
-                            "The PME grid must contain at least two modes.",
-                        )
-                        mesh.mode_3 = pairs.flatten()
                     return model.forward_common_lower_graph(
                         atype,
                         n_node,

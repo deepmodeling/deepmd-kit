@@ -172,10 +172,11 @@ class TestSeZMEnergyFittingNetVacuumRef(TestCaseSingleFrameWithNlist):
 
     @pytest.mark.parametrize("numb_fparam", [0, 2])  # per-type / per-atom references
     @pytest.mark.parametrize(
-        "mixed_types", [True, False]
-    )  # shared vs per-type networks
+        ("mixed_types", "case_film_embd"),
+        [(True, False), (True, True), (False, False)],
+    )  # shared (with/without FiLM) vs per-type networks
     def test_isolated_atom_gives_bias_and_matches_dpmodel(
-        self, numb_fparam, mixed_types
+        self, numb_fparam, mixed_types, case_film_embd
     ) -> None:
         ft = SeZMEnergyFittingNet(
             self.nt,
@@ -183,11 +184,15 @@ class TestSeZMEnergyFittingNetVacuumRef(TestCaseSingleFrameWithNlist):
             neuron=[16],
             bias_atom_e=self.bias,
             numb_fparam=numb_fparam,
+            dim_case_embd=2 if case_film_embd else 0,
+            case_film_embd=case_film_embd,
             mixed_types=mixed_types,
             precision="float64",
             vacuum_ref=True,
             seed=GLOBAL_SEED,
         ).to(self.device)
+        if case_film_embd:
+            ft.set_case_embd(1)
         ft_dp = SeZMEnergyFittingNetDP.deserialize(ft.serialize())
         assert ft_dp.vacuum_ref
         rng = np.random.default_rng(GLOBAL_SEED + 1)
@@ -205,8 +210,9 @@ class TestSeZMEnergyFittingNetVacuumRef(TestCaseSingleFrameWithNlist):
             rtol=1e-12,
             atol=1e-12,
         )
+        descriptor_t = torch.from_numpy(self.descriptor).to(self.device)
         out = ft(
-            torch.from_numpy(self.descriptor).to(self.device),
+            descriptor_t,
             atype_t,
             fparam=fparam_t,
             vacuum_descriptor=vacuum_t,
@@ -217,3 +223,8 @@ class TestSeZMEnergyFittingNetVacuumRef(TestCaseSingleFrameWithNlist):
         np.testing.assert_allclose(
             out.detach().cpu().numpy(), out_dp, rtol=1e-12, atol=1e-14
         )
+        if numb_fparam == 0:
+            ft.fold_vacuum_reference(vacuum_t)
+            assert not ft.vacuum_ref
+            folded = ft(descriptor_t, atype_t)["energy"]
+            torch.testing.assert_close(folded, out, rtol=1e-10, atol=1e-10)

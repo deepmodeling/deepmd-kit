@@ -7,7 +7,8 @@ fills in the architecture-defining regions of the model configuration:
 ``type``, ``type_map``, ``descriptor``, ``fitting_net`` and optional
 model-level options such as ``bridging_method``. Entries written explicitly
 next to the preset take precedence: ``type``, ``type_map`` and
-``bridging_method`` as a whole, ``descriptor`` and ``fitting_net`` key by key,
+``bridging_method`` as a whole, ``descriptor`` and ``fitting_net`` key by key
+within a given component type. Changing the type replaces the component,
 so a cutoff radius or a fitting width can be overridden, and options that are
 not part of an architecture (``use_amp``, ``seed``, ``sel``, charge and spin
 conditioning, ...) are supplied alongside the preset, unless a family or
@@ -40,6 +41,9 @@ from deepmd.utils.argcheck import (
     descrpt_args_plugin,
     fitting_args_plugin,
 )
+from deepmd.utils.bridging import (
+    BRIDGING_OPTIONS,
+)
 from deepmd.utils.model_preset_data import (
     MODEL_PRESETS,
     PERIODIC_TABLE,
@@ -57,7 +61,7 @@ __all__ = [
 # Regions a preset may define. An expanded configuration lists the regions its
 # preset defines first, in this order, followed by the remaining explicit
 # entries in their original order.
-_PRESET_REGIONS = ("type", "type_map", "descriptor", "fitting_net", "bridging_method")
+_PRESET_REGIONS = ("type", "type_map", "descriptor", "fitting_net", *BRIDGING_OPTIONS)
 
 # Preset regions whose explicit string value names an entry of ``shared_dict``
 # in a multi-task configuration rather than a literal option value.
@@ -129,16 +133,25 @@ def _merge_region(
 ) -> Any:
     """Combine one preset region with its explicit counterpart.
 
-    ``descriptor`` and ``fitting_net`` are merged key by key: explicit keys
+    Components of the same type are merged key by key: explicit keys
     replace preset keys, other keys supplement the preset, and lists inside
-    are replaced as a whole. ``type``, ``type_map``, ``bridging_method``, and
+    are replaced as a whole. Switching component type replaces its entire
+    configuration. ``type``, ``type_map``, ``bridging_method``, and
     any explicit string reference to ``shared_dict`` for ``type_map``,
     ``descriptor`` or ``fitting_net`` replace the region entirely. Entries
     that change a preset value are appended to ``overrides``; a shared-dict
     reference is wiring, not an override, and is not reported.
     """
     if region in ("descriptor", "fitting_net") and isinstance(explicit, dict):
-        explicit = _canonicalize_aliases(region, preset_value.get("type"), explicit)
+        base = preset_value.get("type")
+        selected = explicit.get("type", base)
+        if selected != base:
+            aliases = _REGION_ARGS_PLUGIN[region].get_argument(base).alias
+            if selected not in aliases:
+                overrides.append(f"{region}.type")
+                return _canonicalize_aliases(region, selected, explicit)
+            explicit = {**explicit, "type": base}
+        explicit = _canonicalize_aliases(region, base, explicit)
         overrides.extend(
             f"{region}.{key}"
             for key, value in explicit.items()
@@ -227,8 +240,8 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
     of every branch that expands a preset. The preset supplies ``type``,
     ``type_map``, ``descriptor``, ``fitting_net`` and optional model-level
     options such as ``bridging_method``; entries written explicitly take
-    precedence key by key inside ``descriptor`` and ``fitting_net`` and as a
-    whole for ``type``, ``type_map`` and ``bridging_method``. The ``preset`` key itself is removed, so the result is a
+    precedence within a given component type. Changing the type replaces the
+    component. The ``preset`` key itself is removed, so the result is a
     plain model configuration and the function is idempotent. A ``model_dict``
     or a branch that is not a mapping is left to the argument check.
 

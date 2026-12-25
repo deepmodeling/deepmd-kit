@@ -98,7 +98,9 @@ def build_edge_csr(
             "int32 edge payload cannot represent a permutation of more than "
             "2**31 - 1 edges"
         )
-    padding_node = xp.asarray(n_nodes, dtype=edge_index.dtype, device=device)
+    # A fixed sentinel keeps n_nodes symbolic. Left searches place all masked
+    # edges beyond the last row even when its boundary equals the sentinel.
+    padding_node = xp.iinfo(edge_index.dtype).max
 
     destination_key = xp.where(edge_mask, edge_index[1], padding_node)
     if destination_sorted:

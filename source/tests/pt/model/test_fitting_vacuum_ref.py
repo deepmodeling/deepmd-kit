@@ -15,9 +15,6 @@ import numpy as np
 import torch
 
 from deepmd.dpmodel.fitting import InvarFitting as DPInvarFitting
-from deepmd.pt.model.descriptor.sezm_nn.dens import (
-    SeZMDeNSFittingNet,
-)
 from deepmd.pt.model.model import (
     get_model,
 )
@@ -26,9 +23,6 @@ from deepmd.pt.model.model.model import (
 )
 from deepmd.pt.model.task.invar_fitting import (
     InvarFitting,
-)
-from deepmd.pt.model.task.sezm_ener import (
-    SeZMEnergyFittingNet,
 )
 from deepmd.pt.utils import (
     env,
@@ -337,129 +331,6 @@ class TestInvarFittingVacuumRef(VacuumRefInputs):
         self.assertTrue(self.build(True, atom_ener=[None] * NTYPES).vacuum_ref)
         with self.assertRaises(ValueError):
             self.build(True, atom_ener=[1.0] + [None] * (NTYPES - 1))
-
-
-class TestSeZMFittingVacuumRef(VacuumRefInputs):
-    def build(self, vacuum_ref: bool, case_film_embd: bool) -> SeZMEnergyFittingNet:
-        ft = SeZMEnergyFittingNet(
-            NTYPES,
-            ND,
-            neuron=[16],
-            bias_atom_e=self.bias,
-            numb_fparam=2,
-            dim_case_embd=2,
-            case_film_embd=case_film_embd,
-            precision="float64",
-            vacuum_ref=vacuum_ref,
-            seed=GLOBAL_SEED,
-        ).to(env.DEVICE)
-        ft.set_case_embd(1)
-        return ft
-
-    def test_isolated_atom_gives_bias(self) -> None:
-        for case_film_embd in [False, True]:
-            ft = self.build(True, case_film_embd)
-            fparam, _ = self.conditioning(2, 0)
-            out = ft(
-                self.vacuum[self.atype],
-                self.atype,
-                fparam=fparam,
-                vacuum_descriptor=self.vacuum,
-            )["energy"]
-            np.testing.assert_allclose(
-                to_numpy_array(out), self.expected_bias(), rtol=1e-10, atol=1e-10
-            )
-
-    def test_matches_reference_subtraction(self) -> None:
-        for case_film_embd in [False, True]:
-            ft_ref = self.build(False, case_film_embd)
-            ft_vac = SeZMEnergyFittingNet.deserialize(
-                {**ft_ref.serialize(), "vacuum_ref": True}
-            ).to(env.DEVICE)
-            self.assertTrue(ft_vac.vacuum_ref)
-            self.assert_reference_subtraction(ft_ref, ft_vac, *self.conditioning(2, 0))
-
-    def test_atom_ener_subtracts_the_zero_descriptor_output(self) -> None:
-        """``atom_ener`` removes the output of a zero descriptor, also under case FiLM."""
-        for case_film_embd in [False, True]:
-            ft_ref = self.build(False, case_film_embd)
-            ft = SeZMEnergyFittingNet.deserialize(
-                {**ft_ref.serialize(), "atom_ener": [1.0] * NTYPES}
-            ).to(env.DEVICE)
-            fparam, _ = self.conditioning(2, 0)
-            zeros = torch.zeros_like(self.descriptor)
-            # an atom with a zero descriptor contributes exactly its bias
-            out_zero = ft(zeros, self.atype, fparam=fparam)["energy"]
-            np.testing.assert_allclose(
-                to_numpy_array(out_zero), self.expected_bias(), rtol=1e-10, atol=1e-10
-            )
-            out = ft(self.descriptor, self.atype, fparam=fparam)["energy"]
-            ref = ft_ref(self.descriptor, self.atype, fparam=fparam)["energy"]
-            ref_zero = ft_ref(zeros, self.atype, fparam=fparam)["energy"]
-            expected = (
-                to_numpy_array(ref) - to_numpy_array(ref_zero) + self.expected_bias()
-            )
-            np.testing.assert_allclose(
-                to_numpy_array(out), expected, rtol=1e-10, atol=1e-10
-            )
-
-    def test_fold_vacuum_reference(self) -> None:
-        for case_film_embd in [False, True]:
-            ft = SeZMEnergyFittingNet(
-                NTYPES,
-                ND,
-                neuron=[16],
-                bias_atom_e=self.bias,
-                dim_case_embd=2,
-                case_film_embd=case_film_embd,
-                precision="float64",
-                vacuum_ref=True,
-                seed=GLOBAL_SEED,
-            ).to(env.DEVICE)
-            ft.set_case_embd(1)
-            expected = ft(self.descriptor, self.atype, vacuum_descriptor=self.vacuum)
-            ft.fold_vacuum_reference(self.vacuum)
-            self.assertFalse(ft.vacuum_ref)
-            out = ft(self.descriptor, self.atype)["energy"]
-            np.testing.assert_allclose(
-                to_numpy_array(out),
-                to_numpy_array(expected["energy"]),
-                rtol=1e-10,
-                atol=1e-10,
-            )
-
-
-class TestDeNSFittingVacuumRef(VacuumRefInputs):
-    def test_energy_head_is_referenced(self) -> None:
-        channels, lmax = 4, 1
-        ft = SeZMDeNSFittingNet(
-            ntypes=NTYPES,
-            dim_descrpt=ND,
-            condition_lmax=lmax,
-            latent_lmax=lmax,
-            channels=channels,
-            neuron=[8],
-            bias_atom_e=self.bias,
-            precision="float64",
-            vacuum_ref=True,
-            seed=GLOBAL_SEED,
-        ).to(env.DEVICE)
-        self.assertTrue(ft.energy_head.vacuum_ref)
-        latent = self.tensor(
-            self.rng.normal(size=(NF * NLOC, (lmax + 1) ** 2, 1, channels))
-        )
-        out = ft(
-            self.vacuum[self.atype],
-            latent,
-            self.atype,
-            vacuum_descriptor=self.vacuum,
-        )["energy"]
-        np.testing.assert_allclose(
-            to_numpy_array(out), self.expected_bias(), rtol=1e-10, atol=1e-10
-        )
-        data = ft.serialize()
-        self.assertTrue(data["config"]["vacuum_ref"])
-        self.assertTrue(SeZMDeNSFittingNet.deserialize(data).vacuum_ref)
 
 
 if __name__ == "__main__":

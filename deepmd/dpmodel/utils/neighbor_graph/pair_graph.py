@@ -9,9 +9,9 @@ nodes sharing a frame, listed once with ``src < dst``. The pairs are generated
 from the per-frame node counts alone, so their storage is the true pair count
 ``sum_f n_f (n_f - 1) / 2`` with neither a distance search nor padding to the
 widest frame. Pairs of types excluded by the model-level pair exclusion are
-left out, as they are left out of the neighbor graph. Like the edge axis of
-the neighbor graph, the pair axis ends in masked guard pairs, which keep its
-length a dynamic dimension of its own however few real pairs a batch holds.
+left out, as they are left out of the neighbor graph. Masked guard pairs
+keep the pair count dynamic even for a batch of isolated atoms. An empty
+node axis has no valid guard endpoint.
 
 Geometry enters only through :attr:`PairGraph.vec`, which an autograd backend
 makes a leaf next to the short-range ``edge_vec``; its gradient is pulled back
@@ -170,7 +170,7 @@ def build_pair_graph(
     -------
     PairGraph
         The unordered pairs of valid nodes and their displacements, followed
-        by two masked guard pairs.
+        by two masked guard pairs when the node axis is nonempty.
     """
     xp = array_api_compat.array_namespace(coord)
     index = unordered_pair_index(n_node, node_mask)
@@ -178,18 +178,24 @@ def build_pair_graph(
         keep = pair_excl.build_edge_exclude_mask(index, atype)
         index = xp.take(index, xp.reshape(xp.nonzero(keep)[0], (-1,)), axis=1)
     vec = xp.take(coord, index[0], axis=0) - xp.take(coord, index[1], axis=0)
-    index, vec, mask = pad_and_guard_edges(index, vec, None)
-    return PairGraph(index=index, vec=vec, mask=mask)
+    return _guarded_pairs(index, vec, coord.shape[0], 2)
 
 
 # Guard pairs of the pair topology of a batch without non-periodic frames.
 _GUARD_PAIRS = 4
 
 
+def _guarded_pairs(index: Array, vec: Array, nodes: int, guards: int) -> PairGraph:
+    """A guard pair requires a valid node zero even when its mask is false."""
+    return PairGraph(
+        *pad_and_guard_edges(index, vec, None, min_edges=guards if nodes else 0)
+    )
+
+
 def empty_pair_graph(like: Array) -> PairGraph:
     """The pair topology of a batch without non-periodic frames: guard pairs only.
 
-    The guard pairs number :data:`_GUARD_PAIRS`, which differs from the two
+    A nonempty node axis uses :data:`_GUARD_PAIRS`, which differs from the two
     rows of the index and the three components of the vectors: a compiled
     graph would identify a pair axis of the length of one of those axes with
     it, and split at the reductions over the pairs.
@@ -198,8 +204,7 @@ def empty_pair_graph(like: Array) -> PairGraph:
     device = array_api_compat.device(like)
     index = xp.zeros((2, 0), dtype=xp.int64, device=device)
     vec = xp.zeros((0, 3), dtype=like.dtype, device=device)
-    index, vec, mask = pad_and_guard_edges(index, vec, None, min_edges=_GUARD_PAIRS)
-    return PairGraph(index=index, vec=vec, mask=mask)
+    return _guarded_pairs(index, vec, like.shape[0], _GUARD_PAIRS)
 
 
 def check_complete_frames(box: Array | None) -> None:

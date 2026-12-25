@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "canonical_frame.cuh"
+
 namespace deepmd {
 
 /**
@@ -33,6 +35,7 @@ inline torch::Tensor canonical_index_view(const torch::Tensor& buffer) {
 
 /// Restore the typed source view and validate canonical frame and CSR extents.
 /// The result indicates whether the producer supplied both source arrays.
+/// A model may require them for every reverse pass or only for atomic virials.
 inline bool check_canonical_inputs(const char* op,
                                    const torch::Tensor& edge_vec,
                                    torch::Tensor& source,

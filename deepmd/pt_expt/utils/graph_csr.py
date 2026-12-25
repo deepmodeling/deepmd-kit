@@ -1,11 +1,24 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""PyTorch validation for graph-lower CSR export inputs."""
+"""Construction and validation of PyTorch graph-lower CSR views."""
 
 from __future__ import (
     annotations,
 )
 
 import torch
+
+
+def masked_endpoint_csr(
+    endpoint: torch.Tensor, edge_mask: torch.Tensor, n_nodes: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Group valid edges stably by one endpoint and place padding beyond the final row."""
+    dtype = torch.int32 if n_nodes < torch.iinfo(torch.int32).max else torch.int64
+    # A constant sentinel keeps the node count symbolic in make_fx. Converting
+    # that count to a scalar tensor specializes every row extent to the trace.
+    keys = endpoint.to(dtype).masked_fill(~edge_mask, torch.iinfo(dtype).max)
+    ordered, order = torch.sort(keys, stable=True)
+    rows = torch.arange(n_nodes + 1, device=endpoint.device, dtype=dtype)
+    return order, torch.searchsorted(ordered, rows)
 
 
 def _validate_row_ptr(

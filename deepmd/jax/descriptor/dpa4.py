@@ -450,11 +450,9 @@ class DescrptDPA4(DescrptDPA4DP):
     def _forward_blocks(
         self,
         x: jax.Array,
-        edge_cache: Any,
-        radial_feat_per_block: list[jax.Array],
-        comm_dict: dict[str, jax.Array] | None = None,
-        unit_routes: list[Any] | None = None,
-    ) -> jax.Array:
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
         """Use BF16 multiplicands with FP32 training activations.
 
         Master parameters retain their declared precision. Normalization
@@ -468,17 +466,5 @@ class DescrptDPA4(DescrptDPA4DP):
         enabled = self.use_amp_infer if self.deterministic else self.use_amp
         if enabled and x.dtype == jnp.float32:
             with autocast_matmul(fp32_output=not self.deterministic):
-                return super()._forward_blocks(
-                    x,
-                    edge_cache,
-                    radial_feat_per_block,
-                    comm_dict=comm_dict,
-                    unit_routes=unit_routes,
-                )
-        return super()._forward_blocks(
-            x,
-            edge_cache,
-            radial_feat_per_block,
-            comm_dict=comm_dict,
-            unit_routes=unit_routes,
-        )
+                return super()._forward_blocks(x, *args, **kwargs)
+        return super()._forward_blocks(x, *args, **kwargs)

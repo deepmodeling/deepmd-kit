@@ -60,7 +60,6 @@ from deepmd.pt_expt.model.model import (
 )
 from deepmd.pt_expt.utils import env as _env
 from deepmd.pt_expt.utils.serialization import (
-    _dpa4_kernel_level_defaults,
     _make_sample_inputs,
     _trace_and_export,
     _trace_and_export_impl,
@@ -284,22 +283,6 @@ def test_block_cutoff_freeze_roundtrip(
                 rtol=2e-9,
                 atol=2e-9,
             )
-
-
-@pytest.mark.parametrize("explicit", [None, "0", "1"])  # unset or user-selected
-def test_freeze_kernel_levels_default_to_the_fused_convolution(
-    monkeypatch: pytest.MonkeyPatch, explicit: str | None
-) -> None:
-    """A freeze binds the fused convolution unless the user selects a level."""
-    for name in ("DP_TRITON_INFER", "DP_CUDA_INFER"):
-        monkeypatch.delenv(name, raising=False)
-    if explicit is not None:
-        monkeypatch.setenv("DP_CUDA_INFER", explicit)
-    with _dpa4_kernel_level_defaults():
-        assert os.environ["DP_CUDA_INFER"] == (explicit or "2")
-        assert os.environ["DP_TRITON_INFER"] == "2"
-    assert os.environ.get("DP_CUDA_INFER") == explicit
-    assert "DP_TRITON_INFER" not in os.environ
 
 
 def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:

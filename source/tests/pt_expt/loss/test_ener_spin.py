@@ -335,7 +335,7 @@ class TestEnergySpinLoss:
         label_rect = {
             "energy": torch.tensor([[1.0], [2.0]], dtype=dtype, device=device),
             "force": padded(force + 0.5, fill=100.0),
-            "force_mag": padded(force_mag - 0.5, fill=100.0),
+            "force_mag": padded(force_mag - 0.5, fill=float("nan")),
             "virial": model_rect["virial"] + 0.5,
             "atom_ener": padded(atom_energy - 0.25, fill=100.0),
             "atom_ener_coeff": padded(atom_coeff, fill=3.0),

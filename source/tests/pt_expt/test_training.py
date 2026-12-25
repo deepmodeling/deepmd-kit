@@ -44,6 +44,7 @@ from deepmd.pt_expt.infer.deep_eval import DeepEval as PtExptDeepEval
 from deepmd.pt_expt.model import (
     get_model,
 )
+from deepmd.pt_expt.train import compiled as compile_module
 from deepmd.pt_expt.train import training as training_module
 from deepmd.pt_expt.train.wrapper import (
     ModelWrapper,
@@ -109,7 +110,7 @@ def test_finalize_compiled_lower_indexing_and_tiling(monkeypatch) -> None:
     monkeypatch.setattr(torch, "compile", capture)
     graph = torch.fx.Graph()
     graph.output(graph.placeholder("value"))
-    training_module._finalize_compiled_lower(
+    compile_module.compile_lower(
         torch.fx.GraphModule(torch.nn.Module(), graph), compile_opts=None
     )
     assert called
@@ -123,9 +124,9 @@ def test_finalize_compiled_lower_relaxes_views(monkeypatch) -> None:
     graph.output(viewed)
     traced = torch.fx.GraphModule(torch.nn.Module(), graph)
 
-    monkeypatch.setattr(training_module, "apply_global_compile_patches", lambda: None)
+    monkeypatch.setattr(compile_module, "apply_global_compile_patches", lambda: None)
     monkeypatch.setattr(torch, "compile", lambda module, **_kwargs: module)
-    compiled = training_module._finalize_compiled_lower(traced, compile_opts=None)
+    compiled = compile_module.compile_lower(traced, compile_opts=None)
 
     targets = [
         node.target for node in compiled.graph.nodes if node.op == "call_function"
@@ -145,10 +146,10 @@ def test_finalize_compiled_lower_traces_element_counts_in_one_frame(
     graph.output(graph.call_function(torch.ops.aten.add.Tensor, (index, count)))
     traced = torch.fx.GraphModule(torch.nn.Module(), graph)
 
-    monkeypatch.setattr(training_module, "apply_global_compile_patches", lambda: None)
+    monkeypatch.setattr(compile_module, "apply_global_compile_patches", lambda: None)
     with monkeypatch.context() as patch:
         patch.setattr(torch, "compile", lambda module, **_kwargs: module)
-        lowered = training_module._finalize_compiled_lower(traced, compile_opts=None)
+        lowered = compile_module.compile_lower(traced, compile_opts=None)
 
     # Dynamo specializes an axis of length one, so the count is an integer;
     # ``fullgraph`` turns a graph break into an error.
@@ -520,7 +521,7 @@ class TestTraining(unittest.TestCase):
         config["training"]["neighbor_graph_method"] = "nv"
         config = update_deepmd_input(config, warning=False)
         config = normalize(config)
-        with self.assertRaisesRegex(ValueError, "graph-eligible"):
+        with self.assertRaisesRegex(ValueError, "graph-native training"):
             get_trainer(config)
 
     def test_supported_optimizers_construct(self) -> None:

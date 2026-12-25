@@ -253,17 +253,19 @@ def _mesh_reference(
             frame_id = torch.zeros(length, dtype=torch.int64, device=coord.device)
             energy = mesh_energy(frame_q, mesh, frame_id, interaction, order).sum()
             energy = energy * (prefactor / COULOMB_CONSTANT)
-            d_q, d_coord, d_strain = torch.autograd.grad(
-                energy, (frame_q, frame_coord, mesh.strain)
-            )
-        frame_force = -d_coord
-        moment = frame_force[:, :, None] * coord[begin:end, None, :]
-        frame_weight = weight[begin:end]
-        count = torch.clamp(torch.sum(frame_weight), min=1.0)
-        rest = (-d_strain[0] - torch.sum(moment, dim=0)) / count
+            # The self term depends on the charges alone when no modes remain.
+            geometry = (frame_coord, mesh.strain) if mesh.has_spectral_modes() else ()
+            d_q, *derivatives = torch.autograd.grad(energy, (frame_q, *geometry))
         potential[begin:end] = d_q
-        force[begin:end] = frame_force
-        atom_virial[begin:end] = moment + rest * frame_weight[:, None, None]
+        if derivatives:
+            d_coord, d_strain = derivatives
+            frame_force = -d_coord
+            moment = frame_force[:, :, None] * coord[begin:end, None, :]
+            frame_weight = weight[begin:end]
+            count = torch.clamp(torch.sum(frame_weight), min=1.0)
+            rest = (-d_strain[0] - torch.sum(moment, dim=0)) / count
+            force[begin:end] = frame_force
+            atom_virial[begin:end] = moment + rest * frame_weight[:, None, None]
         begin = end
     return potential, force, atom_virial.reshape(-1, 9)
 

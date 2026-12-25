@@ -99,6 +99,11 @@ class PropertyLoss(Loss):
         self.out_std = out_std
         self.intensive = intensive
 
+    @property
+    def required_outputs(self) -> frozenset[str]:
+        """The objective reads the frame property under its configured name."""
+        return frozenset((self.var_name,))
+
     def call(
         self,
         learning_rate: float,

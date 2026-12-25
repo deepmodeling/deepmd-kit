@@ -1164,6 +1164,10 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         self.dim_case_embd = 0
         self.case_embd = None
 
+    def _output_bias(self, bias: Array) -> Array:
+        """Map stored per-type biases to output units."""
+        return bias
+
     def _call_common(
         self,
         descriptor: Array,
@@ -1310,7 +1314,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         )
         outs += xp.reshape(
             xp.take(
-                bias_atom_e,
+                self._output_bias(bias_atom_e),
                 xp.reshape(atype, (-1,)),
                 axis=0,
             ),

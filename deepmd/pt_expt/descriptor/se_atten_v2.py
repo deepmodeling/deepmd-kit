@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from types import (
+    ModuleType,
+)
 from typing import (
     Any,
 )
@@ -145,3 +148,11 @@ class DescrptSeAttenV2(DescrptSeAttenV2DP):
         )
 
         return DescrptDPA1._call_compressed(self, *args, **kwargs)
+
+    @staticmethod
+    def canonical_engine() -> ModuleType:
+        from deepmd.pt_expt.descriptor.dpa1 import (
+            DescrptDPA1,
+        )
+
+        return DescrptDPA1.canonical_engine()

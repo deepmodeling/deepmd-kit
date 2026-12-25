@@ -25,11 +25,11 @@ typedef enum DP_CanonicalIndexWidth {
  * arrays of the swaps reside in host memory and the send list on the model
  * device.
  *
- * A single-device step with a slab profile may instead provide an explicitly
- * empty exchange for a complete replica domain. The first nloc nodes own the
- * energies. Additional rows cover the entire message dependency closure,
- * including the initial embedding. The caller sets the frame atom count
- * and accumulates force and atomic virial from every replica.
+ * A single-device step for a model admitting replicated domains may instead
+ * provide an explicitly empty exchange for a complete replica domain. The first
+ * nloc nodes own the energies. Additional rows cover the entire message
+ * dependency closure, including the initial embedding. The caller sets the
+ * frame atom count and accumulates force and atomic virial from every replica.
  */
 typedef struct DP_HaloExchange {
   /** Number of swaps. */

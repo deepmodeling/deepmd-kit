@@ -164,6 +164,28 @@ def _energy_only_options(loss_func: str) -> dict:
     }
 
 
+@pytest.mark.parametrize(
+    "terms",
+    [
+        {"limit_pref_pf": 1.0, "relative_f": 0.2},
+        {"start_pref_gf": 1.0, "numb_generalized_coord": 2},
+    ],
+)
+def test_indirect_force_objectives(terms: dict[str, float]) -> None:
+    """Weighted and generalized forces require no frame-energy prediction."""
+    rng = np.random.default_rng(GLOBAL_SEED)
+    predictions, labels = _make_data(rng, 2, 4, torch.float64, env.DEVICE)
+    labels["drdq"] = torch.tensor(rng.normal(size=(2, 12, 2)), device=env.DEVICE)
+    labels["find_drdq"] = 1.0
+    options = _energy_only_options("mse")
+    options.update(start_pref_e=0.0, limit_pref_e=0.0, **terms)
+    loss = EnergyLoss(**options)
+    assert loss.required_outputs == {"force"}
+    expected = loss(5e-4, 4, predictions, labels)
+    actual = loss(5e-4, 4, {"force": predictions["force"]}, labels)
+    torch.testing.assert_close(actual, expected)
+
+
 def test_projected_hessian_matches_full_mse() -> None:
     """Orthogonal sign probes recover the full per-frame MSE and its gradient."""
     from scipy.linalg import (

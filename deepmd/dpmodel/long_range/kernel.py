@@ -153,6 +153,10 @@ class BaseInteractionKernel(NativeOP, make_plugin_registry("interaction kernel")
         """
         raise NotImplementedError
 
+    def dipole_contact_value(self, like: Array) -> Array:
+        """Return the isotropic dipole self-interaction -K''(0) in Å⁻³."""
+        raise NotImplementedError
+
     def kspace_cutoff(self, tolerance: float = 1e-8) -> float:
         """Wave number at which the kernel weight falls below ``tolerance``.
 
@@ -330,6 +334,12 @@ class LESKernel(BaseInteractionKernel):
         alpha = xp.exp(self._parameter("log_alpha", like))
         return 2.0 * alpha / np.sqrt(np.pi)
 
+    def dipole_contact_value(self, like: Array) -> Array:
+        """Return the isotropic dipole self-interaction -K''(0) in Å⁻³."""
+        xp = array_api_compat.array_namespace(like)
+        alpha = xp.exp(self._parameter("log_alpha", like))
+        return (4.0 / (3.0 * math.sqrt(math.pi))) * alpha**3
+
     def kspace_cutoff(self, tolerance: float = 1e-8) -> float:
         # exp(-k^2 / 4 alpha^2) < tolerance
         alpha = float(np.exp(to_numpy_array(self.log_alpha).astype(np.float64)))
@@ -463,6 +473,14 @@ class SOGKernel(BaseInteractionKernel):
         xp = array_api_compat.array_namespace(like)
         amplitude = self._parameter("amplitude", like)
         return xp.sum(amplitude)
+
+    def dipole_contact_value(self, like: Array) -> Array:
+        """Return the isotropic dipole self-interaction -K''(0) in Å⁻³."""
+        xp = array_api_compat.array_namespace(like)
+        coefficients = self.coefficients(like)
+        return 2.0 * xp.sum(
+            coefficients["amplitude"] * coefficients["inv_two_width_sq"]
+        )
 
     def kspace_cutoff(self, tolerance: float = 1e-8) -> float:
         # the slowest-decaying mode is the NARROWEST Gaussian:

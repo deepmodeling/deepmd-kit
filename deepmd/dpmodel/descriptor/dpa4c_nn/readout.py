@@ -7,8 +7,14 @@ from __future__ import (
 
 import math
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Sequence,
+    )
 
 import array_api_compat
 import numpy as np
@@ -39,15 +45,19 @@ from .geometry import (
     degree_offsets,
     derive_degree_channels,
     packed_l2_to_stf,
+    validate_degree_channels,
+)
+from .utils import (
+    orthonormal_columns,
 )
 
 
 class InvariantReadout(NativeOP):
     """Contract degree-wise moments into fixed O(3)-invariant features.
 
-    The readout carries no learned nonlinearity. Degrees one and two first
-    pass through full-width residual channel maps, after which three fixed
-    contractions are emitted: the exact channel Gram of every non-scalar
+    Each non-scalar degree with multiple channels passes through a
+    full-width residual channel map. The aligned moments enter three fixed
+    contractions, the exact channel Gram of every non-scalar
     degree, a Cartesian bispectrum over every O(3)-even degree triple, and the
     projected quartic ``|Q_b v_a|^2``. The scalar moments are prepended
     unchanged.
@@ -58,6 +68,8 @@ class InvariantReadout(NativeOP):
         Scalar degree-zero channel width.
     lmax
         Maximum angular degree.
+    degree_channels
+        Explicit widths for all degrees, overriding ``channels`` and ``lmax``.
     precision
         Parameter precision.
     trainable
@@ -71,24 +83,36 @@ class InvariantReadout(NativeOP):
         channels: int,
         lmax: int,
         *,
+        degree_channels: Sequence[int] | None = None,
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
-        self.degree_channels = derive_degree_channels(channels, lmax)
+        self.custom_degree_channels = degree_channels is not None
+        self.degree_channels = (
+            validate_degree_channels(degree_channels)
+            if degree_channels is not None
+            else derive_degree_channels(channels, lmax)
+        )
         self.bispectrum_ranks = derive_bispectrum_ranks(self.degree_channels)
-        self.channels = int(channels)
-        self.lmax = int(lmax)
+        self.channels = int(self.degree_channels[0])
+        self.lmax = len(self.degree_channels) - 1
         self.precision = str(precision)
         self.trainable = bool(trainable)
         self.degree_offsets = degree_offsets(self.degree_channels)
 
         # === Step 1. Degree-local full channel alignment ===
-        # Only degrees one and two are aligned. Higher degrees carry a single
-        # channel, for which a residual full-width map is the identity.
+        # Align every non-scalar degree whose width exceeds 1. For standard
+        # derived profiles (width == 1 for l >= 3), this builds identical
+        # layers for degrees 1 and 2 only.
         alignment_seed = child_seed(seed, 0)
         self.channel_alignment = []
-        for degree in range(1, 3):
+        self._aligned_degrees: tuple[int, ...] = tuple(
+            degree
+            for degree in range(1, self.lmax + 1)
+            if self.degree_channels[degree] > 1
+        )
+        for degree in self._aligned_degrees:
             width = self.degree_channels[degree]
             self.channel_alignment.append(
                 NativeLayer(
@@ -133,9 +157,9 @@ class InvariantReadout(NativeOP):
         self.probe_index = layout.probe_index
         self.probe_scale = layout.probe_scale.astype(PRECISION_DICT[self.precision])
 
-        # A full-rank degree needs no projection. The others start from an
-        # orthonormal basis with a deterministic sign, so the probes are an
-        # isometry of a random rank-`K` subspace at initialization.
+        # Equal widths need no projection. Otherwise the probes start
+        # orthonormal when the input has enough channels. A narrower input
+        # requires one unit vector per probe to preserve the contraction layout.
         probe_seed = child_seed(seed, 1)
         self.probe_projections = []
         for degree, (width, rank) in enumerate(
@@ -156,38 +180,19 @@ class InvariantReadout(NativeOP):
             )
             # The projection weights are overwritten below, so the basis draw
             # reuses the same child seed to stay reproducible.
-            rng = np.random.default_rng(degree_seed)
-            orthogonal, triangular = np.linalg.qr(
-                rng.normal(size=(width, rank)),
-                mode="reduced",
-            )
-            sign = np.where(np.diag(triangular) < 0.0, -1.0, 1.0)
-            projection.w = (orthogonal * sign[None, :]).astype(
-                PRECISION_DICT[self.precision]
+            projection.w = orthonormal_columns(
+                width,
+                rank,
+                np.random.default_rng(degree_seed),
+                PRECISION_DICT[self.precision],
             )
             self.probe_projections.append(projection)
 
         self.bispectrum_dim = int(self.probe_index.shape[0])
         self.quartic_dim = self.bispectrum_ranks[0] * self.bispectrum_ranks[1]
 
-    def call(self, moments: Any) -> Any:
-        """Build invariant features from flat degree-wise moments.
-
-        The output concatenates the scalar moments, the exact aligned Grams in
-        degree order, the bispectrum in degree-triple order, and the projected
-        quartic.
-
-        Parameters
-        ----------
-        moments
-            Flat moment tensor with shape ``(N, S)``, where
-            ``S = sum((2 * l + 1) * degree_channels[l])``.
-
-        Returns
-        -------
-        Any
-            Invariant features with shape ``(N, get_dim_out())``.
-        """
+    def aligned_blocks(self, moments: Any) -> list[Any]:
+        """Unpack degree blocks ``[X^(0), X^(1), ...]`` and apply channel alignment."""
         xp = array_api_compat.array_namespace(moments)
         blocks = [
             xp.reshape(
@@ -200,8 +205,40 @@ class InvariantReadout(NativeOP):
             for degree in range(self.lmax + 1)
         ]
         aligned = list(blocks)
-        for degree, projection in enumerate(self.channel_alignment, start=1):
+        for degree, projection in zip(
+            self._aligned_degrees, self.channel_alignment, strict=True
+        ):
             aligned[degree] = projection.call(blocks[degree])
+        return aligned
+
+    def call(
+        self,
+        moments: Any,
+        *,
+        aligned: list[Any] | None = None,
+    ) -> Any:
+        """Build invariant features from flat degree-wise moments.
+
+        The output concatenates the scalar moments, the exact aligned Grams in
+        degree order, the bispectrum in degree-triple order, and the projected
+        quartic.
+
+        Parameters
+        ----------
+        moments
+            Flat moment tensor with shape ``(N, S)``, where
+            ``S = sum((2 * l + 1) * degree_channels[l])``.
+        aligned
+            Optional precomputed aligned degree blocks from :meth:`aligned_blocks`.
+
+        Returns
+        -------
+        Any
+            Invariant features with shape ``(N, get_dim_out())``.
+        """
+        xp = array_api_compat.array_namespace(moments)
+        if aligned is None:
+            aligned = self.aligned_blocks(moments)
         projected = [
             block if projection is None else projection.call(block)
             for projection, block in zip(
@@ -213,7 +250,7 @@ class InvariantReadout(NativeOP):
         bispectrum, quartic = self.build_bispectrum(projected, xp)
         return xp.concat(
             [
-                blocks[0][:, 0, :],
+                aligned[0][:, 0, :],
                 *self.build_grams(aligned, xp),
                 *bispectrum,
                 quartic,
@@ -476,9 +513,9 @@ class InvariantReadout(NativeOP):
         dict[str, Any]
             Versioned readout configuration and trainable projections.
         """
-        return {
+        data: dict[str, Any] = {
             "@class": "InvariantReadout",
-            "@version": 1,
+            "@version": 2 if self.custom_degree_channels else 1,
             "channels": self.channels,
             "lmax": self.lmax,
             "precision": self.precision,
@@ -491,6 +528,9 @@ class InvariantReadout(NativeOP):
                 for projection in self.probe_projections
             ],
         }
+        if self.custom_degree_channels:
+            data["degree_channels"] = list(self.degree_channels)
+        return data
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> InvariantReadout:
@@ -507,7 +547,7 @@ class InvariantReadout(NativeOP):
             Reconstructed readout with restored projections.
         """
         data = data.copy()
-        check_version_compatibility(data.pop("@version"), 1, 1)
+        check_version_compatibility(data.pop("@version"), 2, 1)
         if data.pop("@class") != "InvariantReadout":
             raise ValueError("Invalid serialized class for InvariantReadout")
         alignment = data.pop("channel_alignment")

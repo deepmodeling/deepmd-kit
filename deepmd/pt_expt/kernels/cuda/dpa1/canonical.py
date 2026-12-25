@@ -12,23 +12,49 @@ from typing import (
 
 import torch
 
+from deepmd.pt_expt.kernels.utils import (
+    backend_device_type,
+)
+
 if TYPE_CHECKING:
+    from deepmd.pt_expt.model.graph_lower import (
+        CanonicalCheck,
+    )
     from deepmd.pt_expt.utils.canonical_graph import (
+        BorderPlan,
         CanonicalGraph,
     )
 
+NAME = "dpa1"
+USES_FITTING_ROUTES = False
+RUNTIME_CONSTANT_FOLDING = True
+
 __all__ = [
+    "NAME",
+    "RUNTIME_CONSTANT_FOLDING",
+    "USES_FITTING_ROUTES",
     "canonical_model_eligible",
+    "check_canonical",
     "dpa1_canonical_compress_energy_force",
     "ensure_registered",
+    "evaluate",
     "op_available",
+    "requires_reciprocal",
+    "requires_source_csr",
 ]
 
 _cpu_library: torch.library.Library | None = None
 
 
-def canonical_model_eligible(model: Any) -> bool:
+def canonical_model_eligible(
+    model: Any,
+    *,
+    device: torch.device | None = None,
+) -> bool:
     """Return whether a model can use the no-mask compact deployment ABI."""
+    target_type = backend_device_type() if device is None else torch.device(device).type
+    if target_type != "cuda":
+        return False
     atomic_model = getattr(model, "atomic_model", None)
     descriptor = getattr(atomic_model, "descriptor", None)
     fitting = getattr(atomic_model, "fitting_net", None)
@@ -60,6 +86,36 @@ def op_available() -> bool:
     return isinstance(forward, torch._ops.OpOverloadPacket) and isinstance(
         backward, torch._ops.OpOverloadPacket
     )
+
+
+def check_canonical(
+    model: Any,
+    *,
+    device: torch.device | None = None,
+    as_compressed: bool = False,
+) -> CanonicalCheck:
+    """Return whether compressed DPA1 uses the compact canonical operators."""
+    del as_compressed
+    from deepmd.pt_expt.model.graph_lower import (
+        CanonicalCheck,
+        CanonicalStatus,
+    )
+
+    if canonical_model_eligible(model, device=device) and op_available():
+        return CanonicalCheck(CanonicalStatus.SELECTED)
+    return CanonicalCheck(CanonicalStatus.FALLBACK)
+
+
+def requires_source_csr(model: Any) -> bool:
+    """Return whether compact canonical DPA1 reads the source CSR on every call."""
+    del model
+    return True
+
+
+def requires_reciprocal(model: Any) -> bool:
+    """Return whether compact canonical DPA1 requires reverse edges."""
+    del model
+    return False
 
 
 def _forward_fake(
@@ -455,3 +511,55 @@ def dpa1_canonical_compress_energy_force(
         do_atomic_virial,
     )
     return energy, atom_energy, force, virial, atom_virial
+
+
+def evaluate(
+    model: Any,
+    learned: Any,
+    pair_potential: Any | None,
+    graph: CanonicalGraph,
+    atype: torch.Tensor,
+    atom_bias: torch.Tensor,
+    *,
+    do_atomic_virial: bool,
+    spin: torch.Tensor | None = None,
+    charge_spin: torch.Tensor | None = None,
+    coord: torch.Tensor | None = None,
+    communicator: torch.Tensor | None = None,
+    box: torch.Tensor | None = None,
+    border: BorderPlan | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor,
+]:
+    """Evaluate compressed DPA1 through the canonical engine interface."""
+    del pair_potential, spin, charge_spin, coord, communicator, box, border
+    descriptor = learned.descriptor
+    fitting = learned.fitting_net
+    atype, output_mask = model.atomic_model._prepare_graph_nodes(
+        graph.n_node,
+        graph.n_local,
+        atype,
+        graph.edge_vec,
+    )
+    mask = output_mask.to(torch.int32)
+    energy, atom_energy, force, virial, atom_virial = (
+        dpa1_canonical_compress_energy_force(
+            descriptor,
+            fitting,
+            graph,
+            atype,
+            # Descriptor-owned hook: the single owner of the graph-route
+            # type-embedding table.
+            descriptor.graph_type_embedding_table(),
+            output_mask,
+            atom_bias,
+            do_atomic_virial,
+        )
+    )
+    return energy, atom_energy, force, virial, atom_virial, None, mask

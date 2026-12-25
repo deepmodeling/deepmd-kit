@@ -3,6 +3,8 @@
 
 #include <cuda_runtime.h>
 
+#include "canonical_frame.cuh"
+
 namespace deepmd {
 
 __device__ __forceinline__ float septic_step_val(float t) {
@@ -25,26 +27,6 @@ __device__ __forceinline__ float septic_step_deriv(float t) {
   return 140.0f * tu * tu * tu;
 }
 
-/// Resolve the frame of a node in the rank-local graph. Padding beyond the
-/// final frame uses its condition but contributes no energy.
-__device__ __forceinline__ long resolve_node_frame(
-    long abs_node, long frame_count, const long* __restrict__ frame_row_ptr) {
-  if (frame_row_ptr == nullptr) {
-    return 0;
-  }
-  long lo = 0;
-  long hi = frame_count;
-  while (lo + 1 < hi) {
-    const long mid = (lo + hi) >> 1;
-    if (frame_row_ptr[mid] <= abs_node) {
-      lo = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo;
-}
-
 /// Normalize whole-frame charge and excess multiplicity by the global
 /// number of model atoms. Ownership and graph storage remain rank-local.
 __device__ __forceinline__ float intensity_denominator(
@@ -62,6 +44,46 @@ __device__ __forceinline__ float intensity_denominator(
                           : system_node_count;
   }
   return fmaxf(static_cast<float>(count), 1.0f);
+}
+
+/// Check whether absolute node ``abs_node`` belongs to a non-neutral or
+/// non-singlet frame (Q != 0 or M > 1) using device-only reads.
+__device__ __forceinline__ bool node_has_charge_spin_state(
+    long abs_node,
+    long frame_count,
+    long system_node_count,
+    int charge_spin_rows,
+    const long* __restrict__ frame_row_ptr,
+    const float* __restrict__ charge_spin) {
+  if (charge_spin == nullptr) {
+    return false;
+  }
+  const long frame_idx =
+      resolve_node_frame(abs_node, frame_count, frame_row_ptr);
+  const long cs_row = charge_spin_rows > 1 ? frame_idx : 0;
+  const float q_tot = __ldg(charge_spin + cs_row * 2 + 0);
+  const float s_tot = fmaxf(__ldg(charge_spin + cs_row * 2 + 1) - 1.0f, 0.0f);
+  return (fabsf(q_tot) > 0.0f) || (s_tot > 0.0f);
+}
+
+// Both models use the same intensive frame quantities. A neutral singlet
+// suppresses modulation only. The embedding and the isolated-site reference
+// remain model-specific and can depend on a non-singlet elemental reference.
+struct ElectronicState {
+  float charge, excess, count;
+  __device__ bool active() const { return charge != 0.f || excess != 0.f; }
+};
+
+__device__ __forceinline__ ElectronicState electronic_state(long frame,
+                                                            long nodes,
+                                                            const long* offsets,
+                                                            const long* local,
+                                                            const long* global,
+                                                            float charge,
+                                                            float excess) {
+  const float count =
+      intensity_denominator(frame, nodes, offsets, local, global);
+  return {charge / count, excess / count, count};
 }
 
 }  // namespace deepmd

@@ -31,6 +31,7 @@ from dataclasses import (
 from typing import (
     TYPE_CHECKING,
     ClassVar,
+    Literal,
 )
 
 import array_api_compat
@@ -64,8 +65,9 @@ class KGrid:
     A frame thus pairs its own wave numbers with its own nodes alone, at a
     cost of the frame count times the padded wave-number count and the
     padded node count, and every sum over the wave numbers of a frame runs
-    over the points of a block first. The block, point and slot axes are dynamic dimensions of
-    their own, of at least two entries.
+    over the points of a block first. The block, point and slot axes are
+    independent dynamic dimensions with at least two entries each, except
+    that the slot axis is empty when the node axis is empty.
 
     The energy is evaluated on the strained geometry of :attr:`strain`:
     positions by ``S = I + strain``, wave numbers by :math:`S^{-T}` and volumes
@@ -165,6 +167,31 @@ class MeshGrid:
         "mode_3": {0: "mesh_3"},
     }
     """Dynamic axes of every field: the frame axis, the node axis, the mesh axes."""
+
+    def has_spectral_modes(self) -> bool:
+        """Whether any mode survives removal of the zero and Nyquist planes.
+
+        An even two-point axis contains only zero and Nyquist. When all
+        three axes have this size, the frame mask still determines which
+        atoms carry the free-space self correction.
+        """
+        return self.mode_1.shape[0] + self.mode_2.shape[0] + self.mode_3.shape[0] > 6
+
+    def regime(
+        self, *, full_fft: bool = False
+    ) -> Literal["contact", "full_fft", "spectral"]:
+        """Select the PME operator from the mesh dimensions alone.
+
+        On a two-point last axis the half spectrum has full width and an
+        empty interior. A full FFT avoids specializing the adjoint to that
+        empty slice. Frozen graphs request it for every spectral mesh so
+        the last axis remains dynamic.
+        """
+        if not self.has_spectral_modes():
+            return "contact"
+        if full_fft or self.mode_3.shape[0] == 2:
+            return "full_fft"
+        return "spectral"
 
 
 def check_periodic_cells(box: Array) -> None:
@@ -283,8 +310,7 @@ K_BLOCK = 128
 # A guard point carries a nonzero wave number, whose kernel transform stays
 # finite, and no weight.
 _GUARD_K = (1e-6, 0.0, 0.0)
-# The fewest entries of the block and slot axes, which keeps each a dynamic
-# dimension of its own however few points or nodes a batch holds.
+# Padding keeps the block and nonempty slot axes independently dynamic.
 _MIN_ENTRIES = 2
 
 
@@ -321,6 +347,9 @@ def _k_grid(
 ) -> KGrid:
     xp = array_api_compat.array_namespace(box)
     device = array_api_compat.device(box)
+    # Padded slots gather node zero, which requires a nonempty node axis.
+    if coord.shape[0] == 0:
+        slot = slot[:, :0]
     return KGrid(
         vec=xp.astype(xp.asarray(vec, device=device), box.dtype),
         mask=xp.asarray(mask, device=device),

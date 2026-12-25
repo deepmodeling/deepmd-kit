@@ -379,6 +379,39 @@ def test_dpa4_variant_default_freeze_is_multi_rank(tmp_path, add_native_spin) ->
     assert metadata["has_message_passing"] is True
     assert metadata["has_comm_artifact"] is (not add_native_spin)
 
+    # Metadata cannot see a folded constant that densified while the compiled
+    # template kept its view strides: that miscompiles silently. Evaluate the
+    # same frames through the checkpoint and the archive as well.
+    import numpy as np
 
-if __name__ == "__main__":
-    unittest.main()
+    from deepmd.infer import (
+        DeepPot,
+    )
+
+    coord = np.array(
+        [[0.0, 0.0, 0.0], [1.55, 0.0, 0.0], [0.0, 1.62, 0.0], [1.55, 1.62, 0.0]]
+    )
+    atype = np.array([0, 1, 0, 1], dtype=np.int32)
+    cells = (np.eye(3) * 12.0).reshape(1, 9)
+    extra = {}
+    if add_native_spin:
+        extra["spin"] = np.array(
+            [
+                [
+                    [1.0, 0.0, 0.3],
+                    [0.0, 0.0, 0.0],
+                    [0.0, -0.8, 0.0],
+                    [0.0, 0.0, 0.7],
+                ]
+            ],
+            dtype=np.float64,
+        )
+    eager = DeepPot(str(ckpt), auto_batch_size=False)
+    frozen = DeepPot(str(pt2), auto_batch_size=False)
+    want = eager.eval(coord[None], cells, atype, **extra)
+    got = frozen.eval(coord[None], cells, atype, **extra)
+    assert len(got) == len(want)
+    for index, (reference, deployed) in enumerate(zip(want, got, strict=True)):
+        np.testing.assert_allclose(
+            deployed, reference, rtol=1e-6, atol=1e-8, err_msg=f"frozen output {index}"
+        )

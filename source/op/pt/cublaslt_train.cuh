@@ -35,6 +35,7 @@ struct Product {
   // A pointer array describes the batch, but the matrices themselves
   // determine which vector loads are legal.
   MatrixBases bases{};
+  size_t workspace_bytes = kLtWorkspaceBytes;
   bool indirect() const { return bases[0] != nullptr; }
 };
 
@@ -70,7 +71,7 @@ inline uint32_t alignment(const void* base, Index stride, cudaDataType_t type) {
   return static_cast<uint32_t>(mask & -mask);
 }
 
-using Key = std::array<Index, 22>;
+using Key = std::array<Index, 23>;
 struct Hash {
   size_t operator()(const Key& key) const {
     size_t h = 0;
@@ -252,14 +253,15 @@ inline bool multiply(cublasLtHandle_t handle,
                 alignments[0],
                 alignments[1],
                 alignments[2],
-                alignments[3]};
+                alignments[3],
+                static_cast<Index>(p.workspace_bytes)};
   thread_local std::unordered_map<Key, Plan, Hash> plans;
   Plan& plan = plans[key];
   const Plan::Shape shape{p.m,        p.n,        p.k,        p.batch,
                           p.a.stride, p.b.stride, p.c.stride, p.d.stride};
   const float alpha = 1.f, beta = p.add ? 1.f : 0.f;
   auto execute = [&](const cublasLtMatmulAlgo_t& algorithm, void* out,
-                     size_t available = kLtWorkspaceBytes) {
+                     size_t available) {
     return cublasLtMatmul(handle, &plan.operation, &alpha, a, &plan.a, b,
                           &plan.b, &beta, p.add ? c : out, &plan.c, out,
                           &plan.d, &algorithm, workspace, available, stream);
@@ -275,7 +277,7 @@ inline bool multiply(cublasLtHandle_t handle,
           cublasLtMatmulAlgoCheck(handle, &plan.operation, &plan.a, &plan.b,
                                   &plan.c, &plan.d, &plan.algorithm,
                                   &verified) == CUBLAS_STATUS_SUCCESS &&
-          verified.workspaceSize <= kLtWorkspaceBytes;
+          verified.workspaceSize <= p.workspace_bytes;
     }
   }
   if (plan.unsupported) {
@@ -290,15 +292,15 @@ inline bool multiply(cublasLtHandle_t handle,
     search = capture == cudaStreamCaptureStatusNone;
   }
   if (!search && plan.valid &&
-      execute(plan.algorithm, d) == CUBLAS_STATUS_SUCCESS) {
+      execute(plan.algorithm, d, p.workspace_bytes) == CUBLAS_STATUS_SUCCESS) {
     return true;
   }
   plan.valid = false;
   cublasLtMatmulPreferenceOpaque_t pref;
   check(cublasLtMatmulPreferenceInit(&pref));
   check(cublasLtMatmulPreferenceSetAttribute(
-      &pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kLtWorkspaceBytes,
-      sizeof(kLtWorkspaceBytes)));
+      &pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &p.workspace_bytes,
+      sizeof(p.workspace_bytes)));
   // FP16 output cannot hold an unbounded partial sum. Split-K must keep
   // its partials in the FP32 compute type until the final conversion.
   if (p.output == CUDA_R_16F && p.compute == CUBLAS_COMPUTE_32F) {
@@ -336,7 +338,7 @@ inline bool multiply(cublasLtHandle_t handle,
   for (int i = 0; i < count; ++i) {
     auto& choice = candidates[i];
     if (choice.state == CUBLAS_STATUS_SUCCESS &&
-        execute(choice.algo, d) == CUBLAS_STATUS_SUCCESS) {
+        execute(choice.algo, d, p.workspace_bytes) == CUBLAS_STATUS_SUCCESS) {
       plan.algorithm = choice.algo;
       plan.valid = true;
       return true;

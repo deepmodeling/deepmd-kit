@@ -237,6 +237,15 @@ def make_base_descriptor(
             """
             return False
 
+        def has_additive_spin_energy(self) -> bool:
+            """Whether the descriptor contributes a separate magnetic site energy."""
+            return False
+
+        @property
+        def has_direct_soc(self) -> bool:
+            """Whether the site energy couples spin orientation to local geometry."""
+            return False
+
         def has_onsite_spin_energy(self) -> bool:
             """Return whether the descriptor emits an additive on-site spin energy."""
             return False
@@ -598,6 +607,13 @@ def make_base_descriptor(
         def serialize(self) -> dict:
             """Serialize the obj to dict."""
             pass
+
+        @classmethod
+        def property_head_defaults(
+            cls, descriptor_cfg: dict[str, Any]
+        ) -> dict[str, Any] | None:
+            """Return default property fitting options when this descriptor enables graph property normalization."""
+            return None
 
         @classmethod
         def deserialize(cls, data: dict) -> "BD":

@@ -243,6 +243,35 @@ void fitting_fused_transpose(cudaStream_t stream,
                              const std::vector<torch::Tensor>& ws,
                              float* wt);
 
+// Route plan for evaluating a fitting network over ``nodes`` nodes in chunks
+// of ``run`` nodes, distinguishing full chunks from a shorter tail chunk.
+struct FittingChunkPlan {
+  long run = 0;
+  long full_count = 0;
+  long tail = 0;
+  int64_t full_route = kFittingPerLayer;
+  int64_t tail_route = kFittingPerLayer;
+  long per_layer_nodes = 0;
+  bool needs_transpose = false;
+
+  int64_t route_for(long count) const {
+    return count == run ? full_route : tail_route;
+  }
+};
+
+FittingChunkPlan fitting_chunk_plan(const FittingLayerPlan& plan,
+                                    const std::vector<torch::Tensor>& ws,
+                                    long nodes,
+                                    long run,
+                                    const std::vector<int64_t>& routes);
+
+// Validate an optional packed fitting transpose tensor and return its device
+// pointer, or nullptr when ``packed`` is undefined or empty.
+const float* fitting_validate_transposed_weights(
+    const torch::Tensor& packed,
+    const std::vector<torch::Tensor>& ws,
+    const char* context = "fitting");
+
 // Check the shared weights once and bind their device addresses. The
 // returned parameter block borrows the weight and transpose storage.
 deepmd::FusedNetwork fitting_parameters(const FittingLayerPlan& plan,

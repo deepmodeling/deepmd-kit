@@ -79,8 +79,8 @@ class EdgeCache:
     edge_len
         Regularized read distances with shape (E, 1) in Å.
     edge_rbf
-        Radial basis with shape (E, n_radial).
-        The C^3 cutoff envelope is already baked in.
+        Radial basis with shape (E, n_radial), masked on invalid edges.
+        It includes a basis envelope only when the radial exponent is nonzero.
     edge_env
         C^3 cutoff envelope weights with shape (E, 1).
     deg
@@ -131,6 +131,7 @@ class EdgeCache:
     csr_cache: dict[str, Any] | None = field(default_factory=dict)
     edge_quat: Any = None
     edge_mask: Any = None
+    destination_message: Any = None
 
 
 def clamped_edge_geometry(
@@ -632,6 +633,11 @@ def edge_cache_to_dtype(cache: EdgeCache, dtype: Any) -> EdgeCache:
         csr_cache=None if cache.csr_cache is None else dict(cache.csr_cache),
         edge_quat=edge_quat,
         edge_mask=cache.edge_mask,
+        destination_message=(
+            xp.astype(cache.destination_message, dtype)
+            if cache.destination_message is not None
+            else None
+        ),
     )
 
 

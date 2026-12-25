@@ -223,10 +223,8 @@ def test_dpa4_exchange_border_op_self_communication() -> None:
 
 
 def test_dpa4_exchange_schedule_counts() -> None:
-    """Pin the per-block border-exchange schedule on OUR graph route
-    (mirrors the pt-native ``TestSeZMExchangeSchedule``,
-    ``source/tests/pt/model/test_sezm_parallel.py:467-529``): block 0 skips
-    the exchange unless ``use_env_seed``.
+    """Pin the per-block border-exchange schedule on the graph route: block 0
+    skips the exchange unless ``use_env_seed`` is enabled.
 
     COUNT DERIVATION: ``DescrptDPA4._block_comm``
     (``deepmd/dpmodel/descriptor/dpa4.py:2215``) forwards ``comm_dict`` to

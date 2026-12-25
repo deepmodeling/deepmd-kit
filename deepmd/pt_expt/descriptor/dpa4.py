@@ -155,10 +155,9 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
 @BaseDescriptor.register("dpa4")
 @torch_module
 class DescrptDPA4(DescrptDPA4DP):
+    manages_amp: ClassVar[bool] = True
     _kernel_policy = staticmethod(supports_block_kernels)
     _update_sel_cls = UpdateSel
-
-    manages_amp: ClassVar[bool] = True
 
     def _use_fused_edge_geometry(self, edge_vec: torch.Tensor) -> bool:
         """Select the eager tensor device or the pinned deployment target."""
@@ -249,13 +248,16 @@ class DescrptDPA4(DescrptDPA4DP):
             *super().adam_route_patterns(),
         ]
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        # The fused convolution paths consume only the three structural rows of
-        # each Wigner degree block.
+    def __init__(
+        self, ntypes: int, sel: list[int] | int = 256, *args: Any, **kwargs: Any
+    ) -> None:
+        super().__init__(ntypes, sel, *args, **kwargs)
+        # The fused inference paths of the value and attention streams consume
+        # only the three structural rows of each Wigner degree block, so a block
+        # that binds a packed-run provider never needs the dense pair and the
+        # descriptor skips building it.
         self._wigner_free_conv = bool(self.blocks) and all(
-            getattr(block.so2_conv, "_cuda_conv_fn", None) is not None
-            and not block.so2_conv._cuda_conv_fn._compete
+            getattr(block.so2_conv, "_inference_runs", None) is not None
             for block in self.blocks
         )
         self._has_packed_training = bool(self.blocks) and all(
@@ -356,13 +358,14 @@ class DescrptDPA4(DescrptDPA4DP):
         """
         Zonal coupling taken from the packed runs the convolution already builds.
 
-        The fused convolution stages a packed block-diagonal Wigner run per
-        edge whose degree-``l`` ``m = 0`` row occupies entries ``l ** 2`` to
-        ``(l + 1) ** 2``. That is the same quantity as
-        ``Dt_full[:, row(l, m), col(l, 0)]``, so degrees ``1..lmax`` are one
-        contiguous slice and the rotation algebra runs once per step instead of
-        twice. The runs are cached on the edge cache, so whichever consumer
-        comes first pays for them.
+        The active provider -- the fused CUDA convolution, or the packed runs
+        the Triton value path reads instead of the dense pair -- stages a
+        packed block-diagonal Wigner run per edge whose degree-``l`` ``m = 0``
+        row occupies entries ``l ** 2`` to ``(l + 1) ** 2``. That is the same
+        quantity as ``Dt_full[:, row(l, m), col(l, 0)]``, so degrees ``1..lmax``
+        are one contiguous slice and the rotation algebra runs once per step
+        instead of twice. The runs are cached on the edge cache, so whichever
+        consumer comes first pays for them.
 
         Parameters
         ----------
@@ -386,7 +389,7 @@ class DescrptDPA4(DescrptDPA4DP):
         else:
             if not self._wigner_free_conv or not supports_block_kernels(self.training):
                 return None
-            fused = self.blocks[self._widest_block_index].so2_conv._cuda_conv_fn
+            fused = self.blocks[self._widest_block_index].so2_conv._inference_runs
         if fused is None or lmax > self.lmax:
             return None
         return fused.edge_runs(edge_cache)[:, 1 : (lmax + 1) ** 2]

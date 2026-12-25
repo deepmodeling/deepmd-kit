@@ -126,37 +126,42 @@ class SeZMInteractionBlock(SeZMInteractionBlockDP):
             and any(tensor.requires_grad for tensor in tensors)
         )
 
-    def _run_so2_unit(
+    def _exchange_features(
+        self, x: torch.Tensor, comm_dict: dict[str, torch.Tensor] | BorderPlan
+    ) -> torch.Tensor:
+        return exchange_ghost_features(x, comm_dict)
+
+    def _run_projected_so2(
         self,
-        x: torch.Tensor,
+        source: torch.Tensor,
         edge_cache: EdgeCache,
         radial_feat: torch.Tensor,
-        comm_dict: dict[str, torch.Tensor] | BorderPlan | None = None,
     ) -> torch.Tensor:
-        if comm_dict is not None:
-            x = exchange_ghost_features(x, comm_dict)
-        if self._use_infer_activation_checkpoint(x, radial_feat):
-            # Populate the shared rotation cache outside the recomputed region.
+        if self._use_infer_activation_checkpoint(source, radial_feat):
+            # The halo exchange precedes this call, so recomputing the
+            # convolution never issues a second exchange in backward. The
+            # packed Wigner runs are differentiable and shared across blocks
+            # of one degree; populate them outside the checkpoint so the first
+            # pass and its replay see the same cached tensors.
             provider = self.so2_conv._cuda_conv_fn
+            if provider is None and edge_cache.D_full is None:
+                provider = self.so2_conv._inference_runs
             if provider is not None and edge_cache.csr_cache is not None:
                 provider.edge_runs(edge_cache)
-            edge_cache_no_proj = dataclasses.replace(
+            cache = dataclasses.replace(
                 edge_cache,
                 D_to_m_cache=None,
                 Dt_from_m_cache=None,
             )
             return checkpoint(
-                lambda x_, radial_feat_: self._run_so2_unit_impl(
-                    x_,
-                    edge_cache_no_proj,
-                    radial_feat_,
-                ),
-                x,
+                super()._run_projected_so2,
+                source,
+                cache,
                 radial_feat,
                 use_reentrant=False,
                 preserve_rng_state=True,
             )
-        return self._run_so2_unit_impl(x, edge_cache, radial_feat)
+        return super()._run_projected_so2(source, edge_cache, radial_feat)
 
     def _run_ffn_unit(
         self,

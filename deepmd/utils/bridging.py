@@ -42,11 +42,13 @@ from deepmd.utils.type_map import (
 )
 
 __all__ = [
+    "BRIDGING_OPTIONS",
     "DEFAULT_CLAMP",
     "DEFAULT_SUPPORT",
     "DEFAULT_TRUNCATION",
     "composition_pairs_for_child",
     "concise_bridging_options",
+    "contact_descriptor",
     "drop_retired_descriptor_options",
     "drop_retired_window_options",
     "expand_bridging_method",
@@ -121,7 +123,7 @@ _COMPOSITION_KEYS = (
 )
 # Keys consumed by the expansion itself; they appear in neither the
 # composition nor the learned child.
-_CONSUMED_KEYS = (
+BRIDGING_OPTIONS = (
     "bridging_method",
     "bridging_truncation",
     "bridging_clamp",
@@ -170,7 +172,7 @@ _LEARNED_CHILD_KEYS = (
     "finetune_head",
     "task",
 )
-_NON_CHILD_KEYS = _COMPOSITION_KEYS + _CONSUMED_KEYS + _TRAINER_KEYS
+_NON_CHILD_KEYS = _COMPOSITION_KEYS + BRIDGING_OPTIONS + _TRAINER_KEYS
 # The routing tables are pairwise disjoint: a key has exactly one owner.
 assert not set(_LEARNED_CHILD_KEYS) & set(_NON_CHILD_KEYS)
 
@@ -314,6 +316,19 @@ def concise_bridging_options(data: dict) -> dict:
     )
 
 
+def contact_descriptor(descriptor: dict, options: dict) -> dict:
+    """Bind one contact definition to the descriptor of every task."""
+    result = descriptor.copy()
+    for name in ("clamp", "support"):
+        key = f"contact_{name}"
+        if key in descriptor and descriptor[key] != options[name]:
+            raise ValueError(
+                f"descriptor.{key} conflicts with the model's bridging_{name}."
+            )
+        result[key] = options[name]
+    return result
+
+
 def composition_pairs_for_child(parent: dict, child: dict) -> list[list[int]]:
     """Express composition exclusions in the child type order for migration checks."""
     pairs = parent.get("pair_exclude_types") or []
@@ -346,12 +361,13 @@ def resolve_sezm_pair_exclude_types(
     return pairs
 
 
-def expand_bridging_method(data: dict) -> dict:
-    """Expand the ``bridging_method`` sugar into a ``linear_ener`` config.
+def expand_bridging_method(data: dict, *, add_potential: bool = True) -> dict:
+    """Resolve the contact geometry and optional analytical energy term.
 
     A config without an active ``bridging_method`` is returned unchanged
-    (the same object, not a copy). A config with an active method is
-    deep-copied and rewritten to the canonical composition form: a
+    (the same object, not a copy). A property head shares the same descriptor
+    contacts as an energy head but has no analytical energy contribution.
+    An energy model is rewritten to the canonical composition form: a
     ``linear_ener`` model with ``weights: "sum"`` over the learned
     sub-model and an ``inner_potential`` sub-model. The exclusion lists
     move to the composition level; a top-level ``spin`` section and the
@@ -364,6 +380,8 @@ def expand_bridging_method(data: dict) -> dict:
     ----------
     data : dict
         The model section of a training config.
+    add_potential : bool
+        Whether the fitted output is an energy.
 
     Returns
     -------
@@ -389,6 +407,11 @@ def expand_bridging_method(data: dict) -> dict:
         )
     data = copy.deepcopy(data)
     options = concise_bridging_options(data)
+    if not add_potential:
+        data["descriptor"] = contact_descriptor(data["descriptor"], options)
+        return {
+            key: value for key, value in data.items() if key not in BRIDGING_OPTIONS
+        }
 
     pair_exclude_types = data.get("pair_exclude_types") or []
 

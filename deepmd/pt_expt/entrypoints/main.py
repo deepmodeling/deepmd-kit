@@ -670,26 +670,16 @@ def freeze(
     )
     m.eval()
 
-    # A graph-capable model ALWAYS freezes through the NeighborGraph lower.
-    # The dense lower is deprecated here and every DPA model is expected to be
-    # graph-capable, so "can use graph" is deliberately the whole condition --
-    # a separate "graph-required" capability would encode a distinction that
-    # stops existing. It is also load-bearing: for native spin and for an
-    # analytical bridging term no dense lower exists at all. The default
-    # resolves to it silently; only a dense lower the caller requested is
-    # overridden with a warning. Resolved HERE, before the export ABI and
-    # the default output suffix are chosen.
+    # Graph artifacts preserve the full neighborhood. A model can consume
+    # that graph eagerly without exposing the corresponding deployment ABI.
     from deepmd.pt_expt.model.graph_lower import (
-        model_uses_graph_lower,
+        model_exports_graph_lower,
     )
 
+    graph_export = model_exports_graph_lower(m)
     if lower_kind == "auto":
-        lower_kind = "graph" if model_uses_graph_lower(m) else "nlist"
-    elif lower_kind == "nlist" and model_uses_graph_lower(m):
-        # WARNING, not info: this overrides what the caller asked for, and
-        # the two lowers are not numerically identical (dpa1's graph and
-        # dense attention semantics differ by ~1e-4), so the override must
-        # be visible in the log rather than inferred from the output suffix.
+        lower_kind = "graph" if graph_export else "nlist"
+    elif lower_kind == "nlist" and graph_export:
         log.warning(
             "Requested lower_kind=%r is being OVERRIDDEN to 'graph': the "
             "dense (nlist) lower is deprecated in the pt_expt backend and "
@@ -703,25 +693,12 @@ def freeze(
 
     output = _default_output_path(output, lower_kind)
 
-    # The graph lower is opt-in and only valid for graph-eligible models
-    # (dpa1 with concat tebd, incl. attention layers and exclude_types
-    # -- the carry-all pair enumeration exports via unbacked SymInts). Fail
-    # fast with a clear message rather than emitting a broken .pt2. Enable the
-    # per-atom virial for the graph form -- it is near-free there (one extra
-    # scatter off the single shared backward).
-    do_atomic_virial = False
-    if lower_kind == "graph":
-        from deepmd.pt_expt.model.graph_lower import (
-            model_uses_graph_lower,
+    if lower_kind == "graph" and not graph_export:
+        raise ValueError(
+            "lower_kind='graph' requires a graph-eligible model with a graph "
+            "export interface."
         )
-
-        if not model_uses_graph_lower(m):
-            raise ValueError(
-                "lower_kind='graph' requires a graph-eligible model "
-                "(mixed_types and a descriptor exposing uses_graph_lower()==True, "
-                "currently dpa1 with tebd_input_mode='concat'). Use lower_kind='nlist' for this model."
-            )
-        do_atomic_virial = True
+    do_atomic_virial = lower_kind == "graph"
 
     if compress:
         from deepmd.pt_expt.entrypoints.compress import (

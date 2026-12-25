@@ -53,6 +53,18 @@ if(USE_CUDA_TOOLKIT AND DEEPMD_TORCH_HAS_CUDA)
   include(cuda_shards.cmake)
   include(dpa4/sources.cmake)
   deepmd_add_dpa4_cuda_sources(OP_SRC)
+  list(
+    APPEND
+    OP_SRC
+    train/batch.cu
+    train/engine.cc
+    train/fitting.cu
+    train/graph.cu
+    train/linear.cu
+    train/pair_index.cu
+    train/primitives.cu
+    train/program.cc
+    train/scalar_pairs.cu)
   deepmd_add_dpa4c_cuda_sources(OP_SRC)
 
   # General graph, DPA1, fitting, and long-range CUDA operators.

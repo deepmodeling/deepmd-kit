@@ -49,6 +49,8 @@ class DescriptorProfile:
     spin_width: int
     spin_mode: str
     basis: int
+    split_spec: tuple[int, ...] = ()
+    has_elec: bool = False
 
     @property
     def state_width(self) -> int:

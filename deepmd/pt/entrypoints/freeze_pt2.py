@@ -337,7 +337,7 @@ def _tune_triton_configs(model: torch.nn.Module, target_device: torch.device) ->
     if not SO2_VALUE_PATH_TRITON_AVAILABLE:
         return
     from deepmd.pt_expt.kernels.triton.sezm.sweep_tile_configs import (
-        collect_model_shape_keys,
+        collect_model_sweep_specs,
         tune_missing_configs,
     )
 
@@ -347,7 +347,7 @@ def _tune_triton_configs(model: torch.nn.Module, target_device: torch.device) ->
     if target_device.index is not None:
         torch.cuda.set_device(target_device)
 
-    shape_keys = collect_model_shape_keys(model, active_only=True)
+    shape_keys = collect_model_sweep_specs(model, active_only=True)
     registered = tune_missing_configs(
         shape_keys, level=triton_infer_level(), device=target_device
     )

@@ -199,8 +199,8 @@ def cuda_train_level() -> int:
 
     Level zero disables CUDA training kernels. Level one selects individual
     operators and accepts the Boolean spellings of the training switch.
-    Level two also selects the complete energy and force computation
-    for eligible models.
+    Level two also enables whole-model CUDA training for models whose
+    descriptor provides a training engine.
     """
     raw = os.environ.get("DP_CUDA_TRAIN", "0").strip().lower()
     if raw in _TRUE_VALUES:
@@ -304,6 +304,8 @@ def cuda_infer_level() -> int:
 def set_dpa4_export_device(model: torch.nn.Module, device: torch.device) -> None:
     """Select DPA4 kernels for the deployment device while tracing on CPU."""
     for module in model.modules():
+        if hasattr(module, "set_export_device"):
+            module.set_export_device(device)
         if hasattr(module, "_force_block_diag_matmul"):
             module._force_block_diag_matmul = device.type != "cpu"
         if hasattr(module, "_force_fused_scatter"):

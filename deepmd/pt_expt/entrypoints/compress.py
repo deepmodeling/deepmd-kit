@@ -34,7 +34,7 @@ def can_auto_compress(model: "BaseModel") -> bool:
     check = getattr(descriptor, "auto_compression_ineligibility_reason", None)
     if check is None or getattr(descriptor, "compress", False):
         return False
-    reason = check() or compressed_export_unsupported_reason(model)
+    reason = compressed_export_unsupported_reason(model) or check()
     if reason is not None:
         log.warning(
             "Automatic compression is unavailable: %s Freezing without compression.",
@@ -299,13 +299,13 @@ def compress_model(
     # ``model.json`` so ``deserialize()`` restores the compression state for the
     # Python inference path.
     from deepmd.pt_expt.model.graph_lower import (
-        model_uses_graph_lower,
+        model_exports_graph_lower,
     )
 
     # Only a measured distance is metadata; a model that never measured one
     # leaves the field out rather than carrying a placeholder.
     measured = {} if min_nbor_dist is None else {"min_nbor_dist": float(min_nbor_dist)}
-    if output.endswith(".pt2") and model_uses_graph_lower(model):
+    if output.endswith(".pt2") and model_exports_graph_lower(model):
         log.info("Re-exporting compressed graph...")
         deserialize_to_file(
             output,

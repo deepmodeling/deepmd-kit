@@ -31,6 +31,9 @@ import torch
 from deepmd.dpmodel.long_range import (
     COULOMB_CONSTANT,
 )
+from deepmd.dpmodel.long_range.latent_charge import (
+    PME_SPACING_FRACTION,
+)
 from deepmd.dpmodel.utils.neighbor_graph import (
     mesh_dims_of_cells,
 )
@@ -46,8 +49,7 @@ from deepmd.pt_expt.long_range.kernel import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not op_available(),
-    reason="the long-range operator is CUDA only",
+    not op_available(), reason="the long-range operator is not available"
 )
 
 KERNELS = {
@@ -61,10 +63,12 @@ KERNELS = {
 def _system(
     n_node: list[int], channels: int, padding: int, seed: int, offset: float
 ) -> tuple[torch.Tensor, ...]:
-    """Frames of random nodes far from the origin, with trailing padding nodes.
+    """CUDA frames of random nodes far from the origin, with trailing padding nodes.
 
     Every seventh node carries no charge, and every frame a total charge.
     """
+    if not torch.cuda.is_available():
+        pytest.skip("the pair and mesh kernel comparisons require CUDA")
     rng = np.random.default_rng(seed)
     total = sum(n_node) + padding
     coord = offset + rng.uniform(0.0, 4.0 * max(n_node) ** (1 / 3), (total, 3))
@@ -398,6 +402,32 @@ def test_mesh_orders(order: int) -> None:
     box = _cells(2, 9.0)
     actual, expected = _evaluate(system, KERNELS["sog"](), 1, box, order, 0.7)
     _assert_close(actual, expected, 1e-5)
+
+
+def test_cpu_mesh_self_energy_derivatives() -> None:
+    """A periodic mesh without spectral modes retains only the charge derivative."""
+    alpha = 0.03
+    kernel = LESKernel(alpha=alpha, precision="float64").cpu()
+    coord = torch.tensor([[0.4, 0.8, 1.2], [2.0, 1.0, 0.0]], dtype=torch.float64)
+    charge = torch.tensor([[1.0], [-1.0]], dtype=torch.float32)
+    box = 9 * torch.eye(3, dtype=torch.float64).reshape(1, 9)
+    energy, gradient, force, atom_virial, virial = latent_charge_sum(
+        coord,
+        charge,
+        torch.ones(2, dtype=torch.bool),
+        torch.tensor([2]),
+        torch.zeros(1, dtype=torch.float64),
+        kernel,
+        -1,
+        COULOMB_CONSTANT,
+        box=box,
+        spacing=PME_SPACING_FRACTION * np.pi / kernel.kspace_cutoff(),
+    )
+    contact = 2 * COULOMB_CONSTANT * alpha / np.sqrt(np.pi)
+    torch.testing.assert_close(energy, -0.5 * contact * charge.double().square())
+    torch.testing.assert_close(gradient, -contact * charge)
+    for value in (force, atom_virial, virial):
+        assert torch.count_nonzero(value) == 0
 
 
 def test_mesh_stencil_wider_than_the_axis() -> None:

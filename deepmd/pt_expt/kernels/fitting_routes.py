@@ -871,14 +871,16 @@ def _tune_network(
 
 
 def tune_fitting_routes(
-    model: torch.nn.Module, level: int, device: torch.device
+    model: torch.nn.Module,
+    level: int,
+    device: torch.device,
 ) -> None:
     """Measure the fitting routes of a compact energy model on ``device``.
 
     The routes of the energy fitting and, for a long-range module that the
     fused long-range operator evaluates, of its charge network are measured
-    one network at a time. A no-op for a model that does not take the fused
-    energy-force operator.
+    one network at a time. A no-op for a model that does not take a fused
+    fitting-routed canonical operator.
 
     Parameters
     ----------
@@ -891,10 +893,10 @@ def tune_fitting_routes(
     """
     del level
     from deepmd.pt_expt.model.graph_lower import (
-        canonical_lower_evaluator,
+        resolve_canonical_lower,
     )
 
-    if canonical_lower_evaluator(model) != "dpa4c":
+    if not resolve_canonical_lower(model, device=device).uses_fitting_routes:
         return
     for fitting, atom_bias in _measured_networks(model):
         _tune_network(model, fitting, atom_bias, device)

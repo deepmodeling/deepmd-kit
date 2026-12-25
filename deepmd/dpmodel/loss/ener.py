@@ -273,6 +273,27 @@ class EnergyLoss(Loss):
             raise RuntimeError("Huber loss is not implemented for hessian.")
 
     @property
+    def requires_force(self) -> bool:
+        """Whether any term in the objective reads Cartesian forces."""
+        return self.has_f or self.has_pf or self.relative_f is not None or self.has_gf
+
+    @property
+    def required_outputs(self) -> frozenset[str]:
+        """Model fields consumed over the complete weight schedule."""
+        outputs = set()
+        if self.has_e:
+            outputs.add("atom_energy" if self.enable_atom_ener_coeff else "energy")
+        if self.has_ae:
+            outputs.add("atom_energy")
+        if self.requires_force:
+            outputs.add("force")
+        if self.has_v:
+            outputs.add("virial")
+        if self.has_h:
+            outputs.add("hvp" if self.hvp is not None else "hessian")
+        return frozenset(outputs)
+
+    @property
     def supports_ragged_batches(self) -> bool:
         """Whether the configured terms accept a flat per-node batch axis."""
         return not (self.has_gf or (self.has_h and self.hvp is None))
@@ -295,13 +316,19 @@ class EnergyLoss(Loss):
         ``rmse`` entry is :math:`\sqrt{L}` for the fully weighted objective,
         including all enabled prefactors and any configured Huber terms.
         """
-        energy = model_dict["energy"]
-        xp = array_api_compat.array_namespace(energy)
+        energy = model_dict.get("energy")
+        reference = energy
+        if reference is None:
+            # A derivative-only or per-atom objective has no frame energy.
+            reference = next(
+                model_dict[key]
+                for key in sorted(self.required_outputs)
+                if key in model_dict
+            )
+        xp = array_api_compat.array_namespace(reference)
         frame_mask = label_dict.get("frame_mask")
 
-        force_required = (
-            self.has_f or self.has_pf or self.relative_f is not None or self.has_gf
-        )
+        force_required = self.requires_force
         if self.has_e:
             energy_hat = label_dict["energy"]
             find_energy = label_dict.get("find_energy", 0.0)
@@ -337,7 +364,7 @@ class EnergyLoss(Loss):
         # information on its flat node axis, with ``n_node`` defining the
         # frame segments.
         maskf = (
-            xp.astype(model_dict["mask"], energy.dtype)
+            xp.astype(model_dict["mask"], reference.dtype)
             if "mask" in model_dict
             else None
         )
@@ -349,7 +376,7 @@ class EnergyLoss(Loss):
             n_node = model_dict["n_node"]
             _nf = n_node.shape[0]
             if maskf is None:
-                included_n_node = xp.astype(n_node, energy.dtype)
+                included_n_node = xp.astype(n_node, reference.dtype)
             else:
                 frame_id = frame_id_from_n_node(n_node, n_total=maskf.shape[0])
                 included_n_node = segment_sum(xp.reshape(maskf, (-1,)), frame_id, _nf)
@@ -1054,7 +1081,7 @@ class EnergyLoss(Loss):
                     high_prec=True,
                 )
             )
-        if self.has_f or self.has_pf or self.relative_f is not None or self.has_gf:
+        if self.requires_force:
             label_requirement.append(
                 DataRequirementItem(
                     "force",

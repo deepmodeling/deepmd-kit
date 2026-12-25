@@ -352,3 +352,114 @@ def test_graph_pt2_deepeval_aparam(tmp_path) -> None:
         atol=1e-10,
         err_msg="energy (graph .pt2 + aparam vs eager dense)",
     )
+
+
+def test_graph_evaluator_physical_frame_counts() -> None:
+    """Host-side padding detection reuses ``n_node`` when unpadded and counts real atoms otherwise."""
+    from deepmd.pt_expt.infer.deep_eval import DeepEval as PtExptDeepEval
+    from deepmd.pt_expt.infer.graph_eval import (
+        GraphEvaluator,
+    )
+
+    cpu = torch.device("cpu")
+    assert (
+        GraphEvaluator._physical_frame_counts(
+            np.array([0, 1, 2], dtype=np.int64), 2, cpu
+        )
+        is None
+    )
+    assert (
+        GraphEvaluator._physical_frame_counts(
+            np.array([[0, 1], [2, 0]], dtype=np.int64), 2, cpu
+        )
+        is None
+    )
+    assert (
+        GraphEvaluator._physical_frame_counts(np.array([], dtype=np.int64), 1, cpu)
+        is None
+    )
+    tiled = GraphEvaluator._physical_frame_counts(
+        np.array([0, 1, -1, 2], dtype=np.int64), 3, cpu
+    )
+    assert tiled is not None and torch.equal(
+        tiled, torch.tensor([3, 3, 3], dtype=torch.int64)
+    )
+    ragged_pad = GraphEvaluator._physical_frame_counts(
+        np.array([[0, 1, -1, 2], [0, -1, -1, 1]], dtype=np.int64), 2, cpu
+    )
+    assert ragged_pad is not None and torch.equal(
+        ragged_pad, torch.tensor([3, 2], dtype=torch.int64)
+    )
+
+    def make_evaluator(*, reads_global: bool) -> PtExptDeepEval:
+        ev = object.__new__(PtExptDeepEval)
+        ev.metadata = {
+            "lower_input_kind": "graph",
+            "graph_reads_n_global": reads_global,
+            "dim_fparam": 0,
+            "dim_aparam": 0,
+            "dim_chg_spin": 0,
+        }
+        ev._device = cpu
+        ev._model = None
+        ev.model_path = None
+        ev._type_map = ["O", "H"]
+        ev._rcut = 3.0
+        ev._neighbor_graph_method = "dense"
+        ev._single_builder = "dense"
+        ev._charge_state_fold = None
+        ev._is_pt2 = False
+        return ev
+
+    coords = np.array(
+        [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [5.0, 5.0, 5.0]],
+            [[0.1, 0.0, 0.0], [1.1, 0.0, 0.0], [0.1, 1.0, 0.0], [5.1, 5.0, 5.0]],
+        ],
+        dtype=np.float64,
+    )
+    ev = make_evaluator(reads_global=True)
+
+    unpadded_inputs, _, _ = ev._prepare_graph_inputs(
+        coords[:, :3],
+        None,
+        np.array([0, 1, 0], dtype=np.int64),
+        None,
+        None,
+        None,
+    )
+    assert unpadded_inputs[-1] is unpadded_inputs[1]
+    assert torch.equal(unpadded_inputs[-1], torch.tensor([3, 3], dtype=torch.int64))
+
+    padded_1d, _, _ = ev._prepare_graph_inputs(
+        coords,
+        None,
+        np.array([0, 1, 0, -1], dtype=np.int64),
+        None,
+        None,
+        None,
+    )
+    assert torch.equal(padded_1d[1], torch.tensor([4, 4], dtype=torch.int64))
+    assert torch.equal(padded_1d[-1], torch.tensor([3, 3], dtype=torch.int64))
+
+    padded_2d, _, _ = ev._prepare_graph_inputs(
+        coords,
+        None,
+        np.array([[0, 1, 0, -1], [0, -1, 1, -1]], dtype=np.int64),
+        None,
+        None,
+        None,
+    )
+    assert torch.equal(padded_2d[1], torch.tensor([4, 4], dtype=torch.int64))
+    assert torch.equal(padded_2d[-1], torch.tensor([3, 2], dtype=torch.int64))
+
+    ev_no_global = make_evaluator(reads_global=False)
+    plain_inputs, _, _ = ev_no_global._prepare_graph_inputs(
+        coords,
+        None,
+        np.array([[0, 1, 0, -1], [0, -1, 1, -1]], dtype=np.int64),
+        None,
+        None,
+        None,
+    )
+    assert len(plain_inputs) == len(padded_2d) - 1

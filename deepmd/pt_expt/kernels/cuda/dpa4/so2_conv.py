@@ -16,7 +16,7 @@ Supported configuration
 ``mmax == 1``, degree 1 to 6, focus width 32 or 64, one attention head, any
 focus-stream count, an attention layout matching the value stream, two or more
 mixing layers with an identity final layer, and a radial mixer that is either
-absent or ``degree_channel`` of any rank. The kernels are templated on degree
+absent or ``degree_channel`` of positive rank. The kernels are templated on degree
 and focus width only; every other dimension is a runtime argument. A bridged
 model reaches the kernels unchanged, because its contact clamp acts on the edge
 lengths before the envelope and the radial features are built.
@@ -45,6 +45,11 @@ Usage and pitfalls
 * Cross-focus competition scales the finished weight outside the softmax, so it
   rides through the kernel as an optional per-``(edge, focus)`` multiplier and
   the backward splits its cotangent from the raw softmax weight.
+* A two-source block (``two_source_message``) gathers
+  ``x[src] + destination_message[dst]`` for every edge through the separate
+  operator ``deepmd::dpa4_so2_conv_dual``, whose backward also returns the
+  destination cotangent; the one-sided schema recorded by frozen models is
+  unchanged.
 """
 
 from __future__ import (
@@ -63,8 +68,13 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
 )
 
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    destination_operand,
+)
+
 __all__ = [
     "SO2ConvCuda",
+    "dual_op_available",
     "ensure_registered",
     "make_cuda_so2_conv",
     "op_available",
@@ -234,6 +244,12 @@ def runs_op_available() -> bool:
     return isinstance(op, torch._ops.OpOverloadPacket)
 
 
+def dual_op_available() -> bool:
+    """Whether the two-source form ``deepmd::dpa4_so2_conv_dual`` is loaded."""
+    op = getattr(torch.ops.deepmd, "dpa4_so2_conv_dual", None)
+    return isinstance(op, torch._ops.OpOverloadPacket)
+
+
 def _runs_fake(
     quat: torch.Tensor,
     mono_coeff: torch.Tensor,
@@ -349,7 +365,45 @@ def _backward_fake(
     )
 
 
-def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple) -> None:
+def _dual_forward_fake(
+    x: torch.Tensor, x_dst: torch.Tensor, *rest: Any
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    del x_dst
+    return _forward_fake(x, *rest)
+
+
+def _dual_backward_fake(
+    grad_out: torch.Tensor,
+    z_all: torch.Tensor,
+    x: torch.Tensor,
+    x_dst: torch.Tensor,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    src_order: torch.Tensor,
+    src_rowptr: torch.Tensor,
+    dst_order: torch.Tensor,
+    dst_rowptr: torch.Tensor,
+    *rest: Any,
+) -> tuple[torch.Tensor, ...]:
+    del dst_order, dst_rowptr
+    g_x, g_runs, g_kc, g_alpha = _backward_fake(
+        grad_out, z_all, x, src, dst, src_order, src_rowptr, *rest
+    )
+    return g_x, torch.empty_like(x_dst), g_runs, g_kc, g_alpha
+
+
+def _save_context(
+    ctx: Any,
+    inputs: tuple[Any, ...],
+    output: tuple,
+    destination: tuple[Any, Any, Any],
+) -> None:
+    """Save what the backward of either operator form reads.
+
+    ``inputs`` follows the one-sided schema; ``destination`` holds the
+    destination operand and its CSR view of a two-source call, or three
+    ``None`` entries.
+    """
     (
         x,
         src,
@@ -379,6 +433,7 @@ def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple) -> None:
     ) = inputs
     del dst_order, dst_rowptr, null_logit, rad0
     ctx.save_for_backward(
+        *destination,
         output[1],
         output[2],
         output[3],
@@ -407,11 +462,26 @@ def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple) -> None:
     ctx.set_materialize_grads(False)
 
 
-def _backward(
-    ctx: Any, grad_out: torch.Tensor, grad_alpha: Any, grad_pre: Any, grad_z: Any
-) -> tuple:
-    del grad_alpha, grad_pre, grad_z
+def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple) -> None:
+    _save_context(ctx, inputs, output, (None, None, None))
+
+
+def _dual_setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple) -> None:
+    x, x_dst, src, dst, dst_order, dst_rowptr, *rest = inputs
+    _save_context(
+        ctx,
+        (x, src, dst, dst_order, dst_rowptr, *rest),
+        output,
+        (x_dst, dst_order, dst_rowptr),
+    )
+
+
+def _input_cotangents(ctx: Any, grad_out: torch.Tensor) -> dict[str, Any]:
+    """Cotangents of every differentiable input of either operator form."""
     (
+        x_dst,
+        dst_order,
+        dst_rowptr,
         alpha,
         pre_gate,
         z_all,
@@ -435,27 +505,30 @@ def _backward(
         rescale,
     ) = ctx.saved_tensors
     grad_out = grad_out.contiguous()
-    g_x, g_runs, g_kc, g_weight = torch.ops.deepmd.dpa4_so2_conv_backward(
-        grad_out,
-        z_all,
-        x,
-        src,
-        dst,
-        src_order,
-        src_rowptr,
-        runs,
-        kc,
-        cb,
-        w0,
-        w1,
-        gw,
-        alpha,
-        head_gate,
-        rescale,
-        ctx.lmax,
-        ctx.focus_dim,
-        ctx.rank,
-    )
+    shared = (runs, kc, cb, w0, w1, gw, alpha, head_gate, rescale)
+    statics = (ctx.lmax, ctx.focus_dim, ctx.rank)
+    if x_dst is None:
+        g_x, g_runs, g_kc, g_weight = torch.ops.deepmd.dpa4_so2_conv_backward(
+            grad_out, z_all, x, src, dst, src_order, src_rowptr, *shared, *statics
+        )
+        g_x_dst = None
+    else:
+        g_x, g_x_dst, g_runs, g_kc, g_weight = (
+            torch.ops.deepmd.dpa4_so2_conv_dual_backward(
+                grad_out,
+                z_all,
+                x,
+                x_dst,
+                src,
+                dst,
+                src_order,
+                src_rowptr,
+                dst_order,
+                dst_rowptr,
+                *shared,
+                *statics,
+            )
+        )
 
     # === Step 1. Head-gate cotangent, a node-level reduction ===
     n_node, n_focus, n_head = head_gate.shape
@@ -507,33 +580,63 @@ def _backward(
         torch.zeros_like(env_flat),
     ).reshape(env.shape)
 
-    return (
-        g_x,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        g_runs,
-        g_kc,
-        None,
-        None,
-        None,
-        None,
-        g_q.reshape(q.shape),
-        g_k.reshape(k.shape),
-        None,
-        None,
-        g_env,
-        g_rad0,
-        g_fscale,
-        g_head_gate,
-        None,
-        None,
-        None,
-        None,
-    )
+    return {
+        "x": g_x,
+        "x_dst": g_x_dst,
+        "runs": g_runs,
+        "kc": g_kc,
+        "q": g_q.reshape(q.shape),
+        "k": g_k.reshape(k.shape),
+        "env": g_env,
+        "rad0": g_rad0,
+        "fscale": g_fscale,
+        "head_gate": g_head_gate,
+    }
+
+
+# Input names of the one-sided operator schema, in order.
+_INPUT_NAMES = (
+    "x",
+    "src",
+    "dst",
+    "dst_order",
+    "dst_rowptr",
+    "src_order",
+    "src_rowptr",
+    "runs",
+    "kc",
+    "cb",
+    "w0",
+    "w1",
+    "gw",
+    "q",
+    "k",
+    "logit_w",
+    "null_logit",
+    "env",
+    "rad0",
+    "fscale",
+    "head_gate",
+    "rescale",
+    "lmax",
+    "focus_dim",
+    "rank",
+)
+# The two-source schema inserts its destination operand after ``x``.
+_DUAL_INPUT_NAMES = ("x", "x_dst", *_INPUT_NAMES[1:])
+
+
+def _backward(ctx: Any, grad_out: torch.Tensor, *aux: Any) -> tuple:
+    # ``alpha``, ``pre_gate`` and ``z_all`` are auxiliary outputs.
+    del aux
+    grads = _input_cotangents(ctx, grad_out)
+    return tuple(grads.get(name) for name in _INPUT_NAMES)
+
+
+def _dual_backward(ctx: Any, grad_out: torch.Tensor, *aux: Any) -> tuple:
+    del aux
+    grads = _input_cotangents(ctx, grad_out)
+    return tuple(grads.get(name) for name in _DUAL_INPUT_NAMES)
 
 
 @cache
@@ -544,6 +647,16 @@ def _register_ops() -> None:
     torch.library.register_autograd(
         "deepmd::dpa4_so2_conv", _backward, setup_context=_setup_context
     )
+    if dual_op_available():
+        torch.library.register_fake("deepmd::dpa4_so2_conv_dual")(_dual_forward_fake)
+        torch.library.register_fake("deepmd::dpa4_so2_conv_dual_backward")(
+            _dual_backward_fake
+        )
+        torch.library.register_autograd(
+            "deepmd::dpa4_so2_conv_dual",
+            _dual_backward,
+            setup_context=_dual_setup_context,
+        )
     torch.library.register_fake("deepmd::dpa4_wigner_runs")(_runs_fake)
     torch.library.register_fake("deepmd::dpa4_wigner_runs_backward")(
         _runs_backward_fake
@@ -672,7 +785,11 @@ class SO2ConvCuda:
         return self._runs.edge_runs(edge_cache)
 
     def radial_features(self, radial_feat: torch.Tensor) -> torch.Tensor:
-        """Project the per-edge radial features as in the reference path."""
+        """Project the per-edge radial features, as the reference path does.
+
+        Precomposed coefficients with shape (E, n_kc + C_wide) come from a
+        block without the hidden projection and pass through unchanged.
+        """
         conv = self._conv
         if conv.radial_hidden_proj is not None:
             return conv.radial_hidden_proj(radial_feat)
@@ -680,26 +797,36 @@ class SO2ConvCuda:
 
     def _degree_kernel(
         self, rad_feat: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the compact per-edge degree kernel and its channel basis.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the compact per-edge degree kernel, its channel basis and the l = 0 features.
 
         Parameters
         ----------
         rad_feat : torch.Tensor
-            Projected radial features with shape (E, lmax+1, C_wide).
+            Projected radial features with shape (E, lmax+1, C_wide), or the
+            precomposed coefficients with shape (E, n_kc + C_wide) (see
+            :func:`~deepmd.pt_expt.kernels.triton.sezm.so2_value_path.split_precomposed_radial`).
 
         Returns
         -------
         tuple of torch.Tensor
-            The compact kernel with shape (E, kc_len) and the channel basis with
-            shape (rank, C_wide). Without a mixer the kernel is the radial
-            feature itself and the basis is a placeholder.
+            The compact kernel with shape (E, kc_len), the channel basis with
+            shape (rank, C_wide) and the ``l = 0`` radial features with shape
+            (E, C_wide). Without a mixer the kernel is the radial feature
+            itself and the basis is a placeholder.
         """
         mixer = self._conv.radial_degree_mixer
+        if rad_feat.ndim == 2:
+            from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
+                split_precomposed_radial,
+            )
+
+            kc, rad_l0 = split_precomposed_radial(self._conv, rad_feat)
+            return kc, mixer.channel_basis.reshape(self._rank, -1), rad_l0[:, 0, :]
         if mixer is None:
-            return rad_feat.flatten(1), rad_feat.new_zeros(1)
+            return rad_feat.flatten(1), rad_feat.new_zeros(1), rad_feat[:, 0, :]
         kc = torch.matmul(rad_feat.flatten(1), mixer.weight)
-        return kc, mixer.channel_basis.reshape(self._rank, -1)
+        return kc, mixer.channel_basis.reshape(self._rank, -1), rad_feat[:, 0, :]
 
     def prepare_inference_weights(self) -> None:
         """Store both immutable reduction-vector layouts before CPU tracing."""
@@ -746,8 +873,9 @@ class SO2ConvCuda:
     def _focus_scale(
         self,
         x: torch.Tensor,
+        x_dst: torch.Tensor | None,
         edge_cache: Any,
-        rad_feat: torch.Tensor,
+        rad_l0: torch.Tensor,
         kc: torch.Tensor,
         cb: torch.Tensor,
     ) -> torch.Tensor:
@@ -757,7 +885,8 @@ class SO2ConvCuda:
         feature, which the fused operator computes internally. Reconstructing
         just that row costs one ``m = 0`` rotation, which is cheap next to the
         stack but not free; a dedicated kernel would avoid the gathered node
-        feature it materializes.
+        feature it materializes. A two-source message adds the destination
+        rows ``x_dst[dst]`` to the gathered source rows.
         """
         conv = self._conv
         lmax, cf = conv.lmax, conv.so2_focus_dim
@@ -767,9 +896,12 @@ class SO2ConvCuda:
         # descriptor; the rows up to this block's degree vanish beyond its
         # (lmax + 1)^2 columns, which match the node features it reads.
         d_m0 = edge_cache.D_full[:, rows, : n_deg * n_deg]  # (E, lmax+1, D)
-        x_local = torch.bmm(d_m0, x.index_select(0, edge_cache.src))  # (E, L+1, C_wide)
+        x_edge = x.index_select(0, edge_cache.src)  # (E, D, C_wide)
+        if x_dst is not None:
+            x_edge = x_edge + x_dst.index_select(0, edge_cache.dst)
+        x_local = torch.bmm(d_m0, x_edge)  # (E, L+1, C_wide)
         if self._rank == 0:
-            scalar = x_local[:, 0, :] * rad_feat[:, 0, :]  # (E, C_wide)
+            scalar = x_local[:, 0, :] * rad_l0  # (E, C_wide)
         else:
             slots = [i * n_deg for i in range(n_deg)]
             kernel_slots = n_deg * n_deg + lmax * lmax
@@ -799,9 +931,12 @@ class SO2ConvCuda:
             Node features with shape (N, D, C_wide) after pre-focus mixing.
         edge_cache : Any
             Precomputed edge cache, providing ``src``, ``dst``, ``edge_quat``,
-            ``edge_env`` and the CSR cache.
+            ``edge_env``, the CSR cache and, for a two-source block, the
+            destination operand ``destination_message`` with shape
+            (N, D, C_wide).
         rad_feat : torch.Tensor
-            Projected radial features with shape (E, lmax+1, C_wide).
+            Projected radial features with shape (E, lmax+1, C_wide), or the
+            precomposed coefficients with shape (E, n_kc + C_wide).
         q_node : torch.Tensor
             Attention queries with shape (N, F, Cf).
         k_node : torch.Tensor
@@ -817,9 +952,10 @@ class SO2ConvCuda:
         ensure_registered()
         conv = self._conv
         n_node = x.shape[0]
-        kc, cb = self._degree_kernel(rad_feat)
+        x_dst = destination_operand(conv, edge_cache)
+        kc, cb, rad_l0 = self._degree_kernel(rad_feat)
         if self._compete:
-            fscale = self._focus_scale(x, edge_cache, rad_feat, kc, cb)  # (E, F)
+            fscale = self._focus_scale(x, x_dst, edge_cache, rad_l0, kc, cb)
         else:
             fscale = x.new_empty(0)
         w0, w1, gw = self._pack_weights()
@@ -840,8 +976,15 @@ class SO2ConvCuda:
             torch.nn.functional.softplus(conv.adamw_attn_z_bias_raw) + float(conv.eps)
         ).reshape(conv.n_focus, conv.n_atten_head)
         logit_w = conv.adamw_attn_logit_w.permute(1, 0, 2).contiguous()  # (F, Cf, H)
-        out, _, _, _ = torch.ops.deepmd.dpa4_so2_conv(
-            x.contiguous(),
+        # A two-source block runs the operator form that adds the destination
+        # rows; the one-sided form keeps the schema of frozen models.
+        if x_dst is None:
+            op, operands = torch.ops.deepmd.dpa4_so2_conv, (x.contiguous(),)
+        else:
+            op = torch.ops.deepmd.dpa4_so2_conv_dual
+            operands = (x.contiguous(), x_dst.contiguous())
+        out, _, _, _ = op(
+            *operands,
             edge_cache.src,
             edge_cache.dst,
             *csr,
@@ -856,7 +999,7 @@ class SO2ConvCuda:
             logit_w,
             null_logit,
             edge_cache.edge_env.reshape(-1).contiguous(),
-            rad_feat[:, 0, :].contiguous(),
+            rad_l0.contiguous(),
             fscale,
             head_gate.contiguous(),
             conv.rotate_inv_rescale_full,
@@ -890,9 +1033,9 @@ def _is_supported(conv: Any) -> bool:
         and not conv.layer_scale
         and not conv.edge_cartesian
         and conv.so2_linears[0].weight_m0.dtype is torch.float32
-        # A ``degree`` mixer shares one kernel across channels, a layout the
-        # compact per-edge buffer does not express.
-        and (mixer is None or mixer.mode == "degree_channel")
+        # The fused layout contracts a compact kernel with a channel basis.
+        # Rank zero denotes a full matrix in a degree-channel mixer.
+        and (mixer is None or (mixer.mode == "degree_channel" and mixer.rank > 0))
         and all(type(norm).__name__ == "Identity" for norm in conv.so2_inter_norms)
         and all(linear.bias0 is None for linear in conv.so2_linears)
         and all(
@@ -969,7 +1112,8 @@ def _profitable(conv: Any) -> bool:
     ):
         # On low-ridge GPUs (low FP32 SIMT throughput per byte of DRAM
         # bandwidth), the tuned two-layer parity Triton stack is faster than
-        # the SIMT CUDA kernel at L=1, Cf=32 with one focus.
+        # the SIMT CUDA kernel at L=1, Cf=32, one focus for both single- and
+        # two-source blocks.
         budget = min(budget, 7 * 32**2 - 1)
     return per_layer * conv.n_focus <= budget
 
@@ -998,5 +1142,9 @@ def make_cuda_so2_conv(conv: Any) -> SO2ConvCuda | None:
         otherwise ``None``, and the caller keeps the Triton or reference path.
     """
     if not op_available() or not _is_supported(conv) or not _profitable(conv):
+        return None
+    # A library predating the two-source form cannot add the destination
+    # rows, so a two-source block stays on the narrower paths.
+    if getattr(conv, "two_source_message", False) and not dual_op_available():
         return None
     return SO2ConvCuda(conv)

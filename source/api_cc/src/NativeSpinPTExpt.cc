@@ -358,14 +358,11 @@ void NativeSpinPTExpt::init(const std::string& model,
           std::to_string(dfparam) + ", dim_aparam=" + std::to_string(daparam) +
           "; freeze it with the graph lower instead.");
     }
-    // What the compact lower reads beyond the destination-major graph, as the
-    // archive records it: the source CSR on every call, and the reverse of
-    // every edge.
-    canonical_requires_source_csr_ =
-        metadata["canonical_requires_source_csr"].as_bool();
-    canonical_requires_reciprocal_ =
-        metadata["canonical_requires_reciprocal"].as_bool();
   }
+  const auto canonical_meta = ptexpt::read_canonical_metadata(
+      metadata, canonical_abi_, /*long_range=*/false);
+  canonical_requires_source_csr_ = canonical_meta.requires_source_csr;
+  canonical_requires_reciprocal_ = canonical_meta.requires_reciprocal;
   // The per-atom virial is a structural part of the host contract, whose paths
   // reduce it into the global virial; the device-resident entry point returns
   // it whenever it is requested.
@@ -529,6 +526,11 @@ void NativeSpinPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
   // constants without opening a second failure point.
   const std::lock_guard<std::recursive_mutex> state_lock(evaluation_mutex_);
   std::vector<double> next_charge_spin(charge_spin);
+  // Both folded constants and the explicit condition belong to the replay
+  // generation. All ranks retire it before submitting the next evaluation.
+  if (canonical_execution_) {
+    translate_error([&] { canonical_execution_->invalidate(); });
+  }
   if (charge_state_fold_) {
     translate_error([&] {
       // Evaluations still in flight on a caller's stream, and a captured
@@ -537,9 +539,6 @@ void NativeSpinPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
       // fold therefore waits for the device on both sides.
       if (gpu_enabled) {
         ptexpt::synchronize_device(gpu_id);
-      }
-      if (canonical_execution_) {
-        canonical_execution_->invalidate();
       }
       charge_state_fold_->apply(charge_spin,
                                 gpu_enabled
@@ -1440,8 +1439,6 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
         "archive declares the NeighborGraph lower, which the host entry "
         "points serve.");
   }
-  const bool reads_halo = canonical_graph_requires_halo();
-  ptexpt::check_canonical_halo(halo, reads_halo, nloc, nall_nodes);
   if (!gpu_enabled) {
     throw deepmd::deepmd_exception(
         "compute_canonical_graph_gpu requires a CUDA device.");
@@ -1461,6 +1458,12 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
         "A canonical engine step requires a stream, "
         "consumer and nonempty layout key.");
   }
+  // Further blocks read incoming features. A local model can instead
+  // use the exchange exclusively to return both force fields.
+  const bool reads_halo = canonical_graph_requires_halo();
+  const ptexpt::CanonicalSubmission submission(halo, step, d_atom_virial);
+  ptexpt::check_canonical_halo(halo, reads_halo, nloc, nall_nodes,
+                               submission.fold_force);
   if ((!step && (!d_force || !d_force_mag || (nloc > 0 && !d_atom_energy))) ||
       !d_atype || !d_source || !d_edge_vec || !d_destination_row_ptr ||
       !d_spin) {
@@ -1509,7 +1512,7 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
     auto& execution = *canonical_execution_;
     execution.acquire();
     execution.prepare_species(request, condition_generation_);
-    execution.prepare(!reads_halo, nloc, nall_nodes, stream, opt_i64);
+    execution.prepare(halo == nullptr, nloc, nall_nodes, stream, opt_i64);
     const auto rows = execution.rows;
     const auto* exchange = halo
                                ? &execution.prepare_halo(*halo, device, world,
@@ -1521,6 +1524,8 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
     auto& program =
         planner_ ? planner_->select(*loader, gpu_id, nall_nodes, edge_storage)
                  : *loader;
+    execution.prepare_workspace(&program, nall_nodes, edge_storage, gpu_id,
+                                halo && halo->nswap, d_destination_row_ptr);
     // The tensors over the caller's buffers are built inside the evaluation,
     // which a replay skips: wrapping a device buffer queries the driver for
     // the device that holds it.
@@ -1562,18 +1567,24 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
                          : d_virial    ? LocalNodeExtent::Virial::Global
                                        : LocalNodeExtent::Virial::None;
       const LocalNodeExtent extent(inputs.n_local.data_ptr(),
-                                   execution.domain() ? rows : nall_nodes,
-                                   tally, &execution.species);
+                                   reads_halo ? nall_nodes : rows, tally,
+                                   &execution.species);
+      const CanonicalWorkspace::Binding storage(inputs.n_local.data_ptr(),
+                                                &execution.workspace);
       std::map<std::string, torch::Tensor> output;
       extract_outputs(output,
                       run_model_canonical(
                           inputs, spin, canonical_charge_spin_, world,
                           exchange ? *exchange : ptexpt::empty_halo(device)));
       execution.deliver(step, output, nall_nodes, d_atom_energy, d_force,
-                        d_virial, d_atom_virial, nullptr, d_force_mag);
+                        d_virial, d_atom_virial,
+                        submission.fold_force ? exchange : nullptr,
+                        d_force_mag);
     };
     if (!execution.can_replay(nloc, nall_nodes, halo)) {
-      evaluate();
+      if (!submission.retry || !submission.retry->overflow()) {
+        evaluate();
+      }
     } else {
       auto key =
           execution.key(d_atom_energy, d_force, d_virial, d_atom_virial,
@@ -1582,9 +1593,10 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
       key.push_back(ptexpt::address_key(d_force_mag));
       key.insert(key.end(),
                  {ptexpt::address_key(d_spin), ptexpt::address_key(&program),
-                  condition_generation_, ptexpt::address_key(stream)});
+                  condition_generation_, ptexpt::address_key(stream),
+                  step && step->fill, submission.fold_force});
       execution.run(std::move(key), nall_nodes, edge_storage, index_width,
-                    gpu_id, evaluate, step, halo);
+                    gpu_id, evaluate, step, halo, submission.retry);
     }
     execution.copy_energy(d_atom_energy, nloc);
     execution.finish(stream, gpu_id);

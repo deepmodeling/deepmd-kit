@@ -129,6 +129,59 @@ def _smallest_distinct(
     return xp.reshape(xp.take(values, xp.reshape(slots, (-1,))), (n_rows, count))
 
 
+def covalent_pair_distances(type_map: list[str]) -> np.ndarray:
+    """Tabulate the fixed covalent distance scale of each ordered pair.
+
+    Parameters
+    ----------
+    type_map : list[str]
+        Element symbols of the types.
+
+    Returns
+    -------
+    np.ndarray
+        Edges with shape ``(T + 1, T + 1)`` in Å, in float64: the covalent
+        bond length of every pair of real types, :data:`PADDING_EDGE` on the
+        row and column of the padding type ``T``.
+    """
+    radius = covalent_radii_from_type_map(type_map)
+    ntypes = radius.shape[0]
+    edges = np.full((ntypes + 1, ntypes + 1), PADDING_EDGE, dtype=np.float64)
+    edges[:ntypes, :ntypes] = radius[:, None] + radius[None, :]
+    return edges
+
+
+def contact_pair_index(center_type: Array, neighbor_type: Array, ntypes: int) -> Array:
+    """Flat index ``center * (T + 1) + neighbor`` of every edge's type pair.
+
+    Types outside ``[0, T)``, the padding conventions of the different
+    neighbor graphs, address the padding row.
+
+    Parameters
+    ----------
+    center_type : Array
+        Type of the center atom of every edge, with shape (E,).
+    neighbor_type : Array
+        Type of the neighbor atom of every edge, with shape (E,).
+    ntypes : int
+        Number of real atom types.
+
+    Returns
+    -------
+    Array
+        Pair indices with shape (E,) in int64.
+    """
+    xp = array_api_compat.array_namespace(center_type)
+    stride = ntypes + 1
+
+    def row(types: Array) -> Array:
+        types = xp.astype(types, xp.int64)
+        valid = (types >= 0) & (types < ntypes)
+        return xp.where(valid, types, xp.full_like(types, ntypes))
+
+    return row(center_type) * stride + row(neighbor_type)
+
+
 class ContactClamp(NativeOP):
     r"""Freeze the pair separations a learned model reads below its data edges.
 
@@ -181,55 +234,11 @@ class ContactClamp(NativeOP):
                 f"the smallest block cutoff {rcut} Å; enlarge `rcut`."
             )
 
-    @staticmethod
-    def initial_edges(type_map: list[str]) -> np.ndarray:
-        """Tabulate the edge every pair of types starts from.
-
-        Parameters
-        ----------
-        type_map : list[str]
-            Element symbols of the types.
-
-        Returns
-        -------
-        np.ndarray
-            Edges with shape ``(T + 1, T + 1)`` in Å, in float64: the covalent
-            bond length of every pair of real types, :data:`PADDING_EDGE` on the
-            row and column of the padding type ``T``.
-        """
-        radius = covalent_radii_from_type_map(type_map)
-        ntypes = radius.shape[0]
-        edges = np.full((ntypes + 1, ntypes + 1), PADDING_EDGE, dtype=np.float64)
-        edges[:ntypes, :ntypes] = radius[:, None] + radius[None, :]
-        return edges
+    initial_edges = staticmethod(covalent_pair_distances)
 
     def pair_index(self, center_type: Array, neighbor_type: Array) -> Array:
-        """Flat index ``center * (T + 1) + neighbor`` of every edge's type pair.
-
-        Types outside ``[0, T)``, the padding conventions of the different
-        neighbor graphs, address the padding row.
-
-        Parameters
-        ----------
-        center_type : Array
-            Type of the center atom of every edge, with shape (E,).
-        neighbor_type : Array
-            Type of the neighbor atom of every edge, with shape (E,).
-
-        Returns
-        -------
-        Array
-            Pair indices with shape (E,) in int64.
-        """
-        xp = array_api_compat.array_namespace(center_type)
-        stride = self.ntypes + 1
-
-        def row(types: Array) -> Array:
-            types = xp.astype(types, xp.int64)
-            valid = (types >= 0) & (types < self.ntypes)
-            return xp.where(valid, types, xp.full_like(types, self.ntypes))
-
-        return row(center_type) * stride + row(neighbor_type)
+        """Index the contact record with ordered type pairs."""
+        return contact_pair_index(center_type, neighbor_type, self.ntypes)
 
     def call(self, distance: Array, center_type: Array, neighbor_type: Array) -> Array:
         """Map pair separations to the separations the learned part reads.

@@ -5,6 +5,7 @@ import copy
 import dataclasses
 import functools
 import json
+import logging
 import math
 import os
 import pathlib
@@ -4169,7 +4170,9 @@ def test_a_fitting_route_table_routes_the_network() -> None:
     }
 
 
-def _route_model(compressed: bool = True) -> Any:
+def _route_model(
+    compressed: bool = True, *, n_blocks: int = 1, resnet_dt: bool = False
+) -> Any:
     """Return a DPA4C energy model whose fitting has a hidden width of 192."""
     from deepmd.pt_expt.model.get_model import (
         get_model,
@@ -4182,6 +4185,7 @@ def _route_model(compressed: bool = True) -> Any:
                 "descriptor": {
                     "type": "dpa4c",
                     "rcut": 4.0,
+                    "n_blocks": n_blocks,
                     "channels": 8,
                     "lmax": 2,
                     "n_radial": 8,
@@ -4193,7 +4197,7 @@ def _route_model(compressed: bool = True) -> Any:
                     "neuron": [192, 192, 192],
                     "activation_function": "silu",
                     "precision": "float32",
-                    "resnet_dt": False,
+                    "resnet_dt": resnet_dt,
                     "seed": 3,
                 },
             }
@@ -4317,6 +4321,51 @@ def test_the_measured_routes_reach_the_frozen_program(tmp_path: pathlib.Path) ->
         },
         "rules": {"literals": [None], "kernels": ["fused"]},
     }
+
+
+@_GPU
+def test_canonical_freeze_autotune_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed benchmark preserves the default routes without hiding an unsupported fitting."""
+    from unittest.mock import (
+        Mock,
+    )
+
+    from deepmd.pt_expt.kernels import (
+        fitting_routes,
+    )
+    from deepmd.pt_expt.utils import (
+        env,
+        serialization,
+    )
+    from deepmd.pt_expt.utils.canonical_graph import (
+        CANONICAL_LOWER_KIND,
+    )
+
+    monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
+    monkeypatch.setattr(fitting_routes, "_ROUTE_TABLES", {})
+    tune = Mock(side_effect=RuntimeError("fitting benchmark unavailable"))
+    monkeypatch.setattr(fitting_routes, "_tune_network", tune)
+    model = _route_model()
+    _require_cuda_shape(model.get_descriptor())
+    with caplog.at_level(logging.WARNING, logger="deepmd.pt_expt.kernels.autotune"):
+        traced = serialization._trace_and_export(
+            {"model": model.serialize()}, lower_kind=CANONICAL_LOWER_KIND, aoti=True
+        )
+    tune.assert_called_once()
+    assert "graph_fitting_routes" in caplog.text
+    assert not fitting_routes._ROUTE_TABLES
+    assert traced.metadata["canonical_evaluator"] == "dpa4c"
+
+    unsupported = _route_model(n_blocks=2, resnet_dt=True)
+    with pytest.raises(ValueError, match="compact canonical operators"):
+        serialization._trace_and_export(
+            {"model": unsupported.serialize()},
+            lower_kind=CANONICAL_LOWER_KIND,
+            aoti=True,
+        )
+    tune.assert_called_once()
 
 
 @_GPU
@@ -5809,9 +5858,12 @@ def test_selective_compilation_preset_union_and_fallback() -> None:
     extended model emits an actionable diagnostic mentioning
     ``DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`` when compiled without extended shapes.
     """
-    from deepmd.pt_expt.kernels.dpa4c import canonical as dpa4c_canonical
     from deepmd.pt_expt.model.get_model import (
         get_model,
+    )
+    from deepmd.pt_expt.model.graph_lower import (
+        CanonicalStatus,
+        resolve_canonical_lower,
     )
     from deepmd.utils.model_preset import (
         expand_model_preset,
@@ -5899,12 +5951,12 @@ def test_selective_compilation_preset_union_and_fallback() -> None:
         .to("cpu")
         .eval()
     )
-    reason = dpa4c_canonical.canonical_model_unsupported_reason(
-        custom_duo, as_compressed=True
-    )
+    route = resolve_canonical_lower(custom_duo, as_compressed=True)
     if extended_enabled:
-        assert reason is None, reason
+        assert route.status is CanonicalStatus.SELECTED, route
     else:
-        assert reason is not None and "DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON" in reason, (
-            reason
-        )
+        assert (
+            route.status is CanonicalStatus.REJECTED
+            and route.reason is not None
+            and "DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON" in route.reason
+        ), route

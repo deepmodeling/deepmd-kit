@@ -418,6 +418,17 @@ def test_build_topologies_periodic_branching() -> None:
     )
     assert without_box[ALL_PAIRS].mask.any()
     assert not without_box[K_GRID].mask.any()  # guards only
+    # Even a masked gather needs a valid endpoint on the compact node axis.
+    for cell in (None, box):
+        empty = build_topologies(
+            names,
+            coord[:0],
+            np.array([0]),
+            cell,
+            atype=atype[:0],
+            topology_params=params,
+        )
+        assert empty[ALL_PAIRS].index.shape == (2, 0)
     # a pair-only declaration still rejects a cell loudly
     with pytest.raises(NotImplementedError, match="non-periodic"):
         build_topologies((ALL_PAIRS,), coord, n_node, box, atype=atype)

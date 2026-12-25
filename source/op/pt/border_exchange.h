@@ -111,6 +111,12 @@ void border_exchange(BorderFields rows,
                      const at::Tensor& communicator,
                      bool reverse);
 
+void border_exchange(BorderRows<double> rows,
+                     const at::Tensor& send_nodes,
+                     const at::Tensor& swaps,
+                     const at::Tensor& communicator,
+                     bool reverse);
+
 /// Columns of a row of the swap table of a border plan.
 enum BorderSwapColumn : int {
   kBorderSendRank = 0,

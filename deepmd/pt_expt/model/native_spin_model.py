@@ -10,6 +10,9 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.dpmodel.common import (
+    get_xp_precision,
+)
 from deepmd.dpmodel.model.native_spin_model import (
     make_native_spin_model,
 )
@@ -364,12 +367,10 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
         then the communicator and the border plan of a model with further
         message-passing blocks.
 
-        A compressed DPA4C model returns the magnetic force as a value: the
-        fused operator closes the on-site part in its node kernel and
-        accumulates the neighbour part of every edge onto the edge's source
-        node before it returns. Any other model differentiates its graph
-        forward with respect to the moment. ``mask_mag`` is derived from the
-        types by the same single owner the eager translation uses.
+        The fused canonical evaluators return the
+        magnetic force directly. The graph evaluator differentiates the
+        energy with respect to the moment. All evaluators derive
+        ``mask_mag`` from the atom types.
 
         Parameters
         ----------
@@ -402,7 +403,11 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
             output dict adds ``force_mag`` and ``mask_mag`` to the spin-free
             key set.
         """
-        model = self
+        from deepmd.pt_expt.model.graph_lower import (
+            canonical_trace_model,
+        )
+
+        model = canonical_trace_model(self)
         border = (communicator, halo_send, halo_swaps)
         if any(value is None for value in border) and any(
             value is not None for value in border
@@ -412,12 +417,25 @@ class NativeSpinEnergyModel(make_native_spin_model(EnergyModel)):
                 "plan of further message-passing blocks together"
             )
 
+        # The frame condition has a fixed FP64 interface. The descriptor
+        # consumes it in the same precision as the moments and geometry.
+        cast_condition = False
+        if charge_spin is not None:
+            descriptor = model.get_descriptor()
+            cast_condition = (
+                descriptor.has_additive_spin_energy()
+                and not getattr(descriptor, "use_amp_infer", False)
+                and get_xp_precision(torch, descriptor.precision) == torch.float32
+                and get_xp_precision(torch, model.get_fitting_net().precision.lower())
+                == torch.float32
+            )
+
         def lower(**inputs: torch.Tensor) -> dict[str, torch.Tensor]:
-            result = model.forward_lower_canonical_graph(
+            if cast_condition:
+                inputs["charge_spin"] = inputs["charge_spin"].float()
+            return model.forward_lower_canonical_graph(
                 **inputs, do_atomic_virial=do_atomic_virial
             )
-            result["mask_mag"] = model._spin_active_mask(inputs["atype"])
-            return result
 
         inputs = {
             "atype": atype,

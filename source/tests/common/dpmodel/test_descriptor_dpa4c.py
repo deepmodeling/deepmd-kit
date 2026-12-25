@@ -1158,6 +1158,13 @@ def test_configuration_boundaries(
         DescrptDPA4C(**{"rcut": 3.0, "ntypes": 1, **config})
 
 
+def test_degree_channels_cannot_exceed_scalar_width() -> None:
+    with pytest.raises(ValueError, match="must not exceed"):
+        DescrptDPA4C(
+            rcut=6.0, ntypes=2, degree_channels=[8, 12, 4], precision="float64"
+        )
+
+
 def test_legacy_positional_use_amp_keeps_its_parameter_slot() -> None:
     descriptor = DescrptDPA4C(3.0, 2, 8, 2, "bessel", 4, 0, False)
     assert descriptor.n_blocks == 1

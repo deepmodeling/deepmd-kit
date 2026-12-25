@@ -117,3 +117,52 @@ def test_lora_so3_call_matches_einsum_contract(n_focus) -> None:
     np.testing.assert_allclose(
         out_torch.detach().cpu().numpy(), ref, rtol=1e-12, atol=1e-12
     )
+
+
+@pytest.mark.parametrize("parity", [False, True])
+def test_lora_so2_symmetry_serialization_and_merge(parity: bool) -> None:
+    """``LoRASO2`` preserves reflection symmetry, serialization, and weight merging."""
+    from deepmd.dpmodel.descriptor.dpa4_nn.lora import (
+        LoRASO2,
+    )
+    from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+        SO2Linear,
+    )
+
+    base = SO2Linear(
+        lmax=2,
+        mmax=2,
+        parity=parity,
+        in_channels=3,
+        out_channels=4,
+        n_focus=2,
+        precision="float64",
+        seed=5,
+        trainable=True,
+    )
+    adapter = LoRASO2(**base.serialize()["config"], lora_rank=2)
+    rng = np.random.default_rng(29)
+    adapter.B_m0 = rng.normal(size=adapter.B_m0.shape).astype(np.float64)
+    adapter.B_m = [
+        rng.normal(size=weight.shape).astype(np.float64) for weight in adapter.B_m
+    ]
+    x = rng.normal(size=(2, 5, base.reduced_dim, 3)).astype(np.float64)
+    output = np.asarray(adapter.call(x))
+    assert np.max(np.abs(output - np.asarray(base.call(x)))) > 1e-6
+    if parity:
+        signs = np.ones(base.reduced_dim, dtype=np.float64)
+        signs[np.asarray(base.neg_indices)] = -1.0
+        np.testing.assert_allclose(
+            np.asarray(adapter.call(x * signs[None, None, :, None])),
+            output * signs[None, None, :, None],
+            atol=1e-12,
+            rtol=1e-12,
+        )
+    restored = LoRASO2.deserialize(adapter.serialize())
+    merged = adapter.merge_into_base()
+    merged_restored = SO2Linear.deserialize(merged.serialize())
+    for module in (restored, merged, merged_restored):
+        assert module.parity == parity
+        np.testing.assert_allclose(
+            np.asarray(module.call(x)), output, atol=1e-12, rtol=1e-12
+        )

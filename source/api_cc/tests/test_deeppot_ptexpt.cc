@@ -153,10 +153,10 @@ TYPED_TEST(TestPtExptReciprocalNlist, AmbiguousImagesRequireOneToOneMatching) {
       deepmd::ptexpt::reciprocal_images_match(forward, reverse, 2, coord));
 }
 
-TEST(TestPtExptMetadata, global_count_preserves_the_replay_slot) {
+TEST(TestPtExptMetadata, dpa46_global_count_preserves_the_replay_slot) {
   const std::string record = R"({
-    "graph_reads_n_global": true,
-    "canonical_slab": {"hops": 2, "node_bytes": 1024, "fixed_bytes": 65536}
+    "canonical_evaluator": "dpa46", "graph_reads_n_global": true,
+    "canonical_slab": {"hops": 3, "node_bytes": 14400, "fixed_bytes": 1179648}
   })";
 #ifdef DEEPMD_TEST_LMP_KOKKOS
   const auto archive = c10::make_tempfile("deepmd-pt2-");
@@ -166,9 +166,9 @@ TEST(TestPtExptMetadata, global_count_preserves_the_replay_slot) {
                        true);
   }
   const auto slab = LAMMPS_NS::detect_canonical_slab(archive.name);
-  EXPECT_EQ(slab.hops, 2);
-  EXPECT_EQ(slab.node_bytes, 1024);
-  EXPECT_EQ(slab.fixed_bytes, 65536);
+  EXPECT_EQ(slab.hops, 3);
+  EXPECT_EQ(slab.node_bytes, 14400);
+  EXPECT_EQ(slab.fixed_bytes, 1179648);
 #endif
   auto metadata = deepmd::ptexpt::parse_json(record);
   auto count = deepmd::ptexpt::read_global_atom_count(metadata, torch::kCPU);
@@ -191,6 +191,92 @@ TEST(TestPtExptMetadata, global_count_preserves_the_replay_slot) {
   EXPECT_TRUE(inputs.at(1).equal(batch));
   count->set(0);
   EXPECT_EQ(inputs.at(0).item<std::int64_t>(), 0);
+}
+
+TEST(TestPtExptMetadata, canonical_metadata_gating_and_slab_budget) {
+  const auto non_canonical = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa46",
+    "canonical_requires_source_csr": true,
+    "canonical_requires_reciprocal": true,
+    "canonical_slab": {"hops": 3, "node_bytes": 14400, "fixed_bytes": 1179648}
+  })");
+  const auto off = deepmd::ptexpt::read_canonical_metadata(
+      non_canonical, /*is_canonical=*/false, /*long_range=*/false);
+  EXPECT_FALSE(off.requires_source_csr);
+  EXPECT_FALSE(off.requires_reciprocal);
+  EXPECT_FALSE(off.replicated_domain);
+
+  // Presence of canonical_slab alone does not admit replicated domains.
+  const auto generic_with_slab = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "graph",
+    "canonical_requires_source_csr": true,
+    "canonical_requires_reciprocal": false,
+    "canonical_slab": {"hops": 2, "node_bytes": 4096, "fixed_bytes": 65536}
+  })");
+  const auto generic = deepmd::ptexpt::read_canonical_metadata(
+      generic_with_slab, /*is_canonical=*/true, /*long_range=*/false);
+  EXPECT_TRUE(generic.requires_source_csr);
+  EXPECT_FALSE(generic.requires_reciprocal);
+  EXPECT_FALSE(generic.replicated_domain);
+
+  const auto dpa4c_meta = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa4c",
+    "canonical_requires_source_csr": false,
+    "canonical_requires_reciprocal": true,
+    "canonical_slab": {"hops": 2, "node_bytes": 4096, "fixed_bytes": 65536}
+  })");
+  const auto dpa4c = deepmd::ptexpt::read_canonical_metadata(
+      dpa4c_meta, /*is_canonical=*/true, /*long_range=*/false);
+  EXPECT_FALSE(dpa4c.requires_source_csr);
+  EXPECT_TRUE(dpa4c.requires_reciprocal);
+  EXPECT_FALSE(dpa4c.replicated_domain);
+
+  const auto admitted_meta = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa46",
+    "canonical_requires_source_csr": true,
+    "canonical_requires_reciprocal": false
+  })");
+  const auto short_range = deepmd::ptexpt::read_canonical_metadata(
+      admitted_meta, /*is_canonical=*/true, /*long_range=*/false);
+  EXPECT_TRUE(short_range.requires_source_csr);
+  EXPECT_FALSE(short_range.requires_reciprocal);
+  EXPECT_TRUE(short_range.replicated_domain);
+
+  const auto long_range = deepmd::ptexpt::read_canonical_metadata(
+      admitted_meta, /*is_canonical=*/true, /*long_range=*/true);
+  EXPECT_TRUE(long_range.requires_source_csr);
+  EXPECT_FALSE(long_range.replicated_domain);
+
+  const auto no_source_csr = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa46",
+    "canonical_requires_source_csr": false,
+    "canonical_requires_reciprocal": false
+  })");
+  const auto disallowed = deepmd::ptexpt::read_canonical_metadata(
+      no_source_csr, /*is_canonical=*/true, /*long_range=*/false);
+  EXPECT_FALSE(disallowed.requires_source_csr);
+  EXPECT_FALSE(disallowed.requires_reciprocal);
+  EXPECT_FALSE(disallowed.replicated_domain);
+}
+
+TEST(TestPtExptMetadata, dpa4c_global_count_defaults_neutral_without_flag) {
+  const auto dpa4c = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa4c",
+    "graph_reads_n_global": true
+  })");
+  auto count = deepmd::ptexpt::read_global_atom_count(dpa4c, torch::kCPU);
+  ASSERT_NE(count, nullptr);
+  EXPECT_FALSE(count->required({0.0, 1.0}));
+  EXPECT_TRUE(count->required({1.0, 1.0}));
+  EXPECT_TRUE(count->required({0.0, 3.0}));
+
+  const auto generic = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "graph",
+    "graph_reads_n_global": true
+  })");
+  count = deepmd::ptexpt::read_global_atom_count(generic, torch::kCPU);
+  ASSERT_NE(count, nullptr);
+  EXPECT_TRUE(count->required({0.0, 1.0}));
 }
 
 TEST(TestPtExptMetadata, default_chg_spin_is_optional_when_dim_is_zero) {

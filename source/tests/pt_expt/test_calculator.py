@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """ASE checkpoint export and eager-inference behavior."""
 
-import contextlib
 import copy
 import gc
 import json
@@ -482,21 +481,11 @@ def test_automatic_freeze_reuses_kernel_policy(
 ) -> None:
     checkpoint = _write_checkpoint(tmp_path / "model.pt", kind, head=head or "Default")
     monkeypatch.setattr(freeze_pt2, "DEVICE", torch.device("cuda"))
-    export_policy = serialization._fused_operators_for_export
-
-    @contextlib.contextmanager
-    def cuda_export_policy() -> Iterator[None]:
-        # Only policy selection sees CUDA; lazy imports retain the real query.
-        with contextlib.ExitStack() as stack:
-            with mock.patch(
-                "deepmd.pt_expt.kernels.utils.backend_device_type", return_value="cuda"
-            ):
-                stack.enter_context(export_policy())
-            yield
-
-    monkeypatch.setattr(
-        serialization, "_fused_operators_for_export", cuda_export_policy
-    )
+    # Only policy selection sees CUDA. Lazy imports query the actual device.
+    cuda_policy = mock.patch(
+        "deepmd.pt_expt.kernels.utils.backend_device_type", new=lambda: "cuda"
+    )(serialization._export_kernel_levels)
+    monkeypatch.setattr(serialization, "_export_kernel_levels", cuda_policy)
     if override is not None:
         for name, value in zip(_LEVELS[:2], override, strict=True):
             monkeypatch.setenv(name, value)

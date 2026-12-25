@@ -110,6 +110,7 @@ __all__ = [
     "build_compression_artifacts",
     "build_low_rank_table",
     "build_radial_table",
+    "charge_state_artifact_names",
     "compression_ineligibility_reason",
     "coupling_records",
     "cuda_shape_available",
@@ -293,6 +294,7 @@ def mega_eligible(descriptor: Any) -> bool:
         and int(getattr(descriptor, "lmax", -1)) in SUPPORTED_LMAX
         and int(getattr(descriptor, "radial_modes", -1)) in SUPPORTED_RADIAL_MODES
         and str(getattr(descriptor, "precision", "")).lower() in ("float32", "single")
+        and not bool(getattr(descriptor, "_custom_degree_channels", False))
     )
 
 
@@ -337,6 +339,8 @@ def compression_ineligibility_reason(descriptor: Any) -> str | None:
             f"got {descriptor.stddev.dtype}"
         )
     if not mega_eligible(descriptor):
+        if getattr(descriptor, "_custom_degree_channels", False):
+            return "DPA4C compression requires the standard degree profile"
         return (
             "DPA4C compression supports "
             f"channels {SUPPORTED_CHANNELS}, lmax {SUPPORTED_LMAX} and "
@@ -709,27 +713,7 @@ def _radial_knots(
         values = torch.cat([values, radial_mode_head.call(hidden)], dim=-1)
 
     # === Step 2. Differentiate each output channel independently ===
-    first_columns = []
-    second_columns = []
-    for channel in range(int(values.shape[1])):
-        (first_channel,) = torch.autograd.grad(
-            values[:, channel].sum(),
-            distance,
-            create_graph=True,
-            retain_graph=True,
-        )
-        (second_channel,) = torch.autograd.grad(
-            first_channel.sum(),
-            distance,
-            retain_graph=True,
-        )
-        first_columns.append(first_channel)
-        second_columns.append(second_channel)
-    return (
-        values.detach(),
-        torch.stack(first_columns, dim=-1).detach(),
-        torch.stack(second_columns, dim=-1).detach(),
-    )
+    return _differentiate_knots(values, distance)
 
 
 def build_radial_table(
@@ -934,6 +918,48 @@ def build_low_rank_table(
     )
 
 
+def _differentiate_knots(
+    values: torch.Tensor,
+    coordinate: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute first and second derivatives of each tabulated channel w.r.t. ``coordinate``."""
+    first_columns = []
+    second_columns = []
+    for channel in range(int(values.shape[1])):
+        (first_channel,) = torch.autograd.grad(
+            values[:, channel].sum(),
+            coordinate,
+            create_graph=True,
+            retain_graph=True,
+        )
+        (second_channel,) = torch.autograd.grad(
+            first_channel.sum(),
+            coordinate,
+            retain_graph=True,
+        )
+        first_columns.append(first_channel)
+        second_columns.append(second_channel)
+    return (
+        values.detach(),
+        torch.stack(first_columns, dim=-1).detach(),
+        torch.stack(second_columns, dim=-1).detach(),
+    )
+
+
+def output_calibration(
+    descriptor: Any, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold the inline spin gate into the calibrated columns of a frozen descriptor."""
+    mean = descriptor.mean.detach().to(device=device, dtype=torch.float32)
+    inv_std = (
+        descriptor.stddev.detach().to(device=device, dtype=torch.float32).reciprocal()
+    )
+    if descriptor.spin is not None:
+        gate = descriptor.spin.spin_gate.detach().to(device=device, dtype=torch.float32)
+        inv_std[descriptor.spin_output_slice()] *= gate.reshape(())
+    return mean.contiguous(), inv_std.contiguous()
+
+
 def build_compression_artifacts(
     descriptor: Any,
     stride: float = 0.002,
@@ -976,30 +1002,17 @@ def build_compression_artifacts(
     knots = _radial_knots(descriptor, stride)
     table, info = build_radial_table(descriptor, stride, knots=knots)
     basis_table, basis_matrix = build_low_rank_table(descriptor, stride, knots=knots)
-
     with torch.no_grad():
         readout_matrices = _build_readout_matrices(descriptor, profile, device)
-        output_mean = descriptor.mean.to(device=device, dtype=torch.float32)
-        output_inv_std = torch.reciprocal(
-            descriptor.stddev.to(device=device, dtype=torch.float32)
-        )
-        if profile.has_spin:
-            # The operator assembles the spin invariants without reading the
-            # branch gate, which the portable path applies to the calibrated
-            # block. Scaling the inverse deviation of those columns carries
-            # the gate exactly, in the forward and in the backward alike:
-            # the kernel pulls every output cotangent back through that same
-            # array. A closed gate is a zero slope, so the gate never
-            # restricts what may be compressed.
-            output_inv_std[profile.spin_slice] *= float(
-                torch.as_tensor(descriptor.spin.spin_gate).reshape(())
-            )
-
-    records, coupling_entry, coupling_value = coupling_records(
-        profile.channels,
-        profile.lmax,
+    records, c_entry, c_value = coupling_records(profile.channels, profile.lmax)
+    coupling_meta = torch.as_tensor(
+        _coupling_meta(records), dtype=torch.int32, device=device
     )
-    to_device = {"device": device}
+    coupling_entry = torch.as_tensor(c_entry, dtype=torch.int32, device=device)
+    coupling_value = torch.as_tensor(c_value, dtype=torch.float32, device=device)
+
+    output_mean, output_inv_std = output_calibration(descriptor, device)
+
     return {
         "data": table,
         "basis_table": basis_table,
@@ -1007,23 +1020,11 @@ def build_compression_artifacts(
         "info": info,
         "spin_type": _build_spin_type_cache(descriptor, device),
         "readout_matrices": readout_matrices,
-        "coupling_meta": torch.as_tensor(
-            _coupling_meta(records),
-            dtype=torch.int32,
-            **to_device,
-        ),
-        "coupling_entry": torch.as_tensor(
-            coupling_entry,
-            dtype=torch.int32,
-            **to_device,
-        ),
-        "coupling_value": torch.as_tensor(
-            coupling_value,
-            dtype=torch.float32,
-            **to_device,
-        ),
-        "output_mean": output_mean.detach().contiguous(),
-        "output_inv_std": output_inv_std.detach().contiguous(),
+        "coupling_meta": coupling_meta,
+        "coupling_entry": coupling_entry,
+        "coupling_value": coupling_value,
+        "output_mean": output_mean,
+        "output_inv_std": output_inv_std,
         "blocks": build_block_artifacts(descriptor, profile),
         **build_charge_state_artifacts(descriptor, descriptor.default_chg_spin),
     }
@@ -1164,12 +1165,20 @@ def build_charge_state_artifacts(
         }
 
 
+def charge_state_artifact_names(descriptor: Any) -> tuple[str, ...]:
+    """Return the compression artifact names rewritten when the charge state changes."""
+    condition = getattr(descriptor, "compress_charge_spin", None)
+    if condition is not None and condition.numel():
+        return (*CHARGE_STATE_ARTIFACTS, "charge_spin")
+    return CHARGE_STATE_ARTIFACTS
+
+
 class ChargeStateFold(torch.nn.Module):
     """Rebuild the charge-state artifacts of a compressed snapshot.
 
     Exporting this module beside the inference lower is what lets one
     deployed artifact serve any charge state: the deployment layer runs it
-    once when the state becomes known and writes the four tensors over the
+    once when the state becomes known and writes the rebuilt tensors over the
     corresponding constants of the inference lower. The alternative, folding
     inside the inference graph, would repeat an evaluation over
     ``(T + 1) ** 2`` ordered pairs on every step for a value that is constant
@@ -1198,10 +1207,14 @@ class ChargeStateFold(torch.nn.Module):
         Returns
         -------
         tuple[torch.Tensor, ...]
-            The artifacts named by :data:`CHARGE_STATE_ARTIFACTS`, in order.
+            The artifacts named by :func:`charge_state_artifact_names`, in order.
         """
         artifacts = charge_state_artifacts(self.descriptor, charge_spin.reshape(2))
-        return tuple(artifacts[name] for name in CHARGE_STATE_ARTIFACTS)
+        folded = tuple(artifacts[name] for name in CHARGE_STATE_ARTIFACTS)
+        if "charge_spin" in charge_state_artifact_names(self.descriptor):
+            cs_tensor = charge_spin.to(torch.float32).reshape(1, 2).clone()
+            return (*folded, cs_tensor)
+        return folded
 
 
 def _build_spin_type_cache(descriptor: Any, device: torch.device) -> torch.Tensor:
@@ -1951,9 +1964,10 @@ def _reference_forward(
     :func:`_reference_descriptor`.
     """
     args = (edge_vec, *_portable_inputs(args))
+    check_split_tensors(*args[28:])
     descriptor = _reference_descriptor(
         *args[:16],
-        *args[19:],
+        *args[19:28],
         spin=args[16],
         spin_pair=args[17],
         spin_type=args[18],
@@ -1973,6 +1987,12 @@ def _reference_forward(
         device=descriptor.device,
     )
     return descriptor, state
+
+
+def check_split_tensors(split_tensors: list[torch.Tensor] | None = None) -> None:
+    """Validate the optional trailing tensors shared by compressed DPA4C operators."""
+    if split_tensors:
+        raise RuntimeError("DPA4C operators do not support non-empty split_tensors")
 
 
 def _forward_fake(
@@ -2006,7 +2026,9 @@ def _forward_fake(
     eps: float,
     degree_floor: float,
     contact_inner: float,
+    split_tensors: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    check_split_tensors(split_tensors)
     del (
         edge_index,
         edge_mask,
@@ -2057,7 +2079,7 @@ def _forward_fake(
 #: Position of the pair table among the backward inputs that follow
 #: ``edge_vec`` once :func:`_portable_inputs` has dropped the low-rank table:
 #: nineteen tensors, ``canonical``, ``lmax`` and six geometry scalars precede
-#: it, and the pair seed closes the list.
+#: it, followed by the pair seed and optional split tensors.
 _PAIR_TABLE_SLOT = 27
 
 
@@ -2069,6 +2091,7 @@ def _backward_fake(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     del descriptor_gradient, state
     args = _portable_inputs(args)
+    check_split_tensors(*args[_PAIR_TABLE_SLOT + 2 :])
     atype, spin, pair_table = args[4], args[15], args[_PAIR_TABLE_SLOT]
     has_spin = spin.ndim == 2
     # Each absent output is allocated separately: the schema declares four
@@ -2114,8 +2137,9 @@ def _reference_cotangents(
     """
     del state
     args = _portable_inputs(args)
+    check_split_tensors(*args[_PAIR_TABLE_SLOT + 2 :])
     spin = args[15]
-    pair_table, pair_seed = args[_PAIR_TABLE_SLOT:]
+    pair_table, pair_seed = args[_PAIR_TABLE_SLOT : _PAIR_TABLE_SLOT + 2]
     has_spin = spin.ndim == 2
     value = edge_vec.detach().clone().requires_grad_(True)
     moment = spin.detach().clone().requires_grad_(has_spin)
@@ -2195,8 +2219,13 @@ _TENSOR_INPUT_COUNT = 22
 
 
 def _setup_context(ctx: Any, inputs: tuple, output: tuple) -> None:
-    ctx.save_for_backward(output[1], *inputs[:_TENSOR_INPUT_COUNT])
-    ctx.scalars = inputs[_TENSOR_INPUT_COUNT:]
+    split_tensors = inputs[30] if len(inputs) > 30 else None
+    ctx.has_split = bool(split_tensors)
+    if split_tensors:
+        ctx.save_for_backward(output[1], *inputs[:_TENSOR_INPUT_COUNT], *split_tensors)
+    else:
+        ctx.save_for_backward(output[1], *inputs[:_TENSOR_INPUT_COUNT])
+    ctx.scalars = inputs[_TENSOR_INPUT_COUNT:30]
     ctx.mark_non_differentiable(output[1])
     ctx.set_materialize_grads(False)
 
@@ -2231,15 +2260,24 @@ def _backward(
     # The descriptor alone is differentiated here, so the backward receives
     # no analytical pair potential.
     no_pair = descriptor_gradient.new_empty(0)
+    body_tensors = tensors[1 : 1 + _TENSOR_INPUT_COUNT]
+    split_tensors = list(tensors[1 + _TENSOR_INPUT_COUNT :]) if ctx.has_split else None
     edge_gradient = torch.ops.deepmd.dpa4c_graph_compress_backward(
         descriptor_gradient,
         tensors[0],
-        *tensors[1:],
+        *body_tensors,
         *ctx.scalars,
         no_pair,
         no_pair,
+        split_tensors,
     )[0]
-    return (edge_gradient,) + (None,) * (_TENSOR_INPUT_COUNT - 1 + len(ctx.scalars))
+    return (
+        edge_gradient,
+        *(
+            [None] * len(flag) if isinstance(flag, list) else None
+            for flag in ctx.needs_input_grad[1:]
+        ),
+    )
 
 
 @cache
@@ -2405,12 +2443,14 @@ class _CompressedDescriptor(torch.autograd.Function):
         source_order: torch.Tensor,
         source_row_ptr: torch.Tensor,
         operator_args: tuple,
+        split_tensors: list[torch.Tensor] | None,
     ) -> torch.Tensor:
         descriptor, state = torch.ops.deepmd.dpa4c_graph_compress(
-            edge_vec, *operator_args
+            edge_vec, *operator_args, split_tensors
         )
         ctx.save_for_backward(state, edge_vec, source_order, source_row_ptr)
         ctx.operator_args = operator_args
+        ctx.split_tensors = split_tensors
         return descriptor
 
     @staticmethod
@@ -2429,13 +2469,14 @@ class _CompressedDescriptor(torch.autograd.Function):
             *ctx.operator_args,
             no_pair,
             no_pair,
+            ctx.split_tensors,
         )
         spin_gradient = spin_gradient + reduce_edge_spin_gradient(
             edge_spin_gradient,
             source_order,
             source_row_ptr,
         )
-        return edge_gradient, spin_gradient, None, None, None
+        return edge_gradient, spin_gradient, None, None, None, None
 
 
 def dpa4c_graph_compress(
@@ -2486,7 +2527,6 @@ def dpa4c_graph_compress(
         *descriptor._compression_scalars,
     )
     if portable:
-        # The generic uncompressed descriptor does not read folded charge tables.
         result, _ = _reference_forward(graph.edge_vec, *operator_args)
         return result.to(graph.edge_vec.dtype)
     ensure_registered()
@@ -2502,11 +2542,13 @@ def dpa4c_graph_compress(
             graph.source_order.contiguous(),
             graph.source_row_ptr.contiguous(),
             operator_args,
+            None,
         )
     else:
         descriptor_output, _state = torch.ops.deepmd.dpa4c_graph_compress(
             graph.edge_vec.contiguous(),
             *operator_args,
+            None,
         )
     return descriptor_output.to(graph.edge_vec.dtype)
 
@@ -2619,6 +2661,7 @@ def dpa4c_graph_compress_energy_force(
     node_descriptor, state = torch.ops.deepmd.dpa4c_graph_compress(
         edge_vec,
         *operator_args,
+        None,
     )
 
     atom_energy, descriptor_gradient = fitting_energy_and_gradient(
@@ -2645,6 +2688,7 @@ def dpa4c_graph_compress_energy_force(
         *operator_args,
         no_pair if pair_table is None else pair_table,
         seed,
+        None,
     )
     if pair_table is not None:
         # The fitting energies are masked by ownership already, whereas the

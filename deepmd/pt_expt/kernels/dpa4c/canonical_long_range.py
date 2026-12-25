@@ -56,6 +56,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
     charge_fitting_routes: list[int] | None = None,
     border: BorderPlan | None = None,
     pair_table: torch.Tensor | None = None,
+    charge_spin: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -227,6 +228,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
         if descriptor.attentions
         else None,
         pair_table,
+        None,
     )
 
 
@@ -242,6 +244,8 @@ def dpa4c_canonical_long_range_energy_force(
     ownership: torch.Tensor,
     atom_bias: torch.Tensor,
     do_atomic_virial: bool,
+    *,
+    charge_spin: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Evaluate compressed DPA4C and its long-range module from a compact graph.
 
@@ -329,6 +333,7 @@ def dpa4c_canonical_long_range_energy_force(
         *compressed_operator_arguments(descriptor),
         int(descriptor.lmax),
         *descriptor._compression_scalars,
+        None,
     )
     node_descriptor, state = torch.ops.deepmd.dpa4c_canonical_compress(
         graph.edge_vec, *operator_args

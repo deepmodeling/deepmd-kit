@@ -46,6 +46,7 @@ from .geometry import (
     degree_offsets,
 )
 from .utils import (
+    orthonormal_columns,
     soft_saturate,
 )
 
@@ -190,14 +191,13 @@ class BlockAttention(NativeOP):
         for degree in range(1, n_degree + 1):
             width = self.degree_channels[degree]
             projection = layer(width, heads, zero=False)
-            draw = np.random.default_rng(child_seed(seed, next(seeds))).normal(
-                size=(width, heads)
+            projection.w = orthonormal_columns(
+                width,
+                heads,
+                np.random.default_rng(child_seed(seed, next(seeds))),
+                dtype,
+                positive_diagonal=False,
             )
-            if width >= heads:
-                draw = np.linalg.qr(draw)[0]
-            else:
-                draw /= np.linalg.norm(draw, axis=0, keepdims=True)
-            projection.w = draw.astype(dtype)
             self.key_projections.append(projection)
 
         # === Step 2. Logit terms of the neighbor ===
@@ -257,7 +257,11 @@ class BlockAttention(NativeOP):
 
     # === Node features ===
 
-    def source_features(self, moments: Any, invariants: Any) -> Any:
+    def source_features(
+        self,
+        moments: Any,
+        invariants: Any,
+    ) -> Any:
         """Build the per-node features that every edge reads from its source.
 
         Parameters
@@ -273,7 +277,7 @@ class BlockAttention(NativeOP):
         -------
         Any
             Source features with shape ``(N, key_width + 2 * C_0)``: the keys,
-            harmonic-major with the heads innermost, the state and the
+            harmonic-major with the heads innermost, the state, and the
             neighbor term of the hidden layer.
         """
         xp = array_api_compat.array_namespace(moments)
@@ -320,6 +324,8 @@ class BlockAttention(NativeOP):
         block_envelope: Any,
         src: Any,
         dst: Any,
+        *,
+        dst_hidden: Any | None = None,
     ) -> tuple[Any, Any]:
         """Evaluate the rescaled amplitudes and the transported moments.
 
@@ -340,6 +346,8 @@ class BlockAttention(NativeOP):
             C³ envelope at the cutoff of this block with shape ``(E,)``.
         src, dst
             Source and destination node of every edge with shape ``(E,)``.
+        dst_hidden
+            Optional contribution from each center with shape ``(N, C_0)``.
 
         Returns
         -------
@@ -364,6 +372,8 @@ class BlockAttention(NativeOP):
         )
         state = xp.take(sources[:, key_end:state_end], src, axis=0)
         hidden = xp.take(sources[:, state_end:], src, axis=0)
+        if dst_hidden is not None:
+            hidden = hidden + xp.take(dst_hidden, dst, axis=0)
         saturated = soft_saturate(amplitude, self.AMPLITUDE_KNEE)
 
         # === Step 1. Fields of the neighbor along the reversed bond ===

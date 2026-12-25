@@ -144,6 +144,80 @@ def _cell_force_virial(
     return force, atom_virial, virial
 
 
+def topology_force_virial(
+    topologies: Sequence[PairGraph | KGrid | MeshGrid],
+    g_leaves: Sequence[torch.Tensor],
+    n_node: torch.Tensor,
+    node_capacity: int,
+    *,
+    n_local: torch.Tensor | None = None,
+    compute_virial: bool = True,
+    do_atomic_virial: bool = False,
+    force: torch.Tensor | None = None,
+    atom_virial: torch.Tensor | None = None,
+    virial: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Accumulate topology pullbacks in leaf order, optionally onto local forces."""
+    gradients = iter(g_leaves)
+    for topology in topologies:
+        if isinstance(topology, PairGraph):
+            leaf_force, leaf_atom_virial, leaf_virial = pair_force_virial(
+                next(gradients),
+                topology.vec,
+                topology.index,
+                topology.mask,
+                n_node,
+                node_capacity=node_capacity,
+                compute_virial=compute_virial,
+            )
+        else:
+            leaf_force, leaf_atom_virial, leaf_virial = _cell_force_virial(
+                next(gradients),
+                next(gradients) if compute_virial else None,
+                topology.coord,
+                n_node,
+                n_local,
+                do_atomic_virial,
+            )
+        if force is None:
+            force, atom_virial, virial = leaf_force, leaf_atom_virial, leaf_virial
+            continue
+        force = force + leaf_force.to(force.dtype)
+        if compute_virial:
+            assert virial is not None and leaf_virial is not None
+            virial = virial + leaf_virial.to(virial.dtype)
+        if do_atomic_virial:
+            assert atom_virial is not None and leaf_atom_virial is not None
+            atom_virial = atom_virial + leaf_atom_virial.to(atom_virial.dtype)
+    assert force is not None
+    return force, atom_virial if do_atomic_virial else None, virial
+
+
+def active_topology_leaves(
+    topologies: Sequence[PairGraph | KGrid | MeshGrid],
+    *,
+    compute_virial: bool,
+) -> tuple[tuple[PairGraph | KGrid | MeshGrid, ...], tuple[torch.Tensor, ...]]:
+    """Select topologies with explicit geometry derivatives and their leaves.
+
+    A PME mesh without spectral modes contributes only its self correction,
+    which has no explicit coordinate or cell derivative; its dependence on
+    the fitted sources remains in the descriptor and edge pullbacks.
+    """
+    active = tuple(
+        topology
+        for topology in topologies
+        if not isinstance(topology, MeshGrid) or topology.has_spectral_modes()
+    )
+    leaves = tuple(
+        getattr(topology, name)
+        for topology in active
+        for name in topology.LEAVES
+        if compute_virial or name != "strain"
+    )
+    return active, leaves
+
+
 def edge_energy_deriv(
     energy: torch.Tensor,
     edge_vec: torch.Tensor,
@@ -248,12 +322,9 @@ def edge_energy_deriv(
     """
     if do_atomic_virial and not compute_virial:
         raise ValueError("Atomic virials require compute_virial=True")
-    leaves = [
-        getattr(topology, name)
-        for topology in topologies
-        for name in topology.LEAVES
-        if compute_virial or name != "strain"
-    ]
+    topologies, leaves = active_topology_leaves(
+        topologies, compute_virial=compute_virial
+    )
     spin_leaves = () if spin_leaf is None else (spin_leaf,)
     g_e, *g_leaves = torch.autograd.grad(
         energy.sum() if energy.dim() else energy,
@@ -338,35 +409,94 @@ def edge_energy_deriv(
             node_capacity=node_capacity,
             compute_virial=compute_virial,
         )
-    gradients = iter(g_leaves)
-    for topology in topologies:
-        if isinstance(topology, PairGraph):
-            leaf_force, leaf_atom_virial, leaf_virial = pair_force_virial(
-                next(gradients),
-                topology.vec,
-                topology.index,
-                topology.mask,
-                n_node,
-                node_capacity=force.shape[0],
-                compute_virial=compute_virial,
-            )
-        else:
-            leaf_force, leaf_atom_virial, leaf_virial = _cell_force_virial(
-                next(gradients),
-                next(gradients) if compute_virial else None,
-                topology.coord,
-                n_node,
-                n_local,
-                do_atomic_virial,
-            )
-        force = force + leaf_force.to(force.dtype)
-        if compute_virial:
-            assert virial is not None and leaf_virial is not None
-            virial = virial + leaf_virial.to(virial.dtype)
-        if do_atomic_virial:
-            assert atom_virial is not None and leaf_atom_virial is not None
-            atom_virial = atom_virial + leaf_atom_virial.to(atom_virial.dtype)
+    if topologies:
+        force, atom_virial, virial = topology_force_virial(
+            topologies,
+            g_leaves,
+            n_node,
+            force.shape[0],
+            n_local=n_local,
+            compute_virial=compute_virial,
+            do_atomic_virial=do_atomic_virial,
+            force=force,
+            atom_virial=atom_virial,
+            virial=virial,
+        )
     return force, (atom_virial if do_atomic_virial else None), virial, g_spin
+
+
+def reduce_atomic_outputs(
+    fit_ret: dict[str, torch.Tensor],
+    fit_output_def: FittingOutputDef,
+    n_node: torch.Tensor,
+    *,
+    mask: torch.Tensor | None,
+    node_capacity: int,
+    n_local: torch.Tensor | None = None,
+    create_graph: bool = True,
+) -> dict[str, torch.Tensor]:
+    """Reduce calibrated atom values over the valid nodes of each frame."""
+    N = node_capacity
+    redu_prec = env.GLOBAL_PT_ENER_FLOAT_PRECISION
+    # Keep ``nf`` as a (possibly symbolic) shape value: under symbolic make_fx /
+    # torch.export ``n_node`` dim-0 is the dynamic frame axis, and ``int()`` on a
+    # SymInt SPECIALIZES it -- baking the trace-time frame count into every
+    # per-frame reduction (energy_redu / virial) and breaking multi-frame infer.
+    nf = n_node.shape[0]
+    # A scalar frame reduction has a native segmented implementation on both
+    # CPU and CUDA. It avoids the fully contended single-slot ``index_add``
+    # that Torch 2.11 cannot lower for a dynamic node axis. The registered
+    # autograd rule broadcasts each frame cotangent back to its node span, so
+    # the subsequent energy-to-edge differentiation remains unchanged.
+    use_frame_scalar_sum = (
+        not create_graph and fused_operators_enabled() and frame_scalar_sum_available()
+    )
+    frame_id: torch.Tensor | None = None
+
+    def reduce_by_frame(data: torch.Tensor) -> torch.Tensor:
+        nonlocal frame_id
+        scalar = data.ndim == 1 or (data.ndim == 2 and data.shape[1] == 1)
+        if use_frame_scalar_sum and scalar:
+            reduced = frame_scalar_sum(data.reshape(N, 1).contiguous(), n_node)
+            return reduced.reshape(nf, *data.shape[1:])
+        if frame_id is None:
+            frame_id = frame_id_from_n_node(n_node, n_total=N)
+        return segment_sum(data, frame_id, nf)
+
+    # owned-node (multi-rank ghost) mask: (N,) bool, True for owned rows.
+    # Computed once (array-API pure, works directly on torch tensors) and
+    # applied to every reducible per-node value BEFORE its segment_sum, so
+    # the downstream force/virial autograd (which differentiates the
+    # ALREADY-masked ``<var>_redu``) only carries owned-energy terms.
+    owned = node_ownership_mask(n_node, n_local, N) if n_local is not None else None
+    owned_e = owned.to(redu_prec) if owned is not None else None
+    model_ret: dict[str, torch.Tensor] = dict(fit_ret.items())
+    for kk, vv in fit_ret.items():
+        vdef = fit_output_def[kk]
+        if not vdef.reducible:
+            continue
+        kk_redu = get_reduce_name(kk)
+        # Reduce axis 0 (the flat atom axis) per frame.
+        vv_e = vv.to(redu_prec)  # (N, *shape)
+        if owned_e is not None:
+            vv_e = vv_e * owned_e.reshape(N, *([1] * (vv_e.ndim - 1)))
+        redu = reduce_by_frame(vv_e)  # (nf, *shape)
+        if vdef.intensive:
+            if mask is not None:
+                # Real-atom count per frame.
+                cnt_mask = mask.to(redu_prec)
+                if owned_e is not None:
+                    cnt_mask = cnt_mask * owned_e
+                cnt = reduce_by_frame(cnt_mask)  # (nf,)
+                # broadcast cnt to (nf, 1, ..., 1) to match redu shape
+                cnt = cnt.reshape(nf, *([1] * (redu.ndim - 1)))
+            elif owned_e is not None:
+                cnt = reduce_by_frame(owned_e).reshape(nf, *([1] * (redu.ndim - 1)))
+            else:
+                cnt = n_node.to(redu_prec).reshape(nf, *([1] * (redu.ndim - 1)))
+            redu = redu / cnt.clamp_min(1)
+        model_ret[kk_redu] = redu
+    return model_ret
 
 
 def fit_output_to_model_output_graph(
@@ -382,6 +512,7 @@ def fit_output_to_model_output_graph(
     spin_leaf: torch.Tensor | None = None,
     topologies: dict[str, PairGraph | KGrid | MeshGrid] | None = None,
     *,
+    compute_force: bool = True,
     compute_virial: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Graph analogue of the dense pt_expt ``fit_output_to_model_output``.
@@ -453,6 +584,8 @@ def fit_output_to_model_output_graph(
         Topologies read by the atomic model, by name. Their geometry leaves
         are autograd leaves of ``fit_ret`` next to ``graph.edge_vec``; force
         and virial include their pullbacks (see :func:`edge_energy_deriv`).
+    compute_force
+        Whether to return Cartesian forces.
     compute_virial
         Whether to compute and return cell derivatives.
 
@@ -470,11 +603,6 @@ def fit_output_to_model_output_graph(
     edge_index = graph.edge_index
     edge_mask = graph.edge_mask
     n_node = graph.n_node
-    redu_prec = env.GLOBAL_PT_ENER_FLOAT_PRECISION
-    # Keep ``nf`` as a (possibly symbolic) shape value: under symbolic make_fx /
-    # torch.export ``n_node`` dim-0 is the dynamic frame axis, and ``int()`` on a
-    # SymInt SPECIALIZES it -- baking the trace-time frame count into every
-    # per-frame reduction (energy_redu / virial) and breaking multi-frame infer.
     nf = n_node.shape[0]
     # Derive N from the fitting output's leading shape rather than int(n_node.sum()).
     # shape attributes are always static Python ints (or SymInts in symbolic-mode
@@ -484,61 +612,24 @@ def fit_output_to_model_output_graph(
         if node_capacity is not None
         else next(iter(fit_ret.values())).shape[0]
     )
-    # A scalar frame reduction has a native segmented implementation on both
-    # CPU and CUDA. It avoids the fully contended single-slot ``index_add``
-    # that Torch 2.11 cannot lower for a dynamic node axis. The registered
-    # autograd rule broadcasts each frame cotangent back to its node span, so
-    # the subsequent energy-to-edge differentiation remains unchanged.
-    use_frame_scalar_sum = (
-        not create_graph and fused_operators_enabled() and frame_scalar_sum_available()
+    model_ret = reduce_atomic_outputs(
+        fit_ret,
+        fit_output_def,
+        n_node,
+        mask=mask,
+        node_capacity=N,
+        n_local=n_local,
+        create_graph=create_graph,
     )
-    frame_id: torch.Tensor | None = None
-
-    def reduce_by_frame(data: torch.Tensor) -> torch.Tensor:
-        nonlocal frame_id
-        scalar = data.ndim == 1 or (data.ndim == 2 and data.shape[1] == 1)
-        if use_frame_scalar_sum and scalar:
-            reduced = frame_scalar_sum(data.reshape(N, 1).contiguous(), n_node)
-            return reduced.reshape(nf, *data.shape[1:])
-        if frame_id is None:
-            frame_id = frame_id_from_n_node(n_node, n_total=N)
-        return segment_sum(data, frame_id, nf)
-
-    # owned-node (multi-rank ghost) mask: (N,) bool, True for owned rows.
-    # Computed once (array-API pure, works directly on torch tensors) and
-    # applied to every reducible per-node value BEFORE its segment_sum, so
-    # the downstream force/virial autograd (which differentiates the
-    # ALREADY-masked ``<var>_redu``) only carries owned-energy terms.
-    owned = node_ownership_mask(n_node, n_local, N) if n_local is not None else None
-    owned_e = owned.to(redu_prec) if owned is not None else None
-    model_ret: dict[str, torch.Tensor] = dict(fit_ret.items())
-    for kk, vv in fit_ret.items():
+    for kk in fit_ret:
         vdef = fit_output_def[kk]
-        shap = vdef.shape
         if not vdef.reducible:
             continue
         kk_redu = get_reduce_name(kk)
-        # Reduce axis 0 (the flat atom axis) per frame.
-        vv_e = vv.to(redu_prec)  # (N, *shape)
-        if owned_e is not None:
-            vv_e = vv_e * owned_e.reshape(N, *([1] * (vv_e.ndim - 1)))
-        redu = reduce_by_frame(vv_e)  # (nf, *shape)
-        if vdef.intensive:
-            if mask is not None:
-                # Real-atom count per frame.
-                cnt_mask = mask.to(redu_prec)
-                if owned_e is not None:
-                    cnt_mask = cnt_mask * owned_e
-                cnt = reduce_by_frame(cnt_mask)  # (nf,)
-                # broadcast cnt to (nf, 1, ..., 1) to match redu shape
-                cnt = cnt.reshape(nf, *([1] * (redu.ndim - 1)))
-            elif owned_e is not None:
-                cnt = reduce_by_frame(owned_e).reshape(nf, *([1] * (redu.ndim - 1)))
-            else:
-                cnt = n_node.to(redu_prec).reshape(nf, *([1] * (redu.ndim - 1)))
-            redu = redu / cnt
-        model_ret[kk_redu] = redu
-        if not vdef.r_differentiable:
+        shap = vdef.shape
+        if not vdef.r_differentiable or not (
+            compute_force or compute_virial or spin_leaf is not None
+        ):
             continue
         kk_derv_r, kk_derv_c = get_deriv_name(kk)
         size = 1
@@ -551,6 +642,17 @@ def fit_output_to_model_output_graph(
         vir_list: list[torch.Tensor] = []
         mag_list: list[torch.Tensor] = []
         for c in range(size):
+            if not compute_force and not compute_virial:
+                # A magnetic-only loss differentiates moments at fixed geometry.
+                assert spin_leaf is not None
+                (g_s,) = torch.autograd.grad(
+                    svv[:, c].sum(),
+                    spin_leaf,
+                    create_graph=create_graph,
+                    retain_graph=True,
+                )
+                mag_list.append((-g_s).reshape(N, 1, 3))
+                continue
             force, atom_vir, vir, g_s = edge_energy_deriv(
                 svv[:, c],
                 edge_vec,
@@ -572,7 +674,8 @@ def fit_output_to_model_output_graph(
                 spin_leaf=spin_leaf,
             )
             # force (N, 3) -> (N, 1, 3)  [flat; caller unravels at I/O boundary]
-            ff_list.append(force.reshape(N, 1, 3))
+            if compute_force:
+                ff_list.append(force.reshape(N, 1, 3))
             if vdef.c_differentiable and compute_virial:
                 assert vir is not None
                 # virial (nf, 3, 3) -> (nf, 1, 9)
@@ -585,7 +688,8 @@ def fit_output_to_model_output_graph(
                 # force_mag (N, 3) -> (N, 1, 3)  [flat; caller unravels]
                 mag_list.append((-g_s).reshape(N, 1, 3))
         # (N, size, 3) -> (N, *shape, 3)
-        model_ret[kk_derv_r] = torch.cat(ff_list, dim=-2).reshape([N, *shap, 3])
+        if compute_force:
+            model_ret[kk_derv_r] = torch.cat(ff_list, dim=-2).reshape([N, *shap, 3])
         if spin_leaf is not None:
             kk_derv_r_mag, _ = get_deriv_name_mag(kk)
             model_ret[kk_derv_r_mag] = torch.cat(mag_list, dim=-2).reshape(

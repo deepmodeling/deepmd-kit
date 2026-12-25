@@ -14,6 +14,7 @@ from __future__ import (
     annotations,
 )
 
+import math
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -745,6 +746,63 @@ class SeZMInteractionBlock(NativeOP):
         xp = array_api_compat.array_namespace(value)
         return xp.reshape(value[:, 0, :, :], (value.shape[0], self.channels))
 
+    def _exchange_features(self, x: Array, comm_dict: dict[str, Array]) -> Array:
+        return exchange_ghost_features(x, comm_dict)
+
+    def _exchange_halo(
+        self,
+        comm_dict: dict[str, Array],
+        source: Array,
+        **companions: Array | None,
+    ) -> dict[str, Array]:
+        """Refresh the halo rows of the SO(2) input and companion tensors in one exchange.
+
+        Non-``None`` tensors are flattened across trailing dimensions, packed
+        side by side starting with ``source`` followed by each companion in
+        keyword order, exchanged in a single communication round, and restored
+        to their original shapes and dtypes.
+
+        Parameters
+        ----------
+        comm_dict : dict[str, Array]
+            Border-exchange tensors.
+        source : Array
+            Primary node tensor with leading node axis ``N``.
+        **companions : Array | None
+            Optional named node tensors sharing the leading axis ``N``.
+            ``None`` entries are skipped.
+
+        Returns
+        -------
+        dict[str, Array]
+            Refreshed tensors keyed by ``"source"`` and each non-``None``
+            companion name, each restored to its input shape and dtype.
+        """
+        xp = array_api_compat.array_namespace(source)
+        n_node = source.shape[0]
+        originals: dict[str, Array] = {"source": source}
+        for key, value in companions.items():
+            if value is not None:
+                originals[key] = value
+        flat = {
+            key: xp.reshape(value, (n_node, math.prod(value.shape[1:])))
+            for key, value in originals.items()
+        }
+        packed = xp.concat(list(flat.values()), axis=1)
+        packed = self._exchange_features(packed[:, None, None, :], comm_dict)[
+            :, 0, 0, :
+        ]
+        refreshed: dict[str, Array] = {}
+        start = 0
+        for key, flat_val in flat.items():
+            stop = start + flat_val.shape[1]
+            orig = originals[key]
+            refreshed[key] = xp.reshape(
+                xp.astype(packed[:, start:stop], orig.dtype), orig.shape
+            )
+            start = stop
+        return refreshed
+
     def _run_so2_unit(
         self,
         x: Array,
@@ -752,58 +810,33 @@ class SeZMInteractionBlock(NativeOP):
         radial_feat: Array,
         comm_dict: dict[str, Array] | None = None,
     ) -> Array:
-        """
-        Run the SO(2) unit without an outer block-level residual shortcut.
-
-        Parameters
-        ----------
-        x
-            Canonical node features with shape `(N, D, 1, C)`.
-        edge_cache
-            Edge cache.
-        radial_feat
-            Per-edge radial features with shape (E, lmax+1, C).
-        comm_dict
-            Border-exchange tensors for parallel inference. When provided, the
-            convolution input's ghost rows are refreshed from owner ranks
-            immediately before the only cross-node operation in the block, so
-            owned destinations gather up-to-date neighbour features.
-
-        Returns
-        -------
-        Array
-            SO(2) unit output with shape `(N, D, 1, C)`.
-        """
+        """Project the source rows, exchange their halos and evaluate the SO(2) unit."""
+        conv = self.so2_conv
+        pre = x if self.node_lmax == self.lmax else x[:, : self.mp_ebed_dim, :, :]
+        if self.so2_pre_norm:
+            pre = self.pre_so2_norm(pre)
+        source = conv.pre_focus_mix(pre)
         if comm_dict is not None:
-            x = exchange_ghost_features(x, comm_dict)
-        return self._run_so2_unit_impl(x, edge_cache, radial_feat)
+            source = self._exchange_features(source, comm_dict)
+        return self._run_projected_so2(source[:, :, 0, :], edge_cache, radial_feat)
 
-    def _run_so2_unit_impl(
-        self,
-        x: Array,
-        edge_cache: EdgeCache,
-        radial_feat: Array,
+    def _run_projected_so2(
+        self, source: Array, edge_cache: EdgeCache, radial_feat: Array
     ) -> Array:
-        """Run the SO(2) unit implementation."""
-        xp = array_api_compat.array_namespace(x)
-        n_node = x.shape[0]
-        channels = self.channels
-        use_full_node = self.node_lmax == self.lmax
-        x_so2 = x if use_full_node else x[:, : self.mp_ebed_dim, :, :]
-        x_pre = self.pre_so2_norm(x_so2)
-        so2_unit_output = self.so2_conv(
-            xp.reshape(x_pre, (n_node, x_so2.shape[1], channels)),
-            edge_cache,
-            radial_feat,
+        """Apply the convolution to the projected node features."""
+        xp = array_api_compat.array_namespace(source)
+        update = self.so2_conv.call_projected(source, edge_cache, radial_feat)
+        update = update[:, :, None, :]
+        if self.so2_post_norm:
+            update = self.post_so2_norm(update)
+        if self.node_lmax == self.lmax:
+            return update
+        padding = xp.zeros(
+            (source.shape[0], self.node_ebed_dim - self.mp_ebed_dim, 1, self.channels),
+            dtype=update.dtype,
+            device=array_api_compat.device(update),
         )
-        so2_unit_output = self.post_so2_norm(so2_unit_output[:, :, None, :])
-        if use_full_node:
-            return so2_unit_output
-        output = xp.zeros(x.shape, dtype=x.dtype, device=array_api_compat.device(x))
-        output = xp.concat(
-            [so2_unit_output, output[:, self.mp_ebed_dim :, :, :]], axis=1
-        )
-        return output
+        return xp.concat([update, padding], axis=1)
 
     @staticmethod
     def _ffn_route(

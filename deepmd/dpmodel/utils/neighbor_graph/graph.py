@@ -525,14 +525,21 @@ def compact_nodes(
     if graph.n_local is not None:
         raise ValueError("cannot compact the node axis of a local-plus-halo graph")
     xp = array_api_compat.array_namespace(graph.n_node, node_mask)
-    device = array_api_compat.device(graph.n_node)
     n_total = node_mask.shape[0]
 
     keep_index = xp.reshape(xp.nonzero(node_mask)[0], (-1,))
-    if n_total == 0:
+    if keep_index.shape[0] == 0:
         if bool(xp.any(graph.edge_mask)):
             raise ValueError("a graph with no nodes cannot carry an active edge")
-        return graph, keep_index
+        # A guard edge requires a valid endpoint even when its mask is false.
+        graph = dataclasses.replace(
+            graph,
+            edge_index=graph.edge_index[:, :0],
+            edge_vec=graph.edge_vec[:0],
+            edge_mask=graph.edge_mask[:0],
+            angle_index=None if graph.angle_index is None else graph.angle_index[:, :0],
+            angle_mask=None if graph.angle_mask is None else graph.angle_mask[:0],
+        )
     # Position of each retained node on the compacted axis, and -1 for the
     # nodes that go away. Renumbering by a prefix sum keeps the frame blocks
     # contiguous and in order.
@@ -602,6 +609,11 @@ def expand_node_values(values: Array, keep_index: Array, n_total: int) -> Array:
         segment_sum,
     )
 
+    # The compaction index is injective. A copy preserves Boolean masks
+    # on CUDA, where a deterministic reduction promotes Boolean sums.
+    if array_api_compat.is_torch_array(values):
+        padded = values.new_zeros((n_total, *values.shape[1:]))
+        return padded.index_copy_(0, keep_index, values)
     return segment_sum(values, keep_index, n_total)
 
 

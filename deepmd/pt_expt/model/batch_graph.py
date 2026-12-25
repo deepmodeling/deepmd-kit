@@ -11,6 +11,7 @@ from contextvars import (
     ContextVar,
 )
 from typing import (
+    Any,
     NamedTuple,
 )
 
@@ -20,9 +21,8 @@ from deepmd.dpmodel.utils.neighbor_graph import (
     NeighborGraph,
     compact_nodes,
 )
-from deepmd.pt_expt.utils.graph_builder import (
-    build_neighbor_graph_for_method,
-    build_ragged_neighbor_graph,
+from deepmd.pt_expt.utils import (
+    graph_builder,
 )
 
 
@@ -32,6 +32,23 @@ class BatchGraph(NamedTuple):
     graph: NeighborGraph
     atype: torch.Tensor
     node_index: torch.Tensor | None
+
+    def topologies(
+        self, atomic: torch.nn.Module, coord: torch.Tensor, box: torch.Tensor | None
+    ) -> dict[str, Any]:
+        """Build any additional neighborhoods on the same compact node axis."""
+        if not atomic.required_topologies():
+            return {}
+        positions = coord.detach().reshape(-1, 3)
+        if self.node_index is not None:
+            positions = positions[self.node_index]
+        return atomic.build_topologies(
+            positions,
+            self.graph.n_node,
+            box,
+            atype=self.atype,
+            pair_excl=atomic.pair_excl,
+        )
 
 
 # Restrict a prepared batch to the calling thread and model. It never becomes
@@ -51,6 +68,7 @@ def use_batch_graph(model: torch.nn.Module, batch: BatchGraph | None) -> Iterato
         _prepared.reset(token)
 
 
+@torch.no_grad()
 def build_batch_graph(
     model: torch.nn.Module,
     method: str,
@@ -61,16 +79,16 @@ def build_batch_graph(
     *,
     with_csr: bool = False,
 ) -> BatchGraph:
-    """Build geometry without observing contacts or reading trainable weights."""
+    """Build the discrete neighborhood before the lower creates its geometry leaves."""
     pair_excl = model.atomic_model.pair_excl
     rcut = model.get_rcut()
     if n_node is not None:
-        graph = build_ragged_neighbor_graph(
+        graph = graph_builder.build_ragged_neighbor_graph(
             method, coord, atype, n_node, box, rcut, pair_excl, with_csr=with_csr
         )
         return BatchGraph(graph, atype, None)
 
-    graph = build_neighbor_graph_for_method(
+    graph = graph_builder.build_neighbor_graph_for_method(
         method, coord, atype, box, rcut, pair_excl, with_csr=with_csr
     )
     # Padded slots (type < 0) participate in no edge. Their real neighbors

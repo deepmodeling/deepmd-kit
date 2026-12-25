@@ -169,19 +169,18 @@ def make_native_spin_model(T_Model: type) -> type:
             ``None`` (energy-only dpmodel); ``atom_virial`` is treated like
             ``virial``, gated on ``do_atomic_virial``.
             """
-            out: dict[str, np.ndarray | None] = {
-                "atom_energy": model_ret["energy"],
-                "energy": model_ret["energy_redu"],
-                "mask_mag": self._spin_active_mask(atype),
-            }
+            out: dict[str, np.ndarray | None] = {}
+            if "energy" in model_ret:
+                out["atom_energy"] = model_ret["energy"]
+            if "energy_redu" in model_ret:
+                out["energy"] = model_ret["energy_redu"]
+            out["mask_mag"] = self._spin_active_mask(atype)
             translated = [
                 ("energy_derv_r", "force"),
                 ("energy_derv_r_mag", "force_mag"),
                 ("energy_derv_c_redu", "virial"),
             ]
             if do_atomic_virial:
-                # Per-atom virial is opt-in (2.5x cost) -- only surfaced when
-                # requested, unlike the always-present reduced keys above.
                 translated.append(("energy_derv_c", "atom_virial"))
             for kk_src, kk_dst in translated:
                 src = model_ret.get(kk_src)

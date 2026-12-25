@@ -265,24 +265,16 @@ void DeepPotPTExpt::init(const std::string& model,
     lower_input_is_edge_ = lower_input_kind == "edge_vec";
     lower_input_is_graph_ = lower_input_kind == "graph";
     lower_input_is_canonical_ = lower_input_kind == ptexpt::kCanonicalLowerKind;
-    // What the compact lower reads beyond the destination-major graph, as the
-    // archive records it: the source CSR on every call, and the reverse of
-    // every edge.
-    canonical_requires_source_csr_ =
-        lower_input_is_canonical_ &&
-        metadata["canonical_requires_source_csr"].as_bool();
-    canonical_requires_reciprocal_ =
-        lower_input_is_canonical_ &&
-        metadata["canonical_requires_reciprocal"].as_bool();
   } else {
     lower_input_is_edge_ = false;
     lower_input_is_graph_ = false;
     lower_input_is_canonical_ = false;
-    canonical_requires_source_csr_ = false;
-    canonical_requires_reciprocal_ = false;
   }
-  canonical_replicated_domain_ = canonical_requires_source_csr_ &&
-                                 !long_range_ && metadata.has("canonical_slab");
+  const auto canonical_meta = ptexpt::read_canonical_metadata(
+      metadata, lower_input_is_canonical_, long_range_);
+  canonical_requires_source_csr_ = canonical_meta.requires_source_csr;
+  canonical_requires_reciprocal_ = canonical_meta.requires_reciprocal;
+  canonical_replicated_domain_ = canonical_meta.replicated_domain;
   // A model with a long-range module reads the all-pairs topology of the
   // frame after its other inputs, and, when the module serves periodic
   // systems, the mesh of the cell, sized by the spacing of the metadata.

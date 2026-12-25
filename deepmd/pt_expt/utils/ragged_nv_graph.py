@@ -46,6 +46,9 @@ from deepmd.pt.utils.nv_nlist import (
     choose_nv_nlist_method,
     is_nv_available,
 )
+from deepmd.pt_expt.utils.graph_csr import (
+    masked_endpoint_csr,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.utils.exclude_mask import (
@@ -105,27 +108,6 @@ def _fallback_padded(
 def _grow_search_capacity(capacity: int) -> int:
     """Grow nvalchemiops capacity by 1.25x, rounded up (mirrors nv_graph_builder)."""
     return (capacity * 5 + 3) // 4
-
-
-def _build_source_csr(
-    src: torch.Tensor,
-    edge_mask: torch.Tensor,
-    n_nodes: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build ``(source_order, source_row_ptr)`` matching ``build_edge_csr``."""
-    device = src.device
-    if n_nodes < _INT32_MAX:
-        key_dtype = torch.int32
-        src_key_in = src.to(torch.int32)
-    else:
-        key_dtype = torch.int64
-        src_key_in = src
-    pad = torch.full((), n_nodes, dtype=key_dtype, device=device)
-    source_key = torch.where(edge_mask, src_key_in, pad)
-    sorted_source, source_order = torch.sort(source_key, stable=True)
-    boundaries = torch.arange(n_nodes + 1, dtype=key_dtype, device=device)
-    source_row_ptr = torch.searchsorted(sorted_source, boundaries, right=False)
-    return source_order, source_row_ptr
 
 
 def _reconstruct_differentiable_edge_vec(
@@ -566,7 +548,7 @@ def build_ragged_neighbor_graph_nv(
     if not has_pair_excl and with_csr:
         e_total = int(e_valid) + 2
         destination_order = torch.arange(e_total, dtype=torch.int64, device=device)
-        source_order, source_row_ptr = _build_source_csr(
+        source_order, source_row_ptr = masked_endpoint_csr(
             edge_index[0], edge_mask, n_atoms
         )
         return NeighborGraph(

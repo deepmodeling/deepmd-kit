@@ -20,7 +20,9 @@ tile model rather than by effort:
 
 Cross-focus competition is also excluded: it would make the stack output depend
 on a softmax over focus streams, and no deployed configuration in the DPA4
-family enables it together with more than one focus stream.
+family enables it together with more than one focus stream. A two-source block,
+whose message adds a destination row to every gathered source row, keeps the
+dense reference path as well.
 """
 
 from __future__ import (
@@ -155,6 +157,8 @@ def _is_supported(conv) -> bool:
         or conv.use_so2_attn_res
         or conv.layer_scale
         or (conv.focus_compete and conv.n_focus > 1)
+        # The rotate-mix operator gathers only the source rows.
+        or getattr(conv, "two_source_message", False)
     ):
         return False
     mixer = conv.radial_degree_mixer
