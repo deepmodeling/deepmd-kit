@@ -1391,6 +1391,51 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         torch.testing.assert_close(geometry.graph.edge_index, direct.graph.edge_index)
         torch.testing.assert_close(geometry.graph.edge_vec, direct.graph.edge_vec)
 
+    @unittest.skipUnless(
+        DEVICE.type == "cuda"
+        and torch.version.hip is None
+        and getattr(torch.version, "musa", None) is None,
+        "requires NVIDIA CUDA",
+    )
+    def test_cuda_graph_lmdb_prefetch(self) -> None:
+        """Queue the next batch outside capture while still overlapping replay."""
+        config = self._config(self._dpa4c())
+        config["model"]["descriptor"].update(precision="float32", use_amp=False)
+        config["model"]["fitting_net"]["precision"] = "float32"
+        config["training"].update(
+            enable_cuda_graph=True,
+            numb_steps=24,
+            disp_freq=24,
+            disp_avg=True,
+            save_ckpt=os.path.join(self.tmpdir, "replay.ckpt"),
+            disp_file=os.path.join(self.tmpdir, "replay.out"),
+        )
+        trainer = get_trainer(config)
+        graph = trainer.graph_policy
+        self.assertIsNotNone(graph)
+        begin = torch.cuda.CUDAGraph.capture_begin
+        take = BatchPrefetch.take_geometry
+        geometries = []
+
+        def record(capture, *args, **kwargs):
+            self.assertIsNone(trainer._prefetch._pending)
+            return begin(capture, *args, **kwargs)
+
+        def consume(prefetch):
+            geometry = take(prefetch)
+            geometries.append(geometry is not None)
+            return geometry
+
+        with (
+            patch.object(BatchPrefetch, "can_overlap", True),
+            patch.object(BatchPrefetch, "take_geometry", consume),
+            patch.object(torch.cuda.CUDAGraph, "capture_begin", record),
+        ):
+            trainer.run()
+        self.assertTrue(any(geometries))
+        self.assertGreater(graph.hits, 0)
+        self.assertFalse(graph.graphs)
+
     def test_graph_model_trains_on_a_flat_node_axis(self) -> None:
         """DPA1 reads a graph lower, so its batches carry no padded row."""
         trainer, batch = self._run(self._dpa1())

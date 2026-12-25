@@ -379,6 +379,452 @@ class TestTraining(unittest.TestCase):
             raise unittest.SkipTest(f"Example data not found: {data_dir}")
         cls.data_dir = data_dir
 
+    def test_cuda_graph_default_and_fallback(self) -> None:
+        """A dense descriptor keeps its ordinary step even on CUDA."""
+        config = update_deepmd_input(_make_config(self.data_dir), warning=False)
+        self.assertNotIn(
+            "enable_cuda_graph", normalize(copy.deepcopy(config))["training"]
+        )
+        config["training"]["enable_cuda_graph"] = True
+        config = normalize(config)
+        self.assertTrue(config["training"]["enable_cuda_graph"])
+        trainer = get_trainer(config)
+        self.addCleanup(trainer._close_data_systems)
+        self.assertIsNone(trainer.graph_policy)
+
+    def test_cuda_graph_precompile_failure_closes_trainer(self) -> None:
+        """Precompilation owns the same data streams as an optimizer step."""
+        config = normalize(
+            update_deepmd_input(_make_config(self.data_dir), warning=False)
+        )
+        trainer = get_trainer(config)
+        self.addCleanup(trainer._close_data_systems)
+        policy = Mock()
+        train, valid = Mock(), Mock()
+        with (
+            patch.object(trainer, "graph_policy", policy),
+            patch.dict(trainer.training_data_by_task, Default=train),
+            patch.dict(trainer.validation_data_by_task, Default=valid),
+            patch.object(
+                trainer,
+                "_precompile_outside_collectives",
+                side_effect=RuntimeError("trace failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "trace failed"),
+        ):
+            trainer.run()
+        policy.close.assert_called_once_with()
+        train.close.assert_called_once_with()
+        valid.close.assert_called_once_with()
+
+    def test_cuda_graph_ragged_storage(self) -> None:
+        """Reuse addresses when shrinking a full batch, clearing every tail."""
+        from deepmd.pt_expt.train.cuda_graph import (
+            CudaGraphStep,
+            _ragged_labels,
+        )
+
+        step = CudaGraphStep.__new__(CudaGraphStep)
+        step.buffers = {}
+        step.graphs = {}
+        step.compiled = False
+        step.ranks = torch.empty((1, 4), dtype=torch.int64)
+        step.schemas = {}
+        full = {
+            "atype": torch.ones(4, dtype=torch.int64),
+            "counts": torch.tensor([4]),
+            "edge_index": torch.ones(2, 4, dtype=torch.int64),
+            "edge_mask": torch.ones(4, dtype=torch.bool),
+        }
+        key = step._layout(full["atype"], full["counts"], 4, ())
+        staged = step._stage(full, key)
+        step._copy(staged, full)
+        self.assertEqual(staged["counts"].tolist(), [4])
+        self.assertEqual(staged["label:frame_mask"].tolist(), [True])
+        short = {
+            "atype": full["atype"][:3],
+            "counts": torch.tensor([3]),
+            "edge_index": full["edge_index"][:, :0],
+            "edge_mask": full["edge_mask"][:0],
+        }
+        key = step._layout(short["atype"], short["counts"], 0, ())
+        smaller = step._stage(short, key)
+        step._copy(smaller, short)
+        self.assertEqual(smaller["atype"].data_ptr(), staged["atype"].data_ptr())
+        self.assertEqual(smaller["atype"].tolist(), [1, 1, 1, -1])
+        self.assertEqual(smaller["counts"].tolist(), [3, 1])
+        self.assertEqual(smaller["label:frame_mask"].tolist(), [True, False])
+        self.assertFalse(smaller["edge_mask"].any())
+        self.assertFalse(smaller["edge_index"].any())
+        from deepmd.pt_expt.model.batch_graph import (
+            BatchGraph,
+        )
+
+        batch = training_module.Batch(
+            {"atype": torch.tensor([[1, -1, 2, 3]])},
+            {
+                "energy": torch.zeros(1),
+                "atom_pref": torch.arange(12),
+                "find_energy": True,
+                "find_force": 1.0,
+                "find_virial": np.bool_(False),
+                "numb_copy": torch.tensor([2]),
+                "real_natoms_vec": torch.tensor([3]),
+            },
+        )
+        geometry = BatchGraph(Mock(), torch.tensor([1, 2, 3]), torch.tensor([0, 2, 3]))
+        labels = _ragged_labels(batch, geometry)
+        self.assertTrue(labels["find_energy"])
+        self.assertEqual(labels["find_force"].shape, ())
+        self.assertTrue(labels["find_force"])
+        self.assertFalse(labels["find_virial"])
+        self.assertIs(labels["find_virial"].dtype, torch.bool)
+        self.assertNotIn("numb_copy", labels)
+        self.assertNotIn("real_natoms_vec", labels)
+        self.assertEqual(labels["atom_pref"][:, 0].tolist(), [0, 6, 9])
+        self.assertEqual(labels["energy"].shape, (1, 1))
+        self.assertEqual(labels["atom_pref"].shape, (3, 3))
+        step.compiled = True
+        first = step._layout(torch.zeros(16), torch.tensor([16]), 224, ())
+        full_key = step._layout(torch.zeros(32), torch.tensor([16, 16]), 224, ())
+        self.assertEqual(first, full_key)
+        larger = step._layout(torch.zeros(520), torch.tensor([520]), 11200, ())
+        self.assertEqual(larger[1], 576)
+
+    def test_cuda_graph_policy_defaults_off_on_rocm(self) -> None:
+        """ROCm keeps its ordinary path until it supplies a graph policy."""
+        from deepmd.pt_expt.train.cuda_graph import (
+            graph_stream,
+        )
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch.object(torch.version, "hip", "6.0"),
+        ):
+            self.assertIsNone(graph_stream(None))
+
+    def test_cuda_graph_policy_requires_cuda(self) -> None:
+        from deepmd.pt_expt.train.cuda_graph import (
+            graph_stream,
+        )
+
+        with patch("torch.cuda.is_available", return_value=False):
+            self.assertIsNone(graph_stream(None))
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch.object(torch.version, "musa", "4.0", create=True),
+        ):
+            self.assertIsNone(graph_stream(None))
+
+    def test_cuda_graph_edge_buckets(self) -> None:
+        from deepmd.pt_expt.train.cuda_graph import (
+            _edge_bucket,
+        )
+
+        self.assertEqual(_edge_bucket(0), 1)
+        for edges in range(1, 4097):
+            capacity = _edge_bucket(edges)
+            self.assertGreaterEqual(capacity, edges)
+            self.assertLessEqual(4 * capacity, 5 * edges)
+            self.assertEqual(_edge_bucket(capacity), capacity)
+
+    @unittest.skipUnless(
+        DEVICE.type == "cuda" and torch.version.cuda is not None, "requires NVIDIA CUDA"
+    )
+    def test_cuda_graph_eligibility(self) -> None:
+        """Only the plain FP32 objective can share the replay layout."""
+        from deepmd.pt_expt.train.cuda_graph import (
+            graph_stream,
+        )
+        from deepmd.pt_expt.train.profiling import (
+            TraceOutput,
+        )
+
+        config = self._graph_config(3)
+        trainer = get_trainer(normalize(update_deepmd_input(config, warning=False)))
+        self.addCleanup(trainer._close_data_systems)
+        self.assertIsNotNone(graph_stream(trainer))
+        with patch.object(
+            type(trainer.loss), "label_requirement", [DataRequirementItem("custom", 1)]
+        ):
+            self.assertIsNone(graph_stream(trainer))
+        for option in ("profiling", "enable_profiler"):
+            output = TraceOutput.from_config({option: True}, 0, 1)
+            with patch.object(trainer, "trace_output", output):
+                self.assertIsNone(graph_stream(trainer))
+        descriptor = trainer.model.atomic_model.descriptor
+        with (
+            patch.object(trainer, "is_distributed", True),
+            patch("torch.distributed.get_backend_config") as backend,
+        ):
+            backend.return_value = "gloo"
+            self.assertIsNone(graph_stream(trainer))
+            for backend.return_value in ("nccl", "cuda:nccl,cpu:gloo"):
+                self.assertIsNotNone(graph_stream(trainer))
+            with patch.object(descriptor, "contact_clamp", torch.nn.Identity()):
+                self.assertIsNone(graph_stream(trainer))
+        descriptor.requires_grad_(False)
+        self.assertIsNotNone(graph_stream(trainer))
+        descriptor.double()
+        self.assertIsNone(graph_stream(trainer))
+        trainer.model.float().requires_grad_(False)
+        self.assertIsNone(graph_stream(trainer))
+
+    def _graph_config(self, steps: int) -> dict:
+        config = _make_config(self.data_dir, numb_steps=steps)
+        config["model"]["descriptor"] = {
+            "type": "dpa4c",
+            "rcut": 4.0,
+            "channels": 8,
+            "lmax": 2,
+            "n_radial": 8,
+            "precision": "float32",
+            "use_amp": False,
+            "seed": 1,
+        }
+        config["model"]["fitting_net"]["precision"] = "float32"
+        config["learning_rate"]["decay_steps"] = 2
+        return config
+
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_cuda_graph_equal_node_edge_dimensions(self) -> None:
+        """Trace a full force model at N=E, then change just the edge count."""
+        from deepmd.pt_expt.neighbor.graph_builder import (
+            build_neighbor_graph_for_method,
+        )
+        from deepmd.pt_expt.train.graph_gradients import (
+            GraphGradients,
+            graph_loss,
+        )
+
+        config = self._graph_config(3)
+        config["training"]["enable_compile"] = True
+        config["loss"].update(start_pref_f=1.0, limit_pref_f=1.0)
+        trainer = get_trainer(normalize(update_deepmd_input(config, warning=False)))
+        self.addCleanup(trainer._close_data_systems)
+        joint = GraphGradients(trainer, {})
+        device = DEVICE
+        lr = torch.tensor(0.001, dtype=torch.float64, device=device)
+        atype = torch.arange(32, device=device).reshape(4, 8) % 2
+        axis = lr.new_tensor([0.0, 1.5])
+        cube = torch.cartesian_prod(axis, axis, axis)
+        # Compact clusters yield 15 or 31 pairs. The dense builder adds
+        # two masked edges to the directed graph.
+        for edges in (32, 64, 32):
+            sizes = (3, 3, 3, 4) if edges == 32 else (6, 5, 4, 1)
+            coord = lr.new_zeros((4, 8, 3))
+            coord[:, :, 0] = 6 * torch.arange(8, device=device)
+            for frame, size in zip(coord, sizes, strict=True):
+                frame[:size] = cube[:size]
+            graph = build_neighbor_graph_for_method(
+                "dense", coord, atype, None, 4.0, None
+            )
+            self.assertEqual(len(graph.edge_mask), edges)
+            values = {
+                "atype": atype.flatten(),
+                "counts": graph.n_node,
+                "edge_index": graph.edge_index,
+                "edge_vec": graph.edge_vec,
+                "edge_mask": graph.edge_mask,
+                "label:energy": lr.new_zeros((4, 1)),
+                "label:force": lr.new_zeros((32, 3)),
+                "label:find_energy": lr.new_ones(()),
+                "label:find_force": lr.new_ones(()),
+            }
+            loss, _ = graph_loss(joint.wrapper, values, lr)
+            expected = torch.autograd.grad(loss, joint.params, allow_unused=True)
+            actual, _, grads = joint.local(values, lr)
+            torch.testing.assert_close(actual, loss, rtol=1e-4, atol=1e-6)
+            torch.testing.assert_close(grads, expected, rtol=2e-3, atol=1e-4)
+            for grad, ref in zip(grads, expected, strict=True):
+                if ref is not None:
+                    self.assertLessEqual(
+                        (grad - ref).double().norm().item(),
+                        1e-5 * max(1.0, ref.double().norm().item()),
+                    )
+        self.assertEqual(len(joint.compiled), 1)
+
+    def test_cuda_graph_partial_labels(self) -> None:
+        """A different frame supplies each term. Padding supplies neither."""
+        from deepmd.pt_expt.train.cuda_graph import (
+            CudaGraphStep,
+            _ragged_labels,
+        )
+        from deepmd.pt_expt.train.graph_gradients import (
+            graph_loss,
+        )
+
+        config = self._graph_config(2)
+        config["training"]["training_data"]["batch_size"] = 2
+        config["loss"].update(start_pref_f=1.0, limit_pref_f=1.0)
+        trainer = get_trainer(normalize(update_deepmd_input(config, warning=False)))
+        self.addCleanup(trainer._close_data_systems)
+        batch = training_module.Batch(*trainer.get_data())
+        batch.labels["find_energy"] = torch.tensor([True, False], device=DEVICE)
+        batch.labels["find_force"] = torch.tensor([False, True], device=DEVICE)
+        batch.labels["energy"][1].fill_(float("nan"))
+        batch.labels["force"][0].fill_(float("nan"))
+        rate = torch.tensor(0.001, device=DEVICE, dtype=torch.float64)
+        loss, _, _ = trainer.wrapper(**batch.inputs, cur_lr=rate, label=batch.labels)
+        params = tuple(p for p in trainer.wrapper.parameters() if p.requires_grad)
+        expected = torch.autograd.grad(loss, params, allow_unused=True)
+        geometry = batch.geometry(trainer.model)
+        graph = geometry.graph
+        values = {
+            "atype": geometry.atype,
+            "counts": graph.n_node,
+            "edge_index": graph.edge_index,
+            "edge_vec": graph.edge_vec,
+            "edge_mask": graph.edge_mask,
+            **{f"label:{k}": v for k, v in _ragged_labels(batch, geometry).items()},
+        }
+        replay = CudaGraphStep.__new__(CudaGraphStep)
+        replay.buffers = {}
+        replay.graphs = {}
+        replay.ranks = torch.empty((1, 4), dtype=torch.int64)
+        key = ((), geometry.atype.numel() + 1, 4, graph.edge_mask.numel() + 2)
+        staged = replay._stage(values, key)
+        replay._copy(staged, values)
+        actual, _ = graph_loss(trainer.wrapper, staged, rate)
+        grads = torch.autograd.grad(actual, params, allow_unused=True)
+        self.assertTrue(torch.isfinite(actual))
+        torch.testing.assert_close(actual, loss, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(grads, expected, rtol=2e-3, atol=1e-4)
+
+    def test_cuda_graph_training(self) -> None:
+        """Replay fresh frames and a short batch with the same updates as eager."""
+        self._check_cuda_graph_training(compile_step=False)
+
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_cuda_graph_training_compiled(self) -> None:
+        """Compile both derivatives before replaying them on fresh frames."""
+        self._check_cuda_graph_training(compile_step=True)
+
+    def _check_cuda_graph_training(self, *, compile_step: bool) -> None:
+        if (
+            DEVICE.type != "cuda"
+            or torch.version.hip is not None
+            or getattr(torch.version, "musa", None) is not None
+        ):
+            self.skipTest("requires NVIDIA CUDA")
+        # A larger frame count grows the backing storage. Returning to a
+        # warmed shape must not trigger an Inductor compile during capture.
+        sizes = (
+            (2, 2, 2, 2, 5, 2, 2, 1, 1, 1, 1)
+            if compile_step
+            else (2, 2, 2, 2, 1, 2, 1, 1, 1, 1)
+        )
+        config = self._graph_config(len(sizes))
+        config["training"]["disp_avg"] = True
+        config["loss"].update(start_pref_pf=1.0, limit_pref_pf=1.0, use_default_pf=True)
+        config["training"]["training_data"]["batch_size"] = max(sizes)
+        config = normalize(update_deepmd_input(config, warning=False))
+        eager = get_trainer(copy.deepcopy(config))
+        self.addCleanup(eager._close_data_systems)
+        config["training"]["enable_cuda_graph"] = True
+        config["training"]["enable_compile"] = compile_step
+        replay = get_trainer(config)
+        self.addCleanup(replay._close_data_systems)
+        replay.model.load_state_dict(eager.model.state_dict())
+        self.assertIsNotNone(replay.graph_policy)
+        snapshots = []
+        graph = replay.graph_policy
+        for step, size in enumerate(sizes):
+            inputs, labels = eager.get_data()
+            for batch in (inputs, labels):
+                for key, tensor in batch.items():
+                    if torch.is_tensor(tensor) and tensor.ndim:
+                        batch[key] = tensor[:size]
+            if step >= 7:
+                # The flat batch needs both node and frame padding.
+                inputs["atype"] = inputs["atype"].flatten()
+                inputs["n_node"] = inputs["atype"].new_tensor([len(inputs["atype"])])
+                inputs["coord"] = inputs["coord"].reshape(-1, 3)
+                labels["force"] = labels["force"].reshape(-1, 3)
+                # LMDB repeats each atom's force weight on the flat axis.
+                labels["atom_pref"] = torch.linspace(
+                    0.5,
+                    1.5,
+                    len(inputs["atype"]),
+                    device=inputs["atype"].device,
+                    dtype=labels["force"].dtype,
+                ).repeat_interleave(3)
+            losses = []
+            for trainer in (eager, replay):
+                task = trainer.select_task(trainer.training_tasks)
+                with patch.object(trainer, "get_data", return_value=(inputs, labels)):
+                    result = trainer.train_step(task, step)
+                    losses.append(result.train_results["rmse"])
+            torch.testing.assert_close(*losses, rtol=1e-4, atol=1e-6)
+            if snapshots:
+                torch.testing.assert_close(
+                    replay.metric_accumulator.average(task.key)["rmse"],
+                    sum(float(x) for x in snapshots) / len(snapshots),
+                    rtol=1e-6,
+                    atol=1e-7,
+                )
+            snapshots.append(result.train_results["rmse"].clone())
+            replay.metric_accumulator.add(
+                task.key, result.train_results, labels=result.labels
+            )
+            for capture, views, _, _ in graph.graphs.values():
+                self.assertEqual(capture.pool(), graph.pool)
+                for name, view in views.items():
+                    self.assertEqual(view.data_ptr(), graph.buffers[name].data_ptr())
+            for p, q in zip(
+                eager.wrapper.parameters(), replay.wrapper.parameters(), strict=True
+            ):
+                torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-6)
+                if compile_step and p.grad is not None:
+                    # Near cancellation, even two FP32 scatter reductions of
+                    # the same batch can differ in individual entries. Use
+                    # the fused DPA4 pointwise bounds and check the whole
+                    # gradient at a tighter relative tolerance as well.
+                    torch.testing.assert_close(q.grad, p.grad, rtol=2e-3, atol=1e-4)
+                    self.assertLessEqual(
+                        (q.grad - p.grad).double().norm().item(),
+                        1e-5 * max(1.0, p.grad.double().norm().item()),
+                    )
+                else:
+                    torch.testing.assert_close(p.grad, q.grad, rtol=1e-4, atol=1e-5)
+                expected = eager.optimizer.state[p]
+                actual = replay.optimizer.state[q]
+                self.assertEqual(actual.keys(), expected.keys())
+                for name, value in expected.items():
+                    if name == "step":
+                        torch.testing.assert_close(actual[name], value, rtol=0, atol=0)
+                    elif name == "exp_avg":
+                        # Signed moments inherit cancellation in the scatter.
+                        torch.testing.assert_close(
+                            actual[name], value, rtol=1e-4, atol=2e-5
+                        )
+                        self.assertLessEqual(
+                            (actual[name] - value).double().norm().item(),
+                            1e-5 * max(1.0, value.double().norm().item()),
+                        )
+                    else:
+                        torch.testing.assert_close(
+                            actual[name], value, rtol=1e-4, atol=1e-5
+                        )
+        self.assertGreater(graph.hits, 0)
+        if compile_step:
+            # Force a miss on a warmed layout with no free capture slots.
+            graph.release()
+            replay.optimizer.zero_grad(set_to_none=True)
+            hits = graph.hits
+            with patch("deepmd.pt_expt.train.cuda_graph._MAX_GRAPHS", 0):
+                result = graph.step(
+                    training_module.Batch(inputs, labels),
+                    None,
+                    replay.scheduler.get_last_lr()[0],
+                )
+            self.assertIsNotNone(result)
+            self.assertEqual(graph.hits, hits)
+            self.assertFalse(graph.graphs)
+            self.assertTrue(
+                any(p.grad is not None for p in replay.wrapper.parameters())
+            )
+
     def test_trainer_installs_resolved_graph_method(self) -> None:
         """The trainer installs the concrete graph backend on graph models."""
         config = _make_config(self.data_dir)

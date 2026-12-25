@@ -485,6 +485,16 @@ def training_args(multi_task: bool = False) -> Argument:
             "The first training step will be slower due to one-time compilation.",
         ),
         Argument(
+            "enable_cuda_graph",
+            bool,
+            optional=True,
+            doc=supported_backends("pt_expt")
+            + "Replay recurring single-task FP32 DPA4C energy training batches "
+            "on NVIDIA CUDA or NCCL DDP. Disabled by default. Leave TF32, "
+            "AMP and ZeRO off. With enable_compile, compile the loss and "
+            "parameter gradients together before replay.",
+        ),
+        Argument(
             "enable_amp",
             [str, None],
             optional=True,
