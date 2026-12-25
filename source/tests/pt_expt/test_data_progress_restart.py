@@ -263,6 +263,41 @@ def _assert_records_equal(expected: list, actual: list) -> None:
         torch.testing.assert_close(energy, other_energy, rtol=0, atol=0)
 
 
+def _single_task_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> dict:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
+    path = (
+        tmp_path / {"directory": "data", "hdf5": "data.h5", "lmdb": "data.lmdb"}[mode]
+    )
+    if mode == "lmdb":
+        _write_lmdb(path, mixed=False)
+    elif mode == "hdf5":
+        _write_hdf5(path)
+    else:
+        _write_directory(path)
+    system = str(path) + ("#/system" if mode == "hdf5" else "")
+    return _config(
+        system, mode="lmdb" if mode == "lmdb" else "directory", multitask=False
+    )
+
+
+@pytest.mark.parametrize("mode", ["directory", "hdf5", "lmdb"])
+def test_epoch_restart(tmp_path, monkeypatch, mode):
+    """Resume halfway through an epoch and at the next shuffle boundary."""
+    config = _single_task_config(tmp_path, monkeypatch, mode)
+    training = config["training"]
+    del training["numb_steps"]
+    training.update(numb_epoch=2, save_freq=2)
+    expected = _record_training(get_trainer(deepcopy(config)))
+    assert len(expected) == 8
+    for step in (4, 2):
+        restarted = get_trainer(deepcopy(config), restart_model=f"model.ckpt-{step}.pt")
+        assert restarted.start_step == step
+        _assert_records_equal(expected[step:], _record_training(restarted))
+
+
 @pytest.mark.parametrize("mode", ["directory", "hdf5", "grouped"])
 def test_setup_statistics_preserve_training_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
@@ -540,21 +575,7 @@ def test_configured_seed_is_format_independent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     """Fresh streams are seeded consistently; exact restarts reject seed changes."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
-    path = (
-        tmp_path / {"directory": "data", "hdf5": "data.h5", "lmdb": "data.lmdb"}[mode]
-    )
-    if mode == "lmdb":
-        _write_lmdb(path, mixed=False)
-    elif mode == "hdf5":
-        _write_hdf5(path)
-    else:
-        _write_directory(path)
-    system = str(path) + ("#/system" if mode == "hdf5" else "")
-    config = _config(
-        system, mode="lmdb" if mode == "lmdb" else "directory", multitask=False
-    )
+    config = _single_task_config(tmp_path, monkeypatch, mode)
     config["training"].update(seed=7, numb_steps=1, save_freq=1)
     states = []
     for external_seed in (1, 999):
