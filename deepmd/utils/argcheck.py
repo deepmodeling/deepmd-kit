@@ -7105,6 +7105,18 @@ def training_args(
             "The first training step will be slower due to one-time compilation.",
         ),
         Argument(
+            "enable_cuda_graph",
+            bool,
+            optional=True,
+            doc=supported_backends("pt_expt")
+            + "Replay the forward pass, energy loss and backward pass for recurring "
+            "batch shapes in single-task FP32 DPA4C training on CUDA or NCCL DDP. "
+            "Disabled by default. Leave TF32, AMP and ZeRO off. With enable_compile, "
+            "compile the energy, force loss and parameter gradients together before capture. "
+            "Up to 16 graphs share one memory pool. Other configurations keep their "
+            "usual training path.",
+        ),
+        Argument(
             "enable_tf32",
             bool,
             optional=True,

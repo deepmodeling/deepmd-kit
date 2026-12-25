@@ -199,6 +199,19 @@ def packed_l2_to_stf(packed: Array) -> Array:
         Symmetric-traceless matrices with shape ``(..., 3, 3)``.
     """
     xp = array_api_compat.array_namespace(packed)
+    qxx, qyy, qzz, qxy, qyz, qxz = stf_components(packed)
+    return xp.stack(
+        [
+            xp.stack([qxx, qxy, qxz], axis=-1),
+            xp.stack([qxy, qyy, qyz], axis=-1),
+            xp.stack([qxz, qyz, qzz], axis=-1),
+        ],
+        axis=-2,
+    )
+
+
+def stf_components(packed: Array) -> tuple[Array, ...]:
+    """Return the diagonal and upper triangle of a degree-two probe."""
     inv_sqrt_two = 1.0 / math.sqrt(2.0)
     inv_sqrt_six = 1.0 / math.sqrt(6.0)
     q0, q1, q2, q3, q4 = (packed[..., index] for index in range(5))
@@ -208,14 +221,7 @@ def packed_l2_to_stf(packed: Array) -> Array:
     qxx = -q2 * inv_sqrt_six + q4 * inv_sqrt_two
     qyy = -q2 * inv_sqrt_six - q4 * inv_sqrt_two
     qzz = 2.0 * q2 * inv_sqrt_six
-    return xp.stack(
-        [
-            xp.stack([qxx, qxy, qxz], axis=-1),
-            xp.stack([qxy, qyy, qyz], axis=-1),
-            xp.stack([qxz, qyz, qzz], axis=-1),
-        ],
-        axis=-2,
-    )
+    return qxx, qyy, qzz, qxy, qyz, qxz
 
 
 def degree_offsets(degree_channels: Sequence[int]) -> tuple[int, ...]:

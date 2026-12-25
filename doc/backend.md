@@ -67,6 +67,22 @@ requirements are documented on the corresponding descriptor pages. Training
 can read LMDB datasets, and Python inference can use the optional vesin
 neighbor-list implementation.
 
+For recurring batch shapes, set
+{ref}`training.enable_cuda_graph <training/enable_cuda_graph>` to `true` to
+capture single-task FP32 DPA4C energy training on CUDA, including NCCL DDP.
+The default is `false`. Leave TF32, AMP and ZeRO off. Other models and devices
+retain their ordinary training path. Also set
+{ref}`training.enable_compile <training/enable_compile>` to `true` to trace
+energy, force loss and parameter gradients together before compiling the
+training step with Inductor. Data loading, neighbor construction, gradient
+clipping, optimizer updates and checkpoints stay outside capture.
+
+Each trainer keeps up to 16 graphs sharing a memory pool and input storage.
+Ranks agree on a batch capacity before capture. Oversized batches release
+cached graphs and run without padding or capture. Restarting a checkpoint
+rebuilds the cache. Compare steady-state and total times on your own batches
+because compilation and capture can dominate short runs.
+
 Freezing exports a `torch.export` model. The dense neighbor-list lower form
 normally uses `.pte`, while the graph lower form uses an AOTInductor `.pt2`
 package. Use `--lower-kind graph` to request graph-native export for an eligible
