@@ -94,7 +94,10 @@ def test_cuda_installer(tmp_path, toolkit, version, cuda, error):
     if toolkit:
         nvcc.write_text(f"#!/bin/sh\necho 'release {toolkit},'\n")
         nvcc.chmod(0o755)
-    python = binary / "python"
+    toolkit_python = binary / "python"
+    toolkit_python.write_text("#!/bin/sh\nexit 99\n")
+    toolkit_python.chmod(0o755)
+    python = tmp_path / "python"
     python.write_text("""#!/bin/sh
 case "$2" in
   *torch.version.cuda*) echo "$TORCH_CUDA" ;;
@@ -110,6 +113,7 @@ esac
         ["sh", str(script), "--force-reinstall"],
         env={
             **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "CUDA_HOME": str(tmp_path),
             "TORCH_BUILD": version,
             "TORCH_CUDA": cuda,
