@@ -551,15 +551,15 @@ class DescrptSeA(DescrptSe):
             self.compress_activation_fn,
             suffix=suffix,
         )
-        self.table_config = [
-            table_extrapolate,
-            table_stride_1,
-            table_stride_2,
-            check_frequency,
-        ]
         self.lower, self.upper = self.table.build(
             min_nbor_dist, table_extrapolate, table_stride_1, table_stride_2
         )
+        self.table_config = [
+            table_extrapolate,
+            self.table.stride0,
+            self.table.stride1,
+            check_frequency,
+        ]
 
         self.davg = get_tensor_by_name_from_graph(graph, f"descrpt_attr{suffix}/t_avg")
         self.dstd = get_tensor_by_name_from_graph(graph, f"descrpt_attr{suffix}/t_std")

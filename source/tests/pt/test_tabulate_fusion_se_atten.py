@@ -1644,6 +1644,235 @@ class TestTabulateFusionSeAttenOp(unittest.TestCase):
             (self.em_x_tensor, self.em_tensor, self.two_embed_tensor),
         )
 
+    def test_rejects_mismatched_native_buffer_shapes(self) -> None:
+        invalid_inputs = (
+            (
+                self.em_x_tensor[:, :-1].contiguous(),
+                self.em_tensor,
+                self.two_embed_tensor,
+                "em_x must be rank 2",
+            ),
+            (
+                self.em_x_tensor,
+                self.em_tensor[..., :3].contiguous(),
+                self.two_embed_tensor,
+                "environment basis dimension",
+            ),
+            (
+                self.em_x_tensor,
+                self.em_tensor,
+                self.two_embed_tensor.reshape(-1)[:-1].reshape(1, -1),
+                "two_embed must contain",
+            ),
+        )
+        for em_x, em, two_embed, message in invalid_inputs:
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(RuntimeError, message),
+            ):
+                torch.ops.deepmd.tabulate_fusion_se_atten(
+                    self.table_tensor,
+                    self.table_info_tensor,
+                    em_x,
+                    em,
+                    two_embed,
+                    self.last_layer_size,
+                    self.is_sorted,
+                )
+
+    def test_zero_neighbors_for_nonempty_atoms_returns_zeros(self) -> None:
+        nloc = 2
+        dtype = self.table_tensor.dtype
+        empty_em_x = torch.zeros(
+            (nloc, 0), dtype=dtype, device=env.DEVICE, requires_grad=True
+        )
+        empty_em = torch.zeros(
+            (nloc, 0, 4), dtype=dtype, device=env.DEVICE, requires_grad=True
+        )
+        empty_two_embed = torch.zeros(
+            (nloc, 0), dtype=dtype, device=env.DEVICE, requires_grad=True
+        )
+        expected_zeros = torch.zeros(
+            (nloc, 4, self.last_layer_size), dtype=dtype, device=env.DEVICE
+        )
+
+        # SE-A forward, first-order grad, and second-order grad_grad with nnei == 0.
+        desc_a = torch.ops.deepmd.tabulate_fusion_se_a(
+            self.table_tensor,
+            self.table_info_tensor,
+            empty_em_x,
+            empty_em,
+            self.last_layer_size,
+        )[0]
+        torch.testing.assert_close(desc_a, expected_zeros, atol=0.0, rtol=0.0)
+        dy_a = torch.ones_like(desc_a, requires_grad=True)
+        g_em_x, g_em = torch.autograd.grad(
+            desc_a, (empty_em_x, empty_em), dy_a, create_graph=True
+        )
+        self.assertEqual(tuple(g_em_x.shape), (nloc, 0))
+        self.assertEqual(tuple(g_em.shape), (nloc, 0, 4))
+        (dz_dy_a,) = torch.autograd.grad(g_em_x.sum() + g_em.sum(), dy_a)
+        torch.testing.assert_close(dz_dy_a, expected_zeros, atol=0.0, rtol=0.0)
+
+        # SE-Atten forward, first-order grad, and second-order grad_grad with nnei == 0.
+        for is_sorted in (True, False):
+            with self.subTest(op="se_atten", is_sorted=is_sorted):
+                desc_atten = torch.ops.deepmd.tabulate_fusion_se_atten(
+                    self.table_tensor,
+                    self.table_info_tensor,
+                    empty_em_x,
+                    empty_em,
+                    empty_two_embed,
+                    self.last_layer_size,
+                    is_sorted,
+                )[0]
+                torch.testing.assert_close(
+                    desc_atten, expected_zeros, atol=0.0, rtol=0.0
+                )
+                dy_atten = torch.ones_like(desc_atten, requires_grad=True)
+                g_em_x, g_em, g_two = torch.autograd.grad(
+                    desc_atten,
+                    (empty_em_x, empty_em, empty_two_embed),
+                    dy_atten,
+                    create_graph=True,
+                )
+                self.assertEqual(tuple(g_em_x.shape), (nloc, 0))
+                self.assertEqual(tuple(g_em.shape), (nloc, 0, 4))
+                self.assertEqual(tuple(g_two.shape), (nloc, 0))
+                (dz_dy_atten,) = torch.autograd.grad(
+                    g_em_x.sum() + g_em.sum() + g_two.sum(), dy_atten
+                )
+                torch.testing.assert_close(
+                    dz_dy_atten, expected_zeros, atol=0.0, rtol=0.0
+                )
+
+    def test_backward_rejects_mismatched_zero_neighbor_saved_tensors(self) -> None:
+        em_x_pointer = self.em_x_tensor.data_ptr()
+        em_pointer = self.em_tensor.data_ptr()
+
+        def pack_hook(tensor: torch.Tensor) -> tuple[str, torch.Tensor]:
+            if tensor.data_ptr() == em_x_pointer:
+                return ("em_x", tensor)
+            if tensor.data_ptr() == em_pointer:
+                return ("em", tensor)
+            return ("unchanged", tensor)
+
+        def unpack_hook(packed: tuple[str, torch.Tensor]) -> torch.Tensor:
+            name, tensor = packed
+            if name == "em_x":
+                return tensor.new_empty((self.nloc, 0))
+            if name == "em":
+                return tensor.new_empty((self.nloc, 0, 4))
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook):
+            descriptor = torch.ops.deepmd.tabulate_fusion_se_atten(
+                self.table_tensor,
+                self.table_info_tensor,
+                self.em_x_tensor,
+                self.em_tensor,
+                self.two_embed_tensor,
+                self.last_layer_size,
+                self.is_sorted,
+            )[0]
+            with self.assertRaisesRegex(RuntimeError, "two_embed must contain"):
+                descriptor.sum().backward()
+
+    def test_accepts_flattened_em_x_layout(self) -> None:
+        result = torch.ops.deepmd.tabulate_fusion_se_atten(
+            self.table_tensor,
+            self.table_info_tensor,
+            self.em_x_tensor.reshape(-1, 1),
+            self.em_tensor,
+            self.two_embed_tensor,
+            self.last_layer_size,
+            self.is_sorted,
+        )
+        self.assertEqual(result[0].shape, self.expected_descriptor_tensor.shape)
+
+    def test_rejects_short_table_buffers(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "table_info must contain"):
+            torch.ops.deepmd.tabulate_fusion_se_atten(
+                self.table_tensor,
+                self.table_info_tensor[:4],
+                self.em_x_tensor,
+                self.em_tensor,
+                self.two_embed_tensor,
+                self.last_layer_size,
+                self.is_sorted,
+            )
+
+        short_table = self.table_tensor.reshape(-1)[:-1].reshape(1, -1)
+        with self.assertRaisesRegex(RuntimeError, "table does not contain enough"):
+            torch.ops.deepmd.tabulate_fusion_se_atten(
+                short_table,
+                self.table_info_tensor,
+                self.em_x_tensor,
+                self.em_tensor,
+                self.two_embed_tensor,
+                self.last_layer_size,
+                self.is_sorted,
+            )
+
+    def test_fractional_regions_require_every_reachable_row(self) -> None:
+        self._assert_table_row_boundary(
+            [0, 1.2, 2.4, 1, 1, -1], short_rows=2, required_rows=3
+        )
+
+    def test_max_equal_to_upper_requires_high_tail_row(self) -> None:
+        self._assert_table_row_boundary(
+            [0, 1, 1, 1, 1, -1], short_rows=1, required_rows=2
+        )
+
+    def _assert_table_row_boundary(
+        self, table_info: list[float], short_rows: int, required_rows: int
+    ) -> None:
+        last_layer_size = 2
+        coefficients_per_row = last_layer_size * 6
+        table_info_tensor = torch.tensor(
+            table_info, dtype=self.table_tensor.dtype, device="cpu"
+        )
+        em_x = torch.tensor(
+            [[table_info[2], table_info[2] + 1]],
+            dtype=self.table_tensor.dtype,
+            device=env.DEVICE,
+        )
+        em = torch.zeros((1, 2, 4), dtype=self.table_tensor.dtype, device=env.DEVICE)
+        two_embed = torch.zeros(
+            (1, 2 * last_layer_size),
+            dtype=self.table_tensor.dtype,
+            device=env.DEVICE,
+        )
+        with self.assertRaisesRegex(RuntimeError, "table does not contain enough"):
+            torch.ops.deepmd.tabulate_fusion_se_atten(
+                torch.zeros(
+                    (short_rows, coefficients_per_row),
+                    dtype=self.table_tensor.dtype,
+                    device=env.DEVICE,
+                ),
+                table_info_tensor,
+                em_x,
+                em,
+                two_embed,
+                last_layer_size,
+                self.is_sorted,
+            )
+
+        descriptor = torch.ops.deepmd.tabulate_fusion_se_atten(
+            torch.zeros(
+                (required_rows, coefficients_per_row),
+                dtype=self.table_tensor.dtype,
+                device=env.DEVICE,
+            ),
+            table_info_tensor,
+            em_x,
+            em,
+            two_embed,
+            last_layer_size,
+            self.is_sorted,
+        )[0]
+        self.assertEqual(descriptor.shape, (1, 4, last_layer_size))
+
     def test_extended_component_basis(self) -> None:
         for basis_dim in (9, 16, 25):
             with self.subTest(basis_dim=basis_dim):

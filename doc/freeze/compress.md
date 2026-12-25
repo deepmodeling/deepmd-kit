@@ -171,6 +171,16 @@ See the documentation of a specific descriptor to see whether it supports model 
 - softplus
 - sigmoid
 
+## Tabulation step size and legacy compressed models
+
+`dp compress` determines the tabulation range automatically from the model and uses `--step 0.01` by default. Change `--step` when you want to trade off accuracy against compressed model size (smaller values improve accuracy at the cost of a larger table), or if compression raises a `ValueError` because a custom `--step` (such as `--step 0.009`) does not evenly divide the automatically detected range. In that case, choose a decimal divisor such as `0.01`, `0.005`, or `0.001`:
+
+```bash
+dp compress -i graph.pb -o graph-compress.pb --step 0.001
+```
+
+At load and inference time, DeePMD-kit validates stored tabulation metadata and table sizes before evaluation. Existing legacy compressed models with complete tables continue to load and run with unchanged numerical behavior. Legacy compressed archives with insufficient table entries (for example, older archives compressed with `--extrapolate 1` or a non-dividing `--step`) now fail with a validation error instead of continuing. If an old compressed archive is rejected, recompress it from the original uncompressed frozen model with a valid `--step` (for example, the default `--step 0.01`, or `--step 0.001` as shown above).
+
 ## Requirements of installation {{ pytorch_icon }}
 
 When compressing models in the PyTorch-TorchScript backend, the customized OP library for the Python interface must be installed when [freezing the model](../freeze/freeze.md).
