@@ -250,3 +250,38 @@ def test_spin_validation_without_magnetic_atoms(tmp_path, monkeypatch, mixed):
     else:
         assert np.isnan(curve["rmse_fm_val"]).all()
         assert np.isnan(curve["rmse_fm_trn"]).all()
+
+
+@pytest.mark.parametrize("virtual", [0, 1])
+def test_magnetic_force_summary(virtual):
+    from deepmd.tf.loss.ener import (
+        EnerSpinLoss,
+    )
+
+    with tf.Graph().as_default(), tf.Session() as session:
+        count = 1 + virtual
+        loss = EnerSpinLoss(starter_learning_rate=1.0, use_spin=[True])
+        outputs = {
+            key: tf.zeros([1, width], dtype=GLOBAL_NP_FLOAT_PRECISION)
+            for key, width in (
+                ("energy", 1),
+                ("force", 3 * count),
+                ("virial", 9),
+                ("atom_ener", count),
+            )
+        }
+        labels = {
+            **outputs,
+            "atom_pref": outputs["force"],
+            **{f"find_{key}": 1.0 for key in outputs},
+        }
+        objective, _ = loss.build(
+            1.0, tf.constant([count, count, 1, virtual]), outputs, labels, "train"
+        )
+        value, summary = session.run([objective, loss.l2_loss_force_m_summary])
+        assert value == 0
+        rmse = tf.Summary.FromString(summary).value[0].simple_value
+        if virtual:
+            assert rmse == 0
+        else:
+            assert np.isnan(rmse)

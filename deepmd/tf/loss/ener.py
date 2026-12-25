@@ -839,7 +839,8 @@ class EnerSpinLoss(Loss):
             "l2_force_r_loss", tf.sqrt(l2_force_r_loss)
         )
         self.l2_loss_force_m_summary = tf.summary.scalar(
-            "l2_force_m_loss", tf.sqrt(l2_force_m_loss)
+            "l2_force_m_loss",
+            self.display_if_exist(tf.sqrt(l2_force_m_loss), virt_nloc),
         )
         self.l2_loss_virial_summary = tf.summary.scalar(
             "l2_virial_loss", tf.sqrt(l2_virial_loss) / global_cvt_2_tf_float(natoms[0])
