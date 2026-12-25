@@ -146,13 +146,20 @@ def _get_standard_model_components(model_params: dict, ntypes: int) -> tuple:
         from deepmd.pt.model.descriptor.se_t_tebd import (
             DescrptSeTTebd,
         )
+        from deepmd.pt.model.descriptor.sezm import (
+            DescrptSeZM,
+        )
 
+        if "spin" in model_params:
+            raise ValueError(
+                "Direct force fitting does not support virtual-atom spin models"
+            )
         if model_params.get("hessian_mode") or "use_srtab" in model_params:
             raise ValueError(
                 "Direct force fitting does not support hessian_mode or use_srtab"
             )
         if any(
-            isinstance(part, (DescrptSeT, DescrptSeR, DescrptSeTTebd))
+            isinstance(part, (DescrptSeT, DescrptSeR, DescrptSeTTebd, DescrptSeZM))
             for part in descriptor.modules()
         ):
             raise ValueError(

@@ -455,6 +455,14 @@ class Trainer:
                 len(model_params["type_map"]),
                 self.model,
             )
+            if (
+                self.opt_type == "LKF"
+                and isinstance(self.loss, EnergyStdLoss)
+                and not self.loss.has_e
+            ):
+                raise ValueError(
+                    "LKF requires total energy supervision. Use Adam or AdamW for force-only training."
+                )
         else:
             self.loss = {}
             for model_key in self.model_keys:

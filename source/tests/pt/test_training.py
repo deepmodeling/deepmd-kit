@@ -457,6 +457,8 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
             "start_pref_h",
             "se_e3",
             "se_e3_tebd",
+            "LKF",
+            "LKF_atomic",
         ):
             with self.subTest(key=key):
                 config = deepcopy(self.config)
@@ -470,6 +472,12 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                         "sel": [10, 10] if key == "se_e3" else 20,
                     }
                     message = "rotation matrix"
+                elif key in ("LKF", "LKF_atomic"):
+                    config["optimizer"] = {"type": "LKF"}
+                    if key == "LKF_atomic":
+                        config["model"]["fitting_net"]["type"] = "direct_force_ener"
+                        config["loss"].update(start_pref_ae=1, limit_pref_ae=1)
+                    message = "LKF requires total energy"
                 else:
                     config["loss"][key] = 1.0
                     message = key
@@ -481,7 +489,11 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
             get_model,
         )
 
-        for option, value in (("use_srtab", "table.txt"), ("hessian_mode", True)):
+        for option, value in (
+            ("use_srtab", "table.txt"),
+            ("hessian_mode", True),
+            ("spin", {"use_spin": [True, False], "virtual_scale": [0.2, 0.0]}),
+        ):
             model = deepcopy(self.config["model"])
             model["fitting_net"] = {"type": "direct_force_ener"}
             model[option] = value
@@ -489,6 +501,14 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                 get_model(model)
 
         model = deepcopy(self.config["model"])
+        with self.assertRaisesRegex(ValueError, "rotation matrix"):
+            get_model(
+                {
+                    **model,
+                    "descriptor": {"type": "dpa4", "sel": 12},
+                    "fitting_net": {"type": "direct_force", "neuron": [8]},
+                }
+            )
         direct = deepcopy(model)
         direct["fitting_net"] = {"type": "direct_force", "neuron": [16, 16]}
         with self.assertRaisesRegex(ValueError, "linear_ener"):
