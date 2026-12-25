@@ -2762,7 +2762,7 @@ class Trainer(AbstractTrainer):
             validation_data=self.validation_data if not self.multi_task else None,
         )
 
-        self._validate_trace_destination(init_model, restart_model, finetune_model)
+        self._validate_output_paths(init_model, restart_model, finetune_model)
 
         if is_node_main_process(self.rank):
             log_parameter_counts(
@@ -2776,20 +2776,27 @@ class Trainer(AbstractTrainer):
             data_progress, reset=training_params.get("reset_data_progress", False)
         )
 
-    def _validate_trace_destination(self, *sources: str | None) -> None:
-        """Keep profiler traces separate from training outputs."""
+    def _validate_output_paths(self, *sources: str | None) -> None:
+        """Keep training logs and profiler traces out of checkpoint workspaces."""
+        validators = [
+            v for v in (self.full_validator, self.ema_full_validator) if v is not None
+        ]
+        directories = [v.checkpoint_dir for v in validators]
+        logs = [Path(self.disp_file), *(v.full_val_file for v in validators)]
+        for log_path in logs:
+            if self.checkpoints.in_workspace(log_path.resolve(), *directories):
+                raise ValueError(
+                    f"Training log conflicts with checkpoint workspace {log_path}"
+                )
         target = self.trace_output.destination
         if target is None:
             return
         path = target.resolve()
-        validators = [
-            v for v in (self.full_validator, self.ema_full_validator) if v is not None
-        ]
-        if self.checkpoints.in_workspace(path, *(v.checkpoint_dir for v in validators)):
+        if self.checkpoints.in_workspace(path, *directories):
             raise ValueError(
                 f"profiling_file conflicts with checkpoint workspace {target}"
             )
-        outputs = [Path(self.disp_file), *(Path(p) for p in sources if p)]
+        outputs = [*logs, *(Path(p) for p in sources if p)]
         for store in (self.checkpoints.regular, self.checkpoints.ema):
             outputs.extend(store.aliases)
             if store.pointer_file is not None:
@@ -2797,7 +2804,6 @@ class Trainer(AbstractTrainer):
             if store.holds(path):
                 raise ValueError(f"profiling_file conflicts with checkpoint {target}")
         for validator in validators:
-            outputs.append(validator.full_val_file)
             if (
                 path.parent == validator.checkpoint_dir.resolve()
                 and validator.best_checkpoint_pattern.fullmatch(path.name)

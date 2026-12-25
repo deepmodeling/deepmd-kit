@@ -606,3 +606,21 @@ def test_checkpoint_alias_ownership(tmp_path, monkeypatch, caplog):
     first.save({"step": 3}, 3, ema=False)
     for alias in first.regular.aliases:
         assert torch.load(alias, weights_only=True)["step"] == 3
+
+
+def test_copied_checkpoint_alias(tmp_path):
+    manager = TorchCheckpointManager(
+        {"save_dir": str(tmp_path), "save_ckpt": str(tmp_path / "model.ckpt")},
+        3,
+        0,
+        restarting=True,
+    )
+    store = manager.regular
+    store.path_for(1).write_bytes(b"checkpoint")
+    store.latest.write_bytes(b"unrelated")
+    with pytest.raises(ValueError, match="Checkpoint alias"):
+        manager.save({}, 2, ema=False)
+    assert store.latest.read_bytes() == b"unrelated"
+    store.latest.write_bytes(store.path_for(1).read_bytes())
+    manager.save({"step": 2}, 2, ema=False)
+    assert torch.load(store.latest, weights_only=True)["step"] == 2

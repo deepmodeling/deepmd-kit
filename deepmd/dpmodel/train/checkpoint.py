@@ -197,14 +197,13 @@ class CheckpointStore:
             )
         if not alias.exists():
             return True
-        # Windows publishes copies instead of symbolic links.
-        return (
-            os.name == "nt"
-            and alias.is_file()
-            and any(
-                self.holds(path) and filecmp.cmp(alias, path, shallow=False)
-                for path in self.directory.iterdir()
-            )
+        # Copying a checkpoint directory can dereference the restart links.
+        return alias.is_file() and any(
+            self.step_of(path) is not None
+            and not path.is_symlink()
+            and path.is_file()
+            and filecmp.cmp(alias, path, shallow=False)
+            for path in self.directory.iterdir()
         )
 
     def validate_family(self) -> None:
