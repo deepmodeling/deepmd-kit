@@ -399,24 +399,58 @@ struct GraphTensorPack {
   torch::Tensor atype;
   torch::Tensor n_node;
   torch::Tensor n_local;
-  torch::Tensor edge_index;
-  torch::Tensor edge_vec;
-  torch::Tensor edge_mask;
-  torch::Tensor destination_order;
-  torch::Tensor destination_row_ptr;
-  torch::Tensor source_order;
-  torch::Tensor source_row_ptr;
-};
+  const torch::Tensor& edge_index() const { return edge_index_; }
+  const torch::Tensor& edge_vec() const { return edge_vec_; }
+  const torch::Tensor& edge_mask() const { return edge_mask_; }
+  const torch::Tensor& destination_order() const { return destination_order_; }
+  const torch::Tensor& destination_row_ptr() const {
+    return destination_row_ptr_;
+  }
+  const torch::Tensor& source_order() const { return source_order_; }
+  const torch::Tensor& source_row_ptr() const { return source_row_ptr_; }
+  bool destination_sorted() const { return destination_sorted_; }
 
-struct CanonicalGraphTensorPack {
-  torch::Tensor atype;
-  torch::Tensor n_node;
-  torch::Tensor n_local;
-  torch::Tensor source;
-  torch::Tensor edge_vec;
-  torch::Tensor destination_row_ptr;
-  torch::Tensor source_row_ptr;
-  torch::Tensor source_order;
+  void set_edges(torch::Tensor index, torch::Tensor vec, torch::Tensor mask) {
+    edge_index_ = std::move(index);
+    edge_vec_ = std::move(vec);
+    set_mask(std::move(mask));
+  }
+
+  void set_mask(torch::Tensor mask) {
+    edge_mask_ = std::move(mask);
+    set_csr({});
+  }
+
+  void set_csr(
+      std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+          csr) {
+    destination_sorted_ = false;
+    std::tie(destination_order_, destination_row_ptr_, source_order_,
+             source_row_ptr_) = std::move(csr);
+  }
+
+ private:
+  friend void buildGraphCSRWithTensorOps(GraphTensorPack&, std::int64_t, bool);
+  torch::Tensor edge_index_;
+  torch::Tensor edge_vec_;
+  torch::Tensor edge_mask_;
+  torch::Tensor destination_order_;
+  torch::Tensor destination_row_ptr_;
+  torch::Tensor source_order_;
+  torch::Tensor source_row_ptr_;
+  bool destination_sorted_ = false;
+  friend void buildGraphCSR(GraphTensorPack&, std::int64_t);
+  friend void canonicalizeGraphPayload(GraphTensorPack&, std::int64_t);
+  template <typename T>
+  friend GraphTensorPack assembleGraph(const struct SkinTopology&,
+                                       const T*,
+                                       const std::int64_t*,
+                                       const int*,
+                                       int,
+                                       double,
+                                       bool,
+                                       bool,
+                                       const torch::Device&);
 };
 
 /** Expose typed canonical indices as a zero-copy byte carrier for AOTInductor.
@@ -427,10 +461,55 @@ inline torch::Tensor canonicalIndexBytes(const torch::Tensor& index) {
   return index.view(torch::kUInt8).view(shape);
 }
 
-inline CanonicalGraphTensorPack compactCanonicalGraph(
+struct CanonicalGraphTensorPack {
+  static CanonicalGraphTensorPack compact(const GraphTensorPack& graph);
+  std::vector<torch::Tensor> model_inputs() const {
+    return {atype,          n_node,
+            n_local,        canonicalIndexBytes(source),
+            edge_vec,       destination_row_ptr,
+            source_row_ptr, source_order};
+  }
+
+  const torch::Tensor atype;
+  const torch::Tensor n_node;
+  const torch::Tensor n_local;
+  const torch::Tensor source;
+  const torch::Tensor edge_vec;
+  const torch::Tensor destination_row_ptr;
+  const torch::Tensor source_row_ptr;
+  const torch::Tensor source_order;
+
+ private:
+  // The device adapters receive destination-major tensors from the compact ABI.
+  friend class DeepPotPTExpt;
+  friend class NativeSpinPTExpt;
+  CanonicalGraphTensorPack(torch::Tensor atype_,
+                           torch::Tensor n_node_,
+                           torch::Tensor n_local_,
+                           torch::Tensor source_,
+                           torch::Tensor edge_vec_,
+                           torch::Tensor destination_row_ptr_,
+                           torch::Tensor source_row_ptr_,
+                           torch::Tensor source_order_)
+      : atype(std::move(atype_)),
+        n_node(std::move(n_node_)),
+        n_local(std::move(n_local_)),
+        source(std::move(source_)),
+        edge_vec(std::move(edge_vec_)),
+        destination_row_ptr(std::move(destination_row_ptr_)),
+        source_row_ptr(std::move(source_row_ptr_)),
+        source_order(std::move(source_order_)) {}
+};
+
+inline CanonicalGraphTensorPack CanonicalGraphTensorPack::compact(
     const GraphTensorPack& graph) {
+  if (!graph.destination_sorted()) {
+    throw deepmd::deepmd_exception(
+        "Compact graph construction requires destination-sorted edges.");
+  }
   const std::int64_t edge_count =
-      graph.destination_row_ptr.select(0, graph.destination_row_ptr.size(0) - 1)
+      graph.destination_row_ptr()
+          .select(0, graph.destination_row_ptr().size(0) - 1)
           .item<std::int64_t>();
   const std::int64_t storage_count = std::max<std::int64_t>(edge_count, 2);
   const auto index_type =
@@ -440,9 +519,9 @@ inline CanonicalGraphTensorPack compactCanonicalGraph(
   // Only the compact payload crosses devices when the host assembled the graph.
   const auto device = graph.atype.device();
   auto source =
-      graph.edge_index.select(0, 0).slice(0, 0, edge_count).to(index_type);
-  auto edge_vec = graph.edge_vec.slice(0, 0, edge_count).to(torch::kFloat32);
-  auto source_order = graph.source_order.slice(0, 0, edge_count);
+      graph.edge_index().select(0, 0).slice(0, 0, edge_count).to(index_type);
+  auto edge_vec = graph.edge_vec().slice(0, 0, edge_count).to(torch::kFloat32);
+  auto source_order = graph.source_order().slice(0, 0, edge_count);
   if (edge_count < storage_count) {
     const auto padding = storage_count - edge_count;
     source = torch::cat({source, torch::zeros({padding}, source.options())});
@@ -457,9 +536,14 @@ inline CanonicalGraphTensorPack compactCanonicalGraph(
           graph.n_local,
           source.to(device),
           edge_vec.to(device),
-          graph.destination_row_ptr.to(device),
-          graph.source_row_ptr.to(device),
+          graph.destination_row_ptr().to(device),
+          graph.source_row_ptr().to(device),
           source_order.to(device)};
+}
+
+inline CanonicalGraphTensorPack compactCanonicalGraph(
+    const GraphTensorPack& graph) {
+  return CanonicalGraphTensorPack::compact(graph);
 }
 
 /**
@@ -520,8 +604,9 @@ inline void groupEdgesByNode(const std::int64_t* key,
 inline void buildGraphCSRWithTensorOps(GraphTensorPack& pack,
                                        const std::int64_t node_count,
                                        const bool destination_sorted) {
-  const auto index = pack.edge_index.to(torch::kInt64).contiguous();
-  const auto mask = pack.edge_mask.to(torch::kBool).contiguous();
+  pack.destination_sorted_ = false;
+  const auto index = pack.edge_index_.to(torch::kInt64).contiguous();
+  const auto mask = pack.edge_mask_.to(torch::kBool).contiguous();
   const auto real_index = torch::nonzero(mask).reshape({-1});
   const auto padding_index =
       torch::nonzero(torch::logical_not(mask)).reshape({-1});
@@ -531,25 +616,27 @@ inline void buildGraphCSRWithTensorOps(GraphTensorPack& pack,
       torch::bincount(real_destination, {}, node_count);
   const auto source_counts = torch::bincount(real_source, {}, node_count);
   const auto zero = torch::zeros({1}, destination_counts.options());
-  pack.destination_row_ptr =
+  pack.destination_row_ptr_ =
       torch::cat({zero, torch::cumsum(destination_counts, 0)})
           .to(torch::kInt64)
           .contiguous();
-  pack.source_row_ptr = torch::cat({zero, torch::cumsum(source_counts, 0)})
-                            .to(torch::kInt64)
-                            .contiguous();
+  pack.source_row_ptr_ = torch::cat({zero, torch::cumsum(source_counts, 0)})
+                             .to(torch::kInt64)
+                             .contiguous();
   if (destination_sorted) {
-    pack.destination_order = torch::arange(index.size(1), real_index.options());
+    pack.destination_order_ =
+        torch::arange(index.size(1), real_index.options());
   } else {
     const auto real_destination_order =
-        torch::argsort(real_destination, 0, false);
-    pack.destination_order =
+        torch::argsort(real_destination, /*stable=*/true, 0, false);
+    pack.destination_order_ =
         torch::cat(
             {real_index.index_select(0, real_destination_order), padding_index})
             .contiguous();
   }
-  const auto real_source_order = torch::argsort(real_source, 0, false);
-  pack.source_order =
+  const auto real_source_order =
+      torch::argsort(real_source, /*stable=*/true, 0, false);
+  pack.source_order_ =
       torch::cat({real_index.index_select(0, real_source_order), padding_index})
           .contiguous();
 }
@@ -560,31 +647,25 @@ inline void buildGraphCSRWithTensorOps(GraphTensorPack& pack,
  * Both views store permutations into the original edge payload. Masked
  * padding entries form the suffix of each permutation.
  *
- * ``destination_sorted`` requires a destination-grouped real-edge prefix and
- * a masked suffix. The destination permutation is the identity in this layout.
  */
 inline void buildGraphCSR(GraphTensorPack& pack,
-                          const std::int64_t node_count,
-                          const bool destination_sorted = false) {
-  if (!pack.edge_index.device().is_cpu()) {
-    buildGraphCSRWithTensorOps(pack, node_count, destination_sorted);
+                          const std::int64_t node_count) {
+  pack.destination_sorted_ = false;
+  if (!pack.edge_index_.device().is_cpu()) {
+    buildGraphCSRWithTensorOps(pack, node_count, false);
     return;
   }
-  const auto index = pack.edge_index.to(torch::kInt64).contiguous();
-  const auto mask = pack.edge_mask.to(torch::kBool).contiguous();
+  const auto index = pack.edge_index_.to(torch::kInt64).contiguous();
+  const auto mask = pack.edge_mask_.to(torch::kBool).contiguous();
   const std::int64_t edge_count = index.size(1);
   const bool* mask_data = mask.const_data_ptr<bool>();
   torch::Tensor destination_order;
   groupEdgesByNode(index.const_data_ptr<std::int64_t>() + edge_count, mask_data,
-                   edge_count, node_count, pack.destination_row_ptr,
+                   edge_count, node_count, pack.destination_row_ptr_,
                    destination_order);
   groupEdgesByNode(index.const_data_ptr<std::int64_t>(), mask_data, edge_count,
-                   node_count, pack.source_row_ptr, pack.source_order);
-  pack.destination_order =
-      destination_sorted
-          ? torch::arange(edge_count,
-                          torch::TensorOptions().dtype(torch::kInt64))
-          : destination_order;
+                   node_count, pack.source_row_ptr_, pack.source_order_);
+  pack.destination_order_ = destination_order;
 }
 
 inline void buildGraphCSR(GraphTensorPack& pack) {
@@ -599,31 +680,33 @@ inline void buildGraphCSR(GraphTensorPack& pack) {
  */
 inline void canonicalizeGraphPayload(GraphTensorPack& pack,
                                      const std::int64_t node_count) {
-  if (!pack.edge_index.device().is_cpu()) {
-    const auto destination = pack.edge_index.select(0, 1);
+  if (!pack.edge_index_.device().is_cpu()) {
+    const auto destination = pack.edge_index_.select(0, 1);
     const auto padding_node = torch::full_like(destination, node_count);
     const auto destination_key =
-        torch::where(pack.edge_mask, destination, padding_node);
+        torch::where(pack.edge_mask_, destination, padding_node);
     const auto order =
         torch::argsort(destination_key, /*stable=*/true, 0, false);
-    pack.edge_index = pack.edge_index.index_select(1, order).contiguous();
-    pack.edge_vec = pack.edge_vec.index_select(0, order).contiguous();
-    pack.edge_mask = pack.edge_mask.index_select(0, order).contiguous();
-    buildGraphCSR(pack, node_count, /*destination_sorted=*/true);
+    pack.edge_index_ = pack.edge_index_.index_select(1, order).contiguous();
+    pack.edge_vec_ = pack.edge_vec_.index_select(0, order).contiguous();
+    pack.edge_mask_ = pack.edge_mask_.index_select(0, order).contiguous();
+    buildGraphCSRWithTensorOps(pack, node_count, true);
+    pack.destination_sorted_ = true;
     return;
   }
-  const auto index = pack.edge_index.to(torch::kInt64).contiguous();
-  const auto mask = pack.edge_mask.to(torch::kBool).contiguous();
+  const auto index = pack.edge_index_.to(torch::kInt64).contiguous();
+  const auto mask = pack.edge_mask_.to(torch::kBool).contiguous();
   const std::int64_t edge_count = index.size(1);
   torch::Tensor row_ptr;
   torch::Tensor order;
   groupEdgesByNode(index.const_data_ptr<std::int64_t>() + edge_count,
                    mask.const_data_ptr<bool>(), edge_count, node_count, row_ptr,
                    order);
-  pack.edge_index = pack.edge_index.index_select(1, order).contiguous();
-  pack.edge_vec = pack.edge_vec.index_select(0, order).contiguous();
-  pack.edge_mask = pack.edge_mask.index_select(0, order).contiguous();
-  buildGraphCSR(pack, node_count, /*destination_sorted=*/true);
+  pack.edge_index_ = pack.edge_index_.index_select(1, order).contiguous();
+  pack.edge_vec_ = pack.edge_vec_.index_select(0, order).contiguous();
+  pack.edge_mask_ = pack.edge_mask_.index_select(0, order).contiguous();
+  buildGraphCSR(pack, node_count);
+  pack.destination_sorted_ = true;
 }
 
 /**
@@ -695,9 +778,7 @@ inline GraphTensorPack buildGraphTensors(
       topology.edge_index, topology.edge_index_ext, coord_tensor, rcut);
 
   GraphTensorPack pack;
-  pack.edge_index = edges.edge_index;  // (2, E): local-folded or extended
-  pack.edge_vec = edges.edge_vec;      // (E, 3) neighbour - center
-  pack.edge_mask = edges.edge_mask;    // (E,) bool
+  pack.set_edges(edges.edge_index, edges.edge_vec, edges.edge_mask);
   // Single-rank: N == nloc (ghosts folded onto owners).  Multi-rank: N == nall
   // (ghosts are distinct nodes whose features come from their real halo types).
   const std::int64_t n_node_count = fold_to_local ? nloc : nall;

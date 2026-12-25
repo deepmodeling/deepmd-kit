@@ -37,8 +37,10 @@ from deepmd.dpmodel.utils.neighbor_graph import (
     GraphLayout,
     NeighborGraph,
     apply_pair_exclusion,
-    attach_edge_csr,
     neighbor_graph_from_ijs,
+)
+from deepmd.dpmodel.utils.neighbor_graph.csr import (
+    _attach_edge_csr,
 )
 from deepmd.pt.utils.nv_nlist import (
     _input_device_context,
@@ -361,7 +363,7 @@ def build_neighbor_graph_nv(
     if with_csr or canonicalize:
         # Matrix slots are decoded in ascending center order; compact filtering
         # preserves that order, whereas an exclusion mask can introduce holes.
-        graph = attach_edge_csr(
+        graph = _attach_edge_csr(
             graph,
             nf * nloc,
             canonicalize=canonicalize,

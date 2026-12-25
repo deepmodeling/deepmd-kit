@@ -45,7 +45,6 @@ from deepmd.dpmodel.array_api import (
 
 from .csr import (
     attach_edge_csr,
-    build_edge_csr,
 )
 from .graph import (
     GraphLayout,
@@ -170,40 +169,6 @@ def from_dense_quartet(
         dst = ff * nloc + center
         edge_index = xp.astype(xp.stack([src, dst], axis=0), xp.int64)
         edge_mask = valid
-        n_node = xp.full((nf,), nloc, dtype=xp.int64, device=dev)
-        if not with_csr:
-            return NeighborGraph(
-                n_node=n_node,
-                edge_index=edge_index,
-                edge_vec=edge_vec,
-                edge_mask=edge_mask,
-            )
-        (
-            edge_index,
-            edge_vec,
-            edge_mask,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-        ) = build_edge_csr(
-            edge_index,
-            edge_vec,
-            edge_mask,
-            nf * nloc,
-            canonicalize=canonicalize,
-        )
-        return NeighborGraph(
-            n_node=n_node,
-            edge_index=edge_index,
-            edge_vec=edge_vec,
-            edge_mask=edge_mask,
-            destination_order=destination_order,
-            destination_row_ptr=destination_row_ptr,
-            source_order=source_order,
-            source_row_ptr=source_row_ptr,
-            destination_sorted=canonicalize,
-        )
     else:
         # COMPACT: drop invalid slots via nonzero (dynamic shape -> eager only,
         # NOT jit/export-traceable) then pad/guard.
@@ -238,40 +203,15 @@ def from_dense_quartet(
         edge_index, edge_vec, edge_mask = pad_and_guard_edges(
             edge_index, edge_vec, layout.edge_capacity, layout.min_edges
         )
-        n_node = xp.full((nf,), nloc, dtype=xp.int64, device=dev)
-        if not with_csr:
-            return NeighborGraph(
-                n_node=n_node,
-                edge_index=edge_index,
-                edge_vec=edge_vec,
-                edge_mask=edge_mask,
-            )
-        (
-            edge_index,
-            edge_vec,
-            edge_mask,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-        ) = build_edge_csr(
-            edge_index,
-            edge_vec,
-            edge_mask,
-            nf * nloc,
-            canonicalize=canonicalize,
-        )
-        return NeighborGraph(
-            n_node=n_node,
-            edge_index=edge_index,
-            edge_vec=edge_vec,
-            edge_mask=edge_mask,
-            destination_order=destination_order,
-            destination_row_ptr=destination_row_ptr,
-            source_order=source_order,
-            source_row_ptr=source_row_ptr,
-            destination_sorted=canonicalize,
-        )
+    graph = NeighborGraph(
+        n_node=xp.full((nf,), nloc, dtype=xp.int64, device=dev),
+        edge_index=edge_index,
+        edge_vec=edge_vec,
+        edge_mask=edge_mask,
+    )
+    if with_csr:
+        graph = attach_edge_csr(graph, nf * nloc, canonicalize=canonicalize)
+    return graph
 
 
 def graph_from_dense_quartet(

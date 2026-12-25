@@ -2346,17 +2346,23 @@ class DeepEval(DeepEvalBackend):
                 edge_mask=torch.as_tensor(
                     graph.edge_mask, dtype=torch.bool, device=self._device
                 ),
-                destination_order=torch.as_tensor(
-                    graph.destination_order, device=self._device
+                _csr=NeighborGraph._CSR(
+                    destination_order=torch.as_tensor(
+                        graph.destination_order, device=self._device
+                    ),
+                    destination_row_ptr=torch.as_tensor(
+                        graph.destination_row_ptr,
+                        dtype=torch.int64,
+                        device=self._device,
+                    ),
+                    source_order=torch.as_tensor(
+                        graph.source_order, device=self._device
+                    ),
+                    source_row_ptr=torch.as_tensor(
+                        graph.source_row_ptr, dtype=torch.int64, device=self._device
+                    ),
+                    destination_sorted=bool(graph.destination_sorted),
                 ),
-                destination_row_ptr=torch.as_tensor(
-                    graph.destination_row_ptr, dtype=torch.int64, device=self._device
-                ),
-                source_order=torch.as_tensor(graph.source_order, device=self._device),
-                source_row_ptr=torch.as_tensor(
-                    graph.source_row_ptr, dtype=torch.int64, device=self._device
-                ),
-                destination_sorted=bool(graph.destination_sorted),
             )
             if canonical:
                 graph = canonical_graph_from_neighbor_graph(graph)

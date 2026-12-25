@@ -35,8 +35,10 @@ from deepmd.dpmodel.utils.neighbor_graph import (
     GraphLayout,
     NeighborGraph,
     apply_pair_exclusion,
-    attach_edge_csr,
     neighbor_graph_from_ijs,
+)
+from deepmd.dpmodel.utils.neighbor_graph.csr import (
+    _attach_edge_csr,
 )
 from deepmd.pt_expt.utils.canonical_graph import (
     CanonicalGraph,
@@ -191,7 +193,7 @@ def build_neighbor_graph_vesin(
         at_flat = torch.as_tensor(atype, device=dev).reshape(-1)
         graph = apply_pair_exclusion(graph, at_flat, pair_excl, compact=compact)
     if with_csr or canonicalize:
-        graph = attach_edge_csr(
+        graph = _attach_edge_csr(
             graph,
             nf * nloc,
             canonicalize=canonicalize,

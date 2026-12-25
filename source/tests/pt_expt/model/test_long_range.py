@@ -2202,15 +2202,19 @@ def _canonical_inputs(
             graph.edge_vec, dtype=torch.float32, device=env.DEVICE
         ),
         edge_mask=torch.as_tensor(graph.edge_mask, device=env.DEVICE),
-        destination_order=torch.as_tensor(graph.destination_order, device=env.DEVICE),
-        destination_row_ptr=torch.as_tensor(
-            graph.destination_row_ptr, dtype=torch.int64, device=env.DEVICE
+        _csr=NeighborGraph._CSR(
+            destination_order=torch.as_tensor(
+                graph.destination_order, device=env.DEVICE
+            ),
+            destination_row_ptr=torch.as_tensor(
+                graph.destination_row_ptr, dtype=torch.int64, device=env.DEVICE
+            ),
+            source_order=torch.as_tensor(graph.source_order, device=env.DEVICE),
+            source_row_ptr=torch.as_tensor(
+                graph.source_row_ptr, dtype=torch.int64, device=env.DEVICE
+            ),
+            destination_sorted=bool(graph.destination_sorted),
         ),
-        source_order=torch.as_tensor(graph.source_order, device=env.DEVICE),
-        source_row_ptr=torch.as_tensor(
-            graph.source_row_ptr, dtype=torch.int64, device=env.DEVICE
-        ),
-        destination_sorted=bool(graph.destination_sorted),
     )
     compact = canonical_graph_from_neighbor_graph(graph)
     return (

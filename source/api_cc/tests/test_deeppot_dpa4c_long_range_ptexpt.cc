@@ -579,16 +579,9 @@ class TestInferDeepPotDpa4cLongRangeDevicePtExpt : public ::testing::Test {
         nlist, coord_ext, atype_ext, mapping_64, nloc, nall, dp.cutoff(),
         device, /*row_centers=*/nullptr, fold);
     deepmd::canonicalizeGraphPayload(pack, pack.atype.size(0));
-    pack.edge_vec = pack.edge_vec.to(torch::kFloat32);
-    Graph graph;
-    graph.tensors = deepmd::compactCanonicalGraph(pack);
-    deepmd::CanonicalGraphTensorPack& compact = graph.tensors;
-    compact.atype = compact.atype.to(torch::kInt64).contiguous();
-    compact.source = compact.source.contiguous();
-    compact.edge_vec = compact.edge_vec.contiguous();
-    compact.destination_row_ptr = compact.destination_row_ptr.contiguous();
-    compact.source_row_ptr = compact.source_row_ptr.contiguous();
-    compact.source_order = compact.source_order.contiguous();
+    pack.atype = pack.atype.to(torch::kInt64).contiguous();
+    Graph graph{deepmd::compactCanonicalGraph(pack)};
+    const auto& compact = graph.tensors;
     graph.nodes = static_cast<int>(compact.atype.size(0));
     // The nodes are the leading extended atoms, in their order.
     std::vector<double> positions(

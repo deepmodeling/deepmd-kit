@@ -995,10 +995,12 @@ def test_empty_multiblock_reference_preserves_feature_width(node_count: int) -> 
         edge_index=torch.empty(2, 0, dtype=torch.int64, device="cpu"),
         edge_vec=torch.empty(0, 3, dtype=torch.float32, device="cpu"),
         edge_mask=torch.empty(0, dtype=torch.bool, device="cpu"),
-        destination_order=order,
-        destination_row_ptr=rows,
-        source_order=order,
-        source_row_ptr=rows,
+        _csr=NeighborGraph._CSR(
+            destination_order=order,
+            destination_row_ptr=rows,
+            source_order=order,
+            source_row_ptr=rows,
+        ),
     )
     atype = torch.arange(node_count, dtype=torch.int64, device="cpu") % 2
     expected, _ = descriptor.call_graph(graph, atype)

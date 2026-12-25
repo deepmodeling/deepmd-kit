@@ -584,15 +584,8 @@ std::vector<torch::Tensor> NativeSpinPTExpt::run_model_canonical(
     const ptexpt::HaloTensors& halo) {
   // The moment shares the float32 precision of the compact geometry; the cast
   // is a no-op for a caller that already holds a float32 tensor.
-  std::vector<torch::Tensor> inputs = {graph.atype,
-                                       graph.n_node,
-                                       graph.n_local,
-                                       canonicalIndexBytes(graph.source),
-                                       graph.edge_vec,
-                                       graph.destination_row_ptr,
-                                       graph.source_row_ptr,
-                                       graph.source_order,
-                                       spin.to(torch::kFloat32)};
+  auto inputs = graph.model_inputs();
+  inputs.push_back(spin.to(torch::kFloat32));
   if (dchgspin > 0) {
     inputs.push_back(charge_spin);
   }
@@ -621,13 +614,14 @@ std::vector<torch::Tensor> NativeSpinPTExpt::run_model_graph(
       graph.atype,
       graph.n_node,
       graph.n_local,
-      graph.edge_index,
-      graph_edge_fp32_ ? graph.edge_vec.to(torch::kFloat32) : graph.edge_vec,
-      graph.edge_mask,
-      graph.destination_order,
-      graph.destination_row_ptr,
-      graph.source_order,
-      graph.source_row_ptr,
+      graph.edge_index(),
+      graph_edge_fp32_ ? graph.edge_vec().to(torch::kFloat32)
+                       : graph.edge_vec(),
+      graph.edge_mask(),
+      graph.destination_order(),
+      graph.destination_row_ptr(),
+      graph.source_order(),
+      graph.source_row_ptr(),
       spin};
   if (dfparam > 0) {
     inputs.push_back(fparam);
@@ -659,9 +653,9 @@ std::map<std::string, torch::Tensor> NativeSpinPTExpt::run_graph_payload(
     const std::vector<double>& charge_spin,
     const void* world,
     const ptexpt::HaloTensors* halo) {
-  graph.edge_mask =
-      deepmd::applyPairExclusion(graph.edge_index, graph.edge_mask, graph.atype,
-                                 pair_exclude_table_, ntypes);
+  graph.set_mask(deepmd::applyPairExclusion(graph.edge_index(),
+                                            graph.edge_mask(), graph.atype,
+                                            pair_exclude_table_, ntypes));
   canonicalizeGraphPayload(graph, node_count);
   std::map<std::string, torch::Tensor> output_map;
   const torch::Device device = graph.atype.device();
@@ -849,9 +843,7 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
   graph.n_node = torch::full({1}, node_count, int_option).to(device);
   graph.n_local =
       torch::full({1}, static_cast<std::int64_t>(nloc), int_option).to(device);
-  graph.edge_index = edges.edge_index;
-  graph.edge_vec = edges.edge_vec;
-  graph.edge_mask = edges.edge_mask;
+  graph.set_edges(edges.edge_index, edges.edge_vec, edges.edge_mask);
   // Further message-passing blocks refresh the features of the ghost nodes
   // of an extended node set from their owners through the swaps of the
   // neighbor list; a folded node set holds no ghost nodes.
@@ -1510,22 +1502,21 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
           torch::TensorOptions().dtype(torch::kFloat32).device(device);
       const auto opt_f64 =
           torch::TensorOptions().dtype(torch::kFloat64).device(device);
-      CanonicalGraphTensorPack inputs;
-      inputs.atype = torch::from_blob(const_cast<std::int64_t*>(d_atype),
-                                      {nall_nodes}, opt_i64);
-      inputs.source = torch::from_blob(const_cast<void*>(d_source),
-                                       {edge_storage}, opt_index);
-      inputs.edge_vec = torch::from_blob(const_cast<float*>(d_edge_vec),
-                                         {edge_storage, 3}, opt_f32);
-      inputs.destination_row_ptr =
+      const auto atype = torch::from_blob(const_cast<std::int64_t*>(d_atype),
+                                          {nall_nodes}, opt_i64);
+      const auto source = torch::from_blob(const_cast<void*>(d_source),
+                                           {edge_storage}, opt_index);
+      const auto edge_vec = torch::from_blob(const_cast<float*>(d_edge_vec),
+                                             {edge_storage, 3}, opt_f32);
+      const auto destination_row_ptr =
           torch::from_blob(const_cast<std::int64_t*>(d_destination_row_ptr),
                            {nall_nodes + 1}, opt_i64);
-      inputs.source_row_ptr =
+      const auto source_row_ptr =
           has_source_csr
               ? torch::from_blob(const_cast<std::int64_t*>(d_source_row_ptr),
                                  {nall_nodes + 1}, opt_i64)
               : source_row_placeholder_;
-      inputs.source_order =
+      const auto source_order =
           has_source_csr
               ? torch::from_blob(const_cast<std::int64_t*>(d_source_order),
                                  {edge_storage}, opt_i64)
@@ -1534,8 +1525,12 @@ void NativeSpinPTExpt::compute_canonical_graph_gpu(
                                          {nall_nodes, 3}, opt_f32);
       // The node counts are allocated inside the evaluation, so that a
       // captured graph owns them.
-      inputs.n_node = torch::full({1}, nall_nodes, opt_i64);
-      inputs.n_local = execution.count(nloc, opt_i64);
+      const auto n_node = torch::full({1}, nall_nodes, opt_i64);
+      const auto n_local = execution.count(nloc, opt_i64);
+      const CanonicalGraphTensorPack inputs{atype,          n_node,
+                                            n_local,        source,
+                                            edge_vec,       destination_row_ptr,
+                                            source_row_ptr, source_order};
       const LocalNodeExtent extent(inputs.n_local.data_ptr(),
                                    execution.domain() ? rows : nall_nodes);
       std::map<std::string, torch::Tensor> output;

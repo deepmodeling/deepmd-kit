@@ -291,7 +291,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         evaluator = canonical_lower_evaluator(self)
         if evaluator is None:
             raise ValueError("model is not eligible for compact canonical deployment")
-        graph = CanonicalGraph(
+        graph = CanonicalGraph._from_tensors(
             n_node=n_node,
             n_local=n_local,
             source=source,

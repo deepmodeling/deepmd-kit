@@ -868,11 +868,13 @@ def make_model(
                 edge_vec=edge_vec,
                 edge_mask=edge_mask,
                 n_local=n_local,
-                destination_order=destination_order,
-                destination_row_ptr=destination_row_ptr,
-                source_order=source_order,
-                source_row_ptr=source_row_ptr,
-                destination_sorted=destination_sorted,
+                _csr=NeighborGraph._CSR(
+                    destination_order=destination_order,
+                    destination_row_ptr=destination_row_ptr,
+                    source_order=source_order,
+                    source_row_ptr=source_row_ptr,
+                    destination_sorted=destination_sorted,
+                ),
             )
             # Level 2 emits force as a value through the inference-only custom
             # operator pipeline. Ineligible models use the autograd lower.
