@@ -602,3 +602,309 @@ def test_default_fallback(name: str) -> None:
             err_msg=f"{name} {k}",
             **tol,
         )
+
+
+_PeriodicSystem = tuple[np.ndarray, np.ndarray, np.ndarray, float, list[int]]
+
+
+def _make_dense_periodic_system() -> _PeriodicSystem:
+    """128 random atoms in an 11 A box (~5,532 periodic ghost edges).
+
+    Sits between _MIN_GHOSTS_FOR_DEDUP_CPU (4,096) and _MIN_GHOSTS_FOR_DEDUP_GPU
+    (524,288), so the same typed fixture verifies default CPU deduplication,
+    forced CUDA deduplication, and default CUDA direct-path skipping.
+    """
+    rng = np.random.default_rng(42)
+    nloc, box_len = 128, 11.0
+    coord_np = rng.uniform(0.0, box_len, size=(1, nloc, 3)).astype(np.float64)
+    atype_np = (np.arange(nloc, dtype=np.int64) % 2)[None, :]
+    box_np = (np.eye(3) * box_len).reshape(1, 9).astype(np.float64)
+    return coord_np, atype_np, box_np, 6.0, [80, 80]
+
+
+def _assert_matches_default_neighbor_dists(
+    ec_v: torch.Tensor,
+    nl_v: torch.Tensor,
+    coord_np: np.ndarray,
+    atype_np: np.ndarray,
+    box_np: np.ndarray,
+    rcut: float,
+    sel: list[int],
+) -> None:
+    """Assert per-atom neighbor distances match DefaultNeighborList."""
+    ec_d, _, nl_d, _ = DefaultNeighborList().build(
+        coord_np, atype_np, box_np, rcut, sel
+    )
+    assert _per_atom_neighbor_dists(
+        ec_v[0].cpu().numpy(), nl_v[0].cpu().numpy(), coord_np[0]
+    ) == _per_atom_neighbor_dists(ec_d, nl_d[0], coord_np[0])
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+def test_vesin_builder_deduplicates_periodic_ghosts(device_type: str) -> None:
+    """Periodic ghosts with identical (j, shift) must be materialized once."""
+    from contextlib import (
+        nullcontext,
+    )
+    from unittest.mock import (
+        patch,
+    )
+
+    from deepmd.pt_expt.utils import vesin_neighbor_list as vnl
+
+    coord_np, atype_np, box_np, rcut, sel = _make_dense_periodic_system()
+    nloc = coord_np.shape[1]
+
+    device = torch.device(device_type)
+    coord_t = torch.tensor(coord_np, dtype=torch.float64, device=device)
+    atype_t = torch.tensor(atype_np, dtype=torch.int64, device=device)
+    box_t = torch.tensor(box_np, dtype=torch.float64, device=device)
+
+    builder = VesinNeighborList()
+    # Compare against raw periodic edge count from vesin search
+    _, jj, ss = builder._search.compute(
+        coord_t[0], box_t[0].reshape(3, 3), rcut, frame=0
+    )
+    out_mask = torch.any(ss != 0, dim=1)
+    ghost_edges = int(out_mask.sum())
+    uniq_pairs = torch.unique(
+        torch.cat([jj[out_mask].unsqueeze(1), ss[out_mask]], dim=1), dim=0
+    )
+    assert ghost_edges >= vnl._MIN_GHOSTS_FOR_DEDUP_CPU
+    assert ghost_edges > uniq_pairs.shape[0]
+
+    # On CPU this crosses the default threshold naturally; on CUDA lower the
+    # GPU threshold so the full CUDA dedup path is exercised on a compact box.
+    ctx = (
+        patch.object(vnl, "_MIN_GHOSTS_FOR_DEDUP_GPU", 1)
+        if device_type != "cpu"
+        else nullcontext()
+    )
+    with ctx:
+        ec, ea, nl, mp = builder.build(coord_t, atype_t, box_t, rcut, sel)
+
+    nall = ec.shape[1]
+    assert ea.shape == (1, nall)
+    assert mp.shape == (1, nall)
+    assert torch.equal(ea[0], atype_t[0, mp[0]])
+    assert nall == nloc + uniq_pairs.shape[0]
+    assert nall < nloc + ghost_edges
+
+    # Every ghost coordinate must be distinct (unique (j, S) image) and the
+    # remapped neighbor list must reproduce DefaultNeighborList distances.
+    ghost_coords = ec[0, nloc:]
+    pdist = torch.cdist(ghost_coords, ghost_coords)
+    pdist.fill_diagonal_(1.0)
+    assert float(pdist.min()) > 1e-6
+    _assert_matches_default_neighbor_dists(
+        ec, nl, coord_np, atype_np, box_np, rcut, sel
+    )
+
+
+def test_vesin_deduplicate_ghosts_large_shift_fallback() -> None:
+    """Bit-packed fast path, 2D fallback, and empty-input guard must all agree."""
+    from deepmd.pt_expt.utils.vesin_neighbor_list import (
+        _deduplicate_ghosts,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # Empty ghost tensors must return empty outputs cleanly without reducing max().
+    empty_j = torch.empty((0,), dtype=torch.int64, device=device)
+    empty_s = torch.empty((0, 3), dtype=torch.int64, device=device)
+    uj_e, us_e, inv_e = _deduplicate_ghosts(empty_j, empty_s, nloc=10)
+    assert uj_e.shape == (0,)
+    assert us_e.shape == (0, 3)
+    assert inv_e.shape == (0,)
+
+    # Out-of-range shifts (|s| >= 512) trigger the 2D fallback automatically.
+    ghost_j = torch.tensor([0, 3, 0, 5, 3, 5], dtype=torch.int64, device=device)
+    ghost_s = torch.tensor(
+        [
+            [-1, 0, 1],
+            [0, -1, 0],
+            [-1, 0, 1],
+            [600, -700, 12],
+            [0, -1, 0],
+            [600, -700, 12],
+        ],
+        dtype=torch.int64,
+        device=device,
+    )
+    uj, us, inv = _deduplicate_ghosts(ghost_j, ghost_s, nloc=10)
+    assert uj.shape[0] == 3
+    torch.testing.assert_close(uj[inv], ghost_j)
+    torch.testing.assert_close(us[inv], ghost_s)
+
+    # Verify exact agreement between bit-packed path and 2D fallback triggered via
+    # large logical nloc (>= 2^33) on normal shifts (without any test-only kwarg).
+    ghost_s_small = torch.tensor(
+        [[-1, 0, 1], [0, -1, 0], [-1, 0, 1], [1, -1, 2], [0, -1, 0], [1, -1, 2]],
+        dtype=torch.int64,
+        device=device,
+    )
+    uj_fast, us_fast, inv_fast = _deduplicate_ghosts(ghost_j, ghost_s_small, nloc=10)
+    uj_fb, us_fb, inv_fb = _deduplicate_ghosts(ghost_j, ghost_s_small, nloc=1 << 33)
+    assert uj_fast.shape[0] == uj_fb.shape[0] == 3
+    torch.testing.assert_close(uj_fast[inv_fast], ghost_j)
+    torch.testing.assert_close(us_fast[inv_fast], ghost_s_small)
+    torch.testing.assert_close(uj_fb[inv_fb], ghost_j)
+    torch.testing.assert_close(us_fb[inv_fb], ghost_s_small)
+
+
+def test_vesin_builder_dedup_preserves_gradients_and_box_virial() -> None:
+    """Deduplicating shared ghosts preserves exact forces and box virials via autograd."""
+    from unittest.mock import (
+        patch,
+    )
+
+    from deepmd.pt_expt.utils import vesin_neighbor_list as vnl
+
+    rng = np.random.default_rng(7)
+    nloc = 48
+    box_len = 9.0
+    coord_np = rng.uniform(0.0, box_len, size=(1, nloc, 3)).astype(np.float64)
+    atype_np = rng.integers(0, 2, size=(1, nloc), dtype=np.int64)
+    box_np = (np.eye(3) * box_len).reshape(1, 9).astype(np.float64)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    coord_d = torch.tensor(
+        coord_np, dtype=torch.float64, device=device, requires_grad=True
+    )
+    coord_v = torch.tensor(
+        coord_np, dtype=torch.float64, device=device, requires_grad=True
+    )
+    atype_t = torch.tensor(atype_np, dtype=torch.int64, device=device)
+    box_d = torch.tensor(box_np, dtype=torch.float64, device=device, requires_grad=True)
+    box_v = torch.tensor(box_np, dtype=torch.float64, device=device, requires_grad=True)
+
+    rcut, sel = 5.0, [80, 80]
+    ec_d, _, nl_d, _ = DefaultNeighborList().build(coord_d, atype_t, box_d, rcut, sel)
+    builder = VesinNeighborList()
+    _, _, ss = builder._search.compute(
+        coord_v[0].detach(), box_v[0].detach().reshape(3, 3), rcut, frame=0
+    )
+    ghost_edges = int(torch.any(ss != 0, dim=1).sum())
+    with (
+        patch.object(vnl, "_MIN_GHOSTS_FOR_DEDUP_CPU", 1),
+        patch.object(vnl, "_MIN_GHOSTS_FOR_DEDUP_GPU", 1),
+    ):
+        ec_v, _, nl_v, _ = builder.build(coord_v, atype_t, box_v, rcut, sel)
+    assert ec_v.shape[1] < nloc + ghost_edges
+
+    def _pair_energy(
+        ec: torch.Tensor, nl: torch.Tensor, c: torch.Tensor
+    ) -> torch.Tensor:
+        valid = nl >= 0
+        idx = torch.where(valid, nl, torch.zeros_like(nl))
+        diff = ec[0, idx[0]] - c[0, :, None, :]
+        r2 = (diff * diff).sum(dim=-1)
+        return torch.where(valid[0], torch.exp(-0.25 * r2), torch.zeros_like(r2)).sum()
+
+    e_d = _pair_energy(ec_d, nl_d, coord_d)
+    e_v = _pair_energy(ec_v, nl_v, coord_v)
+    np.testing.assert_allclose(e_v.item(), e_d.item(), rtol=1e-12, atol=1e-12)
+
+    gc_d, gb_d = torch.autograd.grad(e_d, (coord_d, box_d))
+    gc_v, gb_v = torch.autograd.grad(e_v, (coord_v, box_v))
+    np.testing.assert_allclose(
+        gc_v.detach().cpu().numpy(), gc_d.detach().cpu().numpy(), rtol=1e-11, atol=1e-11
+    )
+    np.testing.assert_allclose(
+        gb_v.detach().cpu().numpy(), gb_d.detach().cpu().numpy(), rtol=1e-11, atol=1e-11
+    )
+
+
+def _make_below_threshold_system(case: str) -> _PeriodicSystem:
+    """Build representative periodic fixtures below the per-device dedup threshold."""
+    if case == "cpu_random_14A":
+        # 48 atoms in a 14 A box -> 290 periodic ghost edges (nloc < nghost < CPU threshold).
+        rng = np.random.default_rng(42)
+        nloc, box_len = 48, 14.0
+        coord_np = rng.uniform(0.0, box_len, size=(1, nloc, 3)).astype(np.float64)
+        atype_np = (np.arange(nloc, dtype=np.int64) % 2)[None, :]
+        box_np = (np.eye(3) * box_len).reshape(1, 9).astype(np.float64)
+        return coord_np, atype_np, box_np, 6.0, [46, 92]
+    if case == "cpu_isolated_dimers":
+        # 128 isolated dimers straddling x=0/L -> 256 local atoms, 256 shifted edges.
+        n_dimers, box_len = 128, 14.0
+        coord_np = np.zeros((1, 2 * n_dimers, 3), dtype=np.float64)
+        for k in range(n_dimers):
+            y = box_len * (k + 0.5)
+            coord_np[0, 2 * k] = (0.8, y, 7.0)
+            coord_np[0, 2 * k + 1] = (13.2, y, 7.0)
+        atype_np = np.tile(np.array([0, 1], dtype=np.int64), n_dimers)[None, :]
+        box_np = np.diag([box_len, box_len * n_dimers, box_len]).reshape(1, 9)
+        return coord_np, atype_np, box_np, 6.0, [20, 20]
+    if case == "gpu_between_cpu_and_gpu_thresholds":
+        return _make_dense_periodic_system()
+    raise ValueError(f"Unknown case: {case}")
+
+
+@pytest.mark.parametrize(
+    ("case", "device_type"),
+    [
+        ("cpu_random_14A", "cpu"),
+        ("cpu_isolated_dimers", "cpu"),
+        pytest.param(
+            "gpu_between_cpu_and_gpu_thresholds",
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+def test_vesin_builder_skips_dedup_below_threshold(case: str, device_type: str) -> None:
+    """Systems below the device-specific threshold keep the direct per-edge path."""
+    from unittest.mock import (
+        patch,
+    )
+
+    from deepmd.pt_expt.utils import vesin_neighbor_list as vnl
+
+    coord_np, atype_np, box_np, rcut, sel = _make_below_threshold_system(case)
+    nloc = coord_np.shape[1]
+    device = torch.device(device_type)
+    coord_t = torch.tensor(coord_np, dtype=torch.float64, device=device)
+    atype_t = torch.tensor(atype_np, dtype=torch.int64, device=device)
+    box_t = torch.tensor(box_np, dtype=torch.float64, device=device)
+
+    builder = VesinNeighborList()
+    _, _, ss = builder._search.compute(
+        coord_t[0], box_t[0].reshape(3, 3), rcut, frame=0
+    )
+    ghost_edges = int(torch.any(ss != 0, dim=1).sum())
+    threshold = (
+        vnl._MIN_GHOSTS_FOR_DEDUP_CPU
+        if device_type == "cpu"
+        else vnl._MIN_GHOSTS_FOR_DEDUP_GPU
+    )
+    assert 0 < ghost_edges < threshold
+    if case == "cpu_random_14A":
+        assert ghost_edges > nloc
+    elif case == "gpu_between_cpu_and_gpu_thresholds":
+        assert ghost_edges >= vnl._MIN_GHOSTS_FOR_DEDUP_CPU
+
+    with patch.object(
+        vnl,
+        "_deduplicate_ghosts",
+        side_effect=AssertionError(f"dedup should be skipped for {case}"),
+    ):
+        ec_v, _, nl_v, _ = builder.build(coord_t, atype_t, box_t, rcut, sel)
+
+    assert ec_v.shape[1] == nloc + ghost_edges
+    _assert_matches_default_neighbor_dists(
+        ec_v, nl_v, coord_np, atype_np, box_np, rcut, sel
+    )
