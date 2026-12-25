@@ -11,6 +11,7 @@ from deepmd.utils.data import (
 )
 from deepmd.utils.eval_metrics import (
     mae,
+    real_atom_mask,
     rmse,
 )
 
@@ -93,9 +94,15 @@ class PropertyTester(ModelTester):
         atom_prediction = None
         if self.atomic:
             atom_prediction = ret[1].reshape([nframes, natoms * dp.task_dim])
-            atom_diff = atom_prediction - test_data[f"atom_{var_name}"]
-            errors["mae_aproperty"] = (mae(atom_diff), atom_prediction.size)
-            errors["rmse_aproperty"] = (rmse(atom_diff), atom_prediction.size)
+            # Virtual atoms (type -1) of padded mixed-type systems are not
+            # atoms of the frame and do not enter the atomic metrics.
+            real_atoms = real_atom_mask(atype, nframes, natoms)
+            atom_diff = (atom_prediction - test_data[f"atom_{var_name}"]).reshape(
+                [nframes, natoms, dp.task_dim]
+            )[real_atoms]
+            if atom_diff.size:
+                errors["mae_aproperty"] = (mae(atom_diff), atom_diff.size)
+                errors["rmse_aproperty"] = (rmse(atom_diff), atom_diff.size)
 
         if context.detail_path is not None:
             _write_per_frame_details(
