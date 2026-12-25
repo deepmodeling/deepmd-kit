@@ -3,6 +3,7 @@
 
 import os
 import subprocess
+import sys
 from pathlib import (
     Path,
 )
@@ -97,26 +98,23 @@ def test_cuda_installer(tmp_path, toolkit, version, cuda, error):
     toolkit_python = binary / "python"
     toolkit_python.write_text("#!/bin/sh\nexit 99\n")
     toolkit_python.chmod(0o755)
-    python = tmp_path / "python"
-    python.write_text("""#!/bin/sh
-case "$2" in
-  *torch.version.cuda*) echo "$TORCH_CUDA" ;;
-  *importlib.metadata*) echo "$TORCH_BUILD" ;;
-  *torch.__path__*) echo /opt/torch ;;
-  pip) echo "$@" ;;
-  *) exit 2 ;;
-esac
-""")
-    python.chmod(0o755)
+    (tmp_path / "python").symlink_to(sys.executable)
+    (tmp_path / "torch.py").write_text(
+        f"from types import SimpleNamespace\nversion = SimpleNamespace(cuda={cuda or None!r})\n__path__ = ['/opt/torch']\n"
+    )
+    metadata = tmp_path / f"torch-{version}.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(f"Name: torch\nVersion: {version}\n")
+    (tmp_path / "pip.py").write_text("import sys\nprint(*sys.argv[1:])\n")
     script = Path(__file__).parents[1] / "install" / "build_pytorch_cuda.sh"
     result = subprocess.run(
         ["sh", str(script), "--force-reinstall"],
+        cwd=tmp_path,
         env={
             **os.environ,
-            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "PATH": f".{os.pathsep}{os.environ['PATH']}",
             "CUDA_HOME": str(tmp_path),
-            "TORCH_BUILD": version,
-            "TORCH_CUDA": cuda,
+            "PYTHONPATH": str(tmp_path),
         },
         text=True,
         capture_output=True,
