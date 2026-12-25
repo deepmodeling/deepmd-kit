@@ -166,6 +166,7 @@ class ModelWrapper(torch.nn.Module):
         do_atomic_virial: bool = False,
         charge_spin: torch.Tensor | None = None,
         n_node: torch.Tensor | None = None,
+        edges: tuple[torch.Tensor, ...] | None = None,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor | None, dict | None]:
         if not self.multi_task:
             task_key = "Default"
@@ -208,7 +209,21 @@ class ModelWrapper(torch.nn.Module):
                     model_pred = self._forward_without_loss(task_key, input_dict)
                 return model_pred, None, None
 
-            model_pred = self._forward_without_loss(task_key, input_dict)
+            if edges is None:
+                model_pred = self._forward_without_loss(task_key, input_dict)
+            else:
+                model = self.model[task_key]
+                counts, index, vec, mask = edges
+                flat = atype.clamp_min(0)
+                result = model.forward_common_lower_graph(
+                    flat, counts, counts, index, vec, mask
+                )
+                model_pred = model._translate_eager_call(result, flat)
+                model_pred["n_node"] = counts
+                valid = atype >= 0
+                if "mask" in model_pred:
+                    valid = valid & model_pred["mask"].reshape(-1).bool()
+                model_pred["mask"] = valid
             if label is None:
                 return model_pred, None, None
 

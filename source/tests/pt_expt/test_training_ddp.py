@@ -460,6 +460,50 @@ def _worker_multitask_train(rank, world_size, port, data_dir, result_dict):
         dist.destroy_process_group()
 
 
+def _worker_gradient_slots(rank: int, port: int) -> None:
+    """Check positions even when the ranks pack the same number of values."""
+    from deepmd.pt_expt.train.graph_gradients import (
+        GraphGradients,
+    )
+    from deepmd.pt_expt.train.utils import (
+        wait_for_compilation,
+    )
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if _DDP_BACKEND == "nccl":
+        torch.cuda.set_device(rank)
+    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=2)
+    try:
+        joint = GraphGradients.__new__(GraphGradients)
+        joint.world_size = 2
+        value = torch.tensor(2.0 + 4.0 * rank, device=DEVICE)
+        joint.params = (value, value)
+        joint.checked = set()
+        case = unittest.TestCase()
+        mismatch = (value, None) if rank == 0 else (None, value)
+        with case.assertRaisesRegex(RuntimeError, "gradient slots differ"):
+            joint._reduce(mismatch, (0,))
+        with (
+            patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce,
+            patch(
+                "deepmd.pt_expt.train.graph_gradients.wait_for_compilation",
+                wraps=wait_for_compilation,
+            ) as rendezvous,
+        ):
+            for _ in range(2):
+                first, second = joint._reduce((value, None), (1,))
+                case.assertEqual(first.item(), 4.0)
+                case.assertIsNone(second)
+            case.assertEqual(reduce.call_count, 3)
+            rendezvous.assert_called_once_with(2)
+        first, second = joint._reduce((value, 2 * value), (2,))
+        case.assertEqual(first.item(), 4.0)
+        case.assertEqual(second.item(), 8.0)
+    finally:
+        dist.destroy_process_group()
+
+
 def _worker_gradient_test(rank, world_size, port, data_dir, result_dict):
     """Worker: run 1 step of DDP training, collect gradients and input data."""
     os.environ["MASTER_ADDR"] = "127.0.0.1"
@@ -1110,6 +1154,11 @@ class TestDDPGradientAveraging(unittest.TestCase):
         if not os.path.isdir(data_dir):
             raise unittest.SkipTest(f"Example data not found: {data_dir}")
         cls.data_dir = os.path.join(data_dir, "data_0")
+
+    def test_joint_gradient_slots(self) -> None:
+        mp.spawn(
+            launch_worker, args=("_worker_gradient_slots", _find_free_port()), nprocs=2
+        )
 
     def test_ddp_gradient_equals_average(self) -> None:
         port = _find_free_port()

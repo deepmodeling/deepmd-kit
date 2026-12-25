@@ -65,6 +65,56 @@ STRUCTURES = [
 ]
 
 
+def test_two_probe_cubic_derivatives() -> None:
+    """The closed form preserves all probe permutations and mixed gradients."""
+    readout = (
+        DescrptDPA4C(
+            ntypes=2,
+            channels=8,
+            lmax=2,
+            n_radial=4,
+            rcut=3.0,
+            precision="float64",
+            seed=17,
+        )
+        .to(env.DEVICE)
+        .readout
+    )
+    generator = torch.Generator().manual_seed(17)
+
+    def sample(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, generator=generator, dtype=torch.float64).to(
+            env.DEVICE
+        )
+
+    vector = sample(7, 3, 4)
+    tensor = sample(7, 5, 2)
+    tensor[0].zero_()
+    tensor[1, :, 1] = tensor[1, :, 0]
+    tensor.requires_grad_()
+    direction = sample(*tensor.shape)
+
+    import array_api_compat
+
+    xp = array_api_compat.array_namespace(tensor)
+
+    def derivatives(fuse: bool) -> tuple[torch.Tensor, ...]:
+        readout.fuse_222 = fuse
+        parts, _ = readout.build_bispectrum([vector, tensor], xp)
+        cubic = parts[readout.degree_triples.index((2, 2, 2))]
+        weights = torch.arange(1, cubic.numel() + 1, device=cubic.device).reshape_as(
+            cubic
+        )
+        (first,) = torch.autograd.grad(
+            cubic, tensor, weights.to(cubic), create_graph=True
+        )
+        (mixed,) = torch.autograd.grad(first, tensor, direction)
+        return cubic, first, mixed
+
+    for actual, reference in zip(derivatives(True), derivatives(False), strict=True):
+        torch.testing.assert_close(actual, reference, rtol=1e-12, atol=1e-12)
+
+
 def test_soft_saturation_preserves_float16_values_and_derivatives() -> None:
     from deepmd.dpmodel.descriptor.dpa4c_nn.attention import (
         soft_saturate,

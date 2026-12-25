@@ -170,6 +170,9 @@ from deepmd.pt_expt.train.gradient import (
     clip_grad_norm_,
     separate_gradient_storage,
 )
+from deepmd.pt_expt.train.graph_policy import (
+    make_graph_policy,
+)
 from deepmd.pt_expt.train.profiling import (
     TraceOutput,
 )
@@ -179,6 +182,7 @@ from deepmd.pt_expt.train.utils import (
     infer_compile_enabled,
     infer_env_defaults,
     scoped_env_defaults,
+    wait_for_compilation,
 )
 from deepmd.pt_expt.train.validation import (
     FullValidator,
@@ -2654,8 +2658,13 @@ class Trainer(AbstractTrainer):
 
         # Distribution --------------------------------------------------------
         # The weights are in place, so a sharding strategy may cut them up.
+        enable_cuda_graph = training_params.get("enable_cuda_graph", False)
+        self.graph_policy = make_graph_policy(self, enable_cuda_graph)
         if self.is_distributed:
-            self._distribute_wrapper()
+            if self.graph_policy is None:
+                self._distribute_wrapper()
+            else:
+                self.graph_policy.distribute(self._distribute_wrapper)
             self._log_sharding_strategy()
 
         # Optimiser -----------------------------------------------------------
@@ -2744,6 +2753,13 @@ class Trainer(AbstractTrainer):
                 log.info("torch.compile options: %s", compile_opts)
             self._compile_model(compile_opts)
 
+        if self.graph_policy is not None and not self.graph_policy.finalize():
+            self.graph_policy = None
+        if enable_cuda_graph and self.rank == 0:
+            if self.graph_policy is not None:
+                log.info("CUDA graph training enabled for DPA4C.")
+            else:
+                log.info("Skipping CUDA graph training for this configuration.")
         self.training_tasks = self._make_training_tasks()
         super().__init__(
             TrainerConfig.from_training_params(
@@ -3667,6 +3683,11 @@ class Trainer(AbstractTrainer):
         with preserve_training_data_progress(self.training_data_by_task):
             for task in self.training_tasks:
                 input_dict, label_dict = self.get_data(is_train=True, task_key=task.key)
+                if self.graph_policy is not None:
+                    self.graph_policy.precompile(
+                        input_dict, label_dict, self.scheduler.get_last_lr()[0]
+                    )
+                    continue
                 _, loss, _ = inner(
                     **input_dict,
                     cur_lr=self.scheduler.get_last_lr()[0],
@@ -3681,20 +3702,15 @@ class Trainer(AbstractTrainer):
             time.time() - start,
             extra={"rank_scope": "all"},
         )
-        store = dist.distributed_c10d._get_default_store()
-        key = "deepmd/precompile_ready"
         world_size = dist.get_world_size()
-        ready = int(store.add(key, 1))
-        while ready < world_size:
-            time.sleep(2)
-            ready = int(store.add(key, 0))
+        wait_for_compilation(world_size)
         log.info("All %d ranks compiled; entering the optimization loop.", world_size)
 
     def run(self) -> None:
         """Run pt_expt training through the backend-independent trainer loop."""
         log.info("Start to train %d steps.", self.num_steps)
-        self._precompile_outside_collectives()
         try:
+            self._precompile_outside_collectives()
             super().run(self.training_tasks)
             if self.change_bias_after_training and self.num_steps > self.start_step:
                 self._change_bias_after_training()
@@ -3706,6 +3722,8 @@ class Trainer(AbstractTrainer):
 
     def _close_data_systems(self) -> None:
         """Release asynchronous data pipelines owned by this trainer."""
+        if self.graph_policy is not None:
+            self.graph_policy.close()
         closed: set[int] = set()
         for data_by_task in (
             self.training_data_by_task,
@@ -3875,7 +3893,11 @@ class Trainer(AbstractTrainer):
             self.wrapper.train()
 
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
-        """Run one pt_expt optimizer step."""
+        """Run one pt_expt optimizer step.
+
+        CUDA graph replay reuses the storage of the returned loss and metrics.
+        Consume them before the next step or clone the values to keep.
+        """
         task_key = task.key
         self.optimizer.zero_grad(set_to_none=True)
         input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
@@ -3883,13 +3905,23 @@ class Trainer(AbstractTrainer):
             self._element_rows.observe(input_dict["atype"])
 
         cur_lr_sched = self.scheduler.get_last_lr()[0]
-        _model_pred, loss, more_loss = self.wrapper(
-            **input_dict,
-            cur_lr=cur_lr_sched,
-            label=label_dict,
-            task_key=task_key,
-        )
-        loss.backward()
+
+        def eager_step() -> tuple:
+            _model_pred, loss, more_loss = self.wrapper(
+                **input_dict,
+                cur_lr=cur_lr_sched,
+                label=label_dict,
+                task_key=task_key,
+            )
+            loss.backward()
+            return loss, more_loss
+
+        if self.graph_policy is None:
+            loss, more_loss = eager_step()
+        else:
+            loss, more_loss = self.graph_policy.step(
+                input_dict, label_dict, cur_lr_sched, eager_step
+            )
 
         if self.gradient_max_norm > 0.0:
             self.nonfinite_grad_guard.update(

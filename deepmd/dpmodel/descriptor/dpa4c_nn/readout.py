@@ -39,6 +39,7 @@ from .geometry import (
     degree_offsets,
     derive_degree_channels,
     packed_l2_to_stf,
+    stf_components,
 )
 
 
@@ -65,6 +66,8 @@ class InvariantReadout(NativeOP):
     seed
         Random seed reserved for the readout.
     """
+
+    fuse_222: bool = False
 
     def __init__(
         self,
@@ -316,6 +319,12 @@ class InvariantReadout(NativeOP):
             degree_1, degree_2, degree_3 = degrees
             if degrees == (1, 1, 2):
                 full = bispectrum_112
+            elif (
+                degrees == (2, 2, 2) and self.bispectrum_ranks[1] == 2 and self.fuse_222
+            ):
+                start, end = self.coupling_offsets[triple_index : triple_index + 2]
+                # The central coefficient of the 5 x 5 x 5 Gaunt tensor.
+                full = self.contract_222(projected[1], coupling[(start + end) // 2], xp)
             else:
                 coupling_start, coupling_end = self.coupling_offsets[
                     triple_index : triple_index + 2
@@ -393,6 +402,34 @@ class InvariantReadout(NativeOP):
             (n_nodes, tensor_rank * vector_rank),
         )
         return full, quartic
+
+    @staticmethod
+    def contract_222(packed: Any, scale: Any, xp: Any) -> Any:
+        """Contract two degree-two probes using the repeated argument of each cubic.
+
+        For traceless symmetric A and B, tr(A^2 B) = adj(A):B.  The
+        normalization follows the stored Gaunt coefficient at (2, 2, 2),
+        since the corresponding unit probe has tr(Q^3) = 1/sqrt(6).
+        """
+        upper = stf_components(xp.permute_dims(packed, (0, 2, 1)))
+        xx, yy, zz, xy, yz, xz = upper
+        adj = (
+            yy * zz - yz * yz,
+            xx * zz - xz * xz,
+            xx * yy - xy * xy,
+            2 * (xz * yz - xy * zz),
+            2 * (xy * xz - xx * yz),
+            2 * (xy * yz - yy * xz),
+        )
+        left, right = (
+            sum(a * b[:, j : j + 1] for a, b in zip(adj, upper, strict=True))
+            for j in range(2)
+        )
+        aaa, abb = left[:, 0], left[:, 1]
+        aab, bbb = right[:, 0], right[:, 1]
+        return xp.stack((aaa, aab, aab, abb, aab, abb, abb, bbb), axis=1) * (
+            scale * math.sqrt(6.0)
+        )
 
     def contract_bispectrum(
         self,
