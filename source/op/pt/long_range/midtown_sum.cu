@@ -998,8 +998,7 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
                           gv.data());
         local.has_form_a_win = false;
         local.form_a_nth = 0;
-        if (local.nx != nx || local.ny != ny || local.nz != nz || local.slab ||
-            is_quads) {
+        if (local.nx != nx || local.ny != ny || local.nz != nz || local.slab) {
           local.graph_mutates_state = false;
         }
         TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
@@ -1008,7 +1007,7 @@ ChargeSumOutputs midtown_sum(const torch::Tensor& coord,
         // Form A: replace the Form-B variance subtraction by the exact measured
         // assignment-window symbol (see the Midtown paper).
         //
-        // Default: ON at both CubeS2 orders, for every non-tilted mesh.  The
+        // Default: ON at both CubeS2 orders, for every replicated mesh.  The
         // variance-subtraction residual dominates the order-4 energy error
         // (18-78x on the same grid) and is small but nonzero at order 6; exact
         // inversion is the reference form and `SOG_MIDTOWN_FORM_A=0/1`
@@ -1290,10 +1289,11 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
       }
     }
   }
-  const bool same = local.ready && !local.slab && local.form == 0 &&
-                    local.nx == nx && local.ny == ny && local.nz == nz &&
-                    local.spline == spline && local.amp == amp &&
-                    local.bw == bw && !local.tilted && same_cell;
+  const bool same = !local.graph_mutates_state && local.ready && !local.slab &&
+                    local.form == 0 && local.nx == nx && local.ny == ny &&
+                    local.nz == nz && local.spline == spline &&
+                    local.amp == amp && local.bw == bw && !local.tilted &&
+                    same_cell;
   if (!same) {
     local.ready = false;
     static const double kZero[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -1303,7 +1303,9 @@ ChargeSumOutputs midtown_sum_local(const torch::Tensor& coord,
     sog_gpu_setup_f32(local.state, nx, ny, nz, ge.data(), gf.data(), gv.data());
     local.has_form_a_win = false;
     local.form_a_nth = 0;
-    local.graph_mutates_state = false;
+    if (local.nx != nx || local.ny != ny || local.nz != nz || local.slab) {
+      local.graph_mutates_state = false;
+    }
     TORCH_CHECK(sog_gpu_replicated_ready(local.state) != 0,
                 "midtown local: GPU mesh/cuFFT plan setup failed for ", nx, "x",
                 ny, "x", nz);

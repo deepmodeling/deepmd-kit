@@ -428,6 +428,9 @@ def test_midtown_pinned_box_cuda_graph_variable_cell(
     box_tilted = torch.tensor(
         [[23.6, 0.0, 0.0, 0.9, 23.2, 0.0, -0.5, 0.7, 23.4]], dtype=torch.float64
     )
+    box_tilted2 = torch.tensor(
+        [[23.8, 0.0, 0.0, 1.7, 23.1, 0.0, -0.4, 1.1, 23.3]], dtype=torch.float64
+    )
     common = {
         "kernel": _kernel().to("cuda"),
         "channel": 0,
@@ -478,11 +481,12 @@ def test_midtown_pinned_box_cuda_graph_variable_cell(
             )
 
     # 2. CUDA graph captured at BOTH orthorhombic and tilted starting cells:
-    #    covers ortho -> (ortho, tilted) and tilted -> (ortho, tilted) with
-    #    Form A dynamically dispatched on device.
+    #    covers ortho -> (ortho, tilted) and tilted -> (tilted, ortho, tilted)
+    #    with Form A dynamically dispatched on device. Checks both immediate
+    #    same-grid eager parity (exact bit-for-bit on AD) and fresh-grid parity.
     for start_label, start_box, next_boxes in (
         ("capture-ortho", box_a, [box_b, box_tilted]),
-        ("capture-tilted", box_tilted, [box_a, box_b, box_tilted]),
+        ("capture-tilted", box_tilted, [box_tilted2, box_a, box_b, box_tilted]),
     ):
         box_pin = start_box.clone().pin_memory()
         coord.copy_(coord_base)
@@ -510,9 +514,21 @@ def test_midtown_pinned_box_cuda_graph_variable_cell(
             coord.copy_(coord_base + 0.1 * (idx + 1))
             graph.replay()
             torch.cuda.synchronize()
-            captured_runs.append(
-                (idx, box_new, coord.clone(), [t.clone() for t in out_graph])
+            got = [t.clone() for t in out_graph]
+            ref_imm = latent_charge_sum(
+                coord, charge, mask, n_node, total, box=box_new.clone(), **common
             )
+            torch.cuda.synchronize()
+            exact_tol = 0.0 if force_mode == "ad" else 1e-6
+            for name, r, g in zip(names, ref_imm, got, strict=True):
+                torch.testing.assert_close(
+                    g,
+                    r,
+                    rtol=exact_tol,
+                    atol=exact_tol,
+                    msg=f"{start_label} immediate case {idx} {name}",
+                )
+            captured_runs.append((idx, box_new, coord.clone(), got))
 
         del graph, out_graph
         for idx, box_new, coord_i, got in captured_runs:
@@ -523,9 +539,17 @@ def test_midtown_pinned_box_cuda_graph_variable_cell(
                 )
 
     # 3. Interleaved replay(B) -> eager(A) -> replay(C) -> eager(A) on the same
-    #    grid, tilt and Form with distinct volumes: the second eager(A) must
-    #    not consume stale replay(C) state.
+    #    grid, tilt and Form with distinct volumes (plus same-grid QuadS):
+    #    the second eager(A) must not consume stale replay(C) state.
     coord.copy_(coord_base)
+    quads_common = {**common, "mesh_backend": "quads"}
+    ref_quads_a = [
+        t.clone()
+        for t in latent_charge_sum(
+            coord, charge, mask, n_node, total, box=box_a.clone(), **quads_common
+        )
+    ]
+    torch.cuda.synchronize()
     box_pin = box_b.clone().pin_memory()
     _ = latent_charge_sum(coord, charge, mask, n_node, total, box=box_pin, **common)
     torch.cuda.synchronize()
@@ -534,21 +558,20 @@ def test_midtown_pinned_box_cuda_graph_variable_cell(
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream), torch.cuda.graph(graph):
-        _out_interleave = latent_charge_sum(
-            coord, charge, mask, n_node, total, box=box_pin, **common
-        )
+        _ = latent_charge_sum(coord, charge, mask, n_node, total, box=box_pin, **common)
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
 
-    for eager_kind, box_eager_a in (
-        ("pageable", box_a.clone()),
-        ("pinned", box_a.clone().pin_memory()),
+    for eager_kind, box_eager_a, eager_kwargs, expected_a in (
+        ("pageable", box_a.clone(), common, ref_a),
+        ("pinned", box_a.clone().pin_memory(), common, ref_a),
+        ("quads-same-grid", box_a.clone(), quads_common, ref_quads_a),
     ):
         box_pin.copy_(box_b)
         graph.replay()
         torch.cuda.synchronize()
         _ = latent_charge_sum(
-            coord, charge, mask, n_node, total, box=box_eager_a, **common
+            coord, charge, mask, n_node, total, box=box_eager_a, **eager_kwargs
         )
         torch.cuda.synchronize()
 
@@ -556,16 +579,16 @@ def test_midtown_pinned_box_cuda_graph_variable_cell(
         graph.replay()
         torch.cuda.synchronize()
         got_second_a = latent_charge_sum(
-            coord, charge, mask, n_node, total, box=box_eager_a, **common
+            coord, charge, mask, n_node, total, box=box_eager_a, **eager_kwargs
         )
         torch.cuda.synchronize()
-        for name, r, g in zip(names, ref_a, got_second_a, strict=True):
+        for name, r, g in zip(names, expected_a, got_second_a, strict=True):
             torch.testing.assert_close(
                 g, r, rtol=1e-6, atol=1e-6, msg=f"interleaved({eager_kind}) {name}"
             )
 
 
-def test_midtown_triclinic_form_a_accuracy_virial_and_graph(monkeypatch) -> None:
+def test_midtown_triclinic_form_a_accuracy_and_virial(monkeypatch) -> None:
     """Triclinic Form A improves accuracy, is continuous at zero tilt, and matches FD virial."""
     monkeypatch.delenv("SOG_MIDTOWN_SLAB", raising=False)
     monkeypatch.delenv("SOG_MIDTOWN_DIST", raising=False)
@@ -772,49 +795,3 @@ def test_midtown_triclinic_form_a_accuracy_virial_and_graph(monkeypatch) -> None
             v_fd[b, a] = val
     rel_frob = float((v_ana - v_fd).norm() / v_fd.norm())
     assert rel_frob < 5e-4, f"triclinic Form A FD virial mismatch: {rel_frob:.3e}"
-
-    # 3. CUDA graph capture at triclinic Form A replays bit-for-bit across tri -> ortho.
-    box_tri0 = torch.tensor(
-        [[23.5, 0.0, 0.0, 1.2, 23.4, 0.0, -0.7, 0.9, 23.6]], dtype=torch.float64
-    )
-    next_boxes = [
-        torch.tensor(
-            [[23.8, 0.0, 0.0, 1.7, 23.1, 0.0, -0.4, 1.1, 23.3]], dtype=torch.float64
-        ),
-        torch.tensor(
-            [[23.6, 0.0, 0.0, 0.0, 23.2, 0.0, 0.0, 0.0, 23.4]], dtype=torch.float64
-        ),
-    ]
-    box_pin = box_tri0.clone().pin_memory()
-    coord_g = coord.clone()
-    common = {
-        "kernel": kernel,
-        "channel": 0,
-        "prefactor": COULOMB,
-        "order": 6,
-        "spacing": 0.5,
-        "mesh_backend": "midtown",
-        "force_mode": "ad",
-    }
-    _ = latent_charge_sum(coord_g, charge, mask, n_node, total, box=box_pin, **common)
-    torch.cuda.synchronize()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(stream), torch.cuda.graph(graph):
-        out_graph = latent_charge_sum(
-            coord_g, charge, mask, n_node, total, box=box_pin, **common
-        )
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
-    for bnew in next_boxes:
-        box_pin.copy_(bnew)
-        graph.replay()
-        torch.cuda.synchronize()
-        got = [t.clone() for t in out_graph]
-        ref = latent_charge_sum(
-            coord_g, charge, mask, n_node, total, box=bnew.clone(), **common
-        )
-        torch.cuda.synchronize()
-        for r, g in zip(ref, got, strict=True):
-            torch.testing.assert_close(g, r, rtol=0.0, atol=0.0)
