@@ -259,6 +259,7 @@ def test_real_vesin_request_sequence_packs_source_csr(
     evaluator._neighbor_graph_method = "vesin"
     evaluator._vesin_search = VesinNeighborSearch(skin=0.0, sorted=True)
     evaluator._rcut = 1.1
+    evaluator.model_path = "model.pte"
     evaluator._is_pt2 = False
     packed = []
 
