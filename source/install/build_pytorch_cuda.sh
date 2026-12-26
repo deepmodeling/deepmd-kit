@@ -3,7 +3,11 @@
 set -eu
 
 : "${CUDA_HOME:?Set CUDA_HOME to the CUDA toolkit directory}"
-python=$(python -c 'import sys; print(sys.executable)')
+python=$(command -v python)
+case "$python" in
+/*) ;;
+*) python="$PWD/$python" ;;
+esac
 cd "$(dirname "$0")/../.."
 export CUDA_PATH="$CUDA_HOME"
 export CUDAToolkit_ROOT="$CUDA_HOME"

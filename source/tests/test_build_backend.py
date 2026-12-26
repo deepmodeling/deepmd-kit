@@ -98,7 +98,9 @@ def test_cuda_installer(tmp_path, toolkit, version, cuda, error):
     toolkit_python = binary / "python"
     toolkit_python.write_text("#!/bin/sh\nexit 99\n")
     toolkit_python.chmod(0o755)
-    (tmp_path / "python").symlink_to(sys.executable)
+    caller = tmp_path / ".venv" / "bin"
+    caller.mkdir(parents=True)
+    (caller / "python").symlink_to(sys.executable)
     (tmp_path / "torch.py").write_text(
         f"from types import SimpleNamespace\nversion = SimpleNamespace(cuda={cuda or None!r})\n__path__ = ['/opt/torch']\n"
     )
@@ -112,7 +114,7 @@ def test_cuda_installer(tmp_path, toolkit, version, cuda, error):
         cwd=tmp_path,
         env={
             **os.environ,
-            "PATH": f".{os.pathsep}{os.environ['PATH']}",
+            "PATH": f".venv/bin{os.pathsep}{os.environ['PATH']}",
             "CUDA_HOME": str(tmp_path),
             "PYTHONPATH": str(tmp_path),
         },
