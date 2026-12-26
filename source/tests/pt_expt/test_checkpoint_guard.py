@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Checkpoint preflights exercise real trainer writers without a training dataset."""
 
+import os
 from copy import (
     deepcopy,
 )
@@ -40,6 +41,9 @@ from deepmd.dpmodel.train.checkpoint import (
 )
 from deepmd.pt.train.training import Trainer as PTTrainer
 from deepmd.pt.train.wrapper import ModelWrapper as PTModelWrapper
+from deepmd.pt_expt.train.checkpoint import (
+    TorchCheckpointManager,
+)
 from deepmd.pt_expt.train.ema import (
     EMA_CHECKPOINT_KEY,
     EMA_VALIDATION_STATE_KEY,
@@ -90,8 +94,17 @@ def _make_trainer(backend, directory, *, rank=0, stage=0, distributed=False):
         else torch.optim.Adam(trainer.wrapper.parameters(), lr=1e-3)
     )
     trainer.nonfinite_grad_guard = NonFiniteGradGuard()
-    trainer.ckpt_store = CheckpointStore(directory / "model.ckpt")
-    trainer.ema_ckpt_store = CheckpointStore(directory / "model_ema.ckpt")
+    if backend == "pt_expt":
+        trainer.checkpoints = TorchCheckpointManager(
+            {"save_ckpt": str(directory / "model.ckpt"), "save_dir": str(directory)},
+            2,
+            rank,
+        )
+        trainer.ckpt_store = trainer.checkpoints.regular
+        trainer.ema_ckpt_store = trainer.checkpoints.ema
+    else:
+        trainer.ckpt_store = CheckpointStore(directory / "model.ckpt")
+        trainer.ema_ckpt_store = CheckpointStore(directory / "model_ema.ckpt")
     directory.mkdir(parents=True, exist_ok=True)
     return trainer
 
@@ -386,12 +399,22 @@ def _distributed_checkpoint_worker(rank, rendezvous, directory):
                         parameter.grad = torch.ones_like(parameter)
                     trainer.optimizer.step()
                     trainer.nonfinite_grad_guard.update(torch.tensor(1.0, device="cpu"))
-                    with patch.object(
-                        trainer,
-                        "_collect_checkpoint_states",
-                        wraps=trainer._collect_checkpoint_states,
-                    ) as collect:
+                    with (
+                        patch.object(
+                            trainer,
+                            "_collect_checkpoint_states",
+                            wraps=trainer._collect_checkpoint_states,
+                        ) as collect,
+                        patch.object(
+                            TorchCheckpointManager,
+                            "save",
+                            autospec=True,
+                            side_effect=TorchCheckpointManager.save,
+                        ) as write,
+                    ):
                         save(2)
+                    if backend == "pt_expt" and rank != 0:
+                        write.assert_not_called()
                     expected_calls = 2 if boundary == "regular" else 1
                     if stage == 0 and rank != 0:
                         expected_calls = 0
@@ -440,3 +463,221 @@ def test_rank_local_failure_precedes_zero_checkpoint_collectives(tmp_path):
             if process.is_alive():
                 process.kill()
                 process.join(timeout=10)
+
+
+@pytest.mark.parametrize("absolute", [True, False])
+def test_checkpoint_publication_survives_interrupted_save(
+    tmp_path, monkeypatch, absolute
+):
+    monkeypatch.chdir(tmp_path)
+    trainer = _make_trainer("pt_expt", tmp_path)
+    if os.name != "nt":
+        target = tmp_path / "nested" / "output"
+        target.mkdir(parents=True)
+        Path("run").symlink_to(target, target_is_directory=True)
+    prefix = Path("run/model.ckpt")
+    if absolute:
+        prefix = tmp_path / prefix
+    trainer.checkpoints = TorchCheckpointManager(
+        {"save_ckpt": str(prefix), "save_dir": "models", "max_ckpt_keep": 1},
+        2,
+        0,
+    )
+    store = trainer.checkpoints.regular
+    trainer.save_checkpoint(1)
+    latest = Path("models/model.ckpt.pt")
+    explicit = store.path_for(1)
+    original = explicit.read_bytes()
+    residue = latest.parent / ".deepmd-checkpoints" / (latest.name + ".pending")
+    residue.write_bytes(b"incomplete checkpoint")
+    backup = residue.with_name(latest.name + ".step.previous")
+    os.link(explicit, backup)
+    unrelated = latest.with_name(f".{latest.name}.pending")
+    unrelated.write_bytes(b"unrelated")
+
+    def interrupt(state, path):
+        Path(path).write_bytes(b"partial")
+        raise OSError("interrupted")
+
+    with (
+        patch("torch.save", side_effect=interrupt),
+        pytest.raises(OSError, match="interrupted"),
+    ):
+        trainer.save_checkpoint(1)
+    for path in (latest, explicit, Path("run/model.ckpt.pt")):
+        assert path.read_bytes() == original
+        assert "optimizer" in torch.load(path, weights_only=True)
+    pointer = Path("models/checkpoint")
+    assert pointer.read_text() == str(explicit)
+    replace = os.replace
+
+    def fail_pointer(src, dst):
+        if dst == pointer and src.name.endswith(".pending"):
+            raise OSError("publication failed")
+        replace(src, dst)
+
+    with (
+        patch("os.replace", side_effect=fail_pointer),
+        pytest.raises(OSError, match="publication failed"),
+    ):
+        trainer.save_checkpoint(2)
+    assert latest.read_bytes() == original
+    assert (prefix.parent / latest.name).read_bytes() == original
+    assert pointer.read_text() == str(explicit)
+    assert not store.path_for(2).exists()
+    with pytest.raises(ValueError, match="numbered checkpoint"):
+        TorchCheckpointManager(
+            {"save_ckpt": "b/model.ckpt-1", "save_dir": "models"}, 3, 0
+        )
+    assert explicit.read_bytes() == original
+    published = []
+
+    def record_publication(src, dst):
+        replace(src, dst)
+        published.append(dst)
+
+    with patch("os.replace", side_effect=record_publication):
+        trainer.save_checkpoint(2)
+    ema = trainer.checkpoints.ema
+    assert published == [
+        store.path_for(2),
+        *store.aliases,
+        pointer,
+        ema.path_for(2),
+        *ema.aliases,
+    ]
+    assert not backup.exists()
+    assert not residue.exists()
+    assert unrelated.read_bytes() == b"unrelated"
+    assert not explicit.exists()
+    assert latest.read_bytes() == store.path_for(2).read_bytes()
+
+
+def test_checkpoint_pointer_lock(tmp_path, monkeypatch):
+    from filelock import (
+        FileLock,
+        Timeout,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    manager = TorchCheckpointManager({"save_ckpt": "run/model.ckpt"}, 3, 0)
+    pointer_lock = FileLock(
+        str(tmp_path / ".deepmd-checkpoints" / "checkpoint.lock"), timeout=0
+    )
+    with patch("torch.save") as write:
+
+        def save(state, staged):
+            with pytest.raises(Timeout):
+                with pointer_lock:
+                    pass
+            staged.write_bytes(b"checkpoint")
+
+        write.side_effect = save
+        manager.save({}, 1, ema=False)
+    with pointer_lock:
+        assert Path("checkpoint").is_file()
+
+
+def test_checkpoint_alias_ownership(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    first = TorchCheckpointManager({"save_ckpt": "a/model.ckpt", "save_dir": "b"}, 3, 0)
+    second = TorchCheckpointManager(
+        {"save_ckpt": "b/model.ckpt", "save_dir": "c"}, 3, 0
+    )
+    with caplog.at_level("INFO"):
+        first.save({"step": 1}, 1, ema=False)
+    assert f"Saved model to {first.regular.path_for(1)}" in caplog.messages
+    with (
+        patch("torch.save") as write,
+        pytest.raises(ValueError, match="Checkpoint alias"),
+    ):
+        second.save({"step": 2}, 2, ema=False)
+    write.assert_not_called()
+    assert not second.regular.path_for(2).exists()
+    for alias in first.regular.aliases:
+        assert torch.load(alias, weights_only=True)["step"] == 1
+
+    if os.name != "nt":
+        # Legacy prefix aliases point directly at the numbered checkpoint.
+        first.regular.latest.unlink()
+        prefix = first.regular.aliases[1]
+        prefix.unlink()
+        prefix.symlink_to(first.regular.path_for(1).resolve())
+    first.save({"step": 3}, 3, ema=False)
+    for alias in first.regular.aliases:
+        assert torch.load(alias, weights_only=True)["step"] == 3
+
+
+def test_copied_checkpoint_alias(tmp_path):
+    manager = TorchCheckpointManager(
+        {"save_dir": str(tmp_path), "save_ckpt": str(tmp_path / "model.ckpt")},
+        3,
+        0,
+        restart_model=tmp_path / "model.ckpt-1.pt",
+    )
+    store = manager.regular
+    store.path_for(1).write_bytes(b"checkpoint")
+    store.latest.write_bytes(b"unrelated")
+    with pytest.raises(ValueError, match="Checkpoint alias"):
+        manager.save({}, 2, ema=False)
+    assert store.latest.read_bytes() == b"unrelated"
+    store.latest.write_bytes(store.path_for(1).read_bytes())
+    manager.save({"step": 2}, 2, ema=False)
+    assert torch.load(store.latest, weights_only=True)["step"] == 2
+
+
+@pytest.mark.parametrize("foreign", ["models/other-1.pt", "jax-1"])
+def test_foreign_checkpoint_pointer(tmp_path, monkeypatch, foreign):
+    monkeypatch.chdir(tmp_path)
+    manager = TorchCheckpointManager({"save_dir": "models"}, 3, 0)
+    pointer = Path("models/checkpoint")
+    pointer.parent.mkdir(exist_ok=True)
+    pointer.write_text(foreign)
+    with (
+        patch("torch.save") as write,
+        pytest.raises(ValueError, match="Checkpoint pointer"),
+    ):
+        manager.save({}, 2, ema=False)
+    write.assert_not_called()
+    assert pointer.read_text() == foreign
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_restart_into_prefix_directory(tmp_path, monkeypatch, copied):
+    monkeypatch.chdir(tmp_path)
+    config = {"save_ckpt": "run/model.ckpt", "save_dir": "models"}
+    first = TorchCheckpointManager(config, 3, 0)
+    for ema, store in enumerate((first.regular, first.ema)):
+        first.save({"step": 1}, 1, ema=bool(ema))
+        if copied:
+            for alias in store.aliases:
+                alias.unlink()
+                alias.write_bytes(store.path_for(1).read_bytes())
+    config["save_dir"] = "run"
+    resumed = TorchCheckpointManager(config, 3, 0, restart_model=first.regular.latest)
+    for ema, store in enumerate((resumed.regular, resumed.ema)):
+        resumed.save({"step": 2}, 2, ema=bool(ema))
+        assert torch.load(store.latest, weights_only=True)["step"] == 2
+    for store in (first.regular, first.ema):
+        assert torch.load(store.latest, weights_only=True)["step"] == 1
+
+
+def test_relocated_checkpoint_pointer(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    first = TorchCheckpointManager({"save_dir": "models"}, 3, 0)
+    first.save({"step": 1}, 1, ema=False)
+    Path("models").rename("restored")
+    source = Path("restored/model.ckpt.pt")
+    resumed = TorchCheckpointManager(
+        {"save_dir": "restored"}, 3, 0, restart_model=source
+    )
+    pointer = Path("restored/checkpoint")
+    pointer.write_text("models/other-1.pt")
+    with pytest.raises(ValueError, match="Checkpoint pointer"):
+        resumed.save({}, 2, ema=False)
+    pointer.write_text("models/model.ckpt-1.pt")
+    with patch.object(resumed.regular, "prune", side_effect=PermissionError):
+        resumed.save({"step": 2}, 2, ema=False)
+    assert "could not prune" in caplog.text
+    assert Path(pointer.read_text()) == resumed.regular.path_for(2)
+    assert torch.load(source, weights_only=True)["step"] == 2

@@ -11,8 +11,14 @@ from __future__ import (
     annotations,
 )
 
+import filecmp
 import logging
+import os
 import shutil
+from contextlib import (
+    ExitStack,
+    contextmanager,
+)
 from math import (
     ceil,
 )
@@ -33,12 +39,30 @@ from deepmd.loggers import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Iterator,
         Mapping,
     )
 
 log = logging.getLogger(__name__)
 
 __all__ = ["CheckpointStore", "build_checkpoint_stores", "resolve_keep_ckpt_count"]
+
+
+CHECKPOINT_WORKSPACE = ".deepmd-checkpoints"
+
+
+@contextmanager
+def staged_checkpoint(path: Path, *, family: str) -> Iterator[Path]:
+    """Reserve one reusable staging slot per single-writer checkpoint family."""
+    workspace = path.parent / CHECKPOINT_WORKSPACE
+    workspace.mkdir(parents=True, exist_ok=True)
+    staged = workspace / (family + ".pending")
+    staged.unlink(missing_ok=True)
+    try:
+        yield staged
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 class CheckpointStore:
@@ -149,6 +173,147 @@ class CheckpointStore:
             and path.parent.resolve() == self.directory.resolve()
         )
 
+    @property
+    def latest(self) -> Path:
+        """The canonical restart path in the numbered checkpoint directory."""
+        return self.directory / (self.prefix.name + self.suffix)
+
+    @property
+    def aliases(self) -> tuple[Path, ...]:
+        """The canonical alias and, when distinct, the prefix alias."""
+        legacy = self.prefix.parent / self.latest.name
+        if legacy.parent.resolve() == self.directory.resolve():
+            return (self.latest,)
+        return self.latest, legacy
+
+    def _owns_alias(self, alias: Path) -> bool:
+        """Recognize both direct numbered links and links via the canonical alias."""
+        if alias.is_symlink():
+            target = alias.parent / alias.readlink()
+            return self.holds(target) or (
+                alias != self.latest
+                and target.parent.resolve() == self.directory.resolve()
+                and target.name == self.latest.name
+            )
+        if not alias.exists():
+            return True
+        # Copying a checkpoint directory can dereference the restart links.
+        return self.matching_checkpoint(alias, self.directory) is not None
+
+    def matching_checkpoint(self, alias: Path, directory: Path) -> Path | None:
+        """Identify a numbered checkpoint copied to an alias."""
+        if alias.is_file():
+            for path in directory.iterdir():
+                if (
+                    self.step_of(path) is not None
+                    and not path.is_symlink()
+                    and path.is_file()
+                    and filecmp.cmp(alias, path, shallow=False)
+                ):
+                    return path
+        return None
+
+    def _owns_pointer(self, pointer: Path, restart_model: Path | None) -> bool:
+        """Recognize a local pointer or the explicitly resumed step after relocation."""
+        if pointer.is_symlink() or not pointer.is_file():
+            return False
+        target = Path(pointer.read_text().strip())
+        return self.holds(target) or (
+            restart_model is not None
+            and self.holds(restart_model)
+            and target.name == restart_model.name
+            and restart_model.is_file()
+        )
+
+    def validate_family(self) -> None:
+        """Reserve numbered names for steps, including copied aliases on Windows."""
+        stem, separator, step = self.prefix.name.rpartition("-")
+        if stem and separator and step.isdecimal():
+            raise ValueError(
+                f"Checkpoint prefix {self.prefix} conflicts with a numbered checkpoint"
+            )
+
+    @contextmanager
+    def publication(
+        self, step: int, *, restart_model: Path | None = None
+    ) -> Iterator[Path]:
+        """Stage a single-file checkpoint and restore prior references on failure."""
+        self.validate_family()
+        pointer = self.pointer_file
+        if pointer is not None and (pointer.exists() or pointer.is_symlink()):
+            if not self._owns_pointer(pointer, restart_model):
+                raise ValueError(
+                    f"Checkpoint pointer {pointer} belongs to another checkpoint family"
+                )
+        aliases = []
+        for alias in self.aliases:
+            if self._owns_alias(alias) or (
+                restart_model is not None
+                and alias == self.latest
+                and self.step_of(restart_model) is not None
+                and restart_model.is_file()
+                and (
+                    alias.resolve() == restart_model
+                    if alias.is_symlink()
+                    else alias.is_file()
+                    and filecmp.cmp(alias, restart_model, shallow=False)
+                )
+            ):
+                aliases.append(alias)
+            elif restart_model is None or alias == self.latest:
+                raise ValueError(
+                    f"Checkpoint alias {alias} belongs to another checkpoint family"
+                )
+        path = self.path_for(step)
+        with ExitStack() as cleanup, ExitStack() as rollback:
+
+            def protect(target: Path, role: str) -> None:
+                backup = (
+                    target.parent
+                    / CHECKPOINT_WORKSPACE
+                    / f"{self.latest.name}.{role}.previous"
+                )
+                backup.unlink(missing_ok=True)
+                cleanup.callback(backup.unlink, missing_ok=True)
+                if target.is_symlink():
+                    backup.symlink_to(os.readlink(target))
+                elif target.exists():
+                    os.link(target, backup)
+                else:
+                    rollback.callback(target.unlink, missing_ok=True)
+                    return
+                rollback.callback(os.replace, backup, target)
+
+            with staged_checkpoint(path, family=self.latest.name) as staged:
+                yield staged
+                protect(path, "step")
+            for alias in aliases:
+                with staged_checkpoint(alias, family=self.latest.name) as staged:
+                    if os.name == "nt":
+                        shutil.copyfile(path, staged)
+                    else:
+                        target = path if alias == self.latest else self.latest
+                        staged.symlink_to(
+                            os.path.relpath(
+                                target.parent.resolve() / target.name,
+                                alias.parent.resolve(),
+                            )
+                        )
+                    protect(alias, "alias")
+            if self.pointer_file is not None:
+                with staged_checkpoint(
+                    self.pointer_file, family=self.latest.name
+                ) as staged:
+                    staged.write_text(str(path))
+                    protect(self.pointer_file, "pointer")
+            rollback.pop_all()
+        try:
+            self.prune(path)
+        except OSError:
+            log.warning(
+                "Saved %s but could not prune older checkpoints", path, exc_info=True
+            )
+
     def publish(self, path: Path) -> None:
         """Point the prefix-named files and the pointer file at a checkpoint.
 
@@ -254,6 +419,7 @@ def build_checkpoint_stores(
     ema_prefix: str | Path,
     rank: int = 0,
     suffix: str = ".pt",
+    local_pointer: bool = False,
 ) -> tuple[CheckpointStore, CheckpointStore]:
     """Build the checkpoint stores of a training run.
 
@@ -280,6 +446,8 @@ def build_checkpoint_stores(
         retention is reported by each node's local chief when available.
     suffix : str, optional
         Backend checkpoint suffix, including the leading dot.
+    local_pointer : bool
+        Store the restart pointer in the configured save directory.
 
     Returns
     -------
@@ -314,7 +482,9 @@ def build_checkpoint_stores(
         training_params.get("save_ckpt", "model.ckpt"),
         save_dir=directory,
         max_keep=max_keep,
-        pointer_file="checkpoint",
+        pointer_file=directory / "checkpoint"
+        if local_pointer and directory
+        else "checkpoint",
         suffix=suffix,
     )
     ema_store = CheckpointStore(

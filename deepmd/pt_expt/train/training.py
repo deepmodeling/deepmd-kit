@@ -63,7 +63,6 @@ from deepmd.dpmodel.train import (
     TrainingTask,
     TrainingTaskCollection,
     TrainStepResult,
-    build_checkpoint_stores,
     change_model_out_bias,
     change_model_out_bias_by_task,
     resolve_step_schedule,
@@ -157,13 +156,15 @@ from deepmd.pt_expt.model.edge_transform_output import (
 from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
 )
+from deepmd.pt_expt.train.checkpoint import (
+    TorchCheckpointManager,
+)
 from deepmd.pt_expt.train.element_rows import (
     ElementRowReduction,
 )
 from deepmd.pt_expt.train.ema import (
     EMA_CHECKPOINT_KEY,
     ModelEMA,
-    get_ema_checkpoint_prefix,
 )
 from deepmd.pt_expt.train.gradient import (
     NonFiniteGradGuard,
@@ -2060,7 +2061,6 @@ class Trainer(AbstractTrainer):
         self.save_freq = training_params.get("save_freq", 1000)
         self.enable_ema = bool(training_params.get("enable_ema", False))
         self.ema_decay = float(training_params.get("ema_decay", 0.999))
-        self.ema_save_ckpt = get_ema_checkpoint_prefix(self.save_ckpt)
         self.display_in_training = training_params.get("disp_training", True)
         self.timing_in_training = training_params.get("time_training", True)
         self.change_bias_after_training = bool(
@@ -2264,18 +2264,11 @@ class Trainer(AbstractTrainer):
         # Checkpoint layout ----------------------------------------------------
         # num_steps is final here, so a retention ratio can be converted into an
         # absolute keep count once.
-        self.ckpt_store, self.ema_ckpt_store = build_checkpoint_stores(
-            training_params,
-            num_steps=self.num_steps,
-            ema_prefix=self.ema_save_ckpt,
-            rank=self.rank,
+        self.checkpoints = TorchCheckpointManager(
+            training_params, self.num_steps, self.rank, restart_model=restart_model
         )
 
-        self.default_best_dir = (
-            self.ckpt_store.directory / (self.ckpt_store.prefix.name + ".best")
-            if training_params.get("save_dir")
-            else self.ckpt_store.prefix.parent
-        )
+        self.default_best_dir = self.checkpoints.best_dir
 
         # Learning rate -------------------------------------------------------
         self.lr_schedule = make_learning_rate_schedule(
@@ -2769,7 +2762,7 @@ class Trainer(AbstractTrainer):
             validation_data=self.validation_data if not self.multi_task else None,
         )
 
-        self._validate_trace_destination(init_model, restart_model, finetune_model)
+        self._validate_output_paths(init_model, restart_model, finetune_model)
 
         if is_node_main_process(self.rank):
             log_parameter_counts(
@@ -2783,30 +2776,39 @@ class Trainer(AbstractTrainer):
             data_progress, reset=training_params.get("reset_data_progress", False)
         )
 
-    def _validate_trace_destination(self, *sources: str | None) -> None:
-        """Keep profiler traces separate from training outputs."""
+    def _validate_output_paths(self, *sources: str | None) -> None:
+        """Keep training logs and profiler traces out of checkpoint workspaces."""
+        validators = [
+            v for v in (self.full_validator, self.ema_full_validator) if v is not None
+        ]
+        directories = [v.checkpoint_dir for v in validators]
+        logs = [Path(self.disp_file), *(v.full_val_file for v in validators)]
+        stores = (self.checkpoints.regular, self.checkpoints.ema)
+        reserved = {alias.resolve() for store in stores for alias in store.aliases}
+        pointer = self.checkpoints.regular.pointer_file
+        if pointer is not None:
+            reserved.add(pointer.resolve())
+
+        def check_output(target: Path, label: str) -> None:
+            path = target.resolve()
+            if (
+                path in reserved
+                or self.checkpoints.in_workspace(path, *directories)
+                or any(store.holds(path) for store in stores)
+                or any(
+                    path.parent == v.checkpoint_dir.resolve()
+                    and v.best_checkpoint_pattern.fullmatch(path.name)
+                    for v in validators
+                )
+            ):
+                raise ValueError(f"{label} conflicts with checkpoint output {target}")
+
+        for log in logs:
+            check_output(log, "Training log")
         target = self.trace_output.destination
-        if target is None:
-            return
-        path = target.resolve()
-        outputs = [Path(self.disp_file), *(Path(p) for p in sources if p)]
-        for store in (self.ckpt_store, self.ema_ckpt_store):
-            outputs.append(Path(f"{store.prefix}{store.suffix}"))
-            if store.pointer_file is not None:
-                outputs.append(store.pointer_file)
-            if store.holds(path):
-                raise ValueError(f"profiling_file conflicts with checkpoint {target}")
-        for validator in (self.full_validator, self.ema_full_validator):
-            if validator is not None:
-                outputs.append(validator.full_val_file)
-                if (
-                    path.parent == validator.checkpoint_dir.resolve()
-                    and validator.best_checkpoint_pattern.fullmatch(path.name)
-                ):
-                    raise ValueError(
-                        f"profiling_file conflicts with best checkpoint {target}"
-                    )
-        self.trace_output.check_paths(*outputs)
+        if target is not None:
+            check_output(target, "profiling_file")
+            self.trace_output.check_paths(*logs, *(Path(p) for p in sources if p))
 
     def _create_full_validators(
         self,
@@ -3440,18 +3442,9 @@ class Trainer(AbstractTrainer):
         data_progress = self._collect_data_progress()
         if self.rank != 0 and not self.sharding.enabled:
             return
-        ckpt_path = self.ckpt_store.path_for(step)
-        self._save_checkpoint_to_path(ckpt_path, step=step, data_progress=data_progress)
-        if self.rank == 0:
-            self.ckpt_store.publish(ckpt_path)
-            self.ckpt_store.prune(ckpt_path)
-            log.info(f"Saved model to {ckpt_path}")
+        self._save_checkpoint_to_path(None, step=step, data_progress=data_progress)
         if self.model_ema is not None:
-            ema_path = self.ema_ckpt_store.path_for(step)
-            self._save_checkpoint_to_path(ema_path, step=step, use_ema_weights=True)
-            if self.rank == 0:
-                self.ema_ckpt_store.publish(ema_path)
-                self.ema_ckpt_store.prune(ema_path)
+            self._save_checkpoint_to_path(None, step=step, use_ema_weights=True)
 
     def _save_full_validation_checkpoint(
         self,
@@ -3481,7 +3474,7 @@ class Trainer(AbstractTrainer):
 
     def _save_checkpoint_to_path(
         self,
-        ckpt_path: Path,
+        ckpt_path: Path | None,
         *,
         step: int,
         use_ema_weights: bool = False,
@@ -3517,7 +3510,7 @@ class Trainer(AbstractTrainer):
 
     def _write_checkpoint(
         self,
-        ckpt_path: Path,
+        ckpt_path: Path | None,
         *,
         step: int,
         include_optimizer: bool = True,
@@ -3557,8 +3550,9 @@ class Trainer(AbstractTrainer):
             state[DATA_PROGRESS_CHECKPOINT_KEY] = data_progress
         if include_ema_state and self.model_ema is not None:
             state[EMA_CHECKPOINT_KEY] = self.model_ema.state_dict()
-        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(state, ckpt_path)
+        self.checkpoints.save(
+            state, step, ema=not include_optimizer, destination=ckpt_path
+        )
 
     def _collect_checkpoint_states(
         self,

@@ -177,6 +177,13 @@ def test_profile_outputs_are_rank_specific(tmp_path, suffix):
         "curve-link",
         "checkpoint",
         "model.ckpt.pt",
+        "models/weights.pt",
+        "models/weights_ema.pt",
+        "models/.deepmd-checkpoints/weights.pt.pending",
+        "models/.deepmd-checkpoints/weights_ema.pt.lock",
+        "models/weights.best/.deepmd-checkpoints/trace.json",
+        "custom/.deepmd-checkpoints/model.ckpt.pt.pending",
+        ".deepmd-checkpoints/model.ckpt.pt.pointer.previous",
         "model.ckpt-1.pt",
         "val.log",
     ],
@@ -187,12 +194,43 @@ def test_trace_rejects_training_outputs(tmp_path, monkeypatch, name):
     config = _config(tmp_path / "data", mode="directory", multitask=False)
     config["training"].update(numb_steps=3, profiling=True, profiling_file=name)
     config["validating"] = {"full_validation": True, "full_val_start": 3}
+    if name.startswith("models/"):
+        config["training"].update(
+            save_dir="models", save_ckpt="weights", enable_ema=True
+        )
+    if name.startswith("custom/"):
+        config["validating"]["save_best_dir"] = "custom"
+    if name.startswith(".deepmd-checkpoints/"):
+        config["training"]["save_ckpt"] = "run/model.ckpt"
     if name == "curve-link":
         try:
             Path(name).symlink_to("lcurve.out")
         except OSError:
             pytest.skip("Cannot create symbolic links")
     with pytest.raises(ValueError, match="profiling_file conflicts"):
+        get_trainer(config)
+
+
+@pytest.mark.parametrize("key", ["disp_file", "full_val_file"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "models/.deepmd-checkpoints/model.ckpt.pt.alias.previous",
+        "models/checkpoint",
+        "models/model.ckpt-1.pt",
+        "model.ckpt.pt",
+        "models/model.ckpt.pt",
+    ],
+)
+def test_log_rejects_checkpoint_outputs(tmp_path, monkeypatch, key, name):
+    monkeypatch.chdir(tmp_path)
+    _write_directory(tmp_path / "data")
+    config = _config(tmp_path / "data", mode="directory", multitask=False)
+    config["training"].update(numb_steps=3, save_dir="models", profiling=False)
+    config["validating"] = {"full_validation": True, "full_val_start": 3}
+    section = "training" if key == "disp_file" else "validating"
+    config[section][key] = name
+    with pytest.raises(ValueError, match="Training log conflicts"):
         get_trainer(config)
 
 

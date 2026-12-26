@@ -1273,6 +1273,7 @@ def test_two_rank_restart_preserves_each_rank(
     tmp_path, monkeypatch, mode, sampling, seed
 ) -> None:
     """Chief-only statistics/display do not desynchronize saved rank cursors."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DEVICE", "cpu")
     monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
     if mode == "directory":
@@ -1361,12 +1362,17 @@ def test_restart_preserves_legacy_best_directory(tmp_path, monkeypatch):
     get_trainer(deepcopy(config)).run()
     best = next(tmp_path.glob("best.ckpt-3.t-*.pt"))
     saved = best.read_bytes()
+    previous = (tmp_path / "model.ckpt.pt").read_bytes()
     config["training"].update(numb_steps=4, save_dir=str(tmp_path / "new"))
     config["validating"]["save_best_dir"] = str(tmp_path)
     resumed = get_trainer(config, restart_model=str(best))
     assert resumed.start_step == 3
     resumed.run()
     assert best.read_bytes() == saved
+    assert (tmp_path / "model.ckpt.pt").read_bytes() == previous
+    assert (tmp_path / "new/model.ckpt.pt").read_bytes() == (
+        tmp_path / "new/model.ckpt-4.pt"
+    ).read_bytes()
 
 
 def test_empty_save_dir_preserves_best_on_restart(tmp_path, monkeypatch):
@@ -1505,3 +1511,21 @@ def test_tensorboard_close_preserves_training_error(tmp_path, monkeypatch, caplo
         trainer.run()
     assert trainer.writer is None
     assert "flush failed" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["model.ckpt.pt", "model.ckpt-3.pt"])
+@pytest.mark.parametrize("destination", ["models", "run"])
+def test_save_dir_restart(tmp_path, monkeypatch, name, destination):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["training"].update(
+        numb_steps=3, save_freq=3, save_dir="models", save_ckpt="run/model.ckpt"
+    )
+    _record_training(get_trainer(deepcopy(config)))
+    config["training"].update(numb_steps=6, save_dir=destination)
+    restarted = get_trainer(config, restart_model=str(Path("models") / name))
+    assert restarted.start_step == 3
+    _record_training(restarted)
+    assert (Path(destination) / "model.ckpt-6.pt").is_file()
