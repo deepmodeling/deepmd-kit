@@ -37,6 +37,11 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         DPModelCommon.__init__(self)
         DPEnergyModel_.__init__(self, *args, **kwargs)
         self._hessian_enabled = False
+        self.energy_outputs = ["force"]
+        if getattr(self.get_fitting_net(), "return_energy", True):
+            self.energy_outputs.append("energy")
+        if self.do_grad_c("energy"):
+            self.energy_outputs.append("virial")
 
     def enable_hessian(self) -> None:
         """Enable Hessian outputs without changing an already-enabled model."""
@@ -49,10 +54,10 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
 
     def translated_output_def(self) -> dict[str, Any]:
         out_def_data = self.model_output_def().get_data()
-        output_def = {
-            "atom_energy": out_def_data["energy"],
-            "energy": out_def_data["energy_redu"],
-        }
+        output_def = {}
+        if "energy" in self.energy_outputs:
+            output_def["atom_energy"] = out_def_data["energy"]
+            output_def["energy"] = out_def_data["energy_redu"]
         if self.do_grad_r("energy"):
             output_def["force"] = out_def_data["energy_derv_r"]
             output_def["force"].squeeze(-2)

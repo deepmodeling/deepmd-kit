@@ -87,6 +87,11 @@ class DeepPot(DeepEval):
             )
         )
 
+    @property
+    def energy_outputs(self) -> list[str] | None:
+        """Return the supported predictions when declared by the backend."""
+        return getattr(self.deep_eval, "energy_outputs", None)
+
     @overload
     def eval(
         self,

@@ -433,6 +433,94 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                         forces, result["force"].detach().cpu().numpy(), atol=1e-6
                     )
                     self.assertTrue(np.isnan(virial).all())
+                from types import (
+                    SimpleNamespace,
+                )
+
+                from deepmd.infer.model_test.base import (
+                    ChunkContext,
+                )
+                from deepmd.infer.model_test.ener import (
+                    EnerTester,
+                )
+                from deepmd.pt_expt.train.validation import (
+                    FullValidator,
+                )
+
+                has_energy = kind == "direct_force_ener"
+                self.assertEqual("energy" in model.translated_output_def(), has_energy)
+                labels = {
+                    "coord": xyz,
+                    "box": box.reshape(1, 9),
+                    "type": atype.cpu().numpy(),
+                    "energy": np.array([[2.0]]),
+                    "force": np.zeros_like(xyz),
+                    "virial": np.ones((1, 9)),
+                    "find_force": 1.0,
+                    "find_energy": 1.0,
+                    "find_virial": 1.0,
+                }
+                system = SimpleNamespace(
+                    pbc=True, mixed_type=False, get_test=lambda: labels
+                )
+                context = ChunkContext(
+                    "periodic", os.path.join(directory, "detail"), False, 0
+                )
+                errors = EnerTester(potential, atomic=False).evaluate_chunk(
+                    system, labels, context
+                )
+                self.assertEqual(
+                    context.detail_path.with_suffix(".e.out").exists(), has_energy
+                )
+                self.assertFalse(context.detail_path.with_suffix(".v.out").exists())
+                validator = FullValidator(
+                    validating_params={"validation_metric": "F:MAE"},
+                    validation_data=None,
+                    model=model,
+                    state_store={},
+                    num_steps=1,
+                    rank=0,
+                    restart_training=False,
+                )
+                self.assertEqual(
+                    set(validator.profile.metric_family_by_key.values()),
+                    {"f", "e"} if has_energy else {"f"},
+                )
+                metrics = validator._evaluate_system(system)
+                for values, key in ((errors, "mae_e"), (metrics, "mae_e_per_atom")):
+                    self.assertIn("mae_f", values)
+                    self.assertEqual(key in values, has_energy)
+                    self.assertFalse(
+                        any(k.startswith(("mae_v", "mae_s")) for k in values)
+                    )
+                from ase import (
+                    Atoms,
+                )
+                from ase.calculators.calculator import (
+                    PropertyNotImplementedError,
+                )
+
+                from deepmd.calculator import (
+                    DP,
+                )
+
+                atoms = Atoms(
+                    "HO",
+                    positions=xyz[0],
+                    cell=box,
+                    pbc=True,
+                    calculator=DP(model=path, type_dict={"H": 0, "O": 1}),
+                )
+                np.testing.assert_allclose(atoms.get_forces(), forces[0], atol=1e-6)
+                with self.assertRaises(PropertyNotImplementedError):
+                    atoms.get_stress()
+                if has_energy:
+                    self.assertAlmostEqual(
+                        atoms.get_potential_energy(), result["energy"].item(), places=5
+                    )
+                else:
+                    with self.assertRaises(PropertyNotImplementedError):
+                        atoms.get_potential_energy()
                 with self.assertRaisesRegex(ValueError, "direct force"):
                     DeepPot(path, nlist_backend="vesin")
 

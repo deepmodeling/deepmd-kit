@@ -290,6 +290,16 @@ class DP(Calculator):
                 "freeze=False is intended for debugging and similar short runs "
                 "that avoid the upfront compilation overhead."
             )
+        from deepmd.utils.eval_metrics import (
+            energy_outputs,
+        )
+
+        outputs = energy_outputs(self.dp)
+        self.implemented_properties = ["forces"]
+        if "energy" in outputs:
+            self.implemented_properties.extend(["energy", "free_energy"])
+        if "virial" in outputs:
+            self.implemented_properties.extend(["virial", "stress"])
         if self.dp.has_spin:
             self.implemented_properties = [
                 *self.implemented_properties,
@@ -374,10 +384,11 @@ class DP(Calculator):
             magnetic_forces, magnetic_mask = outputs[3:5]
             self.results["magnetic_forces"] = magnetic_forces[0]
             self.results["magnetic_mask"] = magnetic_mask.reshape(-1).astype(bool)
-        self.results["energy"] = e[0][0]
-        # see https://gitlab.com/ase/ase/-/merge_requests/2485
-        self.results["free_energy"] = e[0][0]
         self.results["forces"] = f[0]
+        if "energy" in self.implemented_properties:
+            self.results["energy"] = self.results["free_energy"] = e[0][0]
+        if "virial" not in self.implemented_properties:
+            return
         virial = v[0].reshape(3, 3)
         self.results["virial"] = virial
 
