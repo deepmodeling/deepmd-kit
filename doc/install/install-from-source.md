@@ -180,6 +180,8 @@ Note that TensorFlow may have specific requirements for the compiler version to 
 
 :::{tab-item} PyTorch {{ pytorch_icon }}
 
+Build flags select the compiled backends. `pip install .` installs the base dependencies. For DPA4 and SeZM workflows, use `pip install '.[torch]'` with the same build flags. The `torch` extra includes `e3nn` for SeZM function-space projections, `vesin[torch]` on supported platforms, and `nvalchemi-toolkit-ops` on Linux with Python 3.11 or later. Importing the PyTorch backend alone does not require `e3nn`.
+
 Customized C++ OPs in the PyTorch backend are enabled by default when building the Python interface.
 Note that PyTorch may have specific requirements for the compiler version to support the C++ standard version and [`_GLIBCXX_USE_CXX11_ABI`](https://gcc.gnu.org/onlinedocs/libstdc++/manual/using_dual_abi.html) used by PyTorch.
 
@@ -462,11 +464,26 @@ I assume you have installed the PyTorch (either Python or C++ interface) to `$to
 cmake -DENABLE_PYTORCH=TRUE -DCMAKE_PREFIX_PATH=$torch_root -DCMAKE_INSTALL_PREFIX=$deepmd_root ..
 ```
 
-You can specify `-DUSE_PT_PYTHON_LIBS=TRUE` to use libtorch from the Python installation.
+To use the PyTorch installation in your Python environment:
 
 ```bash
 cmake -DENABLE_PYTORCH=TRUE -DUSE_PT_PYTHON_LIBS=TRUE -DCMAKE_INSTALL_PREFIX=$deepmd_root ..
 ```
+
+For the host LAMMPS plugin with CUDA-enabled PyTorch, use a CUDA toolkit matching `torch.version.cuda` and the same MPI library for both builds.
+Set `LAMMPS_SOURCE_ROOT` to the LAMMPS source directory containing `src`.
+
+```sh
+export CUDA_HOME=/path/to/cuda
+export LAMMPS_SOURCE_ROOT=/path/to/lammps
+cmake -DENABLE_PYTORCH=TRUE -DENABLE_TENSORFLOW=FALSE -DUSE_PT_PYTHON_LIBS=TRUE \
+  -DUSE_CUDA_TOOLKIT=TRUE -DCUDAToolkit_ROOT="$CUDA_HOME" -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
+  -DLAMMPS_SOURCE_ROOT="$LAMMPS_SOURCE_ROOT" -DCMAKE_INSTALL_PREFIX="$deepmd_root" ..
+```
+
+After installing the C++ interface, build [LAMMPS in plugin mode](install-lammps.md#install-lammps-plugin-mode) from the same source directory with `PKG_PLUGIN=ON` and `BUILD_SHARED_LIBS=yes`.
+
+For `deepmd/kk` or `dpa4spin/kk`, build LAMMPS with Kokkos first. Follow the [Kokkos plugin instructions](install-lammps.md#install-lammps-plugin-mode).
 :::
 
 :::{tab-item} JAX {{ jax_icon }}
