@@ -38,10 +38,9 @@ foreach(
   musa_object(${op} "${CMAKE_CURRENT_SOURCE_DIR}/../gpu/${op}.cu")
   list(APPEND objects "${CMAKE_CURRENT_BINARY_DIR}/${op}.o")
 endforeach()
-add_library(deepmd_op_musa SHARED ${objects})
-set_target_properties(deepmd_op_musa PROPERTIES LINKER_LANGUAGE CXX)
+add_library(deepmd_op_musa SHARED ../region.cc ${objects})
 target_link_libraries(deepmd_op_musa PRIVATE "${MUSA_RUNTIME}")
-target_include_directories(deepmd_op_musa INTERFACE "${headers}")
+target_include_directories(deepmd_op_musa PUBLIC "${headers}")
 target_compile_definitions(deepmd_op_musa INTERFACE DP_USE_MUSA=1)
 
 musa_object(test_musa "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/test_musa.mu"
