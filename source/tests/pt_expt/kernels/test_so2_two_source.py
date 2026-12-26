@@ -779,8 +779,9 @@ class TestWignerPacked:
             pieces.append(dense[:, row, base : base + 2 * degree + 1])
         return torch.cat(pieces, dim=1)
 
-    @pytest.mark.parametrize("lmax", [1, 2, 4, 6])
-    def test_packed_layout_and_bridges_round_trip(self, lmax: int) -> None:
+    @pytest.mark.parametrize("n_edge", [0, 5])
+    @pytest.mark.parametrize("lmax", [0, 1, 2, 4, 6])
+    def test_packed_layout_and_bridges_round_trip(self, lmax: int, n_edge: int) -> None:
         from deepmd.pt_expt.kernels.triton.sezm.wigner_packed import (
             dense_to_packed,
             dense_transposed_to_packed,
@@ -793,14 +794,14 @@ class TestWignerPacked:
         dim = (lmax + 1) ** 2
         assert packed_width(lmax) == 3 * dim - 2
         positions, transposed = structural_positions(lmax, torch.device("cpu"))
-        dense = torch.randn(5, dim, dim, generator=torch.Generator().manual_seed(lmax))
-        runs = dense_to_packed(dense, lmax)
-        assert runs.shape == (5, 3 * dim - 2)
-        assert torch.equal(
-            packed_to_dense(runs, lmax).reshape(5, -1)[:, positions], runs
+        dense = torch.randn(
+            n_edge, dim, dim, generator=torch.Generator().manual_seed(lmax)
         )
+        runs = dense_to_packed(dense, lmax)
+        assert runs.shape == (n_edge, packed_width(lmax))
+        assert torch.equal(packed_to_dense(runs, lmax).flatten(1)[:, positions], runs)
         assert torch.equal(
-            packed_to_dense_transposed(runs, lmax).reshape(5, -1)[:, transposed], runs
+            packed_to_dense_transposed(runs, lmax).flatten(1)[:, transposed], runs
         )
         assert torch.equal(dense_to_packed(packed_to_dense(runs, lmax), lmax), runs)
         assert torch.equal(

@@ -190,9 +190,8 @@ def dense_to_packed(dense: Tensor, lmax: int) -> Tensor:
         entry of ``dense`` multiplies a constant zero of the packed operand and
         is discarded.
     """
-    n_edge = dense.shape[0]
     positions, _ = structural_positions(int(lmax), dense.device)
-    return dense.reshape(n_edge, -1).index_select(1, positions)
+    return dense.flatten(1).index_select(1, positions)
 
 
 def dense_transposed_to_packed(dense_dt: Tensor, lmax: int) -> Tensor:
@@ -211,9 +210,8 @@ def dense_transposed_to_packed(dense_dt: Tensor, lmax: int) -> Tensor:
     Tensor
         Packed gradient with shape ``(E, 3 D - 2)``.
     """
-    n_edge = dense_dt.shape[0]
     _, transposed = structural_positions(int(lmax), dense_dt.device)
-    return dense_dt.reshape(n_edge, -1).index_select(1, transposed)
+    return dense_dt.flatten(1).index_select(1, transposed)
 
 
 __all__ = [
