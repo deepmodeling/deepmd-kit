@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
 )
@@ -331,22 +334,17 @@ class EnerFitting(Fitting):
         sys_tynatom = np.array(sys_tynatom)
         sys_tynatom = np.reshape(sys_tynatom, [nsys, -1])
         sys_tynatom = sys_tynatom[:, 2:]
-        if len(self.atom_ener) > 0:
-            # Atomic energies stats are incorrect if atomic energies are assigned.
-            # In this situation, we directly use these assigned energies instead of computing stats.
-            # This will make the loss decrease quickly
-            assigned_atom_ener = np.array(
-                [ee if ee is not None else np.nan for ee in self.atom_ener_v]
-            )
-        else:
-            assigned_atom_ener = None
         energy_shift, _ = compute_stats_from_redu(
             sys_ener.reshape(-1, 1),
             sys_tynatom,
-            assigned_bias=assigned_atom_ener,
+            assigned_bias=self._assigned_bias(),
             rcond=rcond,
         )
         return energy_shift.ravel()
+
+    def _assigned_bias(self) -> np.ndarray | None:
+        """Return fixed atomic energies with NaN for trainable offsets."""
+        return np.asarray(self.atom_ener_v, dtype=float) if self.atom_ener else None
 
     def compute_input_stats(
         self,
@@ -834,14 +832,15 @@ class EnerFitting(Fitting):
     def change_energy_bias(
         self,
         data: DeepmdDataSystem,
-        frozen_model: str,
+        frozen_model: str | None,
         origin_type_map: list,
         full_type_map: list,
         bias_adjust_mode: str = "change-by-statistic",
         ntest: int = 10,
+        predict: Callable[[dict], np.ndarray] | None = None,
     ) -> None:
         dp = None
-        if bias_adjust_mode == "change-by-statistic":
+        if bias_adjust_mode == "change-by-statistic" and predict is None:
             # init model
             dp = DeepPotential(frozen_model)
         self.bias_atom_e = change_energy_bias_lower(
@@ -850,6 +849,8 @@ class EnerFitting(Fitting):
             origin_type_map,
             full_type_map,
             self.bias_atom_e,
+            assigned_bias=self._assigned_bias(),
+            predict=predict,
             bias_adjust_mode=bias_adjust_mode,
             ntest=ntest,
         )
@@ -1009,12 +1010,14 @@ class EnerFitting(Fitting):
 
 def change_energy_bias_lower(
     data: DeepmdDataSystem,
-    dp: DeepEval,
+    dp: DeepEval | None,
     origin_type_map: list[str],
     full_type_map: list[str],
     bias_atom_e: np.ndarray,
     bias_adjust_mode: str = "change-by-statistic",
     ntest: int = 10,
+    assigned_bias: np.ndarray | None = None,
+    predict: Callable[[dict], np.ndarray] | None = None,
 ) -> np.ndarray:
     """Change the energy bias according to the input data and the pretrained model.
 
@@ -1022,8 +1025,10 @@ def change_energy_bias_lower(
     ----------
     data : DeepmdDataSystem
         The training data.
-    dp : str
-        The DeepEval object.
+    dp : DeepEval, optional
+        Frozen model used for prediction.
+    predict : callable, optional
+        Evaluate a batch with the initialized training graph.
     origin_type_map : list
         The original type_map in dataset, they are targets to change the energy bias.
     full_type_map : str
@@ -1037,6 +1042,8 @@ def change_energy_bias_lower(
         'set-by-statistic' : directly use the statistic energy bias in the target dataset.
     ntest : int
         The number of test samples in a system to change the energy bias.
+    assigned_bias : np.ndarray, optional
+        Fixed atomic energies in the full type map, with NaN for free types.
     """
     type_numbs = []
     energy_ground_truth = []
@@ -1045,13 +1052,19 @@ def change_energy_bias_lower(
     idx_type_map = sorter[
         np.searchsorted(full_type_map, origin_type_map, sorter=sorter)
     ]
+    old_bias = bias_atom_e[idx_type_map]
+    fixed = None if assigned_bias is None else assigned_bias[idx_type_map]
+    subtract_vacuum = (
+        bias_adjust_mode == "change-by-statistic"
+        and fixed is not None
+        and dp is not None
+        and not dp.get_model_def_script()["fitting_net"].get("atom_ener")
+    )
     mixed_type = data.mixed_type
     numb_type = len(full_type_map)
-    for sys in data.data_systems:
-        test_data = sys.get_test()
-        nframes = test_data["box"].shape[0]
-        # ntest <= 0 means using all frames in the system
-        numb_test = nframes if ntest <= 0 else min(nframes, ntest)
+    for index, sys in enumerate(data.data_systems):
+        test_data = sys.get_test(ntests=ntest if ntest > 0 else -1)
+        numb_test = test_data["box"].shape[0]
         if mixed_type:
             atype = test_data["type"][:numb_test].reshape([numb_test, -1])
         else:
@@ -1076,7 +1089,14 @@ def change_energy_bias_lower(
                     (numb_test, 1),
                 )
             )
-        if bias_adjust_mode == "change-by-statistic":
+        if predict is not None:
+            batch = dict(
+                test_data,
+                natoms_vec=data.natoms_vec[index],
+                default_mesh=data.default_mesh[index],
+            )
+            energy_predict.append(predict(batch).reshape(-1, 1))
+        elif bias_adjust_mode == "change-by-statistic":
             coord = test_data["coord"][:numb_test].reshape([numb_test, -1])
             if sys.pbc:
                 box = test_data["box"][:numb_test]
@@ -1090,22 +1110,29 @@ def change_energy_bias_lower(
                 aparam = test_data["aparam"][:numb_test]
             else:
                 aparam = None
-            ret = dp.eval(
-                coord,
-                box,
-                atype,
-                mixed_type=mixed_type,
-                fparam=fparam,
-                aparam=aparam,
-            )
-            energy_predict.append(ret[0].reshape([numb_test, 1]))
+            options = {"mixed_type": mixed_type, "fparam": fparam, "aparam": aparam}
+            prediction = dp.eval(coord, box, atype, **options)[0].reshape(-1, 1)
+            if subtract_vacuum:
+                # With atom_ener the shared fitting network subtracts the
+                # isolated-atom output for every type, including free types.
+                isolated = np.zeros_like(coord)
+                isolated[:, ::3] = np.arange(coord.shape[1] // 3, dtype=coord.dtype) * (
+                    dp.get_rcut() + 1
+                )
+                vacuum = dp.eval(isolated, None, atype, **options)[0].reshape(-1, 1)
+                prediction = prediction - vacuum + type_numbs[-1] @ old_bias[:, None]
+            energy_predict.append(prediction)
     type_numbs = np.concatenate(type_numbs)
     energy_ground_truth = np.concatenate(energy_ground_truth)
-    old_bias = bias_atom_e[idx_type_map]
     if bias_adjust_mode == "change-by-statistic":
         energy_predict = np.concatenate(energy_predict)
         bias_diff = energy_ground_truth - energy_predict
-        delta_bias = np.linalg.lstsq(type_numbs, bias_diff, rcond=None)[0]
+        delta_bias, _ = compute_stats_from_redu(
+            bias_diff,
+            type_numbs,
+            assigned_bias=None if fixed is None else fixed - old_bias,
+            rcond=None,
+        )
         unbias_e = energy_predict + type_numbs @ delta_bias
         atom_numbs = type_numbs.sum(-1)
         rmse_ae = np.sqrt(
@@ -1118,11 +1145,16 @@ def change_energy_bias_lower(
             f"RMSE of atomic energy after linear regression is: {rmse_ae} eV/atom."
         )
     elif bias_adjust_mode == "set-by-statistic":
-        statistic_bias = np.linalg.lstsq(type_numbs, energy_ground_truth, rcond=None)[0]
+        statistic_bias, _ = compute_stats_from_redu(
+            energy_ground_truth, type_numbs, assigned_bias=fixed, rcond=None
+        )
         bias_atom_e[idx_type_map] = statistic_bias.reshape(-1)
     else:
         raise RuntimeError("Unknown bias_adjust_mode mode: " + bias_adjust_mode)
     log.info(
         f"Change energy bias of {origin_type_map!s} from {old_bias!s} to {bias_atom_e[idx_type_map]!s}."
     )
+    if assigned_bias is not None:
+        assigned = ~np.isnan(assigned_bias)
+        bias_atom_e[assigned] = assigned_bias[assigned]
     return bias_atom_e

@@ -4,6 +4,7 @@ import os
 import unittest
 
 import numpy as np
+import pytest
 from packaging.version import parse as parse_version
 
 from deepmd.tf.env import (
@@ -21,6 +22,9 @@ from deepmd.tf.utils.compat import (
 )
 from deepmd.tf.utils.data_system import (
     DeepmdDataSystem,
+)
+from deepmd.tf.utils.finetune import (
+    replace_model_params_with_pretrained_model,
 )
 from deepmd.tf.utils.graph import (
     get_tensor_by_name,
@@ -306,3 +310,163 @@ class TestFinetuneSeAtten(unittest.TestCase):
                 finetune_shift, ground_truth_shift, default_places
             )
             np.testing.assert_almost_equal(finetune_results, 0.0, default_places)
+
+
+def test_finetune_input_script(tmp_path, monkeypatch):
+    """Fine-tuning keeps the input selection and the pretrained type order."""
+    monkeypatch.chdir(tmp_path)
+    config = j_loader(str(tests_path / "finetune/input_pretrain.json"))
+    for key in ("training_data", "validation_data"):
+        config["training"][key]["systems"] = str(tests_path / "finetune/data")
+    model = config["model"]
+    types = model["type_map"]
+    script = tmp_path / "input.json"
+    script.write_text(json.dumps(config))
+    run_dp("dp --tf train input.json")
+    run_dp("dp --tf freeze -o pre.pb")
+    model["descriptor"]["sel"] = 128
+    model["descriptor"]["exclude_types"] = [[0, 1]]
+    model["fitting_net"]["atom_ener"] = [-1.0, -0.5]
+    model["type_map"] = ["O", "H"]
+    script.write_text(json.dumps(config))
+    run_dp(
+        "dp --tf train input.json --finetune pre.pb --no-use-pretrain-script -o result.json"
+    )
+    result = json.loads((tmp_path / "result.json").read_text())["model"]
+    assert result["descriptor"]["sel"] == 128
+    assert result["descriptor"]["exclude_types"] == [[3, 0]]
+    assert result["fitting_net"]["atom_ener"] == [-0.5, None, None, -1.0]
+    assert result["type_map"] == types
+    run_dp("dp --tf freeze -o tuned.pb")
+    model["fitting_net"].pop("atom_ener")
+    with pytest.raises(ValueError, match="Keep atom_ener"):
+        replace_model_params_with_pretrained_model(
+            {"model": model.copy()}, "tuned.pb", use_pretrain_script=False
+        )
+    tuned = DeepPotential("tuned.pb")
+    for index, value in [(0, -0.5), (3, -1.0)]:
+        energy, _, _ = tuned.eval(np.zeros((1, 3)), None, [index])
+        np.testing.assert_allclose(energy, value, atol=1e-6)
+
+    # A free bias must fit the retained O-H exclusion.
+    system = tmp_path / "oh"
+    frames = system / "set.000"
+    frames.mkdir(parents=True)
+    (system / "type.raw").write_text("0 1\n")
+    (system / "type_map.raw").write_text("H O\n")
+    coord = np.array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]])
+    np.save(frames / "coord.npy", coord)
+    np.save(frames / "force.npy", np.zeros_like(coord))
+    np.save(frames / "box.npy", (30 * np.eye(3)).reshape(1, 9))
+    np.save(frames / "energy.npy", np.array([9.0]))
+    for key in ("training_data", "validation_data"):
+        config["training"][key].update(systems=[str(system)], batch_size=1)
+    config["training"]["numb_steps"] = 0
+    model["fitting_net"]["atom_ener"] = [-1.0, None]
+    script.write_text(json.dumps(config))
+    run_dp("dp --tf train input.json --finetune pre.pb --no-use-pretrain-script")
+    run_dp("dp --tf freeze -o partial.pb")
+    partial = DeepPotential("partial.pb")
+    energy, _, _ = partial.eval(coord, 30 * np.eye(3), [0, 3])
+    np.testing.assert_allclose(energy, 9.0, atol=1e-6)
+    hydrogen, _, _ = partial.eval(np.zeros((1, 3)), None, [0])
+    np.testing.assert_allclose(hydrogen, 10.0, atol=1e-6)
+
+
+def test_finetune_rejects_changed_descriptor_mean(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = j_loader(str(tests_path / "finetune/input_pretrain.json"))
+    for key in ("training_data", "validation_data"):
+        config["training"][key]["systems"] = str(tests_path / "finetune/data")
+    descriptor = config["model"]["descriptor"]
+    descriptor["set_davg_zero"] = False
+    (tmp_path / "input.json").write_text(json.dumps(config))
+    run_dp("dp --tf train input.json")
+    run_dp("dp --tf freeze -o pre.pb")
+    assert np.any(get_tensor_by_name("pre.pb", "descrpt_attr/t_avg") != 0)
+    config["model"]["fitting_net"]["atom_ener"] = [1.0, None, None, None]
+    with pytest.raises(ValueError, match="atom_ener requires"):
+        replace_model_params_with_pretrained_model(
+            config, "pre.pb", use_pretrain_script=False
+        )
+    descriptor["set_davg_zero"] = True
+    with np.testing.assert_raises_regex(ValueError, "set_davg_zero"):
+        replace_model_params_with_pretrained_model(
+            config, "pre.pb", use_pretrain_script=False
+        )
+
+
+@pytest.mark.parametrize(
+    ("kind", "default"), [("se_atten", True), ("dpa1", True), ("se_atten_v2", False)]
+)
+def test_finetune_descriptor_default(monkeypatch, kind, default):
+    from deepmd.tf.utils import (
+        finetune,
+    )
+
+    model = {
+        "type_map": ["H"],
+        "descriptor": {"type": kind},
+        "fitting_net": {"type": "ener"},
+    }
+    pretrained = {
+        "model": {**model, "descriptor": {"type": kind, "set_davg_zero": default}}
+    }
+    monkeypatch.setattr(
+        finetune, "get_tensor_by_name", lambda *_: json.dumps(pretrained)
+    )
+    finetune.replace_model_params_with_pretrained_model(
+        {"model": model}, "pre.pb", use_pretrain_script=False
+    )
+    model["fitting_net"] = {"type": "ener", "atom_ener": [None]}
+    pretrained["model"]["fitting_net"]["atom_ener"] = [1.0]
+    finetune.replace_model_params_with_pretrained_model(
+        {"model": model}, "pre.pb", use_pretrain_script=False
+    )
+    pretrained["model"]["descriptor"]["set_davg_zero"] = not default
+    with pytest.raises(ValueError, match="set_davg_zero"):
+        finetune.replace_model_params_with_pretrained_model(
+            {"model": model}, "pre.pb", use_pretrain_script=False
+        )
+
+
+@pytest.mark.parametrize("inherited", [True, False])
+@pytest.mark.parametrize("oxygen", [np.nan, 5.0])
+def test_atomic_energy_assignment(inherited, oxygen, monkeypatch):
+    from unittest.mock import (
+        Mock,
+    )
+
+    from deepmd.tf.fit.ener import (
+        change_energy_bias_lower,
+    )
+
+    info = Mock()
+    monkeypatch.setattr("deepmd.tf.fit.ener.log.info", info)
+    system = Mock(pbc=False)
+    system.get_test.return_value = {
+        "box": np.zeros((1, 9)),
+        "coord": np.zeros((1, 9)),
+        "type": np.array([[0, 0, 2]]),
+        "energy": np.array([[13.0]]),
+    }
+    model = Mock()
+    model.get_dim_fparam.return_value = model.get_dim_aparam.return_value = 0
+    model.get_rcut.return_value = 6.0
+    model.get_model_def_script.return_value = {
+        "fitting_net": {"atom_ener": [None] * 3 if inherited else []}
+    }
+    model.eval.return_value = (np.array([[7.0 if inherited else 10.0]]),)
+    bias = change_energy_bias_lower(
+        Mock(data_systems=[system], mixed_type=False),
+        model,
+        ["O", "H"],
+        ["H", "X", "O"],
+        np.array([2.0, 8.0, 3.0]),
+        assigned_bias=np.array([4.0, 6.0, oxygen]),
+    )
+    info.assert_any_call(
+        "RMSE of atomic energy after linear regression is: 0.0 eV/atom."
+    )
+    assert model.eval.call_count == (1 if inherited else 2)
+    np.testing.assert_allclose(bias, [4.0, 6.0, 5.0])

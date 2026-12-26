@@ -104,6 +104,7 @@ def _is_subdir(path: str, directory: str) -> bool:
 class DPTrainer:
     def __init__(self, jdata: dict, run_opt: Any, is_compress: bool = False) -> None:
         self.run_opt = run_opt
+        self._pending_bias: tuple[DeepmdDataSystem, list[str]] | None = None
         self._init_param(jdata)
         self.is_compress = is_compress
 
@@ -439,6 +440,9 @@ class DPTrainer:
             elif self.run_opt.init_mode == "finetune":
                 log.info("initialize training from the frozen pretrained model")
                 run_sess(self.sess, init_op)
+                if self._pending_bias is not None:
+                    self._fit_retained_bias(*self._pending_bias)
+                    self._pending_bias = None
                 fp = open(self.disp_file, "w")
                 fp.close()
             else:
@@ -971,12 +975,42 @@ class DPTrainer:
             "Compressed models are not supported for finetuning!"
         )
         self.model.init_variables(graph, graph_def, model_type=self.model_type)
+        if (
+            not self.run_opt.use_pretrain_script
+            and bias_adjust_mode == "change-by-statistic"
+        ):
+            self._pending_bias = (data, origin_type_map or data.get_type_map())
+            return
         log.info(
             f"Changing energy bias in pretrained model for types {origin_type_map!s}... "
             "(this step may take long time)"
         )
         self._change_energy_bias(
             data, self.run_opt.finetune, origin_type_map, bias_adjust_mode
+        )
+
+    def _fit_retained_bias(
+        self, data: DeepmdDataSystem, origin_type_map: list[str]
+    ) -> None:
+        """Fit the bias against the initialized network before broadcasting weights."""
+
+        def predict(batch: dict) -> np.ndarray:
+            return run_sess(
+                self.sess,
+                self.model_pred["energy"],
+                feed_dict=self.get_feed_dict(batch, is_training=False),
+            )
+
+        self.fitting.change_energy_bias(
+            data,
+            None,
+            origin_type_map,
+            data.get_type_map(),
+            ntest=self.model.data_bias_nsample,
+            predict=predict,
+        )
+        run_sess(
+            self.sess, tf.assign(self.fitting.t_bias_atom_e, self.fitting.bias_atom_e)
         )
 
     def _change_energy_bias(

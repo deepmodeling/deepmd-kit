@@ -133,6 +133,7 @@ class RunOptions:
         log_path: str | None = None,
         log_level: int = 0,
         mpi_log: str = "master",
+        use_pretrain_script: bool = True,
     ) -> None:
         self._try_init_distrib()
 
@@ -140,6 +141,7 @@ class RunOptions:
         self.restart = restart
         self.init_model = init_model
         self.init_frz_model = init_frz_model
+        self.use_pretrain_script = use_pretrain_script
         self.finetune = finetune
         self.init_mode = "init_from_scratch"
 

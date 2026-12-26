@@ -278,10 +278,9 @@ def main_parser() -> argparse.ArgumentParser:
     )
     parser_train.add_argument(
         "--use-pretrain-script",
-        action="store_true",
-        help="When performing fine-tuning or init-model, "
-        "utilize the model parameters provided by the script of the pretrained model rather than relying on user input. "
-        "It is important to note that in TensorFlow, this behavior is the default and cannot be modified for fine-tuning. ",
+        action=argparse.BooleanOptionalAction,
+        help="Use the pretrained model configuration for initialization or fine-tuning. "
+        "Enabled by default for TensorFlow fine-tuning only.",
     )
     parser_train.add_argument(
         "-o",
