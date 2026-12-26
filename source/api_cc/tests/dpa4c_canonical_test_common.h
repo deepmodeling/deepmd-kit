@@ -44,11 +44,10 @@
 #include "expected_ref.h"
 
 #if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
-#include <ATen/record_function.h>
-#include <c10/util/ScopeExit.h>
 #include <torch/torch.h>
 
 #include "commonPT.h"
+#include "record_function_test_utils.h"
 #ifdef DEEPMD_TORCH_HAS_CUDA
 #include <ATen/cuda/Sleep.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -887,9 +886,10 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
     static thread_local std::int64_t launch_rows;
     static thread_local int replays;
     replays = 0;
-    const auto handle = at::addThreadLocalCallback(
-        at::RecordFunctionCallback([](const at::RecordFunction& event)
-                                       -> std::unique_ptr<at::ObserverContext> {
+    const auto cleanup = deepmd_test::observe_inputs(
+        at::RecordScope::USER_SCOPE,
+        [](const at::RecordFunction& event)
+            -> std::unique_ptr<at::ObserverContext> {
           if (std::string(event.name()) == "deepmd::canonical_local_run") {
             launch_rows += event.inputs()[0].toInt();
           } else if (std::string(event.name()) ==
@@ -897,11 +897,7 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
             ++replays;
           }
           return nullptr;
-        })
-            .needsInputs(true)
-            .scopes({at::RecordScope::USER_SCOPE}));
-    const auto cleanup =
-        c10::make_scope_exit([&]() { at::removeCallback(handle); });
+        });
     // New output buffers force an eager launch and then a fresh capture.
     this->natoms = full;
     this->allocate_outputs();
