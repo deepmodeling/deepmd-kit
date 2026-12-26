@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent accumulation of training display metrics."""
+"""Backend-independent accumulation of training and validation metrics."""
 
 from collections.abc import (
     Mapping,
@@ -67,3 +67,57 @@ class TrainingMetricAccumulator:
         for task, totals in self._totals.items():
             self._totals[task] = dict.fromkeys(totals, 0.0)
             self._counts[task] = 0
+
+
+class ValidationMetricAccumulator:
+    """Combine validation batches on the sampling axis of each metric.
+
+    Ordinary display values carry the weight of their physical atoms. The
+    full or projected Hessian error is a mean of per-frame squared errors, so its
+    square root is taken once after pooling the valid frames.
+    """
+
+    def __init__(self) -> None:
+        self._totals: dict[str, Any] = {}
+        self._atoms: Any = 0
+        self._frame_totals: dict[str, tuple[Any, Any]] = {}
+
+    def add(
+        self,
+        metrics: Mapping[str, Any],
+        inputs: Mapping[str, Any],
+        *,
+        frame_mask: Any = None,
+        atom_mask: Any = None,
+    ) -> None:
+        """Accumulate detached scalars without reading device counts on the host."""
+        physical = inputs["atype"] >= 0
+        atoms = physical.sum()
+        self._atoms = self._atoms + atoms
+        for name, value in metrics.items():
+            if name in ("rmse_hvp", "rmse_h", "mae_h"):
+                counts = inputs.get("n_node")
+                included = physical if atom_mask is None else atom_mask != 0
+                valid = included.any(axis=-1) if counts is None else counts > 0
+                if frame_mask is not None:
+                    valid = valid & (frame_mask.reshape(-1) != 0)
+                frames = valid.sum()
+                total, count = self._frame_totals.get(name, (0.0, 0))
+                error = value**2 if name.startswith("rmse") else value
+                self._frame_totals[name] = (total + frames * error, count + frames)
+            else:
+                self._totals[name] = self._totals.get(name, 0.0) + atoms * value
+
+    def average(self) -> dict[str, float]:
+        """Return the weighted validation metrics at the display boundary."""
+        atoms = int(self._atoms)
+        values = (
+            {name: float(total) / atoms for name, total in self._totals.items()}
+            if atoms
+            else {}
+        )
+        for name, (total, count) in self._frame_totals.items():
+            if frames := int(count):
+                mean = float(total) / frames
+                values[name] = mean**0.5 if name.startswith("rmse") else mean
+        return values

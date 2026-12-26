@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-#include "../../op/pt/dpa4c/node_type_summary.h"
+#include "../../op/pt/node_type_summary.h"
 #include "DeepPot.h"
 #include "DeepSpin.h"
 #include "canonical_graph.h"
@@ -23,7 +23,7 @@ TEST(CanonicalNodeTypes, padding_preserves_dispatch_and_ghosts_contribute) {
     unsigned bitmap[1] = {};
     bool same = true;
     for (long type : types) {
-      same &= deepmd::dpa4c::scan_node_type(type, types.front(), bitmap);
+      same &= deepmd::scan_node_type(type, types.front(), bitmap);
     }
     return std::make_pair(same, bitmap[0]);
   };

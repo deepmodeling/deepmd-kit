@@ -393,7 +393,50 @@ if(ENABLE_PYTORCH AND NOT DEEPMD_C_ROOT)
       add_library(torch::cudart INTERFACE IMPORTED)
     endif()
   endif()
+  # Torch enables CUDA during discovery and replaces CMake's architecture list
+  # with its own -gencode flags. Forward explicit SM targets before discovery so
+  # a headless build has the same targets as the build host. A user-supplied
+  # Torch architecture list takes precedence.
+  if(USE_CUDA_TOOLKIT)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND DEFINED ENV{CUDAARCHS})
+      set(CMAKE_CUDA_ARCHITECTURES "$ENV{CUDAARCHS}")
+    endif()
+    if(NOT DEFINED TORCH_CUDA_ARCH_LIST AND NOT DEFINED
+                                            ENV{TORCH_CUDA_ARCH_LIST})
+      if(CMAKE_CUDA_ARCHITECTURES MATCHES "^[0-9]+(-real)?(;[0-9]+(-real)?)*$")
+        string(REGEX REPLACE "([0-9]+)([0-9])(-real)?" "\\1.\\2"
+                             TORCH_CUDA_ARCH_LIST "${CMAKE_CUDA_ARCHITECTURES}")
+      elseif(
+        NOT DEFINED CMAKE_CUDA_ARCHITECTURES
+        AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.9"
+        AND CUDAToolkit_VERSION VERSION_LESS "13.0")
+        # CUDA 12.9 CCCL rejects -arch=all. Explicit targets include the native
+        # Turing, GA10x and Ada images omitted by all-major.
+        set(TORCH_CUDA_ARCH_LIST
+            5.0
+            6.0
+            7.0
+            7.5
+            8.0
+            8.6
+            8.9
+            9.0
+            10.0
+            12.0+PTX)
+      endif()
+    endif()
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+      # An implicit compiler default cached by enable_language would appear to
+      # be an explicit target on subsequent configurations.
+      set(CMAKE_CUDA_ARCHITECTURES OFF)
+      set(_torch_detects_architectures TRUE)
+    endif()
+  endif()
   find_package(Torch REQUIRED)
+  if(_torch_detects_architectures AND NOT TORCH_CUDA_LIBRARIES)
+    unset(CMAKE_CUDA_ARCHITECTURES)
+  endif()
+  unset(_torch_detects_architectures)
   # TorchConfig populates TORCH_CUDA_LIBRARIES only when PyTorch itself was
   # built with CUDA. The fused graph-lower operators in op/pt include ATen CUDA
   # headers and link libtorch_cuda, so they can be compiled only against a

@@ -24,12 +24,26 @@ int DeepBaseModel::numb_types() const { return dpbase->numb_types(); }
 
 int DeepBaseModel::numb_types_spin() const { return dpbase->numb_types_spin(); }
 
+bool DeepBaseModel::requires_global_natoms() const {
+  return dpbase->requires_global_natoms();
+}
+
+void DeepBaseModel::set_global_natoms(std::int64_t count) {
+  dpbase->set_global_natoms(count);
+}
+
 int DeepBaseModel::dim_fparam() const { return dpbase->dim_fparam(); }
 
 int DeepBaseModel::dim_aparam() const { return dpbase->dim_aparam(); }
 
 void DeepBaseModel::get_type_map(std::string& type_map) {
   dpbase->get_type_map(type_map);
+}
+
+const std::vector<std::string>& DeepBaseModel::get_citation_keys() const {
+  static const std::vector<std::string> empty;
+  const auto* metadata = dynamic_cast<const ModelCitations*>(dpbase.get());
+  return metadata ? metadata->get_citation_keys() : empty;
 }
 
 bool DeepBaseModel::is_aparam_nall() const { return dpbase->is_aparam_nall(); }

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
-import dataclasses
 from collections.abc import (
     Callable,
 )
@@ -29,16 +28,8 @@ from deepmd.dpmodel.utils.neighbor_list import (
     NeighborList,
 )
 
-# Importing the module also registers the freeze-time measurement of the
-# fitting-route tables, which runs before an export traces the compact
-# canonical lower.
-from deepmd.pt_expt.kernels.fitting_routes import (
-    fitting_routes,
-)
-
 from .make_model import (
     _translate_energy_keys,
-    check_owned_frames,
     fused_atom_bias,
     make_model,
 )
@@ -128,19 +119,14 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         dict[str, torch.Tensor]
             The same tensors under the public names.
         """
-        model_predict = {}
-        model_predict["atom_energy"] = model_ret["energy"]
-        model_predict["energy"] = model_ret["energy_redu"]
-        if self.do_grad_r("energy"):
-            model_predict["force"] = model_ret["energy_derv_r"].squeeze(-2)
-        if self.do_grad_c("energy"):
-            model_predict["virial"] = model_ret["energy_derv_c_redu"].squeeze(-2)
-            if do_atomic_virial:
-                model_predict["atom_virial"] = model_ret["energy_derv_c"].squeeze(-2)
-        for key in ("mask", "n_node"):
-            if key in model_ret:
-                model_predict[key] = model_ret[key]
-        if self.atomic_output_def()["energy"].r_hessian:
+        model_predict = _translate_energy_keys(
+            model_ret,
+            do_grad_r=self.do_grad_r("energy"),
+            do_grad_c=self.do_grad_c("energy"),
+            do_atomic_virial=do_atomic_virial,
+            local=True,
+        )
+        if "energy_derv_r_derv_r" in model_ret:
             model_predict["hessian"] = model_ret["energy_derv_r_derv_r"].squeeze(-3)
         return model_predict
 
@@ -195,14 +181,15 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         box: torch.Tensor | None = None,
         halo_send: torch.Tensor | None = None,
         halo_swaps: torch.Tensor | None = None,
+        n_global: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate a compact canonical deployment graph.
 
-        The evaluator that
-        :func:`~deepmd.pt_expt.model.graph_lower.canonical_lower_evaluator`
-        names serves the model: the fused operators of a compressed DPA1 or
-        DPA4C model, or the graph forward of the model itself on a
-        ``NeighborGraph`` view of the compact graph.
+        The evaluator selected by
+        :func:`~deepmd.pt_expt.model.graph_lower.resolve_canonical_lower`
+        serves the model: the fused operators of a compact canonical engine,
+        or the graph forward of the model itself on a ``NeighborGraph`` view
+        of the compact graph.
 
         Parameters
         ----------
@@ -253,6 +240,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             complete non-periodic frame, and ``None`` non-periodic frames.
             The halo nodes of a periodic frame are images of its owned
             nodes.
+        n_global
+            Optional global owned counts with shape ``(nf,)`` for intensive
+            quantities, passed after the border plan when present.
         halo_send, halo_swaps
             For a model with further message-passing blocks, the send list and
             the swap table of the border plan of a single frame (see
@@ -264,15 +254,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         dict[str, torch.Tensor]
             Public energy-model outputs on the flat node axis.
         """
-        from deepmd.pt_expt.kernels.cuda.dpa1.canonical import (
-            dpa1_canonical_compress_energy_force,
-        )
-        from deepmd.pt_expt.kernels.dpa4c.canonical import (
-            canonical_model_unsupported_reason,
-            dpa4c_canonical_compress_energy_force,
-        )
         from deepmd.pt_expt.model.graph_lower import (
-            canonical_lower_evaluator,
+            CanonicalStatus,
+            resolve_canonical_lower,
         )
         from deepmd.pt_expt.utils.canonical_graph import (
             BorderPlan,
@@ -285,15 +269,15 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             raise ValueError(
                 "the send list and the swap table of a border plan come together"
             )
-        reason = canonical_model_unsupported_reason(self)
-        if reason is not None:
-            raise ValueError(reason)
-        evaluator = canonical_lower_evaluator(self)
-        if evaluator is None:
+        route = resolve_canonical_lower(self)
+        if route.status is CanonicalStatus.REJECTED:
+            raise ValueError(route.reason)
+        if route.status is not CanonicalStatus.SELECTED:
             raise ValueError("model is not eligible for compact canonical deployment")
         graph = CanonicalGraph(
             n_node=n_node,
             n_local=n_local,
+            n_global=n_global,
             source=source,
             edge_vec=edge_vec,
             destination_row_ptr=destination_row_ptr,
@@ -310,7 +294,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 communicator=communicator,
             )
         )
-        if evaluator == "graph":
+        if route.evaluator == "graph":
             # The graph forward differentiates the energy with respect to the
             # edge vectors and assembles the force over both CSR views.
             view = neighbor_graph_from_canonical(graph, atype.shape[0])
@@ -330,133 +314,31 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 charge_spin=charge_spin,
                 spin=spin,
                 comm_dict=border,
+                n_global=view.n_global,
             )
             return self._translate_eager_call(
                 model_ret, atype, do_atomic_virial=do_atomic_virial
             )
+        assert route.engine is not None
         learned, pair_potential = self.atomic_model.fused_decomposition()
-        descriptor = learned.descriptor
-        fitting = learned.fitting_net
         atom_bias = fused_atom_bias(self.atomic_model, learned)
-
-        def fused_graph() -> CanonicalGraph:
-            # A program without the per-atom virial declines it with the
-            # two-entry placeholders of the source CSR, so that a fused
-            # operator stores no edge cotangent whatever its caller passes.
-            if do_atomic_virial:
-                return graph
-            return dataclasses.replace(
+        energy, atom_energy, force, virial, atom_virial, force_mag, mask = (
+            route.engine.evaluate(
+                self,
+                learned,
+                pair_potential,
                 graph,
-                source_row_ptr=source_row_ptr.new_zeros(2),
-                source_order=source_order.new_zeros(2),
-            )
-
-        if learned.has_long_range():
-            from deepmd.pt_expt.kernels.dpa4c.canonical_long_range import (
-                dpa4c_canonical_compress_long_range_energy_force,
-                dpa4c_canonical_long_range_energy_force,
-                fused_long_range_eligible,
-            )
-
-            if coord is None:
-                raise ValueError(
-                    "a model with a long-range module reads the node positions"
-                )
-            check_owned_frames(n_node, n_local, communicator, box)
-            force_mag = None
-            if fused_long_range_eligible(learned.long_range):
-                # The fused operator derives the ownership mask from the frame
-                # counts itself, and the fitting-route tables measured for the
-                # energy fitting and the charge network become literals of the
-                # traced program, as for the operator without a long-range
-                # module.
-                energy, atom_energy, force, virial, atom_virial, mask = (
-                    dpa4c_canonical_compress_long_range_energy_force(
-                        descriptor,
-                        fitting,
-                        learned.long_range,
-                        fused_graph(),
-                        atype,
-                        coord,
-                        communicator,
-                        box,
-                        atom_bias,
-                        fitting_routes(fitting),
-                        fitting_routes(learned.long_range.charge_net),
-                        border,
-                        None if pair_potential is None else pair_potential.pair_table,
-                    )
-                )
-            else:
-                if border is not None:
-                    raise ValueError(
-                        "a border plan serves further message-passing blocks, "
-                        "which the composition of long-range operators does "
-                        "not evaluate"
-                    )
-                atype, output_mask = self.atomic_model._prepare_graph_nodes(
-                    n_node,
-                    n_local,
-                    atype,
-                    edge_vec,
-                )
-                mask = output_mask.to(torch.int32)
-                energy, atom_energy, force, virial, atom_virial = (
-                    dpa4c_canonical_long_range_energy_force(
-                        descriptor,
-                        fitting,
-                        learned.long_range,
-                        graph,
-                        atype,
-                        coord,
-                        communicator,
-                        box,
-                        output_mask,
-                        atom_bias,
-                        do_atomic_virial,
-                    )
-                )
-        elif evaluator == "dpa4c":
-            # The fused operator derives the ownership mask from the frame
-            # counts itself, so nothing runs on the node axis around it. The
-            # fitting-route table measured for the network on the backend
-            # device, if any, becomes a literal of the traced program.
-            energy, atom_energy, force, virial, atom_virial, force_mag, mask = (
-                dpa4c_canonical_compress_energy_force(
-                    descriptor,
-                    fitting,
-                    fused_graph(),
-                    atype,
-                    atom_bias,
-                    spin,
-                    None if pair_potential is None else pair_potential.pair_table,
-                    fitting_routes(fitting),
-                    border,
-                )
-            )
-        else:
-            atype, output_mask = self.atomic_model._prepare_graph_nodes(
-                n_node,
-                n_local,
                 atype,
-                edge_vec,
+                atom_bias,
+                do_atomic_virial=do_atomic_virial,
+                spin=spin,
+                charge_spin=charge_spin,
+                coord=coord,
+                communicator=communicator,
+                box=box,
+                border=border,
             )
-            force_mag = None
-            mask = output_mask.to(torch.int32)
-            energy, atom_energy, force, virial, atom_virial = (
-                dpa1_canonical_compress_energy_force(
-                    descriptor,
-                    fitting,
-                    graph,
-                    atype,
-                    # Descriptor-owned hook: the single owner of the
-                    # graph-route type-embedding table.
-                    descriptor.graph_type_embedding_table(),
-                    output_mask,
-                    atom_bias,
-                    do_atomic_virial,
-                )
-            )
+        )
         result = {
             "atom_energy": atom_energy,
             "energy": energy,
@@ -464,17 +346,17 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             "virial": virial,
             "mask": mask,
         }
-        if spin is not None:
-            if force_mag is None or force_mag.ndim != 2:
-                raise RuntimeError(
-                    "canonical native-spin inference did not return a "
-                    "per-node magnetic force"
-                )
-            result["force_mag"] = force_mag
-        elif force_mag is not None and force_mag.ndim == 2:
+        if spin is not None and (force_mag is None or force_mag.ndim != 2):
+            raise RuntimeError(
+                "canonical native-spin inference did not return a "
+                "per-node magnetic force"
+            )
+        if force_mag is not None and force_mag.ndim == 2:
             result["force_mag"] = force_mag
         if do_atomic_virial:
             result["atom_virial"] = atom_virial
+        if self.has_spin():
+            result["mask_mag"] = self._spin_active_mask(atype)
         return result
 
     def forward_lower_canonical_graph_exportable(
@@ -493,6 +375,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         box: torch.Tensor | None = None,
         halo_send: torch.Tensor | None = None,
         halo_swaps: torch.Tensor | None = None,
+        n_global: torch.Tensor | None = None,
         *,
         do_atomic_virial: bool,
         **make_fx_kwargs: Any,
@@ -501,7 +384,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
 
         The traced module takes the eight graph tensors, then the inputs that
         the model reads in the order ``charge_spin``, ``coord``,
-        ``communicator``, ``box``, ``halo_send``, ``halo_swaps``.
+        ``communicator``, ``box``, ``halo_send``, ``halo_swaps``, ``n_global``.
 
         Parameters
         ----------
@@ -518,6 +401,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             shape ``(N, 3)``, float64, a sample communicator, an int64 CPU
             tensor of one element, and sample cells with shape ``(nf, 9)``,
             float64 on the CPU; ``None`` otherwise.
+        n_global
+            Optional global owned counts with shape ``(nf,)`` for intensive
+            quantities, passed after the border plan when present.
         halo_send, halo_swaps
             For a model with further message-passing blocks, a sample border
             plan, with the sample ``communicator``, which a model that has a
@@ -535,7 +421,10 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             ``communicator``, ``box``, ``halo_send`` and ``halo_swaps`` that
             the model reads.
         """
-        model = self
+        from deepmd.pt_expt.model.graph_lower import (
+            canonical_trace_model,
+        )
+
         has_long_range = coord is not None
         has_border = halo_send is not None
         if (
@@ -549,6 +438,8 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 "of the border plan of further message-passing blocks "
                 "together, and the communicator with either"
             )
+
+        model = canonical_trace_model(self)
 
         def lower(**inputs: torch.Tensor) -> dict[str, torch.Tensor]:
             return model.forward_lower_canonical_graph(
@@ -570,6 +461,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             "box": box,
             "halo_send": halo_send,
             "halo_swaps": halo_swaps,
+            "n_global": n_global,
         }
         return trace_named_lower(
             lower,
@@ -863,6 +755,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         charge_spin: torch.Tensor | None = None,
         destination_sorted: bool = False,
         topologies: dict[str, Any] | None = None,
+        n_global: torch.Tensor | None = None,
         **make_fx_kwargs: Any,
     ) -> torch.nn.Module:
         """Trace ``forward_common_lower_graph`` into an exportable module with
@@ -901,6 +794,8 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             their fields follow ``charge_spin`` as further inputs, in the
             layout of
             :func:`~deepmd.dpmodel.utils.neighbor_graph.flatten_topologies`.
+        n_global
+            Optional global owned counts, the last input when present.
         **make_fx_kwargs
             Extra keyword arguments forwarded to ``make_fx``
             (e.g. ``tracing_mode="symbolic"``).
@@ -936,6 +831,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             do_atomic_virial=do_atomic_virial,
             destination_sorted=destination_sorted,
             topologies=topologies,
+            n_global=n_global,
             **make_fx_kwargs,
         )
 
@@ -944,7 +840,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         do_grad_r = self.do_grad_r("energy")
         do_grad_c = self.do_grad_c("energy")
 
-        if topologies:
+        if topologies or n_global is not None:
             # The topology inputs follow ``charge_spin``, their fields in the
             # layout of flatten_topologies.
 
@@ -1002,7 +898,8 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 fparam,
                 aparam,
                 charge_spin,
-                *flatten_topologies(topologies),
+                *flatten_topologies(topologies or {}),
+                *((n_global,) if n_global is not None else ()),
             )
 
         def fn(
@@ -1083,6 +980,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         nlocal: torch.Tensor,
         nghost: torch.Tensor,
         do_atomic_virial: bool = False,
+        n_global: torch.Tensor | None = None,
         **make_fx_kwargs: Any,
     ) -> torch.nn.Module:
         """Trace ``forward_common_lower_graph`` with comm_dict tensors as
@@ -1153,6 +1051,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             tensor; the two inputs exist precisely to separate the
             device-compute role from the host-MPI-control role.
 
+        n_global
+            Optional global owned counts, the last input when present.
+
         **make_fx_kwargs
             Extra keyword arguments forwarded to ``make_fx``
             (e.g. ``tracing_mode="symbolic"``).
@@ -1195,6 +1096,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             communicator: torch.Tensor,
             nlocal: torch.Tensor,
             nghost: torch.Tensor,
+            *global_counts: torch.Tensor,
         ) -> dict[str, torch.Tensor]:
             comm_dict = {
                 "send_list": send_list,
@@ -1226,6 +1128,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 aparam=aparam,
                 charge_spin=charge_spin,
                 comm_dict=comm_dict,
+                n_global=global_counts[0] if global_counts else None,
             )
             return _translate_energy_keys(
                 model_ret,
@@ -1257,4 +1160,5 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             communicator,
             nlocal,
             nghost,
+            *((n_global,) if n_global is not None else ()),
         )

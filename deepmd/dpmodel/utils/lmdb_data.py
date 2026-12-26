@@ -15,6 +15,10 @@ import signal
 import threading
 import time
 import warnings
+from abc import (
+    ABC,
+    abstractmethod,
+)
 from collections.abc import (
     Callable,
     Iterable,
@@ -36,6 +40,7 @@ from functools import (
     cached_property,
 )
 from itertools import (
+    groupby,
     islice,
 )
 from pathlib import (
@@ -69,6 +74,8 @@ from deepmd.utils import random as dp_random
 from deepmd.utils.data import (
     DataRequirementItem,
     DataRequirementSourcePolicy,
+    frame_major_extent,
+    frames_per_test_chunk,
 )
 from deepmd.utils.data_path import is_lmdb as is_lmdb
 
@@ -136,11 +143,15 @@ _FRAME_LEVEL_KEYS = frozenset(
         "virial",
         "fparam",
         "charge_spin",
+        "frame_mask",
+        "default_mesh",
         "natoms",
         "real_natoms_vec",
         "pair_margin",
     }
 )
+
+_BATCH_FIELDS = _STRUCTURAL_PER_ATOM_KEYS | _OPTIONAL_PER_ATOM_KEYS | _FRAME_LEVEL_KEYS
 
 # Process-level cache: python-lmdb does not allow opening the same path twice
 # in one process.  We ref-count so the Environment is closed (and freed from
@@ -308,6 +319,17 @@ def _canonical_lmdb_key(key: str) -> str:
     if key.startswith("atomic_"):
         return "atom_" + key.removeprefix("atomic_")
     return key
+
+
+def _batch_field(key: str, requirements: dict[str, Any]) -> bool:
+    """Keep both atomic and global labels for each output's bias statistics."""
+    quantity = key.removeprefix("find_").removeprefix("atom_")
+    return (
+        quantity in _BATCH_FIELDS
+        or quantity in requirements
+        or f"atom_{quantity}" in requirements
+        or f"atomic_{quantity}" in requirements
+    )
 
 
 def _remap_keys(frame: dict[str, Any]) -> dict[str, Any]:
@@ -807,6 +829,21 @@ def _make_type_remap(
     return remap
 
 
+class SampledFrameTransform(ABC):
+    """A pure frame transform keyed by the logical draw, safe to prefetch."""
+
+    @abstractmethod
+    def __call__(
+        self,
+        frame: dict[str, Any],
+        frame_index: int,
+        *,
+        dataset: str = "",
+        draw: tuple[int, ...] = (),
+    ) -> dict[str, Any]:
+        """Return transformed fields independently of the decoder process."""
+
+
 @dataclass
 class LmdbDecodeConfig:
     """Serializable state required to decode one LMDB frame.
@@ -841,6 +878,9 @@ class LmdbDecodeConfig:
     lmdb_type_map
         Source element symbols used to identify unsupported atom types in
         frame-level diagnostics.
+    select_fields
+        Whether a registered task consumes only standard and declared fields.
+        Readers without a task retain the full record.
     """
 
     ntypes: int
@@ -851,6 +891,7 @@ class LmdbDecodeConfig:
     type_map: list[str] | None = None
     frame_transform: Callable[[dict[str, Any], int], dict[str, Any]] | None = None
     lmdb_type_map: list[str] | None = None
+    select_fields: bool = False
 
 
 def _requirement_dtype(requirement: Any) -> np.dtype:
@@ -1112,6 +1153,44 @@ def _resolve_derived_requirement(
     frame[f"find_{key}"] = np.float32(1.0)
 
 
+def compact_hessian(
+    hessian: np.ndarray,
+    present: np.ndarray,
+    frame_index: int,
+    dataset: str,
+) -> np.ndarray:
+    """Read a Cartesian Hessian in real-atom order, removing stored padding."""
+    h = np.asarray(hessian)
+    d = 3 * int(present.sum())
+    if h.size == d * d:
+        return h.reshape(d, d)
+    width = 3 * len(present)
+    if h.size != width * width:
+        raise ValueError(
+            f"Invalid Hessian in frame {frame_index} of {dataset}: "
+            f"expected a {d} by {d} matrix for the real atoms, got {h.shape}"
+        )
+    keep = np.repeat(present, 3)
+    return h.reshape(width, width)[np.ix_(keep, keep)]
+
+
+def padded_hessian(
+    hessian: np.ndarray,
+    present: np.ndarray,
+    width: int,
+    frame_index: int,
+    dataset: str,
+) -> np.ndarray:
+    """Embed a frame's real Hessian into both Cartesian axes of its batch."""
+    matrix = compact_hessian(hessian, present, frame_index, dataset)
+    if matrix.shape[0] == 3 * width:
+        return matrix
+    padded = np.zeros((3 * width, 3 * width), dtype=matrix.dtype)
+    indices = np.flatnonzero(np.repeat(present, 3))
+    padded[np.ix_(indices, indices)] = matrix
+    return padded
+
+
 def _normalize_box(box: np.ndarray, config: LmdbDecodeConfig) -> np.ndarray:
     """Return a flat cell in the requested precision."""
     return box.reshape(9).astype(_resolve_frame_dtype(config, "box"), copy=False)
@@ -1124,6 +1203,7 @@ def decode_lmdb_frame(
     *,
     copy_arrays: bool,
     derive: bool = True,
+    draw: tuple[int, ...] = (),
 ) -> dict[str, Any]:
     """Decode and normalize one LMDB record.
 
@@ -1144,6 +1224,9 @@ def decode_lmdb_frame(
         Batch decoding sets this to ``False`` and resolves them once on the
         assembled batch, where the geometric scan they need runs over all
         frames at once.
+    draw
+        Sampler seed, rank, epoch, batch and row of this occurrence.
+        Statistical and direct reads have no draw.
 
     Returns
     -------
@@ -1237,16 +1320,23 @@ def decode_lmdb_frame(
             "fid",
         }
     )
-    if config.frame_transform is not None:
-        # Ahead of the requirement checks below: a self-supervised transform is
-        # what produces the fields those checks look for, by corrupting the
-        # input it was handed.
-        frame = config.frame_transform(frame, original_key)
+    # A transform can derive required labels from fields that the batch itself
+    # never carries. Selection and validation follow the transformation.
+    transform = config.frame_transform
+    select_fields = config.select_fields
+    if isinstance(transform, SampledFrameTransform):
+        frame = transform(frame, original_key, dataset=config.dataset, draw=draw)
+        select_fields = True
+    elif transform is not None:
+        frame = transform(frame, original_key)
 
     for key in list(frame):
-        if key.startswith("find_") or key in structural_keys or key in requirements:
+        if key in structural_keys or key in requirements:
             continue
-        frame.setdefault(f"find_{key}", np.float32(1.0))
+        if select_fields and requirements and not _batch_field(key, requirements):
+            del frame[key]
+        elif not key.startswith("find_"):
+            frame.setdefault(f"find_{key}", np.float32(1.0))
 
     for key, requirement in requirements.items():
         if isinstance(requirement, dict):
@@ -1376,12 +1466,18 @@ class BatchLayout:
         Atoms each frame occupies under the rectangular layout. It stays the
         width of the whole batch even where ``n_node`` covers one chunk of it,
         since chunks that padded to their own widths would not concatenate.
+    draw : tuple[int, ...]
+        Sampler key shared by every chunk of a logical batch.
+    first_row : int
+        Index of the first frame of this chunk in its unpartitioned batch.
     """
 
     n_node: np.ndarray
     strides: dict[str, int]
     ragged: bool
     width: int
+    draw: tuple[int, ...] = ()
+    first_row: int = 0
 
     def __post_init__(self) -> None:
         # Frame offsets on the ragged axis, in atoms. Held rather than summed
@@ -1392,7 +1488,12 @@ class BatchLayout:
 
     @classmethod
     def over(
-        cls, n_node: np.ndarray, strides: dict[str, int], *, ragged: bool
+        cls,
+        n_node: np.ndarray,
+        strides: dict[str, int],
+        *,
+        ragged: bool,
+        draw: tuple[int, ...] = (),
     ) -> "BatchLayout":
         """Return the layout of a batch holding the given per-frame counts."""
         return cls(
@@ -1400,11 +1501,29 @@ class BatchLayout:
             strides=strides,
             ragged=ragged,
             width=int(n_node.max()) if n_node.size else 0,
+            draw=draw,
         )
 
     def chunk(self, start: int, stop: int) -> "BatchLayout":
         """Return the layout of a contiguous run of this batch's frames."""
-        return dataclasses.replace(self, n_node=self.n_node[start:stop])
+        return dataclasses.replace(
+            self, n_node=self.n_node[start:stop], first_row=self.first_row + start
+        )
+
+    def compact_nodes(self, batch: dict[str, Any]) -> "BatchLayout":
+        """Remove stored phantom slots on every flat node axis in source order."""
+        if "atype" not in batch or batch["atype"].min(initial=0) >= 0:
+            return self
+        live = batch["atype"] >= 0
+        prefix = np.concatenate([[0], np.cumsum(live)])
+        counts = np.diff(prefix[self._offset])
+        for key, stride in self.strides.items():
+            if key in batch:
+                rows = live if stride == 1 else np.repeat(live, stride)
+                batch[key] = batch[key][rows]
+        for key in ("natoms", "real_natoms_vec"):
+            batch[key][:, :2] = counts[:, None]
+        return dataclasses.replace(self, n_node=counts)
 
     def field_length(self, key: str) -> int:
         """Return the leading-axis length one per-atom field is allocated."""
@@ -1557,6 +1676,7 @@ def decode_lmdb_batch(
     # to the generic collation path.
     field_counts: dict[str, int] = {}
     find_flags: dict[str, bool] = {}
+    hessian = config.data_requirements.get("hessian")
     for row, original_key in enumerate(original_keys):
         key = format(int(original_key), frame_format).encode()
         raw = transaction.get(key)
@@ -1568,6 +1688,9 @@ def decode_lmdb_batch(
             config,
             copy_arrays=False,
             derive=False,
+            draw=(*layout.draw, layout.first_row + row)
+            if layout is not None and layout.draw
+            else (),
         )
         frame_nloc = frame["coord"].shape[0]
         if layout is None:
@@ -1580,6 +1703,22 @@ def decode_lmdb_batch(
             raise ValueError(
                 f"the batch layout gives frame {original_key} "
                 f"{int(layout.n_node[row])} atoms, but it holds {frame_nloc}"
+            )
+        if hessian is not None:
+            if layout.ragged:
+                raise ValueError("A full Hessian requires a rectangular atom axis")
+            frame["hessian"] = (
+                padded_hessian(
+                    frame["hessian"],
+                    frame["atype"] >= 0,
+                    layout.width,
+                    int(original_key),
+                    config.dataset,
+                ).reshape(-1)
+                if frame["find_hessian"]
+                else np.zeros(
+                    (3 * layout.width) ** 2, dtype=_requirement_dtype(hessian)
+                )
             )
         for field in frame:
             field_counts[field] = field_counts.get(field, 0) + 1
@@ -1627,11 +1766,12 @@ def decode_lmdb_batch(
                     f"expected {expected_tail}, got {actual_tail} "
                     f"for frame {original_key}"
                 )
-            result_dtype = np.result_type(destination.dtype, array.dtype)
-            if result_dtype != destination.dtype:
-                destination = _promote_batch_field(
-                    batch, field, layout, row, result_dtype
-                )
+            if array.dtype != destination.dtype:
+                result_dtype = np.result_type(destination.dtype, array.dtype)
+                if result_dtype != destination.dtype:
+                    destination = _promote_batch_field(
+                        batch, field, layout, row, result_dtype
+                    )
             if stride is not None:
                 destination[layout.frame_index(row, field)] = array
             else:
@@ -1645,6 +1785,7 @@ def decode_lmdb_batch(
         if count < batch_size and not field.startswith("find_"):
             batch.pop(field, None)
     if layout.ragged:
+        layout = layout.compact_nodes(batch)
         batch["n_node"] = layout.n_node
     for key, requirement in config.data_requirements.items():
         if _requirement_source_policy(requirement) == "derived":
@@ -1683,13 +1824,22 @@ def _decode_lmdb_worker_chunk(
         )
         reader = (environment, environment.begin())
         _WORKER_LMDB_READERS[lmdb_path] = reader
-    return decode_lmdb_batch(
+    batch = decode_lmdb_batch(
         reader[1],
         original_keys,
         frame_format,
         config,
         layout,
     )
+    if config.frame_transform is None:
+        # Both structural tables contain the same per-frame counts. Transfer
+        # a single array at the width of its largest count through the process
+        # pipe. A transform may have supplied two independent tables.
+        counts = batch["natoms"]
+        packed = counts.astype(np.min_scalar_type(int(counts.max())), copy=False)
+        batch["natoms"] = packed
+        batch["real_natoms_vec"] = packed
+    return batch
 
 
 def _merge_lmdb_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1900,6 +2050,7 @@ class LmdbBatchIterator:
         self._pool: _LmdbPoolEntry | None = None
         self._pending: _PendingBatch | None = None
         self._deferred_indices: list[int] | None = None
+        self._decoded: dict[str, Any] | None = None
         self._closed = False
 
     def __iter__(self) -> "LmdbBatchIterator":
@@ -1909,18 +2060,10 @@ class LmdbBatchIterator:
         if self._closed:
             raise RuntimeError("cannot read from a closed LMDB batch iterator")
 
-        if self._pending is not None:
-            pending, self._pending = self._pending, None
-            batch = self._collect(pending)
-        elif self._deferred_indices is not None:
-            indices, self._deferred_indices = self._deferred_indices, None
-            batch = self._decode(indices)
-        else:
-            indices, self._queued_pass_length, self._queued_nframes = (
-                self._next_indices()
-            )
-            batch = self._decode(indices)
-
+        batch = self._decoded
+        self._decoded = None
+        if batch is None:
+            batch = self._read()
         self._last_pass_length = self._queued_pass_length
         self._next_batch_index += 1
         if self._next_batch_index == self._last_pass_length:
@@ -1930,11 +2073,53 @@ class LmdbBatchIterator:
         self._schedule(indices)
         return batch
 
+    def peek(self) -> dict[str, Any] | None:
+        """Finish an already scheduled decode without drawing or committing a batch.
+
+        A single consumer may offload this call between successive reads. It
+        must join the decode before accessing the iterator again. Stateful
+        transforms run only on the regular read path.
+        """
+        if self._decoded is not None:
+            return self._decoded
+        transform = self._reader.decode_config.frame_transform
+        if transform is not None and not isinstance(transform, SampledFrameTransform):
+            return None
+        if self._pending is None and self._deferred_indices is None:
+            return None
+        self._decoded = self._read()
+        return self._decoded
+
+    def _read(self) -> dict[str, Any]:
+        if self._pending is not None:
+            pending, self._pending = self._pending, None
+            return self._collect(pending)
+        if self._deferred_indices is not None:
+            indices, self._deferred_indices = self._deferred_indices, None
+        else:
+            indices, self._queued_pass_length, self._queued_nframes = (
+                self._next_indices()
+            )
+        return self._decode(indices)
+
+    def _draw_key(self) -> tuple[int, ...]:
+        """Name the queued batch by the cursor that a checkpoint restores."""
+        if not isinstance(
+            self._reader.decode_config.frame_transform, SampledFrameTransform
+        ):
+            return ()
+        return (
+            getattr(self._sampler, "_seed", 0),
+            getattr(self._sampler, "rank", 0),
+            self._next_epoch,
+            self._next_batch_index,
+        )
+
     def _decode(self, indices: list[int]) -> dict[str, Any]:
         """Decode one batch, in the pool when that is worthwhile and possible."""
         futures = self._offer(indices)
         if futures is None:
-            return self._reader.decode_batch(indices)
+            return self._reader.decode_batch(indices, draw=self._draw_key())
         return self._collect(_PendingBatch(indices, futures))
 
     def _offer(self, indices: list[int]) -> list[Future[dict[str, Any]]] | None:
@@ -1964,13 +2149,17 @@ class LmdbBatchIterator:
         """
         try:
             if self._wait_for_decoder(pending.futures):
-                return _merge_lmdb_chunks(
+                batch = _merge_lmdb_chunks(
                     [future.result() for future in pending.futures]
                 )
+                if self._reader.decode_config.frame_transform is None:
+                    for key in ("natoms", "real_natoms_vec"):
+                        batch[key] = batch[key].astype(np.int64, copy=False)
+                return batch
         except BrokenProcessPool:
             pass
         self._lose_the_pool(pending.futures)
-        return self._reader.decode_batch(pending.indices)
+        return self._reader.decode_batch(pending.indices, draw=self._draw_key())
 
     def _wait_for_decoder(
         self,
@@ -2063,7 +2252,11 @@ class LmdbBatchIterator:
         nsystems = self._reader.sampling_nsystems
         if not nsystems:
             return 0.0
-        if self._pending is None and self._deferred_indices is None:
+        if (
+            self._decoded is None
+            and self._pending is None
+            and self._deferred_indices is None
+        ):
             (
                 self._deferred_indices,
                 self._queued_pass_length,
@@ -2181,7 +2374,7 @@ class LmdbBatchIterator:
         chunk decodes to the same field shapes and the results concatenate.
         """
         original_keys = self._reader.original_keys(indices)
-        layout = self._reader.batch_layout(indices)
+        layout = self._reader.batch_layout(indices, draw=self._draw_key())
         workers = min(self._num_workers, len(original_keys))
         base_size, remainder = divmod(len(original_keys), workers)
         chunks: list[tuple[list[int], BatchLayout]] = []
@@ -2232,6 +2425,7 @@ class LmdbBatchIterator:
 
     def _discard_prefetch(self) -> None:
         """Discard queued reads while preserving the shared pool's health state."""
+        self._decoded = None
         if self._pending is not None:
             running = [
                 future for future in self._pending.futures if not future.cancel()
@@ -2734,7 +2928,11 @@ class LmdbDataReader:
         return int(self._frame_nlocs[np.asarray(indices, dtype=np.int64)].max())
 
     def batch_layout(
-        self, indices: Sequence[int], *, ragged: bool | None = None
+        self,
+        indices: Sequence[int],
+        *,
+        ragged: bool | None = None,
+        draw: tuple[int, ...] = (),
     ) -> BatchLayout:
         """Return where one batch's per-atom rows belong once decoded.
 
@@ -2753,6 +2951,8 @@ class LmdbDataReader:
             Layout to use, overriding the one configured for training batches.
             Consumers with a layout of their own, such as statistics, name it
             rather than inherit it.
+        draw : tuple[int, ...]
+            Logical batch key for transforms that sample per occurrence.
 
         Returns
         -------
@@ -2767,6 +2967,7 @@ class LmdbDataReader:
             self._frame_nlocs[np.asarray(indices, dtype=np.int64)].astype(np.int64),
             self.per_atom_strides(indices[0]),
             ragged=self._ragged_batches if ragged is None else ragged,
+            draw=draw,
         )
 
     @property
@@ -2856,7 +3057,11 @@ class LmdbDataReader:
         return self._per_atom_strides
 
     def decode_batch(
-        self, indices: Sequence[int], *, ragged: bool | None = None
+        self,
+        indices: Sequence[int],
+        *,
+        ragged: bool | None = None,
+        draw: tuple[int, ...] = (),
     ) -> dict[str, Any]:
         """Decode one batch directly into contiguous NumPy arrays.
 
@@ -2867,6 +3072,8 @@ class LmdbDataReader:
         ragged : bool, optional
             Layout to decode into, overriding the one configured for training
             batches. See :meth:`batch_layout`.
+        draw : tuple[int, ...]
+            Logical batch key for transforms that sample per occurrence.
 
         Returns
         -------
@@ -2879,7 +3086,7 @@ class LmdbDataReader:
             self.original_keys(indices),
             self._frame_fmt,
             self._decode_config,
-            self.batch_layout(indices, ragged=ragged),
+            self.batch_layout(indices, ragged=ragged, draw=draw),
         )
 
     @property
@@ -2974,14 +3181,25 @@ class LmdbDataReader:
             self._env = _open_lmdb(self.lmdb_path, sequential=False)
             self._txn = self._env.begin()
 
-    def add_data_requirement(self, data_requirement: list[DataRequirementItem]) -> None:
-        """Register the consumer data contract before resolving any frame."""
+    def add_data_requirement(
+        self,
+        data_requirement: list[DataRequirementItem],
+        *,
+        select_fields: bool = False,
+    ) -> None:
+        """Register the consumer data contract before resolving any frame.
+
+        Training selects structural fields and declared labels so that unrelated
+        variable-size arrays never enter collation. General readers retain all
+        fields by default.
+        """
         if self._data_requirements_frozen:
             raise RuntimeError(
                 "LMDB data requirements must be registered before reading any frame"
             )
         for item in data_requirement:
             self._data_requirements[item["key"]] = item
+        self._decode_config.select_fields |= select_fields
         self._data_requirements_revision += 1
         self._uniform_availability = None
         self._availability_index = None
@@ -3110,6 +3328,19 @@ class LmdbDataReader:
         it to corrupt inputs and derive labels before the model runs.
         """
         self._decode_config.frame_transform = transform
+        self._per_atom_strides = None
+
+    def test_data(self) -> "LmdbTestData":
+        """Build a fixed validation view of the same input and label contract."""
+        snapshot = LmdbTestData(
+            self.lmdb_path, type_map=list(self.type_map), shuffle_test=False
+        )
+        snapshot.add_data_requirement(self.data_requirements)
+        snapshot._decode_config.select_fields = self._decode_config.select_fields
+        transform = self._decode_config.frame_transform
+        if isinstance(transform, SampledFrameTransform):
+            snapshot._decode_config.frame_transform = transform
+        return snapshot
 
     # --- Properties ---
 
@@ -4489,34 +4720,22 @@ class LmdbTestData:
             groups[nloc] = indices if keep is None else indices[:keep]
         return groups
 
-    def _read_frames(self, frame_indices: Sequence[int]) -> list[dict[str, Any]]:
-        """Decode the given LMDB frames, applying the type remapping.
-
-        Parameters
-        ----------
-        frame_indices : Sequence[int]
-            Indices of the frames to read, as keyed in the LMDB.
-
-        Returns
-        -------
-        list[dict[str, Any]]
-            One decoded frame per index that the LMDB holds.
-        """
-        frames: list[dict[str, Any]] = []
-        with self._env.begin() as transaction:
-            for index in np.asarray(frame_indices).tolist():
+    def _iter_frames(
+        self, frame_indices: Sequence[int], *, include_hessian: bool = True
+    ) -> Iterator[dict[str, Any]]:
+        """Decode selected frames without holding a read transaction across yields."""
+        for index in frame_indices:
+            with self._env.begin() as transaction:
                 raw = transaction.get(format(index, self._frame_fmt).encode())
-                if raw is None:
-                    continue
-                frames.append(
-                    decode_lmdb_frame(
-                        raw,
-                        int(index),
-                        self._decode_config,
-                        copy_arrays=True,
-                    )
+            if raw is not None:
+                # The decoded arrays can borrow the unpacked bytes until stacking.
+                frame = decode_lmdb_frame(
+                    raw, int(index), self._decode_config, copy_arrays=False
                 )
-        return frames
+                del raw
+                if not include_hessian:
+                    frame.pop("hessian", None)
+                yield frame
 
     def __del__(self) -> None:
         """Release the LMDB environment ref-count on garbage collection.
@@ -4621,7 +4840,7 @@ class LmdbTestData:
         """Stack one homogeneous validation group selected by frame index."""
         if not len(frame_indices):
             raise ValueError("frame_indices must contain at least one frame")
-        frames = self._read_frames(frame_indices)
+        frames = list(self._iter_frames(frame_indices))
         nlocs = {
             len(frame["atype"])
             for frame in frames
@@ -4657,6 +4876,7 @@ class LmdbTestData:
             repeat=repeat,
             default=default,
             dtype=dtype,
+            special_shape=kwargs.get("special_shape"),
             source_policy=source_policy,
         )
         self._requirements[key] = requirement.dict
@@ -4683,6 +4903,7 @@ class LmdbTestData:
                 repeat=item["repeat"],
                 default=item["default"],
                 dtype=item["dtype"],
+                special_shape=_requirement_value(item, "special_shape", None),
                 source_policy=item["source_policy"],
             )
 
@@ -4701,29 +4922,32 @@ class LmdbTestData:
         Returns dict matching DeepmdData.get_test() format:
         """
         frame_indices, natoms = self._resolve_group(nloc)
-        return self._stack_frames(self._read_frames(frame_indices), natoms)
+        return self._stack_frames(list(self._iter_frames(frame_indices)), natoms)
 
     def iter_test(
         self,
         *,
         chunk_atoms: int,
         numb_test: float = float("inf"),
+        hessian_output: bool = False,
         nloc: int | None = None,
         frame_indices: Sequence[int] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield the test frames in chunks, reading each chunk on demand.
 
-        Only the frames of the chunk being yielded are held, which is what
-        makes a dataset larger than memory testable.
+        A scalar find flag describes a contiguous run of selected frames.
+        Decoding stops at the chunk limit or the first frame of the next run.
 
         Parameters
         ----------
         chunk_atoms : int
-            Upper bound on the number of atoms per chunk. A chunk always
-            carries at least one frame, however many atoms it has.
+            Work budget in atoms, frame-major points or Cartesian Hessian
+            entries, whichever is largest. Each chunk holds at least one frame.
         numb_test : float, optional
             Upper bound on the number of frames served. A non-finite bound
             serves every frame of the group.
+        hessian_output : bool
+            The model emits a full Hessian even on frames without a label.
         nloc : int or None, optional
             Atom count selecting the group, resolved as in :meth:`get_test`.
         frame_indices : Sequence[int] or None, optional
@@ -4740,10 +4964,36 @@ class LmdbTestData:
         frame_indices = group_indices if frame_indices is None else frame_indices
         if np.isfinite(numb_test):
             frame_indices = frame_indices[: int(numb_test)]
-        step = max(1, int(chunk_atoms) // max(1, natoms))
-        for begin in range(0, len(frame_indices), step):
-            chunk = frame_indices[begin : begin + step]
-            yield self._stack_frames(self._read_frames(chunk), natoms)
+        tracked = tuple(
+            (key, f"find_{key}")
+            for key in _availability_requirement_keys(self._requirements)
+        )
+        grids = {
+            key: requirement
+            for key, requirement in self._requirements.items()
+            if requirement.get("special_shape") == "frame_major"
+        }
+        frames = self._iter_frames(
+            frame_indices, include_hessian="hessian" in self._requirements
+        )
+
+        def signature(frame: dict[str, Any]) -> tuple[tuple[str, ...], int]:
+            # The decoder resolves every registered field's find flag.
+            present = tuple(key for key, flag in tracked if frame[flag])
+            extent = frame_major_extent(frame, grids, self.lmdb_path) if grids else 0
+            return present, extent
+
+        mandatory_hessian = self._requirements.get("hessian", {}).get("must", False)
+        for (present, extent), run in groupby(frames, signature):
+            step = frames_per_test_chunk(
+                chunk_atoms,
+                natoms,
+                has_hessian=hessian_output or mandatory_hessian or "hessian" in present,
+                frame_extent=extent,
+            )
+            while batch := list(islice(run, step)):
+                yield self._stack_frames(batch, natoms)
+                del batch
 
     def _resolve_group(self, nloc: int | None) -> tuple[np.ndarray, int]:
         """Return the retained frame indices and atom count of one group.
@@ -4847,20 +5097,29 @@ class LmdbTestData:
         all_keys.update(self._requirements)
 
         for key in all_keys:
-            has_key = all(_frame_source_available(frame, key) for frame in frames)
-            requirement = self._requirements.get(key)
-            if requirement is None and not has_key:
+            flag = f"find_{key}"
+            if key in self._requirements:
+                has_key = all(frame[flag] for frame in frames)
+            else:
                 # An unregistered field that only part of the group carries
                 # has no complete column and remains outside the result.
-                continue
-            result[f"find_{key}"] = float(has_key)
-            if key == "box":
+                has_key = all(_frame_source_available(frame, key) for frame in frames)
+                if not has_key:
+                    continue
+            result[flag] = float(has_key)
+            if key == "box" or (key == "hessian" and not has_key):
                 continue
             arrays: list[np.ndarray] = []
             for frame in frames:
                 value = frame.get(key)
+                if key == "hessian" and np.size(value) != (3 * natoms) ** 2:
+                    value = padded_hessian(
+                        value, frame["atype"] >= 0, natoms, frame["fid"], self.lmdb_path
+                    )
                 if isinstance(value, np.ndarray):
-                    arrays.append(value.astype(self._resolve_dtype(key)).ravel())
+                    arrays.append(
+                        value.astype(self._resolve_dtype(key), copy=False).ravel()
+                    )
                 elif value is not None:
                     arrays.append(
                         np.array([float(value)], dtype=self._resolve_dtype(key))
@@ -4909,11 +5168,13 @@ class LmdbTestDataNlocView:
         *,
         chunk_atoms: int,
         numb_test: float = float("inf"),
+        hessian_output: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Yield this group's frames in chunks, as :meth:`get_test` selects them."""
         return self._inner.iter_test(
             chunk_atoms=chunk_atoms,
             numb_test=numb_test,
+            hessian_output=hessian_output,
             nloc=self._nloc,
             frame_indices=self._frame_indices,
         )

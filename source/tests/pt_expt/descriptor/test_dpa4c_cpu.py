@@ -312,9 +312,9 @@ def test_contact_clamp_parity(canonical: bool) -> None:
     reference = _reference_descriptor(
         graph.edge_vec, *_spin_free(_arguments(descriptor, graph, atype))
     )
-    portable, _ = descriptor.call_graph(
+    portable = descriptor.call_graph(
         graph, atype, type_embedding=descriptor.type_embedding.call()
-    )
+    ).invariant
     torch.testing.assert_close(reference, portable, atol=3.0e-5, rtol=3.0e-5)
     _check_parity(descriptor, canonical)
 
@@ -1001,7 +1001,7 @@ def test_empty_multiblock_reference_preserves_feature_width(node_count: int) -> 
         source_row_ptr=rows,
     )
     atype = torch.arange(node_count, dtype=torch.int64, device="cpu") % 2
-    expected, _ = descriptor.call_graph(graph, atype)
+    expected = descriptor.call_graph(graph, atype).invariant
     artifacts = build_compression_artifacts(descriptor)
     arguments = _arguments(descriptor, graph, atype)
     output, state = _reference_forward(
@@ -1122,7 +1122,9 @@ def test_full_rank_radial_map_keeps_the_direct_table(channels: int) -> None:
         )
         return knot_data
 
-    knots = tuple(full_rank(data) for data in _radial_knots(descriptor, 0.002))
+    with torch.inference_mode():
+        knots = _radial_knots(descriptor, 0.002)
+    knots = tuple(full_rank(data) for data in knots)
     basis_table, basis_matrix = build_low_rank_table(descriptor, knots=knots)
     assert basis_table.numel() == 0
     assert basis_matrix.numel() == 0

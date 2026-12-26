@@ -28,7 +28,7 @@ namespace deepmd {
  * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
  *Potential with spin.
  **/
-class DeepSpinPTExpt : public DeepSpinBackend {
+class DeepSpinPTExpt : public DeepSpinBackend, public ModelCitations {
  public:
   DeepSpinPTExpt();
   virtual ~DeepSpinPTExpt();

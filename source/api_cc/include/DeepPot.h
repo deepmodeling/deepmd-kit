@@ -441,7 +441,8 @@ class DeepPotBackend : public DeepBaseModelBackend {
       const std::int64_t nloc,
       const std::int64_t nall_nodes,
       const std::int64_t edge_storage,
-      void* stream);
+      void* stream,
+      const DP_CanonicalStep* step = nullptr);
   virtual bool supports_device_edge_inference() const;
   virtual bool uses_fp32_edge_vectors() const;
   virtual bool uses_canonical_graph_inference() const;
@@ -971,7 +972,7 @@ class DeepPot : public DeepBaseModel {
    * sized by the nodes or by the edge storage may then be null. A model with
    * further message-passing blocks (canonical_graph_requires_halo())
    * exchanges the features of halo nodes through it with the ranks of
-   * ``halo``. Every other model ignores it.
+   * ``halo``. A collective force return uses the same communicator.
    * @param[in] halo The halo exchange of the node set, in host memory with
    * its send list on the model device, or null for a node set without halo
    * nodes. A model with further message-passing blocks reads features of the
@@ -983,9 +984,11 @@ class DeepPot : public DeepBaseModel {
    * the contributions of this rank, which the caller folds onto their
    * owners. Every rank of the decomposition then calls the model at every
    * step, a rank without owned nodes included, and the messages travel on
-   * ``world``. Such a node set is evaluated without replay, and the host
-   * waits for the stream once before every swap with another rank. Every
-   * other model rejects a halo exchange.
+   * ``world``. A collective border plan permits coordinated replay on
+   * the partition with NCCL. MPI exchanges run eagerly, with a stream
+   * wait per group of independent transfers. A local model accepts a halo
+   * only for a short-range engine step explicitly bound to return forces
+   * to their owners. The consumer then reads the owned prefix.
    * @param[in] box The cell of a periodic system in host memory, nine values
    * in the length unit of the model, row-major with the lattice vectors as
    * rows, or null for a non-periodic system. A model with a long-range
@@ -1008,18 +1011,21 @@ class DeepPot : public DeepBaseModel {
    * evaluations, consecutive evaluations on different streams run in call
    * order, and after the mesh size changes, the model evaluates without replay
    * for 64 calls, after which the capture follows as for new extents. The host
-   * waits for the device when a call captures or releases a graph, which
-   * happens on that second call and on a call whose buffers or extents change.
+   * waits for the device when capturing a graph. Releasing a graph after a
+   * change of buffers or extents waits only for pending work on this model.
    * set_charge_spin waits for the work in flight on the model device before it
    * replaces the constants and for the replacement before it returns, and the
    * caller completes the work on its stream before it destroys the model. A
    * null stream runs on the current stream of the calling thread for the model
    * device and waits for that stream before returning. Models in different
-   * threads of one process evaluate concurrently, and their captures, releases
-   * of graphs and charge-state updates, which wait for the whole device, take
+   * threads of one process evaluate concurrently, and their captures and
+   * charge-state updates, which wait for the whole device, take
    * turns; CUDA work outside DeePMD-kit that waits for the whole device while a
    * capture is under way invalidates it, and the model then evaluates without
    * replay.
+   * @param[in] step Optional engine callbacks that enqueue the input fill
+   * and consume the force on the same stream as the evaluation. With this
+   * argument the force, energy and virial output pointers may be null.
    */
   void compute_canonical_graph_gpu(double* d_atom_energy,
                                    double* d_force,
@@ -1039,7 +1045,8 @@ class DeepPot : public DeepBaseModel {
                                    const std::int64_t nloc,
                                    const std::int64_t nall_nodes,
                                    const std::int64_t edge_storage,
-                                   void* stream = nullptr);
+                                   void* stream = nullptr,
+                                   const DP_CanonicalStep* step = nullptr);
 
   int dim_chg_spin() const;
 

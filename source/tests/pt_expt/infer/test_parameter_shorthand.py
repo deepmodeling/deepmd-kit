@@ -34,6 +34,8 @@ def test_eval_standardizes_parameter_shorthand_before_dispatch() -> None:
     fparam = np.array([0.25, -0.5])
     aparam = np.arange(natoms, dtype=np.float64)[:, None]
     backend._is_spin = False
+    backend.model_path = "model.pt2"
+    backend.metadata = {"lower_input_kind": "nlist"}
     backend.get_dim_fparam = lambda: 2
     backend.get_dim_aparam = lambda: 1
     backend._get_request_defs = lambda atomic: [SimpleNamespace(name="energy")]
@@ -94,7 +96,7 @@ def test_eval_descriptor_standardizes_parameter_shorthand() -> None:
     descriptor.numpy.return_value = np.zeros((nframes, natoms, 4))
     dp_am.descriptor.return_value = (descriptor,)
     backend._prepare_nlist_inputs = MagicMock(
-        return_value=(None, None, None, None, None, None, None, nframes, natoms)
+        return_value=((None,) * 7, None, nframes, natoms)
     )
 
     backend.eval_descriptor(
@@ -142,12 +144,7 @@ def test_eval_fitting_last_layer_standardizes_parameter_shorthand() -> None:
     ext_atype_t = np.zeros((nframes, natoms), dtype=np.int64)
     backend._prepare_nlist_inputs = MagicMock(
         return_value=(
-            None,
-            ext_atype_t,
-            None,
-            None,
-            None,
-            None,
+            (None, ext_atype_t, None, None, None, None, None),
             None,
             nframes,
             natoms,

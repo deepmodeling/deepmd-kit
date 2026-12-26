@@ -556,10 +556,9 @@ def test_native_spin_cuda_matches_reference_and_symmetry(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("backend", ["pt", "pt_expt"])
 @pytest.mark.parametrize("autocast", [False, True])
 def test_grid_pair_eval_checks_actual_operand_dtype(
-    monkeypatch: pytest.MonkeyPatch, backend: str, autocast: bool
+    monkeypatch: pytest.MonkeyPatch, autocast: bool
 ) -> None:
     """AMP grid products use the composition when operands exceed CUDA capability."""
     if not grid_pair.op_available():
@@ -574,25 +573,24 @@ def test_grid_pair_eval_checks_actual_operand_dtype(
     ):
         monkeypatch.setenv(name, "0")
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    kwargs = {
-        "lmax": 2,
-        "mmax": 2,
-        "kmax": 1,
-        "channels": 32,
-        "n_focus": 1,
-        "mode": "self",
-        "op_type": "branch",
-        "layout": "ndfc",
-        "parity": True,
-        "trainable": True,
-        "seed": 17,
-    }
-    if backend == "pt":
-        from deepmd.pt.model.descriptor.sezm_nn.grid_net import SO3GridNet as PTGridNet
-
-        model = PTGridNet(**kwargs, dtype=torch.float32).cuda().eval()
-    else:
-        model = SO3GridNet(**kwargs, precision="float32").cuda().eval()
+    model = (
+        SO3GridNet(
+            lmax=2,
+            mmax=2,
+            kmax=1,
+            channels=32,
+            n_focus=1,
+            mode="self",
+            op_type="branch",
+            layout="ndfc",
+            parity=True,
+            trainable=True,
+            seed=17,
+            precision="float32",
+        )
+        .cuda()
+        .eval()
+    )
     assert model._grid_pair_fn is not None
     original = grid_pair.grid_pair
     calls = []

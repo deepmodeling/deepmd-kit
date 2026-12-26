@@ -451,3 +451,35 @@ def test_momentum_dtype(dtype: str) -> None:
             optimizer.state[value]["momentum_buffer"].double().cpu().numpy()
         )
         np.testing.assert_allclose(self_momentum, torch_momentum, atol=1e-8, rtol=1e-7)
+
+
+def test_adamw_patterns_override_adam_prefix_and_keep_biases_undecayed() -> None:
+    """JAX build_hybrid_muon applies weight decay to adamw_patterns while keeping biases undecayed."""
+    params = {
+        "descriptor": {
+            "type_embedding": {
+                "adam_type_embedding": jnp.ones((4, 8), dtype=jnp.float64),
+            },
+            "bias": jnp.ones((8,), dtype=jnp.float64),
+            "adam_plain": jnp.ones((4, 8), dtype=jnp.float64),
+        }
+    }
+    zeros = jax.tree_util.tree_map(jnp.zeros_like, params)
+    transform = build_hybrid_muon(
+        weight_decay=0.1,
+        adamw_patterns=("type_embedding.adam_type_embedding",),
+    )
+    state = transform.init(params)
+    updates, _ = transform.update(zeros, state, params, learning_rate=0.05)
+    # Matched table receives decoupled weight decay even though its leaf starts with adam_.
+    assert (
+        float(
+            jnp.max(
+                jnp.abs(updates["descriptor"]["type_embedding"]["adam_type_embedding"])
+            )
+        )
+        > 0.0
+    )
+    # Unmatched adam_ parameter and bias stay undecayed under zero gradient.
+    np.testing.assert_array_equal(updates["descriptor"]["adam_plain"], 0.0)
+    np.testing.assert_array_equal(updates["descriptor"]["bias"], 0.0)

@@ -23,6 +23,7 @@ from pathlib import (
     Path,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -32,11 +33,29 @@ from deepmd.utils.argcheck import (
     normalize_full_validation_metric,
     resolve_full_validation_start_step,
 )
+from deepmd.utils.data import (
+    test_chunk_atoms,
+)
+from deepmd.utils.data_group import (
+    iter_data_sources,
+)
 from deepmd.utils.eval_metrics import (
     ENERGY_FULL_VALIDATION_PROFILE,
     FullValidationMetricProfile,
     metric_family_label,
 )
+from deepmd.utils.weight_avg import (
+    merge_weighted_errors,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    from deepmd.utils.batch_size import (
+        AutoBatchSize,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -216,7 +235,84 @@ def record_virial_convention(
         state[key] = symmetric
 
 
-class FullValidatorBase(ABC):
+class FullValidationEvaluator(ABC):
+    """Evaluate homogeneous batches and weight each metric by its valid entries."""
+
+    auto_batch_size: AutoBatchSize
+    model: Any
+    validation_data: Any
+    profile: FullValidationMetricProfile
+    symm_virial: bool
+    table_column_specs: list[tuple[str, str, int]]
+
+    def evaluate_all_systems(self) -> dict[str, float]:
+        """Aggregate the selected metrics across all validation systems."""
+        metrics = merge_weighted_errors(
+            self._evaluate_system(system)
+            for system in self._iter_validation_data_systems()
+        )
+        return {
+            key: float(metrics[key][0])
+            for key, _, _ in self.table_column_specs
+            if key in metrics
+        }
+
+    def _iter_validation_data_systems(self) -> Iterator[Any]:
+        """Visit each underlying system in a composite validation dataset."""
+        for source in iter_data_sources(self.validation_data):
+            yield from self._iter_source_systems(source)
+
+    def _iter_source_systems(self, data: Any) -> Iterator[Any]:
+        if hasattr(data, "data_systems"):
+            yield from data.data_systems
+        elif hasattr(data, "iter_test"):
+            yield data
+        elif hasattr(data, "systems"):
+            for dataset in data.systems:
+                yield getattr(dataset, "data_system", dataset)
+        else:
+            raise TypeError(f"Unsupported full validation data source: {type(data)!r}.")
+
+    def _evaluate_system(self, data_system: Any) -> dict[str, tuple[float, float]]:
+        """Keep scalar availability flags local to each bounded batch."""
+        budget = min(test_chunk_atoms(), self.auto_batch_size.current_batch_size)
+        return merge_weighted_errors(
+            self._evaluate_test_data(batch, has_pbc=data_system.pbc)
+            for batch in data_system.iter_test(chunk_atoms=budget)
+        )
+
+    def _evaluate_test_data(
+        self, test_data: dict[str, Any], *, has_pbc: bool
+    ) -> dict[str, tuple[float, float]]:
+        natoms = int(test_data["type"].shape[1])
+        nframes = int(test_data["coord"].shape[0])
+        spin_inputs = {"spin": test_data["spin"]} if self.profile.needs_spin else {}
+        prediction = self._predict_outputs(
+            coord=test_data["coord"].reshape(nframes, -1),
+            atom_types=test_data["type"],
+            box=test_data["box"] if has_pbc else None,
+            fparam=test_data["fparam"]
+            if self.model.get_dim_fparam() and test_data.get("find_fparam")
+            else None,
+            aparam=test_data["aparam"] if self.model.get_dim_aparam() else None,
+            charge_spin=test_data["charge_spin"].reshape(nframes, 2)
+            if test_data.get("find_charge_spin") and self.model.has_chg_spin_ebd()
+            else None,
+            include_virial=has_pbc and bool(test_data.get("find_virial")),
+            natoms=natoms,
+            nframes=nframes,
+            **spin_inputs,
+        )
+        return self.profile.compute_system_metrics(
+            prediction, test_data, natoms, has_pbc, symm_virial=self.symm_virial
+        )
+
+    @abstractmethod
+    def _predict_outputs(self, **inputs: Any) -> dict[str, np.ndarray]:
+        """Predict one validation chunk with the backend's device batch limit."""
+
+
+class FullValidatorBase(FullValidationEvaluator):
     """Run independent full validation during backend-specific training."""
 
     def __init__(
@@ -410,10 +506,6 @@ class FullValidatorBase(ABC):
     def evaluation_context(self) -> Any:
         """Return a context manager active during model evaluation."""
         return nullcontext()
-
-    @abstractmethod
-    def evaluate_all_systems(self) -> dict[str, float]:
-        """Evaluate every validation system and aggregate metrics."""
 
     def _update_best_state(
         self,

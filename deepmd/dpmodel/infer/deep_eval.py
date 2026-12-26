@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
-from collections.abc import (
-    Callable,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -19,7 +16,6 @@ from deepmd.dpmodel.model.base_model import (
 )
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
-    OutputVariableCategory,
     OutputVariableDef,
 )
 from deepmd.dpmodel.utils.batch_size import (
@@ -40,7 +36,6 @@ from deepmd.infer.deep_dos import (
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
-    _standardize_fparam_aparam,
 )
 from deepmd.infer.deep_polar import (
     DeepPolar,
@@ -233,22 +228,10 @@ class DeepEval(DeepEvalBackend):
             The output of the evaluation. The keys are the names of the output
             variables, and the values are the corresponding output arrays.
         """
-        # convert all of the input to numpy array
-        atom_types = np.array(atom_types, dtype=np.int32)
-        coords = np.array(coords)
-        if cells is not None:
-            cells = np.array(cells)
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords, atom_types, len(atom_types.shape) > 1
-        )
-        fparam, aparam = _standardize_fparam_aparam(
-            fparam,
-            aparam,
-            numb_test,
-            natoms,
-            self.get_dim_fparam(),
-            self.get_dim_aparam(),
-            copy_shared=False,
+        coords, cells, atom_types, fparam, aparam, numb_test, natoms = (
+            self._batch_inputs(
+                coords, cells, atom_types, fparam, aparam, copy_shared=False
+            )
         )
         # The public evaluator accepts a superset of backend/model inputs (for
         # example ``efield`` is TensorFlow-only). Forward only the dpmodel
@@ -284,101 +267,7 @@ class DeepEval(DeepEvalBackend):
             request_defs,
             **model_kwargs,
         )
-        # ``AutoBatchSize.execute_all`` unwraps a single-output result out of
-        # its tuple, which would make ``zip`` iterate over the array's frame
-        # axis. Re-wrap so the request-def names line up (a single request def
-        # arises for global-only DOS/property inference at atomic=False).
-        if not isinstance(out, tuple):
-            out = (out,)
-        return dict(
-            zip(
-                [x.name for x in request_defs],
-                out,
-                strict=True,
-            )
-        )
-
-    def _get_request_defs(self, atomic: bool) -> list[OutputVariableDef]:
-        """Get the requested output definitions.
-
-        When atomic is True, all output_def are requested.
-        When atomic is False, only energy (tensor), force, and virial
-        are requested.
-
-        Parameters
-        ----------
-        atomic : bool
-            Whether to request the atomic output.
-
-        Returns
-        -------
-        list[OutputVariableDef]
-            The requested output definitions.
-        """
-        if atomic:
-            return list(self.output_def.var_defs.values())
-        else:
-            return [
-                x
-                for x in self.output_def.var_defs.values()
-                if x.category
-                in (
-                    OutputVariableCategory.REDU,
-                    OutputVariableCategory.DERV_R,
-                    OutputVariableCategory.DERV_C_REDU,
-                )
-                # ``mask_mag`` is exported directly by spin graphs but does not
-                # fit the category filter. Adding all OUT variables would also
-                # request atom energy and the general atom mask at
-                # ``atomic=False``, so keep this low-cost compatibility output
-                # explicit instead of widening the category set.
-                or x.name == "mask_mag"
-            ]
-
-    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
-        """Wrapper method with auto batch size.
-
-        Parameters
-        ----------
-        inner_func : Callable
-            the method to be wrapped
-        numb_test : int
-            number of tests
-        natoms : int
-            number of atoms
-
-        Returns
-        -------
-        Callable
-            the wrapper
-        """
-        if self.auto_batch_size is not None:
-
-            def eval_func(*args: Any, **kwargs: Any) -> Any:
-                return self.auto_batch_size.execute_all(
-                    inner_func, numb_test, natoms, *args, **kwargs
-                )
-
-        else:
-            eval_func = inner_func
-        return eval_func
-
-    def _get_natoms_and_nframes(
-        self,
-        coords: Array,
-        atom_types: Array,
-        mixed_type: bool = False,
-    ) -> tuple[int, int]:
-        if mixed_type:
-            natoms = len(atom_types[0])
-        else:
-            natoms = len(atom_types)
-        if natoms == 0:
-            assert coords.size == 0
-        else:
-            coords = np.reshape(np.array(coords), [-1, natoms * 3])
-        nframes = coords.shape[0]
-        return natoms, nframes
+        return self._named_outputs(request_defs, out)
 
     def _eval_model(
         self,
@@ -395,7 +284,7 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
@@ -414,9 +303,7 @@ class DeepEval(DeepEvalBackend):
         else:
             aparam_input = None
 
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C_REDU for x in request_defs
-        )
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
         # Evaluator-owned arguments take precedence over extra model inputs so
         # callers cannot accidentally bypass normalization performed above.
         model_kwargs.update(
@@ -445,32 +332,6 @@ class DeepEval(DeepEvalBackend):
                     np.full(np.abs(shape), np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
                 )  # this is kinda hacky
         return tuple(results)
-
-    def _get_output_shape(
-        self, odef: OutputVariableDef, nframes: int, natoms: int
-    ) -> list[int]:
-        if odef.category == OutputVariableCategory.DERV_C_REDU:
-            # virial
-            return [nframes, *odef.shape[:-1], 9]
-        elif odef.category == OutputVariableCategory.REDU:
-            # energy
-            return [nframes, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_C:
-            # atom_virial
-            return [nframes, *odef.shape[:-1], natoms, 9]
-        elif odef.category == OutputVariableCategory.DERV_R:
-            # force
-            return [nframes, *odef.shape[:-1], natoms, 3]
-        elif odef.category == OutputVariableCategory.OUT:
-            # atom_energy, atom_tensor
-            # Something wrong here?
-            # return [nframes, *shape, natoms, 1]
-            return [nframes, natoms, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_R_DERV_R:
-            # hessian
-            return [nframes, 3 * natoms, 3 * natoms]
-        else:
-            raise RuntimeError("unknown category")
 
     def get_model_def_script(self) -> dict:
         """Get model definition script."""

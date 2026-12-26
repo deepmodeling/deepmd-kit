@@ -1,22 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Phase 3 round-trip test for the with-comm AOTInductor artifact.
+"""AOTInductor round trip for a model with inter-rank communication.
 
-For a GNN model (DPA3 here), ``deserialize_to_file`` produces a .pt2
-archive containing TWO compiled artifacts:
-  * the regular forward_lower (no comm), packed at the top of the ZIP.
-  * a ``forward_lower_with_comm`` variant nested at
-    ``extra/forward_lower_with_comm.pt2``.
-
-This test verifies:
-  1. Both artifacts are present in the archive.
-  2. ``metadata.json`` carries the ``has_comm_artifact`` flag.
-  3. The with-comm artifact loads via ``aoti_load_package`` and runs
-     when fed valid comm-dict tensors built via the ctypes pointer
-     trick (see ``test_repflow_parallel.py``).
-  4. The with-comm artifact's output matches the regular artifact's
-     output for a single-rank self-exchange whose effect is identity
-     (sendlist mirrors the extended-region mapping, which is what the
-     gather in the regular path produces).
+The regular and MPI programs must agree when the single-rank exchange
+reproduces the mapping from ghost atoms to their local owners.
 """
 
 from __future__ import (
@@ -128,12 +114,12 @@ def test_pt2_dual_artifact_for_gnn(tmp_path) -> None:
     deserialize_to_file(pt2_path, data)
     assert os.path.exists(pt2_path)
 
-    # 1. ZIP layout sanity. PyTorch 2.11 strict layout puts our sidecars
-    # under ``model/extra/`` (PT2_EXTRA_PREFIX); see serialization.py.
+    # The primary program, metadata and nested program share one archive root.
     with zipfile.ZipFile(pt2_path, "r") as zf:
         names = set(zf.namelist())
+        assert {name.partition("/")[0] for name in names} == {"model"}
         meta = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
-        assert "model/extra/forward_lower_with_comm.pt2" in names, (
+        assert "model/data/deepmd/forward_lower_with_comm.pt2" in names, (
             f"with-comm artifact missing; names={sorted(names)}"
         )
     assert meta["has_comm_artifact"] is True
@@ -149,7 +135,7 @@ def test_pt2_dual_artifact_for_gnn(tmp_path) -> None:
         wc_path = os.path.join(td, "fl_wc.pt2")
         with zipfile.ZipFile(pt2_path, "r") as zf:
             with open(wc_path, "wb") as f:
-                f.write(zf.read("model/extra/forward_lower_with_comm.pt2"))
+                f.write(zf.read("model/data/deepmd/forward_lower_with_comm.pt2"))
         with_comm = aoti_load_package(wc_path)
 
     # 3. Run both artifacts with nframes=1 (matches what the with-comm

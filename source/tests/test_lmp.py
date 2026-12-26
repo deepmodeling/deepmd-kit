@@ -192,24 +192,97 @@ def test_configure_lammps_environment_adds_installed_backend_paths(monkeypatch):
 
 
 @pytest.mark.skipif(platform.system() != "Linux", reason="Linux CUDA wheel libraries")
-def test_preload_nvjitlink_before_cuda_consumers(monkeypatch):
-    libraries = {
-        "nvidia.nvjitlink.lib": "/cuda/libnvJitLink.so.12",
-        "nvidia.cusolver.lib": "/cuda/libcusolver.so.11",
-        "nvidia.cusparse.lib": "/cuda/libcusparse.so.12",
-    }
+@pytest.mark.parametrize(
+    ("dp_variant", "cuda_version", "libraries"),
+    [
+        (
+            "cuda",
+            "12.9",
+            {
+                "nvidia.nvjitlink.lib": "/cuda12/libnvJitLink.so.12",
+                "nvidia.cusparse.lib": "/cuda12/libcusparse.so.12",
+                "nvidia.cusolver.lib": "/cuda12/libcusolver.so.11",
+                "nvidia.cudnn.lib": "/cuda12/libcudnn.so.9",
+            },
+        ),
+        (
+            "cuda",
+            "13.3",
+            {
+                ("nvidia.cu13.lib", "libnvJitLink.so*"): "/cuda13/libnvJitLink.so.13",
+                ("nvidia.cu13.lib", "libcusparse.so*"): "/cuda13/libcusparse.so.12",
+                ("nvidia.cu13.lib", "libcusolver.so*"): "/cuda13/libcusolver.so.12",
+                ("nvidia.cudnn.lib", "libcudnn.so*"): "/cuda13/libcudnn.so.9",
+            },
+        ),
+        (
+            "cuda",
+            "",
+            {
+                "nvidia.cuda_runtime.lib": "/cuda12/libcudart.so.12",
+                "nvidia.nvjitlink.lib": "/cuda12/libnvJitLink.so.12",
+                "nvidia.cusparse.lib": "/cuda12/libcusparse.so.12",
+                "nvidia.cusolver.lib": "/cuda12/libcusolver.so.11",
+                "nvidia.cudnn.lib": "/cuda12/libcudnn.so.9",
+            },
+        ),
+        (
+            "cpu",
+            "13.3",
+            {
+                "nvidia.cuda_runtime.lib": "/cuda12/libcudart.so.12",
+                "nvidia.nvjitlink.lib": "/cuda12/libnvJitLink.so.12",
+                "nvidia.cusparse.lib": "/cuda12/libcusparse.so.12",
+                "nvidia.cusolver.lib": "/cuda12/libcusolver.so.11",
+                "nvidia.cudnn.lib": "/cuda12/libcudnn.so.9",
+            },
+        ),
+    ],
+)
+def test_preload_nvjitlink_before_cuda_consumers(
+    monkeypatch, dp_variant, cuda_version, libraries
+):
     monkeypatch.setenv(lmp.lib_env, "")
     monkeypatch.setenv(lmp.preload_env, "")
+    monkeypatch.setitem(lmp.GLOBAL_CONFIG, "dp_variant", dp_variant)
+    monkeypatch.setitem(lmp.GLOBAL_CONFIG, "cuda_version", cuda_version)
     monkeypatch.setattr(lmp, "_get_tensorflow_library_paths", lambda: ([], []))
     monkeypatch.setattr(lmp, "_get_pytorch_library_paths", lambda: [])
-    monkeypatch.setattr(
-        lmp,
-        "get_library_path",
-        lambda module, filename: [libraries[module]] if module in libraries else [],
-    )
+
+    def fake_get_library_path(module: str, filename: str) -> list[str]:
+        if (module, filename) in libraries:
+            return [libraries[(module, filename)]]
+        if module in libraries:
+            return [libraries[module]]
+        return []
+
+    monkeypatch.setattr(lmp, "get_library_path", fake_get_library_path)
     lmp._configure_lammps_environment()
     preload = os.environ[lmp.preload_env].split(":")
-    for module in ("nvidia.cusolver.lib", "nvidia.cusparse.lib"):
-        assert preload.index(libraries["nvidia.nvjitlink.lib"]) < preload.index(
-            libraries[module]
-        )
+    nvjitlink = next(p for p in preload if "libnvJitLink" in p)
+    cusparse = next(p for p in preload if "libcusparse" in p)
+    cusolver = next(p for p in preload if "libcusolver" in p)
+    assert preload.index(nvjitlink) < preload.index(cusparse) < preload.index(cusolver)
+    assert any("libcudnn" in p for p in preload)
+    if dp_variant == "cpu" or cuda_version == "":
+        assert any("libcudart.so.12" in p for p in preload)
+
+
+def test_get_library_path_reads_all_namespace_paths(monkeypatch, tmp_path):
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    lib_a = dir_a / "libcudart.so.13"
+    lib_b = dir_b / "libcublas.so.13"
+    lib_a.write_text("")
+    lib_b.write_text("")
+    monkeypatch.setattr(
+        lmp,
+        "import_module",
+        lambda name: SimpleNamespace(__path__=[str(dir_a), str(dir_b)]),
+    )
+    assert lmp.get_library_path("nvidia.cu13.lib", "*.so.*") == [
+        str(lib_a),
+        str(lib_b),
+    ]

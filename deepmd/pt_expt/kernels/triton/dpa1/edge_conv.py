@@ -74,6 +74,7 @@ from torch.library import (
 )
 
 from deepmd.pt_expt.kernels.autotune import (
+    TRITON_LOWER_KINDS,
     register_autotuner,
 )
 from deepmd.pt_expt.kernels.triton.dpa1.activation import (
@@ -888,13 +889,7 @@ def _autotune_edge(model: torch.nn.Module, level: int, device: torch.device) -> 
         tuned[(ng, h1)] = config
     if tuned:
         log.info("DPA1 edge_conv: tuned launch configs %s on %s.", tuned, device_name)
-    else:
-        log.info(
-            "DPA1 edge_conv: launch table already covers this checkpoint's shapes "
-            "on %s; no tuning needed.",
-            device_name,
-        )
 
 
 if TRITON_AVAILABLE:
-    register_autotuner("dpa1_edge_conv", _autotune_edge)
+    register_autotuner("dpa1_edge_conv", _autotune_edge, lower_kinds=TRITON_LOWER_KINDS)

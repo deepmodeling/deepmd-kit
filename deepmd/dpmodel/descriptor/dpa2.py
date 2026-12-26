@@ -67,6 +67,9 @@ from .descriptor import (
 from .dpa1 import (
     DescrptBlockSeAtten,
 )
+from .make_base_descriptor import (
+    GraphFeatures,
+)
 from .repformers import (
     DescrptBlockRepformers,
     RepformerLayer,
@@ -1011,11 +1014,11 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         nlist: Array,
         mapping: Array | None,
     ) -> tuple[Array, Array, None, None, Array]:
-        """Dense-quartet -> shape-static graph -> call_graph -> dense-ABI 5-tuple.
+        """Adapt a shape-static graph to the dense descriptor interface.
 
         Builds a NeighborGraph from the dense quartet with the SHAPE-STATIC
         converter (``compact=False``, jit/export-traceable -- no
-        ``nonzero``), runs :meth:`call_graph`, and reconstructs the dense
+        ``nonzero``), runs :meth:`_evaluate_graph`, and reconstructs the dense
         5-tuple ABI. The per-block edge masks in :meth:`call_graph` (dist
         filter + slot filter against ``static_nnei``) replicate
         ``build_multiple_neighbor_list``'s ``nlist[:, :, :ns]`` slicing.
@@ -1070,12 +1073,11 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         graph, atype_local = graph_from_dense_quartet(
             coord_ext, atype_ext, nlist, mapping
         )
-        g1, rot_mat, sw = self.call_graph(
-            graph, atype_local, static_nnei=nnei, return_sw=True
-        )
+        features, sw = self._evaluate_graph(graph, atype_local, static_nnei=nnei)
+        g1, rot_mat = features.invariant, features.rot_mat
         g1 = xp.reshape(g1, (nframes, nloc, *g1.shape[1:]))
         rot_mat = xp.reshape(rot_mat, (nframes, nloc, *rot_mat.shape[1:]))
-        # call_graph's per-block truncation already narrows the repformer
+        # Per-block truncation already narrows the repformer
         # edge axis to the repformer block's own nsel width (matching the
         # dense body's sw, which comes from a nlist already truncated to
         # repformers.get_nsel() columns) -- a plain reshape suffices.
@@ -1089,8 +1091,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         type_embedding: Array | None = None,
         static_nnei: int | None = None,
         comm_dict: dict | None = None,
-        return_sw: bool = False,
-    ) -> tuple[Array, Array] | tuple[Array, Array, Array]:
+    ) -> GraphFeatures:
         """Descriptor-level graph-native forward: one carry-all graph at the
         model rcut (== repinit rcut), per-block edge masks in place of
         ``build_multiple_neighbor_list``.
@@ -1151,21 +1152,27 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             MPI communication metadata forwarded to the repformer block
             (the message-passing part). ``None`` for non-parallel inference
             (default).
-        return_sw
-            When True, also return the repformer block's smooth switch
-            function on the flat edge axis.
 
         Returns
         -------
-        g1 : Array
-            (N, dim_out) descriptor, flat node axis.
-        rot_mat : Array
-            (N, dim_emb, 3) equivariant single-particle representation,
-            flat node axis.
-        sw : Array
-            (E,) smooth switch, zeroed on padding/ineligible edges. Only
-            returned when ``return_sw`` is True.
+        GraphFeatures
+            Invariants with shape (N, dim_out) and the fitting rotation
+            matrix with shape (N, dim_emb, 3).
         """
+        features, _ = self._evaluate_graph(
+            graph, atype, type_embedding, static_nnei, comm_dict
+        )
+        return features
+
+    def _evaluate_graph(
+        self,
+        graph: Any,
+        atype: Array,
+        type_embedding: Array | None = None,
+        static_nnei: int | None = None,
+        comm_dict: dict | None = None,
+    ) -> tuple[GraphFeatures, Array]:
+        """Return the node features and the repformer edge switch for dense use."""
         import dataclasses
 
         from deepmd.dpmodel.utils.safe_gradient import (
@@ -1251,7 +1258,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         # type-embedding gradient under torch (the dpa1 lesson).
         atype_local = xp.asarray(atype, device=dev)
         g1_inp = xp.take(tebd_table, atype_local, axis=0)  # (N, tebd_dim)
-        # repinit (attn_layer == 0 se_atten block; call_graph exists since PR-A)
+        # The repinit block uses attention-free se_atten.
         repinit_graph, repinit_static_nnei = _block_graph(
             self.repinit.get_rcut(), self.repinit.get_nsel()
         )
@@ -1286,9 +1293,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             g1 = xp.astype(g1, in_dtype)
             rot_mat = xp.astype(rot_mat, in_dtype)
             sw = xp.astype(sw, in_dtype)
-        if return_sw:
-            return g1, rot_mat, sw
-        return g1, rot_mat
+        return GraphFeatures(g1, rot_mat), sw
 
     def _call_dense(
         self,

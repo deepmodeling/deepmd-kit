@@ -2,12 +2,15 @@
 from collections import (
     defaultdict,
 )
+from collections.abc import (
+    Iterable,
+)
 
 import numpy as np
 
 
 def merge_weighted_errors(
-    errors: list[dict[str, tuple[float, float]]],
+    errors: Iterable[dict[str, tuple[float, float]]],
 ) -> dict[str, tuple[float, float]]:
     """Combine prediction errors, keeping the weight they were combined over.
 
@@ -20,7 +23,7 @@ def merge_weighted_errors(
 
     Parameters
     ----------
-    errors : list[dict[str, tuple[float, float]]]
+    errors : Iterable[dict[str, tuple[float, float]]]
         One ``{quantity: (error, weight)}`` mapping per partial result. A
         quantity name starts with ``mae`` or ``rmse``.
 

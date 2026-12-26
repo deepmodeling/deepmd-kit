@@ -317,11 +317,13 @@ class GroupedDataSystem:
         self._invalidate_sampling()
 
     def set_frame_transform(self, transform: Any) -> None:
-        for child in self.children:
-            configure = getattr(child, "set_frame_transform", None)
+        """Assign each native reader a stable position across nested groups."""
+        for_source = getattr(transform, "for_source", None)
+        for index, source in enumerate(iter_data_sources(self)):
+            configure = getattr(source, "set_frame_transform", None)
             if configure is None:
                 raise ValueError("Frame transforms require LMDB data in every group.")
-            configure(transform)
+            configure(transform if for_source is None else for_source(index))
 
     def close(self) -> None:
         for child in self.children:

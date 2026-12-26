@@ -15,7 +15,14 @@ import torch
 from deepmd.dpmodel.utils.multi_task import (
     apply_shared_links,
 )
-from deepmd.pt_expt.train.utils import (
+from deepmd.pt_expt.model.graph_lower import (
+    requested_outputs,
+    select_outputs,
+)
+from deepmd.pt_expt.train.graph import (
+    forward_hessian_objective,
+)
+from deepmd.pt_expt.utils.amp import (
     MatmulPrecisionPolicy,
 )
 from deepmd.pt_expt.utils.contact_clamp import (
@@ -60,6 +67,20 @@ def _share_fitting(
         protection=protection,
         resume=resume,
     )
+
+
+def _checkpoint_branch(
+    model: torch.nn.Module, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Record the effective property statistics mode for programmatic inputs."""
+    head = params.get("fitting_net")
+    if isinstance(head, dict) and head.get("type") == "property":
+        head = {
+            **head,
+            "distinguish_types": model.get_fitting_net().get_distinguish_types(),
+        }
+        return {**params, "fitting_net": head}
+    return params
 
 
 class ModelWrapper(torch.nn.Module):
@@ -202,27 +223,42 @@ class ModelWrapper(torch.nn.Module):
         # policy is defined over. A compiled model is traced inside this block
         # on its first call, so its kernels are selected at the same precision
         # they later run at.
-        with self.matmul_precision.applied(training=self.training):
+        objective = (
+            self.loss[task_key] if self.loss is not None and label is not None else None
+        )
+        method = getattr(objective, "hessian_method", None)
+        precision = (
+            self.matmul_precision.projected(method)
+            if method is not None
+            else self.matmul_precision.applied(training=self.training)
+        )
+        with precision:
             if self.inference_only:
                 with self._frozen_parameter_context():
                     model_pred = self._forward_without_loss(task_key, input_dict)
                 return model_pred, None, None
 
-            model_pred = self._forward_without_loss(task_key, input_dict)
+            if method is None:
+                model_pred = self._forward_without_loss(task_key, input_dict)
+            else:
+                model_pred = forward_hessian_objective(
+                    self.model[task_key], input_dict, label, objective.hvp
+                )
             if label is None:
                 return model_pred, None, None
+
+            # DDP follows the tensors returned by the wrapper. Exposing a
+            # dormant output would make its unused parameters appear active.
+            if self.training:
+                model_pred = select_outputs(model_pred, requested_outputs())
 
             # The width a rectangular batch pads its frames to. A ragged batch
             # has none, so this is its whole atom count and the loss reads each
             # frame's own from ``model_pred["n_node"]``; terms that cannot
             # express themselves per frame refuse such a batch instead.
             natoms = atype.shape[-1]
-            loss, more_loss = self.loss[task_key](
-                cur_lr,
-                natoms,
-                model_pred,
-                label,
-            )
+            prediction = model_pred if spin is None else {**model_pred, "spin": spin}
+            loss, more_loss = objective(cur_lr, natoms, prediction, label)
             return model_pred, loss, more_loss
 
     @contextmanager
@@ -270,7 +306,13 @@ class ModelWrapper(torch.nn.Module):
         self.train_infos = state.get("train_infos", {"lr": 0, "step": 0})
 
     def get_extra_state(self) -> dict:
-        return {
-            "model_params": self.model_params,
-            "train_infos": self.train_infos,
-        }
+        params = self.model_params
+        if "model_dict" in params:
+            branches = {
+                key: _checkpoint_branch(self.model[key], branch)
+                for key, branch in params["model_dict"].items()
+            }
+            params = {**params, "model_dict": branches}
+        elif not self.multi_task:
+            params = _checkpoint_branch(self.model["Default"], params)
+        return {"model_params": params, "train_infos": self.train_infos}

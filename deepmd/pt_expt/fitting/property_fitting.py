@@ -10,9 +10,12 @@ from deepmd.pt_expt.common import (
 from .base_fitting import (
     BaseFitting,
 )
+from .invar_fitting import (
+    SharesInvarParams,
+)
 
 
 @BaseFitting.register("property")
 @torch_module
-class PropertyFittingNet(PropertyFittingNetDP):
+class PropertyFittingNet(SharesInvarParams, PropertyFittingNetDP):
     pass

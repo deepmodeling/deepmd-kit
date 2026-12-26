@@ -617,9 +617,13 @@ constexpr int shared_bytes() {
   macro(4) macro(9) macro(12) macro(16) macro(25) macro(27) macro(36) \
       macro(48) macro(49) macro(75) macro(108) macro(147)
 
-#define DPA4_GRID_FOR_EACH_PARITY(macro)                             \
-  macro(9, 6) macro(12, 3) macro(27, 18) macro(48, 18) macro(75, 45) \
-      macro(108, 45) macro(147, 84)
+// Slot counts are ``frames * (l + 1)^2``; the second argument is the number of
+// even-degree slots. Single-frame parity grids of degree one, three, four,
+// five and six complete the table that the half-sphere substitution needs.
+#define DPA4_GRID_FOR_EACH_PARITY(macro)                                    \
+  macro(4, 1) macro(9, 6) macro(12, 3) macro(16, 6) macro(25, 15)           \
+      macro(27, 18) macro(36, 15) macro(48, 18) macro(49, 28) macro(75, 45) \
+          macro(108, 45) macro(147, 84)
 
 bool grid_parity_supported(int slots, int even_count) {
 #define DPA4_PARITY_CASE(P, E)         \

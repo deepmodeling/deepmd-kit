@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """ASE checkpoint export and eager-inference behavior."""
 
-import contextlib
 import copy
 import gc
 import json
@@ -213,14 +212,15 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
             get_ntypes=mock.Mock(return_value=2),
         )
 
-    def export(source: str, output: str, *, head: str | None) -> None:
+    def export(source: str, output: str, *, head: str | None) -> list[str]:
         Path(output).write_text(head or "Default")
+        return []
 
     freezer = mock.Mock(side_effect=export)
 
     def select(
         evaluator: object, head: str | None, **kwargs: object
-    ) -> Callable[..., None]:
+    ) -> Callable[..., list[str]]:
         return partial(freezer, head=head)
 
     monkeypatch.setattr(calculator_module, "DeepPot", load)
@@ -255,9 +255,10 @@ def test_concurrent_automatic_freeze_loads_each_head(
 ) -> None:
     barrier = Barrier(2)
 
-    def export(source: str, output: str, *, head: str) -> None:
+    def export(source: str, output: str, *, head: str) -> list[str]:
         Path(output).write_text(head)
         barrier.wait(timeout=10)
+        return []
 
     file_freezer.side_effect = export
 
@@ -276,6 +277,7 @@ def test_failed_automatic_freeze_preserves_published_artifact(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     file_freezer: mock.Mock,
+    caplog: pytest.LogCaptureFixture,
     stage: str,
 ) -> None:
     output = tmp_path / "model-ase_single.pt2"
@@ -300,8 +302,10 @@ def test_failed_automatic_freeze_preserves_published_artifact(
         monkeypatch.setattr(
             Path, "replace", mock.Mock(side_effect=RuntimeError("publish failed"))
         )
+    caplog.set_level(logging.INFO, logger="deepmd.utils.bibliography")
     with pytest.raises(RuntimeError, match=f"{stage} failed"):
         DP(tmp_path / "model.pt", freeze=True)
+    assert "Please cite" not in caplog.text
     assert output.read_text() == "original"
     assert list(tmp_path.iterdir()) == [output]
 
@@ -316,6 +320,7 @@ def test_graph_neighbor_options_reach_evaluator(
         DP(checkpoint, neighbor_graph_method="vesin", **options)
     deep_pot.assert_called_once_with(
         str(checkpoint.resolve()),
+        auto_batch_size=False,
         neighbor_list=None,
         head=None,
         nlist_backend="auto",
@@ -420,6 +425,31 @@ def test_cached_neighbors_and_types_match_fresh_evaluation(
             np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
 
 
+def test_calculator_input_snapshot(tmp_path: Path) -> None:
+    """In-place edits invalidate physical inputs and leave unrelated fields alone."""
+    path = _write_checkpoint(tmp_path / "model.pt", "dpa4")
+    calc = DP(path)
+    atoms = Atoms("OH", positions=[[0, 0, 0], [1, 0, 0]], cell=[8] * 3, pbc=True)
+    atoms.calc = calc
+    atoms.get_forces()
+    atoms.set_initial_charges([1.0, -1.0])
+    atoms.set_initial_magnetic_moments([1.0, 0.0])
+    atoms.positions[1, 0] += 1e-12
+    assert not calc.check_state(atoms, tol=1e-10)
+    assert calc.check_state(atoms) == ["positions"]
+    atoms.get_forces()
+    assert np.array_equal(calc.get_atoms().positions, atoms.positions)
+    calc.calculate()
+    for key in ("fparam", "aparam", "charge_spin"):
+        atoms.info[key] = np.array([1.0, 2.0])
+        assert calc.check_state(atoms) == [key]
+        del atoms.info[key]
+    calc.atoms.info["charge_spin"] = np.array([0.0, 1.0])
+    other = calc.get_atoms()
+    other.info["charge_spin"][0] += 1
+    assert calc.check_state(other) == ["charge_spin"]
+
+
 @pytest.mark.parametrize("kind", ["pt", "pt-dpa4", "dpa4", "dpa4c", "dpa1", "dpa2"])
 def test_checkpoint_default_warns_without_export(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str
@@ -456,30 +486,21 @@ def test_automatic_freeze_reuses_kernel_policy(
 ) -> None:
     checkpoint = _write_checkpoint(tmp_path / "model.pt", kind, head=head or "Default")
     monkeypatch.setattr(freeze_pt2, "DEVICE", torch.device("cuda"))
-    export_policy = serialization._fused_operators_for_export
-
-    @contextlib.contextmanager
-    def cuda_export_policy() -> Iterator[None]:
-        # Only policy selection sees CUDA; lazy imports retain the real query.
-        with contextlib.ExitStack() as stack:
-            with mock.patch(
-                "deepmd.pt_expt.kernels.utils.backend_device_type", return_value="cuda"
-            ):
-                stack.enter_context(export_policy())
-            yield
-
-    monkeypatch.setattr(
-        serialization, "_fused_operators_for_export", cuda_export_policy
-    )
+    # Only policy selection sees CUDA. Lazy imports query the actual device.
+    cuda_policy = mock.patch(
+        "deepmd.pt_expt.kernels.utils.backend_device_type", new=lambda: "cuda"
+    )(serialization._export_kernel_levels)
+    monkeypatch.setattr(serialization, "_export_kernel_levels", cuda_policy)
     if override is not None:
         for name, value in zip(_LEVELS[:2], override, strict=True):
             monkeypatch.setenv(name, value)
     captured = {}
 
-    def capture(*args: object, **kwargs: object) -> None:
+    def capture(*args: object, **kwargs: object) -> list[str]:
         captured["levels"] = tuple(os.environ.get(name) for name in _LEVELS[:2])
         captured["with_comm"] = kwargs["with_comm"]
         Path(args[1] if kind == "pt" else args[0]).write_bytes(b"export")
+        return []
 
     if kind == "pt":
         monkeypatch.setattr(freeze_pt2, "_freeze_sezm_to_pt2", capture)
@@ -517,6 +538,7 @@ def test_automatic_freeze_reuses_kernel_policy(
     assert (tmp_path / private.name).read_bytes() == b"export"
     deep_pot.assert_called_with(
         str(private),
+        auto_batch_size=False,
         neighbor_list=None,
         nlist_backend="auto",
         neighbor_graph_method="vesin",
@@ -530,11 +552,12 @@ def _assert_pt_expt_freeze_handoff(
     expected: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def write_artifact(source: str, output: str, **kwargs: object) -> None:
+    def write_artifact(source: str, output: str, **kwargs: object) -> list[str]:
         Path(output).write_bytes(b"export")
+        return []
 
     exporter = mock.Mock(side_effect=write_artifact)
-    monkeypatch.setattr("deepmd.pt_expt.entrypoints.main.freeze", exporter)
+    monkeypatch.setattr("deepmd.pt_expt.entrypoints.main.export_checkpoint", exporter)
 
     def load(model_file: str, **kwargs: object) -> object:
         if model_file.endswith(".pt"):
@@ -630,11 +653,12 @@ def test_single_task_pt_freeze_ignores_head(
     checkpoint = _write_checkpoint(tmp_path / "model.pt", "pt")
     loaded = DeepPot(str(checkpoint), head="Default")
 
-    def write_artifact(source: str, output: str, **kwargs: object) -> None:
+    def write_artifact(source: str, output: str, **kwargs: object) -> list[str]:
         Path(output).write_bytes(b"export")
+        return []
 
     export = mock.Mock(side_effect=write_artifact)
-    monkeypatch.setattr(freeze_pt2, "freeze_sezm_to_pt2", export)
+    monkeypatch.setattr(freeze_pt2, "export_sezm_to_pt2", export)
     with mock.patch("deepmd.calculator.DeepPot", return_value=loaded):
         DP(checkpoint, head="Default", freeze=True)
     export.assert_called_once_with(
@@ -690,11 +714,14 @@ def test_automatic_freeze_single_artifact_matches_eager(
             auto_neighbor_list,
         )
 
-        monkeypatch.setattr(auto_neighbor_list, "is_nv_available", lambda: False)
+        monkeypatch.setattr(
+            auto_neighbor_list, "is_nv_available", lambda *_args, **_kwargs: False
+        )
         monkeypatch.setattr(
             auto_neighbor_list, "is_vesin_torch_available", lambda: False
         )
     caplog.clear()
+    caplog.set_level(logging.INFO, logger="deepmd.utils.bibliography")
     with mock.patch(
         "torch._inductor.aoti_compile_and_package",
         wraps=torch._inductor.aoti_compile_and_package,
@@ -713,7 +740,7 @@ def test_automatic_freeze_single_artifact_matches_eager(
     with zipfile.ZipFile(frozen) as archive:
         metadata = json.loads(archive.read("model/extra/metadata.json"))
         assert metadata["has_comm_artifact"] is False
-        assert "model/extra/forward_lower_with_comm.pt2" not in archive.namelist()
+        assert "model/data/deepmd/forward_lower_with_comm.pt2" not in archive.namelist()
     actual = (atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress())
     assert np.max(np.abs(expected[1])) > 1e-8
     fp32 = inference_device == "cuda" or kind == "dpa4c"
@@ -730,3 +757,6 @@ def test_automatic_freeze_single_artifact_matches_eager(
         atoms.get_forces(), actual[1], rtol=reload_tol, atol=reload_tol
     )
     assert not (tmp_path / "model-ase_single-ase_single.pt2").exists()
+    assert caplog.text.count("Please cite DeePMD-kit") == 1
+    for key in metadata["citation_keys"]:
+        assert caplog.text.count("{" + key + ",") == 1

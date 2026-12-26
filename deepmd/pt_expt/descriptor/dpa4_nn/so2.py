@@ -32,6 +32,9 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
 )
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Convolution as SO2ConvolutionDP
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Linear as SO2LinearDP
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    destination_operand,
+)
 from deepmd.pt_expt.common import (
     torch_module,
 )
@@ -42,6 +45,9 @@ from deepmd.pt_expt.kernels.utils import (
     triton_train_level,
     use_cute_infer,
     use_cutile_infer,
+)
+from deepmd.pt_expt.utils.amp import (
+    supports_block_kernels,
 )
 
 from .edge_cache import (
@@ -67,6 +73,8 @@ def _active_triton_level(module: Any) -> int:
     int
         The training level in training mode, the inference level otherwise.
     """
+    if not supports_block_kernels(module.training):
+        return 0
     return module.triton_train_level if module.training else module.triton_infer_level
 
 
@@ -175,9 +183,46 @@ class DynamicRadialDegreeMixer(DynamicRadialDegreeMixerDP):
         return super()._mix_rank_compact(compact, x_local)
 
 
+def _packed_wigner_supported(conv: SO2Convolution) -> bool:
+    """Whether the inference value and attention streams read packed runs.
+
+    Both the value path (``so2_rotate_mix``) and the flash aggregation perform
+    the rotation themselves and read only the structural non-zeros of a degree
+    block, so a packed run carries everything they need and the dense
+    ``(E, D, D)`` pair -- about eleven times wider at ``lmax = 3`` -- is never
+    built. The rule needs both bindings, because the rotate-back of a block
+    without the flash aggregation falls back to the dense rotation kernel, and
+    it needs the packed-run operator.
+
+    Parameters
+    ----------
+    conv : SO2Convolution
+        The convolution block to test.
+
+    Returns
+    -------
+    bool
+        ``True`` when this block's inference consumers serve the packed layout.
+    """
+    if (
+        conv.mmax != 1
+        or conv.triton_infer_level < 2
+        or conv._triton_value_path is None
+        or conv._flash_atten_fn is None
+    ):
+        return False
+    from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv import (
+        runs_op_available,
+    )
+
+    return runs_op_available() and torch.cuda.is_available()
+
+
 @torch_module
 class SO2Convolution(SO2ConvolutionDP):
     """SO(2) convolution with opt-in accelerated inference kernels."""
+
+    _kernel_policy = staticmethod(supports_block_kernels)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -297,6 +342,8 @@ class SO2Convolution(SO2ConvolutionDP):
         # flash aggregation, and takes precedence over them when the block
         # matches its supported configuration. The factory returns ``None``
         # otherwise, leaving whichever narrower path is bound in charge.
+        #
+        # The operator forms the attention logits inside its own kernel.
         self._cuda_conv_fn = None
         if cuda_infer_level() >= 2 and self._flash_atten_layout_ok:
             from deepmd.pt_expt.kernels.cuda.dpa4 import (
@@ -307,7 +354,8 @@ class SO2Convolution(SO2ConvolutionDP):
 
         # === Step 14. Optional fused CuTe SO(2) value-path operator ===
         # Experimental alternative backend; mutually exclusive with the Triton
-        # flag (enforced above).
+        # flag (enforced above). The factory validates the block layout and
+        # returns ``None`` otherwise, leaving the dense reference path in charge.
         if self.use_cute_infer:
             from deepmd.pt_expt.kernels.cute.sezm import (
                 make_cute_value_path,
@@ -388,6 +436,35 @@ class SO2Convolution(SO2ConvolutionDP):
             if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
                 self._segment_softmax_fn = segment_softmax
 
+        # === Step 19. Packed Wigner runs of the inference value stream ===
+        # The fused CUDA convolution and the packed Triton consumers each carry
+        # the whole rotation in ``3 D - 2`` numbers per edge, so a block whose
+        # inference path stays inside them lets the descriptor skip the dense
+        # ``(E, D, D)`` pair. A block that needs dense entries -- a competing
+        # focus scale, a dense rotation, a zonal gather over arbitrary Wigner
+        # rows -- binds no provider and keeps the dense pair for the whole
+        # descriptor.
+        self._inference_runs = None
+        if self._cuda_conv_fn is not None:
+            if not self._cuda_conv_fn._compete:
+                self._inference_runs = self._cuda_conv_fn
+        elif _packed_wigner_supported(self):
+            from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv import (
+                WignerRuns,
+            )
+
+            self._inference_runs = WignerRuns(self.lmax)
+
+    def _flash_rotation_operand(self, edge_cache: EdgeCache) -> torch.Tensor:
+        """Return the Wigner rotation operand consumed by the flash attention kernel."""
+        if edge_cache.Dt_full is not None:
+            return edge_cache.Dt_full
+        from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
+            value_wigner_operand,
+        )
+
+        return value_wigner_operand(self, edge_cache)
+
     def _rotate_mix(
         self,
         x: torch.Tensor,
@@ -459,6 +536,14 @@ class SO2Convolution(SO2ConvolutionDP):
             # kernel for the m-major ``mmax == 1`` layout, dense otherwise).
             D_full = edge_cache.D_full
             x_local = self._rotate_to_local_fn(x, edge_cache.src, D_full)
+            destination = destination_operand(self, edge_cache)
+            if destination is not None:
+                # The rotation is linear in the gathered row, so the
+                # destination term of the two-source message rotates in its
+                # own launch and adds to the rotated source rows.
+                x_local = x_local + self._rotate_to_local_fn(
+                    destination, edge_cache.dst, D_full
+                )
             x_dst_local: torch.Tensor | None = None
             if self.node_wise_grid_product is not None:
                 x_dst_local = self._rotate_to_local_fn(x, edge_cache.dst, D_full)

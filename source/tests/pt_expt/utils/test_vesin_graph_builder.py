@@ -20,6 +20,7 @@ from deepmd.dpmodel.utils.neighbor_graph import (
 from deepmd.pt_expt.utils.canonical_graph import (
     canonical_graph_from_neighbor_graph,
     validate_canonical_graph_shapes,
+    validate_reciprocal_canonical_graph,
 )
 
 from ...common.dpmodel.test_neighbor_graph import (
@@ -27,6 +28,9 @@ from ...common.dpmodel.test_neighbor_graph import (
 )
 
 vesin_builder = pytest.importorskip("deepmd.pt_expt.utils.vesin_graph_builder")
+from deepmd.pt_expt.utils.verlet_cache import (
+    VerletCache,
+)
 from deepmd.pt_expt.utils.vesin_neighbor_list import (
     is_vesin_torch_available,
 )
@@ -396,3 +400,37 @@ def test_cached_search_handles_empty_nonempty_transition(
         assert ii.numel() == (2 if distance < 2.0 else 0)
         expected = positions[jj] - positions[ii] if return_vectors else geometry * 0
         torch.testing.assert_close(geometry, expected)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_verlet_image_motion_and_source_order(device: str) -> None:
+    """Strain admits a new image only after the cached shell becomes unsafe."""
+    if not VerletCache.supports("vesin", torch.device(device)) or (
+        device == "cuda" and not torch.cuda.is_available()
+    ):
+        pytest.skip("The requested Verlet search is unavailable")
+    cache = VerletCache(6.0, 1.0, torch.device(device))
+    cell = np.array([[2.35, 0.0, 0.0], [0.3, 12.0, 0.0], [0.4, 0.5, 13.0]])
+    points = np.array([[0.0, 0.0, 0.0], [0.3, 5.9, 0.4], [1.1, 9.0, 1.2]])
+    for i, length in enumerate((2.35, 2.31, 1.95)):
+        cell[0, 0] = length
+        pairs = cache.update(points, cell, None, i > 0)
+        assert pairs is not None
+        graph = pairs.compact(i > 0)
+        validate_canonical_graph_shapes(graph, len(points))
+        validate_reciprocal_canonical_graph(graph)
+        count = int(graph.destination_row_ptr[-1])
+        source = graph.source[:count].long()
+        if i:
+            torch.testing.assert_close(
+                graph.source_order[:count], source.argsort(stable=True)
+            )
+            torch.testing.assert_close(
+                graph.source_row_ptr.diff(), source.bincount(minlength=len(points))
+            )
+        row = source[: graph.destination_row_ptr[1].item()]
+        assert (row == 0).sum() == (6 if i == 2 else 4)
+        assert cache.reference_cell[0, 0] == (1.95 if i == 2 else 2.35)
+    isolated = cache.update(points[:1], None, None, True).compact(True)
+    assert isolated.source.shape == (2,)
+    assert isolated.destination_row_ptr.tolist() == [0, 0]

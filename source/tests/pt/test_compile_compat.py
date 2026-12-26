@@ -138,6 +138,43 @@ def test_inductor_kernels_write_separate_output_buffers() -> None:
     assert not any("in_out_ptr" in code for code in separate)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or compile_compat._torch_release() != (2, 13),
+    reason="requires PyTorch 2.13 CUDA reduction codegen",
+)
+def test_triton_reduction_synchronizes_reloaded_output() -> None:
+    """A second loop must see the values stored by every warp of the first."""
+    from torch._inductor.utils import (
+        run_and_get_code,
+    )
+
+    def fn(
+        x: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        z = x * w + b
+        return z, z + (x * b).sum(-1, keepdim=True) * x
+
+    compile_compat.apply_global_compile_patches()
+    compiled = torch.compile(
+        fn, options=build_inductor_compile_options(), fullgraph=True
+    )
+    # Small integer inputs keep both the products and the reduction exact.
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    inputs = [
+        torch.randint(
+            -1, 2, (12000, 192), device="cuda", dtype=torch.float32, generator=generator
+        )
+        for _ in range(3)
+    ]
+    actual, sources = run_and_get_code(compiled, *inputs)
+    torch.testing.assert_close(actual, fn(*inputs), rtol=0, atol=0)
+    # Numerical parity alone depends on the runtime warp scheduling.
+    (kernel,) = [source for source in sources if "tl.load(out_ptr1 +" in source]
+    written = kernel.index("tl.store(out_ptr1 +")
+    read = kernel.index("tl.load(out_ptr1 +", written)
+    assert "tl.debug_barrier()" in kernel[written:read]
+
+
 def test_fusion_size_environment_is_shared(monkeypatch) -> None:
     monkeypatch.setenv("DP_FUSION_SIZE", "16")
 

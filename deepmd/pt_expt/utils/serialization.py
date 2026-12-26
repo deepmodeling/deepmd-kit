@@ -18,6 +18,7 @@ import torch
 from deepmd.dpmodel.utils.neighbor_graph import (
     PME_MESH,
     flatten_topologies,
+    unflatten_topologies,
 )
 from deepmd.dpmodel.utils.nlist import (
     build_neighbor_list,
@@ -37,9 +38,21 @@ from deepmd.pt.utils.compile_compat import (
     _torch_release,
     traced_output_keys,
 )
+from deepmd.pt.utils.pt2 import (
+    PT2_BINARY_PREFIX,
+    PT2_EXTRA_PREFIX,
+    pt2_package_path,
+)
 from deepmd.pt_expt.model.graph_lower import (
-    canonical_lower_evaluator,
+    CanonicalRoute,
+    CanonicalStatus,
     graph_edge_dtype,
+    graph_neutral_requires_n_global,
+    graph_reads_n_global,
+    model_exports_graph_lower,
+    model_uses_graph_lower,
+    prepare_canonical_weights,
+    resolve_canonical_lower,
 )
 from deepmd.pt_expt.utils.aoti import (
     CUDAFreezeProfile,
@@ -52,25 +65,9 @@ from deepmd.pt_expt.utils.canonical_graph import (
 from deepmd.utils.charge_state import (
     CHARGE_STATE_TABLE_RANGES,
 )
-
-# ---------------------------------------------------------------------------
-# AOTInductor ``.pt2`` archive layout.
-#
-# PyTorch 2.11 tightened the single-model ``.pt2`` convention so that every
-# entry in the ZIP archive must live under the top-level ``model/`` directory.
-# Any stray root-level file makes
-# ``torch.export.pt2_archive._package.load_pt2`` raise ``RuntimeError`` at
-# load time; the upper-level ``torch._inductor.package.package.load_package``
-# then emits a misleading ``Loading outdated pt2 file. Please regenerate
-# your package.`` warning and falls back to the legacy C++ loader.
-#
-# deepmd-kit therefore stores its metadata JSON blobs under ``model/extra/``
-# so that the strict ``load_pt2`` loader accepts the archive without
-# complaint.  The C++ reader (``commonPTExpt.h::read_zip_entry``) resolves
-# this layout transparently because it matches ``entry_name`` as a
-# ``/``-delimited suffix.
-# ---------------------------------------------------------------------------
-PT2_EXTRA_PREFIX = "model/extra/"
+from deepmd.utils.citation import (
+    model_citation_keys,
+)
 
 # Backend conversion supplies the source artifact's lower ABI. Concrete target
 # schemas pass through unchanged. PT SeZM's ``edge_vec`` identifies an edge-list
@@ -199,43 +196,6 @@ def _graph_reads_source_csr(exported: Any) -> bool:
     return not found
 
 
-def _canonical_requires_source_csr(model: Any, evaluator: str | None) -> bool:
-    """Return whether a compact canonical lower reads the source CSR on every call.
-
-    The force assembly of compressed DPA1 walks the source CSR, as do the
-    graph forward of a model and its force assembly, and the composition of
-    operators that evaluates a long-range module whose charge network the
-    fused long-range operator does not reproduce. The fused DPA4C operators
-    assemble the forces in fixed point and read the source CSR only for the
-    per-atom virial, so a caller that declines it may pass two-entry
-    placeholders in its place.
-
-    The requirement also selects the edge storage of the Kokkos builder: a
-    reader of the source CSR receives storage that follows the edge count,
-    which the graph forward, computing every storage row, relies on, while
-    the fused DPA4C operators, skipping the rows past the edges, accept
-    storage sized by the candidates of the neighbor list.
-
-    Parameters
-    ----------
-    model
-        Model to deploy.
-    evaluator
-        Evaluator of the model on the compact canonical lower (see
-        :func:`~deepmd.pt_expt.model.graph_lower.canonical_lower_evaluator`).
-    """
-    if evaluator != "dpa4c":
-        return True
-    learned = model.atomic_model.fused_decomposition()[0]
-    if not learned.has_long_range():
-        return False
-    from deepmd.pt_expt.kernels.dpa4c.canonical_long_range import (
-        fused_long_range_eligible,
-    )
-
-    return not fused_long_range_eligible(learned.long_range)
-
-
 def _json_to_numpy(model_obj: dict) -> dict:
     """Convert JSON-serialized numpy arrays back to np.ndarray."""
     return traverse_model_dict(model_obj, record_to_array)
@@ -332,7 +292,7 @@ def check_graph_trace_torch_version(model: torch.nn.Module) -> None:
     ``make_fx``/AOTI with an obscure ``GuardOnDataDependentSymNode`` (or an
     ``AttributeError`` on ``_check_is_size``), so both graph trace sites (the
     ``.pt2`` export below and the training compile in
-    ``training._trace_and_compile_graph``) call this guard first. Factorizable
+    ``execution.tracing.compile_graph``) call this guard first. Factorizable
     models (``attn_layer == 0``) trace with backed symbols only and are not
     restricted.
 
@@ -649,7 +609,7 @@ def build_synthetic_graph_inputs(
 
     Single source of the trace-time graph inputs, shared by ``.pt2`` export
     (:func:`_trace_and_export`) and compiled training
-    (:func:`deepmd.pt_expt.train.training._trace_and_compile_graph`). Builds a
+    (:func:`deepmd.pt_expt.execution.tracing.compile_graph`). Builds a
     small deterministic system and runs the carry-all
     :func:`~deepmd.dpmodel.utils.neighbor_graph.build_neighbor_graph` with a
     padded ``GraphLayout(edge_capacity=e_max)`` trace sample. Export uses the
@@ -660,13 +620,8 @@ def build_synthetic_graph_inputs(
     ``forward_(common_)lower_graph``:
     ``(atype, n_node, n_local, edge_index, edge_vec, edge_mask, destination_order,
     destination_row_ptr, source_order, source_row_ptr, fparam, aparam,
-    charge_spin)`` -- or, when ``want_spin=True``, the native-spin ABI
-    (:meth:`~deepmd.pt_expt.model.native_spin_model.NativeSpinEnergyModel.forward_lower_graph_exportable`):
-    ``(atype, n_node, n_local, edge_index, edge_vec, edge_mask, destination_order,
-    destination_row_ptr, source_order, source_row_ptr, spin, fparam, aparam)``
-    -- ``spin`` replaces ``charge_spin`` at the tail AND moves to slot 10
-    (before ``fparam``/``aparam``); there is no ``charge_spin`` slot at all
-    (native spin rejects ``add_chg_spin_ebd`` at build).
+    charge_spin)``. The native-spin ABI inserts ``spin`` before ``fparam``
+    and retains the optional ``charge_spin`` input at the end.
 
     The system is identical for both callers and independent of dense neighbor
     capacities. For at least four atoms it includes an isolated center and a
@@ -703,13 +658,9 @@ def build_synthetic_graph_inputs(
         Export passes the defaults (``True`` = include if present); training
         passes ``x is not None`` so the traced branch matches the run-time call.
     want_spin : bool
-        Build the native-spin ABI instead of the regular energy ABI: insert
-        a ``(N, 3)`` sample spin tensor at slot 10 and drop the
-        ``charge_spin`` slot. The sample is a small NON-ZERO deterministic
-        value (``0.1 + 0.05 * arange(...)``, NOT ``torch.zeros`` -- an
-        all-zero spin leaf can hit degenerate branches, e.g. a
-        ``norm(spin) == 0`` special case, in the equivariant spin
-        embedding).
+        Insert a sample spin tensor with shape ``(N, 3)`` at slot 10. A
+        deterministic nonzero sample avoids tracing the degenerate
+        zero-moment branch of an equivariant spin embedding.
     canonicalize : bool, optional
         Sort edges by destination and include destination/source CSR metadata,
         as required by the deployment ABI. If ``False``, preserve the builder's
@@ -785,10 +736,6 @@ def build_synthetic_graph_inputs(
     n_local = torch.clamp(graph.n_node - 1, min=1)
 
     if want_spin:
-        # Native-spin ABI: spin at slot 10 (before fparam/aparam), then the
-        # conditional charge_spin tail at slot 13 (combined native-spin +
-        # charge-spin FiLM models). A small NON-ZERO deterministic spin
-        # sample -- NOT torch.zeros (see the docstring's want_spin entry).
         n_node_total = nframes * nloc
         spin = (
             0.1 + 0.05 * torch.arange(n_node_total * 3, dtype=dtype, device=device)
@@ -846,6 +793,7 @@ def build_synthetic_topologies(
     device: torch.device,
     nframes: int,
     forbidden: set[int] | frozenset[int] = frozenset(),
+    mesh_regime: str | None = None,
 ) -> dict[str, Any]:
     """Build trace-time samples of the topologies a model declares.
 
@@ -876,6 +824,11 @@ def build_synthetic_topologies(
     forbidden : set[int]
         Sizes of the static dimensions of the model, which the mesh and k-grid
         axes avoid.
+    mesh_regime : str or None
+        Optional PME mesh regime: ``"contact"`` builds a minimal ``(2, 2, 2)``
+        mesh without spectral modes, ``"full_fft"`` sets the last axis to ``2``
+        while keeping the first two axes dynamic, and ``None``/``"spectral"``
+        builds three distinct even axes of at least four.
 
     Returns
     -------
@@ -917,10 +870,16 @@ def build_synthetic_topologies(
                 strain=torch.zeros(nframes, 3, 3, dtype=dtype, device=device),
             )
         elif name == PME_MESH:
+            if mesh_regime == "contact":
+                dims = (2, 2, 2)
+            elif mesh_regime == "full_fft":
+                dims = (mesh_dims[0], mesh_dims[1], 2)
+            else:
+                dims = tuple(mesh_dims)
             topologies[name] = mesh_grid_of_dims(
                 box,
                 coord,
-                tuple(mesh_dims),
+                dims,
                 torch.ones(nframes, dtype=torch.bool, device=device),
             )
         else:
@@ -1550,10 +1509,85 @@ def _spin_scheme(model_type: str | None) -> str | None:
     return None
 
 
+def collect_common_graph_metadata(
+    model: torch.nn.Module,
+    *,
+    lower_kind: str,
+    is_spin: bool,
+) -> dict[str, Any]:
+    """Collect model and graph-lower metadata shared by archives and eager loads.
+
+    Archive-only fields such as ``has_message_passing``, ``fitting_output_defs``,
+    and canonical evaluator entries are added by :func:`_collect_metadata`.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Evaluated pt_expt model.
+    lower_kind : str
+        Concrete lower-forward schema (``"nlist"``, ``"graph"``, or
+        ``"dpa_canonical"``).
+    is_spin : bool
+        Whether the model carries spin inputs and outputs.
+
+    Returns
+    -------
+    dict[str, Any]
+        JSON-serializable metadata dictionary shared by frozen and eager paths.
+    """
+    type_map = model.get_type_map()
+    default_chg_spin = _metadata_value_to_json(model.get_default_chg_spin())
+    meta: dict[str, Any] = {
+        "type_map": type_map,
+        "ntypes": len(type_map),
+        "rcut": model.get_rcut(),
+        "sel": model.get_sel(),
+        "dim_fparam": model.get_dim_fparam(),
+        "dim_aparam": model.get_dim_aparam(),
+        "dim_chg_spin": model.get_dim_chg_spin(),
+        "mixed_types": model.mixed_types(),
+        "has_default_fparam": model.has_default_fparam(),
+        "default_fparam": _metadata_value_to_json(model.get_default_fparam()),
+        "has_chg_spin_ebd": model.has_chg_spin_ebd(),
+        "has_default_chg_spin": default_chg_spin is not None,
+        "default_chg_spin": default_chg_spin,
+        # The condition indexes embedding tables, so the archive carries their
+        # row ranges and a deployment rejects an unaddressable state without a
+        # Python model. Absent when the model reads no condition.
+        "chg_spin_table_ranges": (
+            [list(bounds) for bounds in CHARGE_STATE_TABLE_RANGES]
+            if model.has_chg_spin_ebd()
+            else None
+        ),
+        "is_spin": is_spin,
+        # Which input schema the compiled AOTI forward consumes:
+        #   "nlist" -> dense quartet (extended_coord, extended_atype, nlist, mapping)
+        #   "graph" -> NeighborGraph (atype, n_node, edge_index, edge_vec, edge_mask)
+        #   "dpa_canonical" -> compact canonical CSR graph
+        "lower_input_kind": lower_kind,
+        "graph_edge_dtype": graph_edge_dtype(model, lower_kind),
+    }
+    if is_spin:
+        meta["ntypes_spin"] = model.spin.get_ntypes_spin()
+        meta["use_spin"] = [bool(v) for v in model.spin.use_spin]
+    if lower_kind in ("graph", CANONICAL_LOWER_KIND) and graph_reads_n_global(model):
+        meta["graph_reads_n_global"] = True
+        meta["graph_neutral_requires_n_global"] = graph_neutral_requires_n_global(model)
+    # Topologies the lower reads beside the neighbor graph, and the parameters
+    # they are built with; absent when the model reads none.
+    topologies = model.atomic_model.required_topologies()
+    if topologies:
+        meta["topologies"] = list(topologies)
+        meta["topology_params"] = model.atomic_model.topology_params()
+    return meta
+
+
 def _collect_metadata(
     model: torch.nn.Module,
     spin_scheme: str | None = None,
     lower_kind: str = "nlist",
+    *,
+    canonical_route: CanonicalRoute | None = None,
 ) -> dict:
     """Collect metadata from the model for C++ inference.
 
@@ -1597,43 +1631,19 @@ def _collect_metadata(
                 "intensive": vdef.intensive,
             }
         )
-    meta = {
-        "type_map": model.get_type_map(),
-        "rcut": model.get_rcut(),
-        "sel": model.get_sel(),
-        "nnei": sum(model.get_sel()),
-        "dim_fparam": model.get_dim_fparam(),
-        "dim_aparam": model.get_dim_aparam(),
-        "dim_chg_spin": model.get_dim_chg_spin(),
-        "mixed_types": model.mixed_types(),
-        "has_default_fparam": model.has_default_fparam(),
-        "default_fparam": model.get_default_fparam(),
-        "has_chg_spin_ebd": model.has_chg_spin_ebd(),
-        "has_default_chg_spin": model.get_default_chg_spin() is not None,
-        "default_chg_spin": _metadata_value_to_json(model.get_default_chg_spin()),
-        # The condition indexes embedding tables, so the archive carries their
-        # row ranges and a deployment rejects an unaddressable state without a
-        # Python model. Absent when the model reads no condition.
-        "chg_spin_table_ranges": (
-            [list(bounds) for bounds in CHARGE_STATE_TABLE_RANGES]
-            if model.has_chg_spin_ebd()
-            else None
-        ),
-        "fitting_output_defs": fitting_output_defs,
-        # sel_type enables `DeepEval.get_sel_type()` without a dpmodel
-        # round-trip; required for dipole/polar/wfc models in metadata-only
-        # inference (energy models return []).
-        "sel_type": [int(t) for t in model.get_sel_type()],
-        "is_spin": is_spin,
-    }
+    meta = collect_common_graph_metadata(model, lower_kind=lower_kind, is_spin=is_spin)
+    meta["nnei"] = sum(meta["sel"])
+    meta["fitting_output_defs"] = fitting_output_defs
+    # sel_type enables `DeepEval.get_sel_type()` without a dpmodel
+    # round-trip; required for dipole/polar/wfc models in metadata-only
+    # inference (energy models return []).
+    meta["sel_type"] = [int(t) for t in model.get_sel_type()]
     if is_spin:
         # The scheme is what selects the serving backend class in C++
         # (``deepmd_create_deepspin_backend_v3``): "native" is served by
         # NativeSpinPTExpt, "deepspin" by DeepSpinPTExpt. It is a property of
         # the model alone, orthogonal to ``lower_input_kind`` below.
         meta["spin_scheme"] = spin_scheme
-        meta["ntypes_spin"] = model.spin.get_ntypes_spin()
-        meta["use_spin"] = [bool(v) for v in model.spin.use_spin]
     # Whether multi-rank LAMMPS needs a second "with-comm" AOTI artifact
     # (per-layer ghost-feature MPI exchange via deepmd_export::border_op).
     # The C++ DeepPotPTExpt / DeepSpinPTExpt loaders branch on this flag.
@@ -1680,27 +1690,23 @@ def _collect_metadata(
             break
     meta["has_message_passing"] = result if result is not None else False
 
-    # Which input schema the compiled AOTI forward consumes:
-    #   "nlist" → dense quartet (extended_coord, extended_atype, nlist, mapping)
-    #   "graph" → NeighborGraph (atype, n_node, edge_index, edge_vec, edge_mask)
-    # The C++ loader branches on this to build the matching inputs.
-    meta["lower_input_kind"] = lower_kind
-    meta["graph_edge_dtype"] = graph_edge_dtype(model, lower_kind)
     if lower_kind == CANONICAL_LOWER_KIND:
-        # What the readers of the program provide beyond the destination-major
-        # graph: the source CSR on every call, and the reverse of every edge,
-        # which the fused operators of a compressed DPA4C model of several
-        # blocks read.
-        evaluator = canonical_lower_evaluator(model)
-        meta["canonical_evaluator"] = evaluator
+        route = (
+            canonical_route
+            if canonical_route is not None
+            else resolve_canonical_lower(model)
+        )
+        meta["canonical_evaluator"] = route.evaluator
+        if (
+            route.status is CanonicalStatus.SELECTED
+            and route.engine is not None
+            and hasattr(route.engine, "extra_metadata")
+        ):
+            meta.update(route.engine.extra_metadata(model))
         meta["canonical_index_dtype"] = "auto"
         meta["canonical_index_storage"] = "byte_words"
-        meta["canonical_requires_source_csr"] = _canonical_requires_source_csr(
-            model, evaluator
-        )
-        meta["canonical_requires_reciprocal"] = (
-            evaluator == "dpa4c" and meta["has_message_passing"]
-        )
+        meta["canonical_requires_source_csr"] = route.requires_source_csr
+        meta["canonical_requires_reciprocal"] = route.requires_reciprocal
 
     # Model-level pair-type exclusion (``pair_exclude_types``): a list of
     # ``[ti, tj]`` type pairs whose interaction is dropped.  Exclusion is a
@@ -1729,16 +1735,6 @@ def _collect_metadata(
             pair_exclude_types = [[int(ti), int(tj)] for (ti, tj) in pet]
             break
     meta["pair_exclude_types"] = pair_exclude_types
-    # Topologies the lower reads beside the neighbor graph, and the parameters
-    # they are built with; absent when the model reads none. The graph lower
-    # takes the fields of each after its other inputs (see
-    # ``flatten_topologies``), built by the caller from the coordinates and
-    # the cell of each frame. The compact canonical lower takes the node
-    # positions instead, from which its operators evaluate the long range.
-    topologies = model.atomic_model.required_topologies()
-    if topologies:
-        meta["topologies"] = list(topologies)
-        meta["topology_params"] = model.atomic_model.topology_params()
     return meta
 
 
@@ -1831,83 +1827,11 @@ def _serialize_from_file_pt2(model_file: str) -> dict:
 
 
 @contextlib.contextmanager
-def _fused_operators_for_export() -> Iterator[None]:
-    """Select the complete fused inference pipeline for the duration of a trace.
-
-    The pipeline is emitted as explicit descriptor, fitting,
-    descriptor-backward, and CSR force/virial custom operators, which remain
-    opaque through ``torch.export``. A partial selection would let the
-    analytic backward decompose to aten or, at the bottom, select the
-    untraceable reference tabulation, so the export asks for all of it and
-    lets each operator's own eligibility predicate decline.
-
-    Only CUDA carries a level to pin. The CPU operators are always selected,
-    and a CUDA pin would apply to a CPU target as well, baking CUDA-only
-    operators into an artifact that can never dispatch them.
-    """
-    from deepmd.pt_expt.kernels.utils import (
-        backend_device_type,
-        cuda_infer_level,
-    )
-
-    if backend_device_type() != "cuda":
-        yield
-        return
-    saved = os.environ.get("DP_CUDA_INFER")
-    if cuda_infer_level() < 2:
-        os.environ["DP_CUDA_INFER"] = "2"
-    try:
-        yield
-    finally:
-        if saved is None:
-            os.environ.pop("DP_CUDA_INFER", None)
-        else:
-            os.environ["DP_CUDA_INFER"] = saved
-
-
-# Kernel levels the DPA4 archive is built against when the caller expresses no
-# preference. Both are baked into the exported graph, so the default is the
-# combination that is fastest without trading accuracy for it.
-#
-# ``DP_CUDA_INFER=2``: level 1 holds the operators whose profit is memory
-# traffic, and level 2 adds the fused SO(2) convolution, which replaces the
-# rotations, the mixing stack and the attention aggregation of a block with
-# float32 SIMT arithmetic. That substitution wins while the arithmetic per
-# edge is small and loses as it grows, so the convolution takes over only the
-# blocks whose mixing layer stays within the budget of the executing device
-# (``deepmd.pt_expt.kernels.cuda.dpa4.so2_conv``) and leaves the others on the
-# Triton path. Narrow checkpoints therefore gain, wide ones keep the level-1
-# speed, and a device with a small float32 peak declines every block.
-#
-# ``DP_TRITON_INFER=2`` rather than 3: level 3 adds fp16x3 split-compensated
-# GEMMs to the Triton mixing stack, which perturb the forces of the wider
-# checkpoints against the float32 reference, and a frozen archive is what
-# runs molecular dynamics, so it defaults to exact float32.
-_DPA4_FREEZE_KERNEL_LEVELS = {"DP_TRITON_INFER": "2", "DP_CUDA_INFER": "2"}
-_DPA4_FREEZE_DISABLED_LEVELS = {
-    "DP_CUTILE_INFER": "0",
-    "DP_CUTE_INFER": "0",
-}
-
-
-@contextlib.contextmanager
-def _dpa4_kernel_level_defaults() -> Iterator[None]:
-    """Pin the default DPA4 inference kernel levels for the duration of a trace.
-
-    The levels are read once at model construction time and baked into the
-    exported graph. An explicit setting in the environment always wins. Triton
-    level 2 keeps the exact float32 mixing stack, and CUDA level 2 adds the
-    fused SO(2) convolution to every block whose arithmetic it serves faster.
-    cuTile and CuTe are Python-only eager backends and are disabled because
-    their operators cannot be captured in a frozen archive.
-    """
-    levels = _DPA4_FREEZE_KERNEL_LEVELS | _DPA4_FREEZE_DISABLED_LEVELS
+def _kernel_levels(levels: dict[str, str]) -> Iterator[None]:
+    """Bind kernel settings for model construction and restore the caller's values."""
     saved = {name: os.environ.get(name) for name in levels}
-    for name, default in _DPA4_FREEZE_KERNEL_LEVELS.items():
-        if saved[name] is None:
-            os.environ[name] = default
-    os.environ.update(_DPA4_FREEZE_DISABLED_LEVELS)
     try:
+        os.environ.update(levels)
         yield
     finally:
         for name, value in saved.items():
@@ -1917,31 +1841,57 @@ def _dpa4_kernel_level_defaults() -> Iterator[None]:
                 os.environ[name] = value
 
 
+# DPA4 uses the FP32 Triton mixing stack at level two. Level three uses
+# split-compensated FP16 products and can perturb forces on wider models.
+# The fused CUDA convolution selects blocks within the device's per-edge
+# arithmetic budget. cuTile and CuTe support eager evaluation only.
+_DPA4_EAGER_ONLY = ("DP_CUTILE_INFER", "DP_CUTE_INFER")
 _DPA4_SERIALIZED_TYPES = frozenset(("dpa4", "SeZM"))
 _LEVEL_TWO_GRAPH_TYPES = frozenset(("dpa1", "dpa4c", "se_atten", "se_atten_v2"))
 
 
-def _serialized_model_types(value: Any) -> set[str]:
-    """Collect exact ``type`` tags from a serialized model tree."""
+def _serialized_components(value: Any) -> Iterator[dict]:
+    """Visit typed components, including descriptors in nested energy models."""
     if isinstance(value, dict):
-        model_types = {value["type"]} if isinstance(value.get("type"), str) else set()
+        if isinstance(value.get("type"), str):
+            yield value
         for item in value.values():
-            model_types.update(_serialized_model_types(item))
-        return model_types
-    if isinstance(value, (list, tuple)):
-        model_types = set()
+            yield from _serialized_components(item)
+    elif isinstance(value, (list, tuple)):
         for item in value:
-            model_types.update(_serialized_model_types(item))
-        return model_types
-    return set()
+            yield from _serialized_components(item)
 
 
-def _uses_dpa4_kernel_defaults(model_data: dict) -> bool:
-    """Return whether only the DPA4 family claims an accelerated graph policy."""
-    model_types = _serialized_model_types(model_data)
-    return bool(model_types & _DPA4_SERIALIZED_TYPES) and not bool(
-        model_types & _LEVEL_TWO_GRAPH_TYPES
+def _uses_dpa4_kernel_policy(model_data: dict) -> bool:
+    """DPA1 and DPA4C own the export policy in mixed descriptor families."""
+    has_dpa4 = False
+    for component in _serialized_components(model_data):
+        tag = component["type"]
+        if tag in _LEVEL_TWO_GRAPH_TYPES:
+            return False
+        if tag in _DPA4_SERIALIZED_TYPES:
+            has_dpa4 = True
+    return has_dpa4
+
+
+def _export_kernel_levels(
+    model_data: dict, *, aoti: bool, graph: bool
+) -> dict[str, str]:
+    """Select kernel levels before rebuilding the model for a frozen archive."""
+    from deepmd.pt_expt.kernels.utils import (
+        backend_device_type,
+        cuda_infer_level,
     )
+
+    if aoti and _uses_dpa4_kernel_policy(model_data):
+        defaults = {"DP_TRITON_INFER": "2", "DP_CUDA_INFER": "2"}
+        return {
+            k: v for k, v in defaults.items() if k not in os.environ
+        } | dict.fromkeys(_DPA4_EAGER_ONLY, "0")
+
+    if graph and backend_device_type() == "cuda" and cuda_infer_level() < 2:
+        return {"DP_CUDA_INFER": "2"}
+    return {}
 
 
 def _prepare_dpa4_triton_value_path_weights(
@@ -1949,7 +1899,7 @@ def _prepare_dpa4_triton_value_path_weights(
     model_data: dict,
 ) -> None:
     """Prepare packed weights only for a bound DPA4 Triton value path."""
-    if not _uses_dpa4_kernel_defaults(model_data):
+    if not _uses_dpa4_kernel_policy(model_data):
         return
     if not any(
         getattr(module, "_triton_value_path", None) is not None
@@ -1977,29 +1927,14 @@ def _dpa4_kernel_levels_for_target(
     path instead. cuTile and CuTe remain eager-only for every target. The
     caller's environment is restored after the export.
     """
-    if not _uses_dpa4_kernel_defaults(model_data):
+    if not _uses_dpa4_kernel_policy(model_data):
         yield
         return
-    accelerator_levels = (
-        "DP_TRITON_INFER",
-        "DP_CUDA_INFER",
-        "DP_CUTILE_INFER",
-        "DP_CUTE_INFER",
-    )
-    saved = {name: os.environ.get(name) for name in accelerator_levels}
-    if target_device.type == "cuda":
-        os.environ.update(_DPA4_FREEZE_DISABLED_LEVELS)
-    else:
-        for name in accelerator_levels:
-            os.environ[name] = "0"
-    try:
+    disabled = _DPA4_EAGER_ONLY
+    if target_device.type != "cuda":
+        disabled = (*disabled, "DP_TRITON_INFER", "DP_CUDA_INFER")
+    with _kernel_levels(dict.fromkeys(disabled, "0")):
         yield
-    finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
 
 
 def _reject_unmerged_experts(model: torch.nn.Module) -> None:
@@ -2045,8 +1980,52 @@ def _fold_case_embeddings(model: torch.nn.Module) -> None:
             )
 
 
-def _select_graph_lower_kind(data: dict, *, allow_canonical: bool) -> str | None:
+def deserialize_export_model(record: dict) -> torch.nn.Module:
+    """Restore the PyTorch model used for deployment checks and tracing."""
+    if _spin_scheme(record.get("type")) == "deepspin":
+        from deepmd.pt_expt.model.spin_model import (
+            SpinModel,
+        )
+
+        return SpinModel.deserialize(record)
+
+    from deepmd.pt_expt.model.model import (
+        BaseModel,
+    )
+
+    return BaseModel.deserialize(record)
+
+
+def _canonical_export_route(
+    model: torch.nn.Module,
+    *,
+    allow_canonical: bool,
+    device: torch.device | None = None,
+) -> CanonicalRoute | None:
+    """Check the same deployment constraints for automatic and explicit lowers."""
+    route = resolve_canonical_lower(model, device=device)
+    if route.status is CanonicalStatus.REJECTED:
+        raise ValueError(route.reason)
+    if route.required and not allow_canonical:
+        raise ValueError(
+            f"This compressed {route.evaluator} model requires the compact canonical "
+            "lower. Use automatic selection with .pt2 or freeze without compression."
+        )
+    if allow_canonical and route.status is CanonicalStatus.SELECTED:
+        return route
+    return None
+
+
+def _select_graph_lower_kind(
+    data: dict,
+    *,
+    allow_canonical: bool,
+    device: torch.device | None = None,
+) -> str | None:
     """Select the graph schema supported by the target model.
+
+    Runs inside the export kernel-level policy on an eval-mode, case-folded
+    model so automatic selection agrees with the subsequent export pass.
 
     Parameters
     ----------
@@ -2054,6 +2033,9 @@ def _select_graph_lower_kind(data: dict, *, allow_canonical: bool) -> str | None
         Serialized model data.
     allow_canonical : bool
         Whether an eligible compact canonical schema may replace NeighborGraph.
+    device : torch.device or None, optional
+        Explicit deployment target device. ``None`` resolves against the
+        configured backend device.
 
     Returns
     -------
@@ -2061,45 +2043,40 @@ def _select_graph_lower_kind(data: dict, *, allow_canonical: bool) -> str | None
         The supported graph schema, or ``None`` when the model uses the dense
         lower.
     """
-    from deepmd.pt_expt.model.graph_lower import (
-        model_uses_graph_lower,
-    )
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
+    import deepmd.pt_expt.utils.env as _env
 
-    model = BaseModel.deserialize(data["model"])
-    _fold_case_embeddings(model)
-    if not (model_uses_graph_lower(model) and _supports_graph_export(model)):
-        return None
-    if allow_canonical:
-        from deepmd.pt_expt.kernels.dpa4c.canonical import (
-            canonical_model_unsupported_reason,
+    target = _env.DEVICE if device is None else torch.device(device)
+    levels = _export_kernel_levels(data["model"], aoti=True, graph=True)
+    with _kernel_levels(levels), _dpa4_kernel_levels_for_target(data["model"], target):
+        model = deserialize_export_model(data["model"])
+        _fold_case_embeddings(model)
+        model.eval()
+        graph = model_exports_graph_lower(model) and _supports_graph_export(model)
+        route = _canonical_export_route(
+            model, allow_canonical=allow_canonical and graph, device=device
         )
-
-        reason = canonical_model_unsupported_reason(model)
-        if reason is not None:
-            raise ValueError(reason)
-        if canonical_lower_evaluator(model) is not None:
+        if route is not None:
             return CANONICAL_LOWER_KIND
-    return "graph"
+        return "graph" if graph else None
 
 
-def compressed_export_unsupported_reason(model: torch.nn.Module) -> str | None:
+def compressed_export_unsupported_reason(
+    model: torch.nn.Module,
+    *,
+    device: torch.device | None = None,
+) -> str | None:
     """Return why the compressed export of a model would be refused on the target.
 
-    The export folds the case embeddings of a compressed model and refuses
-    a DPA4C model of several blocks that the compact canonical operators of
-    the target do not serve (see
-    :func:`~deepmd.pt_expt.kernels.dpa4c.canonical.canonical_model_unsupported_reason`).
-    A freeze that compresses a model on its own initiative applies the same
-    judgment to the uncompressed model, on a copy with its case embeddings
-    folded, and keeps the uncompressed form where the judgment is a refusal.
+    Evaluates a case-folded, eval-mode copy in its post-compression state
+    through :func:`~deepmd.pt_expt.model.graph_lower.resolve_canonical_lower`.
 
     Parameters
     ----------
     model
         Uncompressed model to freeze.
+    device
+        Explicit deployment target device. ``None`` resolves against the
+        configured backend device.
 
     Returns
     -------
@@ -2107,16 +2084,11 @@ def compressed_export_unsupported_reason(model: torch.nn.Module) -> str | None:
         Diagnostic of the refusal, or ``None`` when the compressed archive
         deploys on the target.
     """
-    from deepmd.pt_expt.kernels.dpa4c.canonical import (
-        canonical_model_unsupported_reason,
-    )
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-
-    model = BaseModel.deserialize(model.serialize())
-    _fold_case_embeddings(model)
-    return canonical_model_unsupported_reason(model, as_compressed=True)
+    copy = deserialize_export_model(model.serialize())
+    _fold_case_embeddings(copy)
+    copy.eval()
+    route = resolve_canonical_lower(copy, device=device, as_compressed=True)
+    return route.reason if route.status is CanonicalStatus.REJECTED else None
 
 
 def _resolve_lower_kind(model_file: str, data: dict, lower_kind: str) -> str:
@@ -2125,7 +2097,7 @@ def _resolve_lower_kind(model_file: str, data: dict, lower_kind: str) -> str:
     ``"auto"`` selects the graph lower for a graph-lower model whose graph
     implementation is exportable to ``.pt2`` and the dense nlist lower for
     everything else. A model that the compact canonical lower serves (see
-    :func:`~deepmd.pt_expt.model.graph_lower.canonical_lower_evaluator`), such
+    :func:`~deepmd.pt_expt.model.graph_lower.resolve_canonical_lower`), such
     as a compressed DPA1 or DPA4C or a single-precision DPA4 energy model,
     selects it instead. Any explicit lower kind is returned unchanged.
     """
@@ -2183,7 +2155,7 @@ def deserialize_to_file(
     lower_kind: str = "nlist",
     *,
     with_comm: bool = True,
-) -> None:
+) -> list[str]:
     """Deserialize a dictionary to a .pte or .pt2 model file.
 
     Builds a pt_expt model from the dict, traces it via make_fx,
@@ -2222,39 +2194,48 @@ def deserialize_to_file(
         compatible source ABIs are mapped to the target's native schema while
         preserving their execution semantics. A graph lower preserves the
         selected inference operators and always includes the per-atom virial.
-        DPA1, DPA4 and DPA4C graph pipelines use ``DP_CUDA_INFER >= 2``
-        unless the environment explicitly selects other levels.
         The selected schema is recorded as ``lower_input_kind`` in
         ``metadata.json``.
     with_comm : bool, optional
         Include a communication artifact in ``.pt2`` exports for models with
         cross-rank message passing, by default True. Disable for
         single-process inference.
+
+    Returns
+    -------
+    list[str]
+        Ordered method citation keys embedded in the exported artifact.
     """
     lower_kind = _resolve_target_lower_kind(model_file, data, lower_kind)
-    log.info("Preparing model export to %s...", model_file)
-    log.debug("Exporting %s with the %s lower", model_file, lower_kind)
-    uses_dpa4_defaults = model_file.endswith(".pt2") and _uses_dpa4_kernel_defaults(
-        data["model"]
-    )
-    # A graph lower deploys the selected inference pipeline, while the per-atom
-    # virial is mandatory for the LAMMPS Kokkos consumer. DPA1 and DPA4C retain
-    # their level-two opaque pipeline; DPA4 .pt2 uses its freeze defaults
-    # (``_DPA4_FREEZE_KERNEL_LEVELS``).
-    if lower_kind in ("graph", CANONICAL_LOWER_KIND):
-        do_atomic_virial = True
-        ctx: contextlib.AbstractContextManager = (
-            _dpa4_kernel_level_defaults()
-            if uses_dpa4_defaults
-            else _fused_operators_for_export()
+    # A portable snapshot may carry compressed tables absent from the
+    # traced model. Its required evaluator applies to the archive as well.
+    if model_json_override is not None and any(
+        component.get("@class") == "Descriptor" and "compress" in component
+        for component in _serialized_components(model_json_override["model"])
+    ):
+        _select_graph_lower_kind(
+            model_json_override, allow_canonical=lower_kind == CANONICAL_LOWER_KIND
         )
-    elif uses_dpa4_defaults:
-        ctx = _dpa4_kernel_level_defaults()
-    else:
-        ctx = contextlib.nullcontext()
-    with ctx:
-        if model_file.endswith(".pt2"):
-            _deserialize_to_file_pt2(
+    descriptors = dict.fromkeys(
+        component["type"]
+        for component in _serialized_components(data["model"])
+        if component.get("@class") == "Descriptor"
+    )
+    log.info(
+        "Preparing model export to %s (descriptor=%s, lower=%s)...",
+        model_file,
+        ", ".join(descriptors) or "none",
+        lower_kind,
+    )
+    log.debug("Exporting %s with the %s lower", model_file, lower_kind)
+    aoti = model_file.endswith(".pt2")
+    graph = lower_kind in ("graph", CANONICAL_LOWER_KIND)
+    if graph:
+        do_atomic_virial = True
+    levels = _export_kernel_levels(data["model"], aoti=aoti, graph=graph)
+    with _kernel_levels(levels):
+        if aoti:
+            return _deserialize_to_file_pt2(
                 model_file,
                 data,
                 model_json_override,
@@ -2262,17 +2243,17 @@ def deserialize_to_file(
                 lower_kind,
                 with_comm=with_comm,
             )
-        else:
-            _deserialize_to_file_pte(
-                model_file,
-                data,
-                model_json_override,
-                do_atomic_virial,
-                lower_kind,
-            )
+        return _deserialize_to_file_pte(
+            model_file,
+            data,
+            model_json_override,
+            do_atomic_virial,
+            lower_kind,
+        )
 
 
-def _graph_symbolic_shapes(lower_kind: str) -> contextlib.AbstractContextManager:
+@contextlib.contextmanager
+def _graph_symbolic_shapes(lower_kind: str, *, aoti: bool = False) -> Iterator[None]:
     """Trace and lower variable-size graphs without specializing to sample sizes.
 
     A single frame and small node sets are valid deployment inputs. In
@@ -2280,10 +2261,51 @@ def _graph_symbolic_shapes(lower_kind: str) -> contextlib.AbstractContextManager
     not become a lower bound on the number of atoms accepted by the archive.
     """
     if lower_kind not in ("graph", CANONICAL_LOWER_KIND):
-        return contextlib.nullcontext()
+        yield
+        return
     from torch.fx.experimental import _config as symbolic_config
 
-    return symbolic_config.patch(backed_size_oblivious=True)
+    from deepmd.pt.utils.compile_compat import (
+        aoti_graph_layout_guards,
+    )
+
+    with (
+        aoti_graph_layout_guards() if aoti else contextlib.nullcontext(),
+        symbolic_config.patch(backed_size_oblivious=True),
+    ):
+        yield
+
+
+class _MeshLower(torch.nn.Module):
+    """Select the spectral or self-only graph from the dynamic mesh axes.
+
+    Both graphs consume the same input layout. The frame mask distinguishes
+    isolated systems from periodic cells on a minimal mesh. The branch uses
+    only shape metadata, so its selection reads no device values.
+    """
+
+    def __init__(
+        self,
+        full: torch.nn.Module,
+        contact: torch.nn.Module,
+        topologies: dict[str, Any],
+        offset: int,
+    ) -> None:
+        super().__init__()
+        self.full = full
+        self.contact = contact
+        self.names = tuple(topologies)
+        self.start = offset
+        self.end = offset + len(flatten_topologies(topologies))
+
+    def forward(self, *args: Any) -> dict[str, torch.Tensor]:
+        fields = unflatten_topologies(self.names, args[self.start : self.end])
+        return torch.cond(
+            fields[PME_MESH].has_spectral_modes(),
+            lambda: self.full(*args),
+            lambda: self.contact(*args),
+            (),
+        )
 
 
 @dataclasses.dataclass
@@ -2291,6 +2313,7 @@ class _TracedLower:
     program: torch.export.ExportedProgram
     metadata: dict
     cuda_profile: CUDAFreezeProfile | None
+    runtime_constant_folding: bool = False
 
 
 def _trace_and_export(
@@ -2300,6 +2323,7 @@ def _trace_and_export(
     do_atomic_virial: bool = False,
     lower_kind: str = "nlist",
     aoti: bool = False,
+    checkpointed: bool = False,
 ) -> _TracedLower:
     """Trace and export under the kernel levels of the deployment target."""
     import deepmd.pt_expt.utils.env as _env
@@ -2316,6 +2340,7 @@ def _trace_and_export(
             lower_kind=lower_kind,
             target_device=target_device,
             aoti=aoti,
+            checkpointed=checkpointed,
         )
 
 
@@ -2325,13 +2350,15 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
 
     Deployment descriptors bind accelerator operators at construction, before
     they move to CPU for fake tracing. Changing their device or the kernel
-    environment cannot unbind those operators. Rebuild only descriptors whose
-    fittings still need a reference, leaving the folded bias and non-persistent
-    vacuum table on the original fitting. Restore the deployment descriptors
-    before tracing so their optimized bindings remain intact.
+    environment cannot unbind those operators. Static FP64 biases use the
+    portable atomic model directly. Other references need an eager CPU
+    descriptor while folding. Tracing retains the deployment bindings.
     """
     from deepmd.dpmodel.atomic_model.dp_atomic_model import (
         DPAtomicModel,
+    )
+    from deepmd.pt_expt.model.vacuum import (
+        uses_fp64_vacuum,
     )
     from deepmd.pt_expt.utils import (
         env,
@@ -2342,6 +2369,7 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
         for module in model.modules()
         if isinstance(module, DPAtomicModel)
         and module.fitting_net.needs_vacuum_descriptor()
+        and not uses_fp64_vacuum(module)
     ]
     if not atomic_models:
         yield
@@ -2356,31 +2384,107 @@ def _cpu_reference_descriptors(model: torch.nn.Module) -> Iterator[None]:
         "DP_TRITON_TRAIN",
         "DP_AMP_INFER",
     )
-    saved_levels = {name: os.environ.get(name) for name in levels}
-    saved_device = env.DEVICE
-    descriptors = []
-    try:
-        env.DEVICE = torch.device("cpu")
-        os.environ.update(dict.fromkeys(levels, "0"))
-        for atomic_model in atomic_models:
-            descriptor = atomic_model.descriptor
-            reference = type(descriptor).deserialize(descriptor.serialize()).eval()
-            # Virtual-spin backbones can disable this route at runtime; that
-            # choice is deliberately absent from the portable descriptor.
-            if not descriptor.uses_graph_lower() and reference.uses_graph_lower():
-                reference.disable_graph_lower()
-            descriptors.append((atomic_model, descriptor))
-            atomic_model.descriptor = reference
-        yield
-    finally:
-        for atomic_model, descriptor in descriptors:
-            atomic_model.descriptor = descriptor
-        env.DEVICE = saved_device
-        for name, value in saved_levels.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+    with _kernel_levels(dict.fromkeys(levels, "0")):
+        saved_device = env.DEVICE
+        originals = []
+        try:
+            env.DEVICE = torch.device("cpu")
+            for atomic_model in atomic_models:
+                descriptor = atomic_model.descriptor
+                reference = type(descriptor).deserialize(descriptor.serialize()).eval()
+                # Virtual-spin backbones can disable this route at runtime; that
+                # choice is deliberately absent from the portable descriptor.
+                if not descriptor.uses_graph_lower() and reference.uses_graph_lower():
+                    reference.disable_graph_lower()
+                originals.append((atomic_model, descriptor))
+                atomic_model.descriptor = reference
+            yield
+        finally:
+            for atomic_model, descriptor in originals:
+                atomic_model.descriptor = descriptor
+            env.DEVICE = saved_device
+
+
+def _validate_graph_export(
+    model: torch.nn.Module,
+    lower_kind: str,
+    *,
+    target_device: torch.device,
+    is_spin: bool,
+    is_native_spin: bool,
+    with_comm_dict: bool,
+) -> CanonicalRoute | None:
+    """Validate graph-form export admission and resolve the compact canonical route.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Deserialized eval-mode model to export.
+    lower_kind : str
+        Concrete lower-forward schema (``"nlist"``, ``"graph"``, or
+        ``CANONICAL_LOWER_KIND``).
+    target_device : torch.device
+        Deployment target device.
+    is_spin : bool
+        Whether the model carries spin degrees of freedom.
+    is_native_spin : bool
+        Whether the model uses the native-spin scheme.
+    with_comm_dict : bool
+        Whether the trace exports the multi-rank with-comm graph variant.
+
+    Returns
+    -------
+    CanonicalRoute or None
+        Resolved compact canonical route for ``CANONICAL_LOWER_KIND``, or
+        ``None`` for ``"graph"`` and ``"nlist"``.
+    """
+    route = _canonical_export_route(
+        model, allow_canonical=lower_kind == CANONICAL_LOWER_KIND, device=target_device
+    )
+    if lower_kind not in ("graph", CANONICAL_LOWER_KIND):
+        return None
+    if is_spin and not is_native_spin:
+        # Only the native spin scheme (NativeSpinEnergyModel: per-local-atom
+        # spin, no virtual atoms) has a graph-lower export. The virtual-atom
+        # scheme (SpinModel / "spin_ener") has no graph-lower implementation
+        # and stays on the dense (nlist) lower.
+        raise NotImplementedError(
+            "graph-form .pt2 export supports only the native spin "
+            "scheme (native_spin); virtual-atom spin models "
+            "export with the dense lower"
+        )
+    if not model_exports_graph_lower(model):
+        raise ValueError(
+            f"{type(model).__name__} does not support lower_kind={lower_kind!r}. "
+            "Use automatic lower selection."
+        )
+    if lower_kind == "graph":
+        if not _supports_graph_export(model):
+            raise NotImplementedError(
+                "graph-form export of a compressed descriptor requires its "
+                "float32 fused graph operator; use lower_kind='nlist' for this model"
+            )
+        if with_comm_dict and not hasattr(
+            model, "forward_lower_graph_exportable_with_comm"
+        ):
+            raise NotImplementedError(
+                f"model {type(model).__name__} has no "
+                "forward_lower_graph_exportable_with_comm; graph-form "
+                "with-comm .pt2 export requires an energy model"
+            )
+        return None
+    if not hasattr(model, "forward_lower_canonical_graph_exportable"):
+        raise NotImplementedError(
+            f"{type(model).__name__} has no compact canonical export interface"
+        )
+    if route is None:
+        raise NotImplementedError(
+            "compact canonical export requires an eligible compressed DPA1 "
+            "or DPA4C energy model, or a graph-lower energy model whose "
+            "descriptor evaluates the compact canonical graph, frozen for "
+            "a CUDA device without frame or atomic parameters"
+        )
+    return route
 
 
 def _trace_and_export_impl(
@@ -2391,6 +2495,7 @@ def _trace_and_export_impl(
     lower_kind: str = "nlist",
     target_device: torch.device,
     aoti: bool = False,
+    checkpointed: bool = False,
 ) -> _TracedLower:
     """Common logic: build model, trace, export.
 
@@ -2420,6 +2525,8 @@ def _trace_and_export_impl(
         Device for which the exported program is compiled after CPU tracing.
     aoti
         Apply descriptor deployment transforms for an AOTInductor package.
+    checkpointed
+        Recompute local activations in the joint energy and force trace.
 
     Returns
     -------
@@ -2427,38 +2534,24 @@ def _trace_and_export_impl(
         The traced program, its deployment metadata and optional CUDA compiler policy.
     """
     import deepmd.pt_expt.utils.env as _env
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
 
-    # Detect spin model. Two schemes share the ``is_spin`` gate below (both
-    # need the spin-only metadata fields — ``ntypes_spin``/``use_spin`` —
-    # and the nlist-lower spin ABI probes), but only the NATIVE scheme
-    # (``native_spin``, ``NativeSpinEnergyModel``)
-    # rides the graph lower: the virtual-atom scheme (``spin_ener``,
-    # ``SpinModel``) doubles the atom count and has no graph-lower
-    # implementation. ``is_native_spin`` distinguishes them at every seam
-    # below (model rebuild, graph rejection, graph sample-input/dynamic-shape
-    # ABI, trace call site).
     spin_scheme = _spin_scheme(data["model"].get("type"))
     is_native_spin = spin_scheme == "native"
     is_spin = spin_scheme is not None
 
-    # 1. Deserialize model on CPU for make_fx tracing.
-    # make_fx with _allow_non_fake_inputs=True keeps real model parameters;
-    # on CUDA the autograd engine requires CUDA streams for those real
-    # tensors during torch.autograd.grad, but proxy-tensor dispatch doesn't
-    # set streams up → assertion failure.  Tracing on CPU avoids this.
-    if is_spin and not is_native_spin:
-        from deepmd.pt_expt.model.spin_model import (
-            SpinModel,
+    # Geometry derivatives are traced with real parameters and fake inputs
+    # on the CPU to keep accelerator streams out of the symbolic graph.
+    model = deserialize_export_model(data["model"])
+    if (
+        lower_kind == "nlist"
+        and model_uses_graph_lower(model)
+        and not model_exports_graph_lower(model)
+        and model.atomic_model.requires_full_neighbor_list()
+    ):
+        raise ValueError(
+            f"{type(model).__name__} requires all neighbors within the cutoff "
+            "and has no graph export interface. Evaluate the .pt checkpoint directly."
         )
-
-        model = SpinModel.deserialize(data["model"])
-    else:
-        # Registry-dispatched (incl. native spin, type "native_spin"): the
-        # pt_expt BaseModel registry returns this backend's torch class.
-        model = BaseModel.deserialize(data["model"])
     if with_comm_dict and not _needs_with_comm_artifact(model, lower_kind):
         raise ValueError(
             f"with_comm_dict=True is unsupported for lower_kind={lower_kind!r}: "
@@ -2502,32 +2595,55 @@ def _trace_and_export_impl(
 
     set_dpa4_export_device(model, target_device)
 
-    if lower_kind == "graph" and not _supports_graph_export(model):
-        raise NotImplementedError(
-            "graph-form export of a compressed descriptor requires its "
-            "float32 fused graph operator; use lower_kind='nlist' for this model"
-        )
+    route = _validate_graph_export(
+        model,
+        lower_kind,
+        target_device=target_device,
+        is_spin=is_spin,
+        is_native_spin=is_native_spin,
+        with_comm_dict=with_comm_dict,
+    )
 
-    # Autotune checkpoint-specific custom-kernel launch tables on the target
-    # GPU before tracing. The model itself remains on CPU for tracing.
+    # Pack canonical weights and autotune checkpoint-specific custom-kernel
+    # launch tables on the target GPU before tracing. The model itself remains
+    # on CPU for tracing.
+    if route is not None and aoti and target_device.type == "cuda":
+        prepare_canonical_weights(model, torch.device("cpu"), route=route)
+    if route is not None and route.uses_fitting_routes:
+        import deepmd.pt_expt.kernels.fitting_routes  # noqa: F401
+    autotune_kind = (
+        "graph" if route is not None and route.evaluator == "graph" else lower_kind
+    )
     from deepmd.pt_expt.kernels.autotune import (
         run_autotune,
     )
 
-    run_autotune(model, target_device, lower_kind)
-
-    # Pack after checkpoint deserialization. The non-persistent buffers become
-    # constants in the CPU trace and move with the exported graph to the
-    # requested AOTI target. The helper leaves every non-DPA4 or reference path
-    # untouched and avoids importing the SeZM Triton implementation for it.
-    _prepare_dpa4_triton_value_path_weights(model, data["model"])
+    run_autotune(model, target_device, autotune_kind)
+    if autotune_kind != CANONICAL_LOWER_KIND:
+        _prepare_dpa4_triton_value_path_weights(model, data["model"])
 
     # 2. Collect metadata
     metadata = _collect_metadata(
         model,
         spin_scheme=spin_scheme,
         lower_kind=lower_kind,
+        canonical_route=route,
     )
+
+    if cuda_profile is not None and route is not None and route.evaluator == "graph":
+        # The private tracing copy selects its own schedule regardless of
+        # the eager policy of the process that requested the freeze.
+        units = [
+            module
+            for module in model.modules()
+            if hasattr(module, "set_export_checkpointing")
+        ]
+        for unit in units:
+            unit.set_export_checkpointing(checkpointed)
+        metadata["checkpoint_units"] = len(units)
+        for module in model.modules():
+            if hasattr(module, "_prepare_canonical_csr"):
+                module._prepare_canonical_csr(target_device)
 
     graph_name = "multi-rank inference graph" if with_comm_dict else "inference graph"
 
@@ -2536,62 +2652,7 @@ def _trace_and_export_impl(
         import math
 
         check_graph_trace_torch_version(model)
-        if is_spin:
-            # Only the native spin scheme (NativeSpinEnergyModel: per-local-atom
-            # spin, no virtual atoms) has a graph-lower export
-            # (forward_lower_graph_exportable, Task 5). The virtual-atom
-            # scheme (SpinModel / "spin_ener") has no graph-lower
-            # implementation at all and stays on the dense (nlist) lower.
-            if not is_native_spin:
-                raise NotImplementedError(
-                    "graph-form .pt2 export supports only the native spin "
-                    "scheme (native_spin); virtual-atom spin models "
-                    "export with the dense lower"
-                )
-        # Defense-in-depth: every production caller (freeze entrypoint,
-        # compress, _resolve_lower_kind auto) gates on model_uses_graph_lower
-        # upstream, but a direct programmatic call with lower_kind="graph"
-        # on a graph-INELIGIBLE model (e.g. set_davg_zero=False dpa2,
-        # use_three_body, or disable_graph_lower()) would otherwise trace a
-        # silently divergent artifact.  Assert the gate at the innermost
-        # layer too.
-        from deepmd.pt_expt.model.graph_lower import (
-            model_uses_graph_lower,
-        )
-
-        if not model_uses_graph_lower(model):
-            raise ValueError(
-                f"lower_kind={lower_kind!r} requested but the model is not "
-                "graph-lower eligible (model_uses_graph_lower() is False: "
-                "check uses_graph_lower() gates such as set_davg_zero, "
-                "compression, use_three_body, disable_graph_lower(), and "
-                "the energy-output requirement); freeze with the default "
-                "lower_kind instead."
-            )
-        if with_comm_dict and not hasattr(
-            model, "forward_lower_graph_exportable_with_comm"
-        ):
-            raise NotImplementedError(
-                f"model {type(model).__name__} has no "
-                "forward_lower_graph_exportable_with_comm; graph-form "
-                "with-comm .pt2 export requires an energy model"
-            )
-        required_method = (
-            "forward_lower_canonical_graph_exportable"
-            if canonical
-            else "forward_lower_graph_exportable"
-        )
-        if not hasattr(model, required_method):
-            raise NotImplementedError(
-                f"model {type(model).__name__} has no {required_method}"
-            )
-        if canonical and metadata["canonical_evaluator"] is None:
-            raise NotImplementedError(
-                "compact canonical export requires an eligible compressed DPA1 "
-                "or DPA4C energy model, or a graph-lower energy model whose "
-                "descriptor evaluates the compact canonical graph, frozen for "
-                "a CUDA device without frame or atomic parameters"
-            )
+        mesh_lower = None
 
         # Trace-time sizes must be pairwise-distinct AND avoid every static
         # model dim (dim_fparam / dim_aparam / parameter dims): make_fx's
@@ -2646,6 +2707,16 @@ def _trace_and_export_impl(
             ),
             next_safe_prime(3, _forbidden | {nframes_sample, nloc_sample}),
         )
+        # The global count is an independent device input. Use a distinct
+        # sample so tracing cannot alias it with local or halo-inclusive counts.
+        count_inputs = {}
+        if metadata.get("graph_reads_n_global"):
+            count_inputs["n_global"] = torch.full(
+                (1 if with_comm_dict else nframes_sample,),
+                nloc_sample + 1,
+                dtype=torch.int64,
+                device="cpu",
+            )
         log.info("Tracing the %s...", graph_name)
         log.debug("Tracing the lower graph on CPU (make_fx).")
         if canonical:
@@ -2657,6 +2728,14 @@ def _trace_and_export_impl(
             # The compact lower of a model with further message-passing blocks
             # reads the border plan of a decomposed frame.
             want_border = bool(model.atomic_model.has_message_passing_across_ranks())
+            if want_border:
+                # Register the border-exchange operator's fake and autograd
+                # metadata before the canonical trace reaches it.
+                from deepmd.pt_expt.utils.comm import (
+                    ensure_comm_registered,
+                )
+
+                ensure_comm_registered()
             # The compact lower of a model that reads its charge/spin
             # condition as an input takes it after the graph and the moment.
             want_charge_spin = model.get_dim_chg_spin() > 0
@@ -2686,6 +2765,7 @@ def _trace_and_export_impl(
                 *sample_inputs[:graph_count],
                 **dict(zip(names, sample_inputs[graph_count:], strict=True)),
                 do_atomic_virial=do_atomic_virial,
+                **count_inputs,
                 tracing_mode="symbolic",
                 _allow_non_fake_inputs=True,
             )
@@ -2738,6 +2818,7 @@ def _trace_and_export_impl(
             traced = model.forward_lower_graph_exportable_with_comm(
                 *sample_inputs,
                 do_atomic_virial=do_atomic_virial,
+                **count_inputs,
                 tracing_mode="symbolic",
                 _allow_non_fake_inputs=True,
             )
@@ -2807,21 +2888,39 @@ def _trace_and_export_impl(
                     **border,
                     do_atomic_virial=do_atomic_virial,
                     destination_sorted=True,
+                    **count_inputs,
                     tracing_mode="symbolic",
                     _allow_non_fake_inputs=True,
                 )
             else:
-                traced = model.forward_lower_graph_exportable(
-                    *sample_inputs[:10],
-                    fparam=sample_inputs[10],
-                    aparam=sample_inputs[11],
-                    do_atomic_virial=do_atomic_virial,
-                    charge_spin=sample_inputs[12],
-                    destination_sorted=True,
-                    topologies=topologies,
-                    tracing_mode="symbolic",
-                    _allow_non_fake_inputs=True,
-                )
+
+                def trace_graph(inputs: dict[str, Any]) -> torch.fx.GraphModule:
+                    return model.forward_lower_graph_exportable(
+                        *sample_inputs[:10],
+                        fparam=sample_inputs[10],
+                        aparam=sample_inputs[11],
+                        do_atomic_virial=do_atomic_virial,
+                        charge_spin=sample_inputs[12],
+                        destination_sorted=True,
+                        topologies=inputs,
+                        **count_inputs,
+                        tracing_mode="symbolic",
+                        _allow_non_fake_inputs=True,
+                    )
+
+                traced = trace_graph(topologies)
+                if PME_MESH in topologies:
+                    mesh = topologies[PME_MESH]
+                    minimal = dataclasses.replace(
+                        mesh,
+                        mode_1=mesh.mode_1[:2],
+                        mode_2=mesh.mode_2[:2],
+                        mode_3=mesh.mode_3[:2],
+                    )
+                    contact = trace_graph({**topologies, PME_MESH: minimal})
+                    mesh_lower = _MeshLower(
+                        traced, contact, topologies, len(sample_inputs)
+                    )
             dynamic_shapes = _build_graph_dynamic_shapes(
                 *sample_inputs,
                 is_native_spin=is_native_spin,
@@ -2829,7 +2928,13 @@ def _trace_and_export_impl(
                 topology_names=tuple(topologies),
             )
             sample_inputs = (*sample_inputs, *flatten_topologies(topologies))
+        if count_inputs:
+            sample_inputs = (*sample_inputs, count_inputs["n_global"])
+            dynamic_shapes = (*dynamic_shapes, dynamic_shapes[1])
         metadata["output_keys"] = traced_output_keys(traced)
+        if mesh_lower is not None:
+            traced = mesh_lower
+            dynamic_shapes = (dynamic_shapes,)
         log.info("Exporting the %s...", graph_name)
         log.debug("Exporting the traced graph (torch.export).")
         exported = torch.export.export(
@@ -2846,7 +2951,9 @@ def _trace_and_export_impl(
         # ``aten._assert_scalar`` nodes. Replacing each condition with ``True``
         # preserves graph structure while allowing the AOTI artifact to
         # generalise across edge counts.
-        _strip_shape_assertions(exported.graph_module)
+        for module in exported.graph_module.modules():
+            if isinstance(module, torch.fx.GraphModule):
+                _strip_shape_assertions(module)
 
         # A destination-major descriptor never reads the source permutation:
         # only message passing and the magnetic cotangent do. Recording what
@@ -2865,7 +2972,14 @@ def _trace_and_export_impl(
         # conversion hub builds the carry-all graph at its exact (tight) edge
         # count and feeds it straight through.
 
-        return _TracedLower(exported, metadata, cuda_profile)
+        return _TracedLower(
+            exported,
+            metadata,
+            cuda_profile,
+            runtime_constant_folding=bool(
+                route is not None and route.runtime_constant_folding
+            ),
+        )
 
     # 3. Create sample inputs on CPU for tracing
     # torch.export's duck-sizing unifies dimensions with the same sample value,
@@ -3067,10 +3181,20 @@ def _trace_and_export_impl(
     return _TracedLower(exported, metadata, cuda_profile)
 
 
-def _archive_model_json(data: dict, override: dict | None) -> str:
-    """Encode the portable model embedded alongside the traced program."""
-    model = model_to_array_records(data if override is None else override)
-    return json.dumps(model, separators=(",", ":"))
+def _archive_extra_files(
+    data: dict, override: dict | None, metadata: dict
+) -> tuple[dict[str, str], list[str]]:
+    """Encode the portable snapshot and return the method keys stored alongside it."""
+    snapshot = data if override is None else override
+    keys = model_citation_keys(snapshot["model"])
+    files = {
+        "metadata.json": json.dumps({**metadata, "citation_keys": keys}),
+        "model_def_script.json": json.dumps(data.get("model_def_script") or {}),
+        "model.json": json.dumps(
+            model_to_array_records(snapshot), separators=(",", ":")
+        ),
+    }
+    return files, keys
 
 
 def _deserialize_to_file_pte(
@@ -3079,7 +3203,7 @@ def _deserialize_to_file_pte(
     model_json_override: dict | None = None,
     do_atomic_virial: bool = False,
     lower_kind: str = "nlist",
-) -> None:
+) -> list[str]:
     """Deserialize a dictionary to a .pte model file."""
     lower = _trace_and_export(
         data,
@@ -3087,14 +3211,9 @@ def _deserialize_to_file_pte(
         lower_kind=lower_kind,
     )
 
-    model_def_script = data.get("model_def_script") or {}
-    extra_files = {
-        "metadata.json": json.dumps(lower.metadata),
-        "model_def_script.json": json.dumps(model_def_script),
-        "model.json": _archive_model_json(data, model_json_override),
-    }
-
+    extra_files, keys = _archive_extra_files(data, model_json_override, lower.metadata)
     torch.export.save(lower.program, model_file, extra_files=extra_files)
+    return keys
 
 
 def _charge_state_descriptor(data: dict, metadata: dict) -> Any | None:
@@ -3128,11 +3247,7 @@ def _charge_state_descriptor(data: dict, metadata: dict) -> Any | None:
     if not metadata["has_chg_spin_ebd"] or metadata["dim_chg_spin"] != 0:
         return None
 
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-
-    model = BaseModel.deserialize(data["model"])
+    model = deserialize_export_model(data["model"])
     # A bridged composition carries its charge state in its learned part.
     parts = model.atomic_model.fused_decomposition()
     descriptor = None if parts is None else parts[0].descriptor
@@ -3173,11 +3288,7 @@ def _charge_state_long_range(data: dict, metadata: dict) -> Any | None:
     if not metadata.get("topologies"):
         return None
 
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-
-    model = BaseModel.deserialize(data["model"])
+    model = deserialize_export_model(data["model"])
     parts = model.atomic_model.fused_decomposition()
     long_range = None if parts is None else parts[0].long_range
     if long_range is None or not long_range.charge_state_constants():
@@ -3224,11 +3335,9 @@ def _match_charge_state_constants(
 ) -> list[str]:
     """Name, per fold output, the constant of ``exported`` it replaces.
 
-    A compressed charge-conditioned descriptor carries its frame condition in
-    four of its frozen tables, which reach a compiled lower as lifted
-    constants. A deployment can therefore serve any charge state by rebuilding
-    those four once, when the state becomes known, and writing them over the
-    corresponding constants.
+    A compressed charge-conditioned descriptor stores the frame condition
+    in four frozen tables and any descriptor-owned state tensors. Deployment
+    rebuilds these lifted constants once for the requested state.
 
     The result is positional: entry ``i`` names the constant that output ``i``
     of the fold replaces, so a consumer writes the outputs back without
@@ -3242,10 +3351,10 @@ def _match_charge_state_constants(
     descriptor's own artifacts, and an artifact matching anything other than
     exactly one constant is an error rather than a guess.
 
-    Each exported lower lifts its constants independently, so the names hold
-    only for the lower they were resolved against. Only a compressed DPA4C
-    descriptor folds a charge state, and that family never carries message
-    passing across ranks, so an archive with a fold holds exactly one lower.
+    The constant names belong to the exported lower. Compressed DPA4C
+    models use one lower for both local and distributed graphs. A model
+    with further interaction blocks reads the border plan through that
+    same interface.
 
     Parameters
     ----------
@@ -3270,7 +3379,7 @@ def _match_charge_state_constants(
         If an artifact does not match exactly one lifted constant.
     """
     from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
-        CHARGE_STATE_ARTIFACTS,
+        charge_state_artifact_names,
     )
 
     lifted = {
@@ -3280,7 +3389,7 @@ def _match_charge_state_constants(
     }
     artifacts = [
         (name, getattr(descriptor, f"compress_{name}"))
-        for name in CHARGE_STATE_ARTIFACTS
+        for name in charge_state_artifact_names(descriptor)
     ]
     if long_range is not None:
         artifacts += [
@@ -3379,6 +3488,65 @@ def _compile_charge_state_fold(
             return archive.read()
 
 
+def _canonical_workspace(
+    path: str, inputs: tuple[torch.Tensor, ...]
+) -> tuple[int, int]:
+    """Estimate bytes per node and edge from the compiled CUDA schedule.
+
+    Both samples keep the exporter's node set, conditioning and single-domain
+    border plan. The sparse sample has just the two masked guard slots. The
+    difference to the physical graph estimates the edge contribution. The
+    peak includes outputs and operator scratch, but excludes caller-owned
+    inputs and the constants of the warmed runner.
+    """
+    import math
+
+    from torch._inductor import (
+        aoti_load_package,
+    )
+
+    runner = aoti_load_package(path, run_single_threaded=True)
+    device = inputs[0].device
+    source, vector, dst_ptr, src_ptr, order = inputs[3:8]
+    sparse = (
+        *inputs[:3],
+        torch.zeros_like(source[:2]),
+        torch.zeros_like(vector[:2]),
+        torch.zeros_like(dst_ptr),
+        torch.zeros_like(src_ptr),
+        torch.arange(2, dtype=order.dtype, device=device),
+        *inputs[8:],
+    )
+
+    def peak(sample: tuple[torch.Tensor, ...]) -> int:
+        torch.cuda.reset_peak_memory_stats(device)
+        baseline = torch.cuda.memory_allocated(device)
+        runner(*sample)
+        return torch.cuda.max_memory_allocated(device) - baseline
+
+    runner(*sparse)
+    node_peak = peak(sparse)
+    edge_peak = peak(inputs) - node_peak
+    # Include headroom for allocator rounding and shape-dependent workspace.
+    return (
+        math.ceil(1.1 * node_peak / inputs[0].shape[0]),
+        math.ceil(1.1 * max(edge_peak, 0) / (source.shape[0] - 2)),
+    )
+
+
+def _halo_schedule(program: torch.export.ExportedProgram) -> list[str]:
+    """Return the ordered forward and reverse halo calls of the joint trace."""
+    exchanges = {
+        "deepmd.border_exchange.default",
+        "deepmd.border_exchange_backward.default",
+    }
+    return [
+        str(node.target)
+        for node in program.graph.nodes
+        if node.op == "call_function" and str(node.target) in exchanges
+    ]
+
+
 def _deserialize_to_file_pt2(
     model_file: str,
     data: dict,
@@ -3387,33 +3555,14 @@ def _deserialize_to_file_pt2(
     lower_kind: str = "nlist",
     *,
     with_comm: bool = True,
-) -> None:
-    """Deserialize a dictionary to a .pt2 model file (AOTInductor).
+) -> list[str]:
+    """Compile the primary AOTInductor program and embed its deployment metadata.
 
-    Uses torch._inductor.aoti_compile_and_package to compile the exported
-    program into a .pt2 package (ZIP archive with compiled shared libraries),
-    then embeds metadata into the archive.
-
-    For models whose descriptor reports
-    ``has_message_passing_across_ranks() == True`` (DPA2, DPA3 with
-    ``use_loc_mapping=False``, or hybrids wrapping such children),
-    compiles a SECOND ``with-comm`` artifact when ``with_comm`` is True and
-    packs it alongside the regular one. The ``with-comm`` variant accepts
-    comm-dict tensors as additional positional inputs and drives MPI
-    ghost-atom exchange via ``deepmd_export::border_op``. The C++
-    ``DeepPotPTExpt`` loader picks the artifact based on the LAMMPS rank
-    count at runtime.
-
-    Layout inside the .pt2 ZIP (PyTorch 2.11 strict layout):
-        regular   →  artifact at ``model/`` (AOTInductor's own layout)
-        with-comm →  ``model/extra/forward_lower_with_comm.pt2`` (nested ZIP)
-        metadata  →  ``model/extra/metadata.json`` with
-                     ``has_comm_artifact`` flag. The C++ reader matches
-                     by ``/``-delimited suffix so the legacy root-level
-                     ``extra/`` layout still loads.
-
-    Old .pt2 files (pre-this-change) lack ``has_comm_artifact`` so the
-    C++ loader must default to ``False`` when the field is missing.
+    A model with message passing between ranks can carry a second program
+    that exchanges ghost features through the MPI border operator. A canonical
+    model with checkpointable units can carry a lower with local activation
+    recomputation. The two memory schedules share their inputs, outputs and
+    halo calls. The planner chooses between them by their measured workspace.
     """
     import os
     import tempfile
@@ -3465,14 +3614,17 @@ def _deserialize_to_file_pt2(
         build_inductor_compile_options,
         patch_aoti_int_array_cache,
         patch_inductor_force_int64_indexing,
+        patch_inductor_reduction_reloads,
         patch_inductor_stable_sort_fallback,
     )
 
     # Force int64 tensor indexing so the flattened index of a large
     # data-dependent tensor never wraps past 2**31 into an illegal address,
-    # and keep the compact edge counts of per-block cutoffs unbounded.
+    # synchronize cross-warp reduction reloads, and keep the compact edge
+    # counts of per-block cutoffs unbounded.
     patch_aoti_int_array_cache()
     patch_inductor_force_int64_indexing()
+    patch_inductor_reduction_reloads()
     patch_inductor_stable_sort_fallback()
     # The AOTInductor freeze must use the same Inductor lockdown as the
     # pt-backend compile -- most importantly ``triton.max_tiles = 1``, which
@@ -3500,8 +3652,17 @@ def _deserialize_to_file_pt2(
         and charge_state_descriptor is not None
     ):
         lower_configs["cpp.simdlen"] = 1
-    if metadata.get("canonical_evaluator") in ("dpa1", "dpa4c"):
+    if lower.runtime_constant_folding:
         lower_configs["aot_inductor.use_runtime_constant_folding"] = True
+    if (
+        metadata.get("checkpoint_units", 0) > 1
+        and lower.cuda_profile == CUDAFreezeProfile()
+    ):
+        # In the default profile, keep a frame-condition load and cast
+        # together. Materializing the cast makes Inductor's stride analysis
+        # infer at least two frames for a column selection. A descriptor's
+        # explicit realization budget takes precedence to bound edge storage.
+        lower_configs["realize_opcount_threshold"] = 2
     if charge_state_descriptor is not None:
         long_range = _charge_state_long_range(data, metadata)
         metadata["charge_state_constants"] = _match_charge_state_constants(
@@ -3512,8 +3673,55 @@ def _deserialize_to_file_pt2(
         "This typically takes several minutes.",
         _env.DEVICE,
     )
-    with _graph_symbolic_shapes(lower_kind):
-        compile_lower_package(lower.program, model_file, lower_configs)
+    with (
+        pt2_package_path(model_file) as package,
+        _graph_symbolic_shapes(lower_kind, aoti=True),
+    ):
+        compile_lower_package(lower.program, package, lower_configs)
+
+    checkpoint_bytes: bytes | None = None
+    if metadata.pop("checkpoint_units", 0) > 1 and charge_state_descriptor is None:
+        checkpoint = _trace_and_export(
+            data,
+            do_atomic_virial=do_atomic_virial,
+            lower_kind=lower_kind,
+            aoti=True,
+            checkpointed=True,
+        )
+        if (
+            checkpoint.program.graph_signature.user_inputs
+            != lower.program.graph_signature.user_inputs
+            or checkpoint.metadata["output_keys"] != metadata["output_keys"]
+            or _halo_schedule(checkpoint.program) != _halo_schedule(lower.program)
+        ):
+            raise RuntimeError(
+                "activation recomputation changed the canonical inputs, outputs "
+                "or halo exchange schedule"
+            )
+        # Inductor's freezing pass merges repeated operations. The scheduler's
+        # dead-code pass drops the lifetime records of unused auxiliary outputs
+        # even though a multi-output custom operator always allocates them.
+        # Retaining those records emits an immediate release in the C++ wrapper.
+        # FX dead-code elimination still removes unused computations.
+        options = {**lower_configs, "freezing": False, "use_dce": False}
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _graph_symbolic_shapes(lower_kind, aoti=True),
+        ):
+            path = os.path.join(td, "model.pt2")
+            compile_lower_package(checkpoint.program, path, options)
+            inputs = lower.program.example_inputs[0]
+            standard_node, standard_edge = _canonical_workspace(model_file, inputs)
+            checkpoint_node, checkpoint_edge = _canonical_workspace(path, inputs)
+            if checkpoint_node < standard_node or checkpoint_edge < standard_edge:
+                metadata["canonical_checkpoint"] = {
+                    "standard_bytes_per_node": standard_node,
+                    "standard_bytes_per_edge": standard_edge,
+                    "checkpoint_bytes_per_node": checkpoint_node,
+                    "checkpoint_bytes_per_edge": checkpoint_edge,
+                }
+                with open(path, "rb") as archive:
+                    checkpoint_bytes = archive.read()
 
     # Charge-state fold. Present only for a compressed charge-conditioned
     # descriptor, whose frozen tables the deployment rebuilds once when the
@@ -3550,35 +3758,27 @@ def _deserialize_to_file_pt2(
             "This may take several more minutes.",
             _env.DEVICE,
         )
-        with tempfile.TemporaryDirectory() as td, _graph_symbolic_shapes(lower_kind):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            _graph_symbolic_shapes(lower_kind, aoti=True),
+        ):
             wc_path = os.path.join(td, "forward_lower_with_comm.pt2")
             compile_lower_package(comm_lower.program, wc_path, aoti_configs)
             with open(wc_path, "rb") as f:
                 with_comm_bytes = f.read()
 
-    # Embed metadata + supplementary files into the .pt2 ZIP archive.
-    # Entries are placed under ``model/extra/`` so the strict PyTorch
-    # 2.11 ``load_pt2`` loader accepts the archive without emitting the
-    # "outdated pt2 file" fallback warning.  See the module-level
-    # comment on ``PT2_EXTRA_PREFIX`` for the rationale.  The C++ reader
-    # (``commonPTExpt.h::read_zip_entry``) accepts both the legacy
-    # root-level ``extra/`` layout and the new ``model/extra/`` layout
-    # via suffix matching, so the with-comm artifact moves with the
-    # rest.
-    model_def_script = data.get("model_def_script") or {}
+    extra_files, keys = _archive_extra_files(data, model_json_override, metadata)
     with zipfile.ZipFile(model_file, "a") as zf:
-        zf.writestr(PT2_EXTRA_PREFIX + "metadata.json", json.dumps(metadata))
-        zf.writestr(
-            PT2_EXTRA_PREFIX + "model_def_script.json",
-            json.dumps(model_def_script),
-        )
-        zf.writestr(
-            PT2_EXTRA_PREFIX + "model.json",
-            _archive_model_json(data, model_json_override),
-        )
+        for name, content in extra_files.items():
+            zf.writestr(PT2_EXTRA_PREFIX + name, content)
         if with_comm_bytes is not None:
             zf.writestr(
-                PT2_EXTRA_PREFIX + "forward_lower_with_comm.pt2", with_comm_bytes
+                PT2_BINARY_PREFIX + "forward_lower_with_comm.pt2", with_comm_bytes
+            )
+        if checkpoint_bytes is not None:
+            zf.writestr(
+                PT2_BINARY_PREFIX + "forward_lower_checkpointed.pt2", checkpoint_bytes
             )
         if charge_state_bytes is not None:
-            zf.writestr(PT2_EXTRA_PREFIX + "charge_state.pt2", charge_state_bytes)
+            zf.writestr(PT2_BINARY_PREFIX + "charge_state.pt2", charge_state_bytes)
+    return keys

@@ -14,11 +14,11 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.fitting.base_fitting import (
     BaseFitting,
 )
-from deepmd.pt_expt.utils.env import (
-    DEVICE,
-)
 from deepmd.pt_expt.utils.expert_route import (  # noqa: F401
     ConditionRouter,
+)
+from deepmd.pt_expt.utils.network import (
+    NativeLayer,
 )
 
 
@@ -46,156 +46,104 @@ class ExpertFittingParameters:
             parameter.requires_grad_(trainable)
 
 
+class SharesInvarParams:
+    """Share a compatible invariant network and its input statistics across tasks."""
+
+    def _check_shared_fitting(self, base: Any) -> None:
+        """Check the input partition and the realized network before any mutation."""
+        if type(self) is not type(base):
+            raise TypeError("Parameter sharing requires fitting nets of the same type.")
+        # Equal total input widths can hide incompatible feature boundaries.
+        for name in (
+            "dim_descrpt",
+            "numb_fparam",
+            "numb_aparam",
+            "use_aparam_as_mask",
+            "dim_case_embd",
+            "mixed_types",
+            "ntypes",
+            "type_map",
+            "activation_function",
+            "moe",
+        ):
+            value, expected = getattr(self, name), getattr(base, name)
+            if value != expected:
+                raise ValueError(
+                    f"Shared fitting networks require matching {name}, "
+                    f"got {value!r} and {expected!r}."
+                )
+
+        def layout(net: torch.nn.Module) -> tuple:
+            layers = tuple(
+                (layer.activation_function, layer.resnet)
+                for layer in net.modules()
+                if isinstance(layer, NativeLayer)
+            )
+            weights = {
+                name: (p.shape, p.dtype, p.requires_grad)
+                for name, p in net.state_dict(keep_vars=True).items()
+            }
+            return layers, weights
+
+        if layout(self.nets) != layout(base.nets):
+            raise ValueError(
+                "Shared fitting networks require matching layer operations, "
+                "parameter names, shapes, precisions and trainability."
+            )
+
+    def _share_input_stats(
+        self, base: Any, name: str, model_prob: float, protection: float, resume: bool
+    ) -> None:
+        """Merge one family of input statistics and bind its shared buffers."""
+        avg = getattr(base, f"{name}_avg")
+        if avg is None:
+            return
+        inv_std = getattr(base, f"{name}_inv_std")
+        if not resume:
+            base_stats = base.get_param_stats().get(name)
+            local_stats = self.get_param_stats().get(name)
+            if base_stats and local_stats:
+                merged = [
+                    global_stat + local_stat * model_prob
+                    for global_stat, local_stat in zip(
+                        base_stats, local_stats, strict=True
+                    )
+                ]
+                mean = [s.compute_avg() for s in merged]
+                std = np.array(
+                    [s.compute_std(protection=protection) for s in merged],
+                    dtype=np.float64,
+                )
+                avg.copy_(avg.new_tensor(mean))
+                inv_std.copy_(inv_std.new_tensor(1.0 / std))
+                base._param_stats[name] = merged
+        setattr(self, f"{name}_avg", avg)
+        setattr(self, f"{name}_inv_std", inv_std)
+
+    def share_params(
+        self,
+        base_class: Any,
+        shared_level: int,
+        model_prob: float = 1.0,
+        protection: float = 1e-2,
+        resume: bool = False,
+    ) -> None:
+        """Share fitting maps, the expert router and input statistics.
+
+        Each task retains its biases, case code, exclusions, default conditions
+        and expert increments. A restart reuses the merged statistics.
+        """
+        if shared_level != 0:
+            raise NotImplementedError("Invariant fitting supports only shared_level=0.")
+        self._check_shared_fitting(base_class)
+        for name in ("fparam", "aparam"):
+            self._share_input_stats(base_class, name, model_prob, protection, resume)
+        self.nets = base_class.nets
+        if self.has_expert_router():
+            self.expert_router = base_class.expert_router
+
+
 @BaseFitting.register("invar")
 @torch_module
-class InvarFitting(ExpertFittingParameters, InvarFittingDP):
-    def share_params(
-        self,
-        base_class: Any,
-        shared_level: int,
-        model_prob: float = 1.0,
-        protection: float = 1e-2,
-        resume: bool = False,
-    ) -> None:
-        """Share parameters with base_class for multi-task training.
-
-        Level 0: share all sub-modules and buffers except bias_atom_e
-        and case_embd.  When not resuming, fparam/aparam statistics are
-        merged using probability-weighted averaging (matching PT).  The task
-        increments and the task embedding of the MoE stay with the
-        branch, so every branch is a task of the shared network.
-        """
-        assert self.__class__ == base_class.__class__, (
-            "Only fitting nets of the same type can share params!"
-        )
-        if shared_level == 0:
-            # --- weighted fparam stat merging ---
-            if self.numb_fparam > 0:
-                if not resume:
-                    base_stats = base_class.get_param_stats().get("fparam", [])
-                    self_stats = self.get_param_stats().get("fparam", [])
-                    if base_stats and self_stats:
-                        assert len(base_stats) == self.numb_fparam
-                        merged = [
-                            base_stats[ii] + self_stats[ii] * model_prob
-                            for ii in range(self.numb_fparam)
-                        ]
-                        fparam_avg = np.array(
-                            [s.compute_avg() for s in merged], dtype=np.float64
-                        )
-                        fparam_std = np.array(
-                            [s.compute_std(protection=protection) for s in merged],
-                            dtype=np.float64,
-                        )
-                        fparam_inv_std = 1.0 / fparam_std
-                        base_class.fparam_avg.copy_(
-                            torch.tensor(
-                                fparam_avg,
-                                device=DEVICE,
-                                dtype=base_class.fparam_avg.dtype,
-                            )
-                        )
-                        base_class.fparam_inv_std.copy_(
-                            torch.tensor(
-                                fparam_inv_std,
-                                device=DEVICE,
-                                dtype=base_class.fparam_inv_std.dtype,
-                            )
-                        )
-                        # update stored stats so chained share_params works
-                        base_class._param_stats["fparam"] = merged
-                self._buffers["fparam_avg"] = base_class._buffers["fparam_avg"]
-                self._buffers["fparam_inv_std"] = base_class._buffers["fparam_inv_std"]
-
-            # --- weighted aparam stat merging ---
-            if self.numb_aparam > 0:
-                if not resume:
-                    base_stats = base_class.get_param_stats().get("aparam", [])
-                    self_stats = self.get_param_stats().get("aparam", [])
-                    if base_stats and self_stats:
-                        assert len(base_stats) == self.numb_aparam
-                        merged = [
-                            base_stats[ii] + self_stats[ii] * model_prob
-                            for ii in range(self.numb_aparam)
-                        ]
-                        aparam_avg = np.array(
-                            [s.compute_avg() for s in merged], dtype=np.float64
-                        )
-                        aparam_std = np.array(
-                            [s.compute_std(protection=protection) for s in merged],
-                            dtype=np.float64,
-                        )
-                        aparam_inv_std = 1.0 / aparam_std
-                        base_class.aparam_avg.copy_(
-                            torch.tensor(
-                                aparam_avg,
-                                device=DEVICE,
-                                dtype=base_class.aparam_avg.dtype,
-                            )
-                        )
-                        base_class.aparam_inv_std.copy_(
-                            torch.tensor(
-                                aparam_inv_std,
-                                device=DEVICE,
-                                dtype=base_class.aparam_inv_std.dtype,
-                            )
-                        )
-                        base_class._param_stats["aparam"] = merged
-                self._buffers["aparam_avg"] = base_class._buffers["aparam_avg"]
-                self._buffers["aparam_inv_std"] = base_class._buffers["aparam_inv_std"]
-
-            # --- share modules and remaining buffers ---
-            for item in list(self._modules):
-                if item in ("bias_atom_e", "case_embd", "task_weight", "task_bias"):
-                    continue
-                self._modules[item] = base_class._modules[item]
-            for item in list(self._buffers):
-                if item in (
-                    "bias_atom_e",
-                    "case_embd",
-                    "fparam_avg",
-                    "fparam_inv_std",
-                    "aparam_avg",
-                    "aparam_inv_std",
-                ):
-                    continue
-                self._buffers[item] = base_class._buffers[item]
-        else:
-            raise NotImplementedError
-
-
-class SharesInvarParams:
-    """Parameter sharing of a fitting network built from the InvarFitting layers.
-
-    The energy fitting networks are auto-wrapped dpmodel classes rather than
-    subclasses of :class:`InvarFitting`, while holding the same layers,
-    statistics and biases, so they share parameters by its implementation.
-    """
-
-    def share_params(
-        self,
-        base_class: Any,
-        shared_level: int,
-        model_prob: float = 1.0,
-        protection: float = 1e-2,
-        resume: bool = False,
-    ) -> None:
-        """Share parameters with ``base_class`` for multi-task training.
-
-        Parameters
-        ----------
-        base_class : BaseFitting
-            Fitting network of the same class that owns the shared parameters.
-        shared_level : int
-            Sharing level; only level 0 is implemented (see
-            :meth:`InvarFitting.share_params`).
-        model_prob : float
-            Branch probability, which weights the merged input statistics.
-        protection : float
-            Lower bound of a merged standard deviation.
-        resume : bool
-            Whether the run resumes, which keeps the statistics as they are.
-        """
-        InvarFitting.share_params(
-            self, base_class, shared_level, model_prob, protection, resume
-        )
+class InvarFitting(SharesInvarParams, ExpertFittingParameters, InvarFittingDP):
+    pass

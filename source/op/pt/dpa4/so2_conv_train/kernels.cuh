@@ -14,7 +14,8 @@
 
 #include <type_traits>
 
-#include "../sezm_types.cuh"
+#include "../sezm_mixer_layout.cuh"
+#include "../sezm_train_rows.cuh"
 
 namespace dpa4_sezm_kernels {
 
@@ -60,11 +61,9 @@ __device__ __forceinline__ acc_t sigmoid_a(acc_t x) {
 // decimal digits in both, which no later promotion recovers, while the tensor
 // itself is (E, F) scalars -- negligible next to the (E, F, ROW) surfaces.
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
 template <typename scalar_t, int L, int RANK, int TE>
 __global__ void so2_value_fwd_kernel(
-    const scalar_t* __restrict__ x,
-    const long* __restrict__ src,
+    RotationRows<scalar_t> x,
     const scalar_t* __restrict__ wig,
     const scalar_t* __restrict__ kc,
     const scalar_t* __restrict__ cb,
@@ -79,8 +78,6 @@ __global__ void so2_value_fwd_kernel(
     scalar_t* __restrict__ u_final,
     typename acc_type<scalar_t>::type* __restrict__ alpha_out,
     long n_edge,
-    long x_sn,
-    long x_sd,
     int cf,
     int n_focus,
     int n_gated,
@@ -134,13 +131,21 @@ __global__ void so2_value_fwd_kernel(
       }
       continue;
     }
-    const long s = src[edge];
-    const scalar_t* xb = x + s * x_sn + c;
     const scalar_t* db = wig + edge * NW;
     acc_t xr[DIM];
+    // The resident forward and both rotation derivatives use the same
+    // working-precision endpoint sum before promotion to the accumulator.
+    const auto gather = [&](const auto& rows) {
+      const auto channel = rows.channel(edge, c);
 #pragma unroll
-    for (int r = 0; r < DIM; ++r) {
-      xr[r] = (acc_t)xb[r * x_sd];
+      for (int r = 0; r < DIM; ++r) {
+        xr[r] = (acc_t)channel[r];
+      }
+    };
+    if (x.destination.data) {
+      gather(x);
+    } else {
+      gather(x.source);
     }
     acc_t xl[RED];
 #pragma unroll
@@ -180,54 +185,8 @@ __global__ void so2_value_fwd_kernel(
       for (int t = 0; t < RANK; ++t) {
         cbv[t] = (acc_t)cb[t * (long)c_wide + c];
       }
-      const scalar_t* kb = kc + edge * (long)(NS0 * NS0 + L * L) * RANK;
-#pragma unroll
-      for (int o = 0; o < NS0; ++o) {
-        acc_t acc = 0;
-#pragma unroll
-        for (int i = 0; i < NS0; ++i) {
-          if (RANK == 1) {
-            acc += (acc_t)kb[i * NS0 + o] * xl[i];
-          } else {
-            acc_t keff = 0;
-#pragma unroll
-            for (int t = 0; t < RANK; ++t) {
-              keff += (acc_t)kb[(i * NS0 + o) * RANK + t] * cbv[t];
-            }
-            acc += keff * xl[i];
-          }
-        }
-        if (RANK == 1) {
-          acc *= cbv[0];
-        }
-        ub[o * cf] = acc;
-      }
-#pragma unroll
-      for (int o = 0; o < L; ++o) {
-        acc_t an = 0, aq = 0;
-#pragma unroll
-        for (int i = 0; i < L; ++i) {
-          if (RANK == 1) {
-            const acc_t k = (acc_t)kb[NS0 * NS0 + i * L + o];
-            an += k * xl[NS0 + i];
-            aq += k * xl[NS0 + L + i];
-          } else {
-            acc_t keff = 0;
-#pragma unroll
-            for (int t = 0; t < RANK; ++t) {
-              keff += (acc_t)kb[(NS0 * NS0 + i * L + o) * RANK + t] * cbv[t];
-            }
-            an += keff * xl[NS0 + i];
-            aq += keff * xl[NS0 + L + i];
-          }
-        }
-        if (RANK == 1) {
-          an *= cbv[0];
-          aq *= cbv[0];
-        }
-        ub[(NS0 + o) * cf] = an;
-        ub[(NS0 + L + o) * cf] = aq;
-      }
+      const scalar_t* kb = kc + edge * (long)compact_columns(L, RANK);
+      degree_mix_rows<false, scalar_t, L, RANK>(xl, kb, cbv, ub, cf);
     }
   }
   __syncthreads();
@@ -497,8 +456,7 @@ __global__ void so2_value_fwd_kernel(
 // cudaGetLastError at the caller.
 // ---------------------------------------------------------------------------
 template <typename scalar_t, int L>
-cudaError_t launch_so2_value_fwd(const scalar_t* x,
-                                 const long* src,
+cudaError_t launch_so2_value_fwd(RotationRows<scalar_t> x,
                                  const scalar_t* wig,
                                  const scalar_t* kc,
                                  const scalar_t* cb,
@@ -513,8 +471,6 @@ cudaError_t launch_so2_value_fwd(const scalar_t* x,
                                  scalar_t* u_final,
                                  typename acc_type<scalar_t>::type* alpha_out,
                                  long n_edge,
-                                 long x_sn,
-                                 long x_sd,
                                  int cf,
                                  int n_focus,
                                  int n_gated,
@@ -540,10 +496,9 @@ cudaError_t launch_so2_value_fwd(const scalar_t* x,
       }
     }
     kernel<<<n_blocks, kThreads, smem_bytes, stream>>>(
-        x, src, wig, kc, cb, w_fc, fc_bias, norm_scale, w0_all, w1_all, gw_all,
-        x_out, z_all, u_final, alpha_out, n_edge, x_sn, x_sd, cf, n_focus,
-        n_gated, apply_alpha, has_bias, parity, inv_tau, label_smooth,
-        norm_eps);
+        x, wig, kc, cb, w_fc, fc_bias, norm_scale, w0_all, w1_all, gw_all,
+        x_out, z_all, u_final, alpha_out, n_edge, cf, n_focus, n_gated,
+        apply_alpha, has_bias, parity, inv_tau, label_smooth, norm_eps);
     return cudaSuccess;
   };
   auto by_te = [&](auto rc) -> cudaError_t {

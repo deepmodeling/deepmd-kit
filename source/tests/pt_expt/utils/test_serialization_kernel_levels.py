@@ -34,174 +34,91 @@ _INFER_LEVELS = (
 )
 
 
-def _clear_infer_levels(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Remove inherited accelerator policy from an environment-sensitive test."""
+@pytest.mark.parametrize(
+    ("suffix", "lower_kind", "descriptor", "explicit", "expected"),
+    [
+        ("pt2", "nlist", {"type": "dpa4"}, None, ("2", "2", "0", "0")),
+        (
+            "pt2",
+            "graph",
+            {"type": "SeZM", "config": {"scalar_channels": 96}},
+            "1",
+            ("2", "1", "0", "0"),
+        ),
+        (
+            "pt2",
+            "graph",
+            {"type": "SeZM", "config": {"use_spin": [True], "scalar_channels": 96}},
+            None,
+            ("2", "2", "0", "0"),
+        ),
+        ("pte", "nlist", {"type": "dpa4"}, None, (None, None, None, None)),
+        ("pte", "graph", {"type": "dpa4"}, "0", (None, "2", None, None)),
+        ("pt2", "graph", {"type": "dpa1"}, "1", (None, "2", None, None)),
+        ("pt2", "graph", {"type": "dpa4c"}, "1", (None, "2", None, None)),
+        (
+            "pt2",
+            "graph",
+            {"type": "hybrid", "descriptors": [{"type": "SeZM"}, {"type": "dpa1"}]},
+            "1",
+            (None, "2", None, None),
+        ),
+    ],
+)
+def test_export_kernel_levels(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    suffix: str,
+    lower_kind: str,
+    descriptor: dict,
+    explicit: str | None,
+    expected: tuple[str | None, ...],
+) -> None:
+    """Export applies the selected graph policy only while building the archive."""
     for name in _INFER_LEVELS:
         monkeypatch.delenv(name, raising=False)
-
-
-def _capture_pt2_levels(monkeypatch, data, *, lower_kind="nlist"):
-    captured = {}
-
-    def capture(*args, **kwargs):
-        captured["triton"] = os.environ.get("DP_TRITON_INFER")
-        captured["cuda"] = os.environ.get("DP_CUDA_INFER")
-        captured["cutile"] = os.environ.get("DP_CUTILE_INFER")
-        captured["cute"] = os.environ.get("DP_CUTE_INFER")
-
-    monkeypatch.setattr(serialization, "_deserialize_to_file_pt2", capture)
-    serialization.deserialize_to_file("model.pt2", data, lower_kind=lower_kind)
-    return captured
-
-
-def test_dpa4_uses_freeze_defaults_and_restores_environment(monkeypatch) -> None:
-    _clear_infer_levels(monkeypatch)
-
-    captured = _capture_pt2_levels(
-        monkeypatch,
-        {
-            "model": {
-                "@class": "Model",
-                "type": "standard",
-                "descriptor": {"@class": "Descriptor", "type": "SeZM"},
-            }
-        },
-    )
-
-    assert captured == {
-        "triton": "2",
-        "cuda": "2",
-        "cutile": "0",
-        "cute": "0",
-    }
-    assert "DP_TRITON_INFER" not in os.environ
-    assert "DP_CUDA_INFER" not in os.environ
-    assert "DP_CUTILE_INFER" not in os.environ
-    assert "DP_CUTE_INFER" not in os.environ
-
-
-def test_dpa4_explicit_triton_cuda_levels_win(monkeypatch) -> None:
-    monkeypatch.setenv("DP_TRITON_INFER", "3")
-    monkeypatch.setenv("DP_CUDA_INFER", "0")
-    monkeypatch.setenv("DP_CUTILE_INFER", "1")
-    monkeypatch.setenv("DP_CUTE_INFER", "1")
-
-    captured = _capture_pt2_levels(
-        monkeypatch,
-        {"model": {"type": "dpa4"}},
-    )
-
-    assert captured == {
-        "triton": "3",
-        "cuda": "0",
-        "cutile": "0",
-        "cute": "0",
-    }
-    assert os.environ["DP_TRITON_INFER"] == "3"
-    assert os.environ["DP_CUDA_INFER"] == "0"
-    assert os.environ["DP_CUTILE_INFER"] == "1"
-    assert os.environ["DP_CUTE_INFER"] == "1"
-
-
-def test_dpa4_pte_does_not_apply_pt2_kernel_defaults(monkeypatch) -> None:
-    _clear_infer_levels(monkeypatch)
-    captured = {}
-
-    def capture(*args, **kwargs):
-        captured["triton"] = os.environ.get("DP_TRITON_INFER")
-        captured["cuda"] = os.environ.get("DP_CUDA_INFER")
-        captured["cutile"] = os.environ.get("DP_CUTILE_INFER")
-        captured["cute"] = os.environ.get("DP_CUTE_INFER")
-
-    monkeypatch.setattr(serialization, "_deserialize_to_file_pte", capture)
-    serialization.deserialize_to_file(
-        "model.pte",
-        {"model": {"type": "dpa4"}},
-        lower_kind="nlist",
-    )
-
-    assert captured == {
-        "triton": None,
-        "cuda": None,
-        "cutile": None,
-        "cute": None,
-    }
-
-
-def test_dpa4_pte_graph_keeps_legacy_cuda_floor(monkeypatch) -> None:
-    _clear_infer_levels(monkeypatch)
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
-    monkeypatch.setattr(
-        "deepmd.pt_expt.kernels.utils.backend_device_type", lambda: "cuda"
-    )
-    captured = {}
-
-    def capture(*args, **kwargs):
-        captured["triton"] = os.environ.get("DP_TRITON_INFER")
-        captured["cuda"] = os.environ.get("DP_CUDA_INFER")
-        captured["cutile"] = os.environ.get("DP_CUTILE_INFER")
-        captured["cute"] = os.environ.get("DP_CUTE_INFER")
-
-    monkeypatch.setattr(serialization, "_deserialize_to_file_pte", capture)
-    serialization.deserialize_to_file(
-        "model.pte",
-        {"model": {"type": "dpa4"}},
-        lower_kind="graph",
-    )
-
-    assert captured == {
-        "triton": None,
-        "cuda": "2",
-        "cutile": None,
-        "cute": None,
-    }
-    assert os.environ["DP_CUDA_INFER"] == "1"
-
-
-@pytest.mark.parametrize(
-    "descriptor_type",
-    ["dpa1", "dpa4c"],
-)
-def test_level_two_graph_families_keep_cuda_floor(monkeypatch, descriptor_type) -> None:
-    _clear_infer_levels(monkeypatch)
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
+    if explicit is not None:
+        monkeypatch.setenv("DP_CUDA_INFER", explicit)
     monkeypatch.setattr(
         "deepmd.pt_expt.kernels.utils.backend_device_type", lambda: "cuda"
     )
 
-    captured = _capture_pt2_levels(
-        monkeypatch,
-        {
-            "model": {
-                "type": "standard",
-                "descriptor": {"type": descriptor_type},
-            }
-        },
-        lower_kind="graph",
+    def capture(*args: object, **kwargs: object) -> None:
+        assert tuple(os.environ.get(name) for name in _INFER_LEVELS) == expected
+
+    entry = f"_deserialize_to_file_{suffix}"
+    descriptor = {"@class": "Descriptor", **descriptor}
+    caplog.set_level("INFO", logger=serialization.__name__)
+    with mock.patch.object(serialization, entry, side_effect=capture) as export:
+        serialization.deserialize_to_file(
+            f"model.{suffix}",
+            {"model": {"type": "standard", "descriptor": descriptor}},
+            lower_kind=lower_kind,
+        )
+    export.assert_called_once()
+    assert any(
+        f"model.{suffix}" in message
+        and f"descriptor={descriptor['type']}" in message
+        and f"lower={lower_kind}" in message
+        for message in caplog.messages
+    )
+    assert tuple(os.environ.get(name) for name in _INFER_LEVELS) == (
+        None,
+        explicit,
+        None,
+        None,
     )
 
-    assert captured == {
-        "triton": None,
-        "cuda": "2",
-        "cutile": None,
-        "cute": None,
-    }
-    assert os.environ["DP_CUDA_INFER"] == "1"
 
-
-def test_level_two_graph_family_takes_priority_over_dpa4() -> None:
-    assert serialization._uses_dpa4_kernel_defaults(
-        {"type": "ener", "descriptor": {"type": "SeZM"}}
-    )
-    assert not serialization._uses_dpa4_kernel_defaults(
-        {"type": "dpa4c", "descriptor": {"type": "dpa4c"}}
-    )
-    assert not serialization._uses_dpa4_kernel_defaults(
-        {
-            "type": "hybrid",
-            "descriptors": [{"type": "SeZM"}, {"type": "dpa1"}],
-        }
-    )
+def test_dpa4_explicit_triton_cuda_levels_win(monkeypatch: pytest.MonkeyPatch) -> None:
+    explicit = ("3", "0", "1", "1")
+    for name, value in zip(_INFER_LEVELS, explicit, strict=True):
+        monkeypatch.setenv(name, value)
+    with serialization._kernel_levels(
+        serialization._export_kernel_levels({"type": "dpa4"}, aoti=True, graph=True)
+    ):
+        assert tuple(os.environ[name] for name in _INFER_LEVELS) == ("3", "0", "0", "0")
+    assert tuple(os.environ[name] for name in _INFER_LEVELS) == explicit
 
 
 @pytest.mark.parametrize(
@@ -325,9 +242,9 @@ def test_communication_artifact_is_optional(
         assert metadata["freeze_profile"] == [19, 0]
         assert not metadata["autotune_gemm"]
         assert metadata["has_comm_artifact"] is (not single_process)
-        assert ("model/extra/forward_lower_with_comm.pt2" in archive.namelist()) is (
-            not single_process
-        )
+        assert (
+            "model/data/deepmd/forward_lower_with_comm.pt2" in archive.namelist()
+        ) is (not single_process)
 
 
 def test_hybrid_freeze_profile(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -411,3 +328,20 @@ def test_gemm_epilogue_does_not_retry_packaging(
         aoti.compile_lower_package(None, "unused.pt2", {"epilogue_fusion": True})
     assert caught.value is failure
     compiler.assert_called_once()
+
+
+def test_triton_infer_level_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``DP_TRITON_INFER`` accepts levels 0..3 and rejects invalid values."""
+    from deepmd.pt_expt.kernels.utils import (
+        triton_infer_level,
+    )
+
+    monkeypatch.delenv("DP_TRITON_INFER", raising=False)
+    assert triton_infer_level() == 0
+    for raw, expected in (("0", 0), ("1", 1), ("2", 2), ("3", 3), (" 2 ", 2)):
+        monkeypatch.setenv("DP_TRITON_INFER", raw)
+        assert triton_infer_level() == expected
+    for raw in ("on", "off", "true", "false", "yes", "4", "-1"):
+        monkeypatch.setenv("DP_TRITON_INFER", raw)
+        with pytest.raises(ValueError):
+            triton_infer_level()

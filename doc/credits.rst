@@ -93,6 +93,15 @@ Cite DeePMD-kit and methods
 
    Li_2026_DPA4
 
+.. _cite-dpa4c:
+
+- If the DPA4C descriptor (`dpa4c`) is used,
+
+.. bibliography::
+   :filter: False
+
+   Li_2026_DPA4C
+
 - If frame-specific parameters (`fparam`, e.g. electronic temperature) is used,
 
 .. bibliography::

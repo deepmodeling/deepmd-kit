@@ -20,6 +20,12 @@ else()
   set(ENABLE_PADDLE 0)
 endif()
 
+if(USE_CUDA_TOOLKIT)
+  set(DEEPMD_CUDA_VERSION "${CUDAToolkit_VERSION}")
+else()
+  set(DEEPMD_CUDA_VERSION "")
+endif()
+
 configure_file("run_config.ini" "${CMAKE_CURRENT_BINARY_DIR}/run_config.ini"
                @ONLY)
 

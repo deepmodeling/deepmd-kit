@@ -13,7 +13,6 @@
 
 #include "atom.h"
 #include "brick_neighbor_list.h"
-#include "citeme.h"
 #include "comm.h"
 #include "compute.h"
 #include "domain.h"
@@ -40,90 +39,7 @@
 using namespace LAMMPS_NS;
 using namespace std;
 
-static const char cite_user_deepmd_package[] =
-    "USER-DEEPMD package:\n\n"
-    "@article{Wang_ComputPhysCommun_2018_v228_p178,\n"
-    "  author = {Wang, Han and Zhang, Linfeng and Han, Jiequn and E, Weinan},\n"
-    "  doi = {10.1016/j.cpc.2018.03.016},\n"
-    "  url = {https://doi.org/10.1016/j.cpc.2018.03.016},\n"
-    "  year = 2018,\n"
-    "  month = {jul},\n"
-    "  publisher = {Elsevier {BV}},\n"
-    "  volume = 228,\n"
-    "  journal = {Comput. Phys. Commun.},\n"
-    "  title = {{DeePMD-kit: A deep learning package for many-body potential "
-    "energy representation and molecular dynamics}},\n"
-    "  pages = {178--184}\n"
-    "}\n"
-    "@article{Zeng_JChemPhys_2023_v159_p054801,\n"
-    "  title  = {{DeePMD-kit v2: A software package for deep potential "
-    "models}},\n"
-    "  author =   {Jinzhe Zeng and Duo Zhang and Denghui Lu and Pinghui Mo and "
-    "Zeyu Li\n"
-    "         and Yixiao Chen and Mari{\\'a}n Rynik and Li'ang Huang and Ziyao "
-    "Li and \n"
-    "         Shaochen Shi and Yingze Wang and Haotian Ye and Ping Tuo and "
-    "Jiabin\n"
-    "         Yang and Ye Ding and Yifan Li and Davide Tisi and Qiyu Zeng and "
-    "Han \n"
-    "         Bao and Yu Xia and Jiameng Huang and Koki Muraoka and Yibo Wang "
-    "and \n"
-    "         Junhan Chang and Fengbo Yuan and Sigbj{\\o}rn L{\\o}land Bore "
-    "and "
-    "Chun\n"
-    "         Cai and Yinnian Lin and Bo Wang and Jiayan Xu and Jia-Xin Zhu "
-    "and \n"
-    "         Chenxing Luo and Yuzhi Zhang and Rhys E A Goodall and Wenshuo "
-    "Liang\n"
-    "         and Anurag Kumar Singh and Sikai Yao and Jingchao Zhang and "
-    "Renata\n"
-    "         Wentzcovitch and Jiequn Han and Jie Liu and Weile Jia and Darrin "
-    "M\n"
-    "         York and Weinan E and Roberto Car and Linfeng Zhang and Han "
-    "Wang},\n"
-    "  journal =  {J. Chem. Phys.},\n"
-    "  volume =   159,\n"
-    "  issue =    5,  \n"
-    "  year =    2023,\n"
-    "  pages  =   054801,\n"
-    "  doi =      {10.1063/5.0155600},\n"
-    "}\n"
-    "@Article{Zeng_JChemTheoryComput_2025_v21_p4375,\n"
-    "  author =   {Jinzhe Zeng and Duo Zhang and Anyang Peng and Xiangyu "
-    "Zhang and Sensen\n"
-    "             He and Yan Wang and Xinzijian Liu and Hangrui Bi and Yifan "
-    "Li and Chun\n"
-    "             Cai and Chengqian Zhang and Yiming Du and Jia-Xin Zhu and "
-    "Pinghui Mo\n"
-    "             and Zhengtao Huang and Qiyu Zeng and Shaochen Shi and "
-    "Xuejian Qin and\n"
-    "             Zhaoxi Yu and Chenxing Luo and Ye Ding and Yun-Pei Liu and "
-    "Ruosong Shi\n"
-    "             and Zhenyu Wang and Sigbj{\\o}rn L{\\o}land Bore and Junhan "
-    "Chang and\n"
-    "             Zhe Deng and Zhaohan Ding and Siyuan Han and Wanrun Jiang "
-    "and Guolin\n"
-    "             Ke and Zhaoqing Liu and Denghui Lu and Koki Muraoka and "
-    "Hananeh Oliaei\n"
-    "             and Anurag Kumar Singh and Haohui Que and Weihong Xu and "
-    "Zhangmancang\n"
-    "             Xu and Yong-Bin Zhuang and Jiayu Dai and Timothy J. Giese "
-    "and Weile\n"
-    "             Jia and Ben Xu and Darrin M. York and Linfeng Zhang and Han "
-    "Wang},\n"
-    "    title =    {{DeePMD-kit v3: A Multiple-Backend Framework for Machine "
-    "Learning\n"
-    "             Potentials}},\n"
-    "  journal =  {J. Chem. Theory Comput.},\n"
-    "  year =     2025,\n"
-    "  volume =   21,\n"
-    "  number =   9,\n"
-    "  pages =    {4375--4385},\n"
-    "  doi =      {10.1021/acs.jctc.5c00340},\n"
-    "}\n\n";
-
-PairDeepMD::PairDeepMD(LAMMPS* lmp)
-    : PairDeepBaseModel(lmp, cite_user_deepmd_package, deep_pot) {
+PairDeepMD::PairDeepMD(LAMMPS* lmp) : PairDeepBaseModel(lmp, deep_pot) {
   print_summary("  ");
 }
 
@@ -191,15 +107,6 @@ double PairDeepMD::eval_energy_with_fparam(
     }
   }
 
-  // Owner mapping for message-passing .pt2 models that gather ghost features
-  // through the LAMMPS atom map; unused by other models.
-  std::vector<int> mapping_vec(nall, -1);
-  if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-    for (size_t ii = 0; ii < nall; ++ii) {
-      mapping_vec[ii] = atom->map(atom->tag[ii]);
-    }
-  }
-
   if (do_compute_aparam || do_compute_fparam) {
     prepare_parameter_computes(lmp);
   }
@@ -214,7 +121,8 @@ double PairDeepMD::eval_energy_with_fparam(
     }
 #endif
   }
-  int ago = neighbor->ago;
+  std::vector<int> mapping;
+  const int ago = host_neighbor_age(ensemble, dtype, mapping);
 
   if (do_ghost) {
     if (!list) {
@@ -224,8 +132,8 @@ double PairDeepMD::eval_energy_with_fparam(
     auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
         comm, error, &world, list);
     lmp_list.set_mask(NEIGHMASK);
-    if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-      lmp_list.set_mapping(mapping_vec.data());
+    if (!mapping.empty()) {
+      lmp_list.set_mapping(mapping.data());
     }
 
     try {
@@ -307,15 +215,6 @@ void PairDeepMD::compute(int eflag, int vflag) {
     }
   }
 
-  // Owner mapping for message-passing .pt2 models that gather ghost features
-  // through the LAMMPS atom map; unused by other models.
-  std::vector<int> mapping_vec(nall, -1);
-  if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-    for (size_t ii = 0; ii < nall; ++ii) {
-      mapping_vec[ii] = atom->map(atom->tag[ii]);
-    }
-  }
-
   if (do_compute_aparam || do_compute_fparam) {
     prepare_parameter_computes(lmp);
   }
@@ -340,13 +239,14 @@ void PairDeepMD::compute(int eflag, int vflag) {
     make_fparam_from_fix(fparam);
   }
 
-  int ago = neighbor->ago;
+  std::vector<int> mapping;
+  const int ago = host_neighbor_age(ensemble, dtype, mapping);
   if (do_ghost) {
     auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
         comm, error, &world, list);
     lmp_list.set_mask(NEIGHMASK);
-    if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-      lmp_list.set_mapping(mapping_vec.data());
+    if (!mapping.empty()) {
+      lmp_list.set_mapping(mapping.data());
     }
     // cvflag_atom is the right flag for the cvatom matrix
     if (!(eflag_atom || cvflag_atom)) {
@@ -505,7 +405,7 @@ void PairDeepMD::settings(int narg, char** arg) {
           error->one(FLERR, e.what());
         }
       },
-      force->pair_style, error);
+      force->pair_style, lmp);
   cutoff = ensemble_cutoff * dist_unit_cvt_factor;
   numb_types = deep_pot.numb_types();
   numb_types_spin = deep_pot.numb_types_spin();
@@ -733,6 +633,7 @@ void PairDeepMD::settings(int narg, char** arg) {
 
 void PairDeepMD::init_style() {
   PairDeepBaseModel::init_style();
+  global_atoms.setup(type_idx_map, deep_pot, ensemble);
   // A long-range module sums over every pair of atoms of a non-periodic
   // system, or over the images of the cell of a system periodic in every
   // dimension; the atoms of the other ranks reach it through the
@@ -793,19 +694,12 @@ void PairDeepMD::coeff(int narg, char** arg) {
     // than the system has atom types (e.g. a periodic-table pretrained or
     // fine-tuned model), that positional mapping may mislabel the species, so
     // warn and recommend naming the elements explicitly.
-    std::string type_map_str;
-    deep_pot.get_type_map(type_map_str);
-    std::istringstream iss(type_map_str);
-    std::string type_name;
-    int model_ntypes = 0;
-    while (iss >> type_name) {
-      ++model_ntypes;
-    }
-    if (model_ntypes > n) {
+    numb_types = deep_pot.numb_types();
+    if (numb_types > n) {
       error->warning(
           FLERR, "pair_coeff * * maps the system atom types onto the first " +
                      std::to_string(n) + " of the model's " +
-                     std::to_string(model_ntypes) +
+                     std::to_string(numb_types) +
                      " element types; list the elements explicitly, e.g. "
                      "pair_coeff * * O H, to avoid a possible mislabeling.");
     }
@@ -853,14 +747,14 @@ void PairDeepMD::coeff(int narg, char** arg) {
       iarg += 1;
     }
     numb_types = type_idx_map.size();
-    if (numb_types < n) {
-      type_idx_map.resize(n);
-      for (int ii = numb_types; ii < n; ++ii) {
-        type_idx_map[ii] = -1;
-      }
-    }
   }
+  // Check positional indices before treating those outside every model as
+  // NULL. The compact graph and the global count must select the same atoms.
   check_ensemble_types(type_idx_map, deep_pot, ensemble, error);
+  if (numb_types < n) {
+    type_idx_map.resize(n);
+    std::fill(type_idx_map.begin() + numb_types, type_idx_map.end(), -1);
+  }
   for (int i = ilo; i <= ihi; i++) {
     for (int j = MAX(jlo, i); j <= jhi; j++) {
       setflag[i][j] = 1;

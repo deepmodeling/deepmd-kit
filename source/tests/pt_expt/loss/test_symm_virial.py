@@ -84,7 +84,7 @@ def test_full_validation_inherits_comparison_and_records_it(
         "virial": np.zeros((1, 9)),
         "find_virial": 1.0,
     }
-    data = SimpleNamespace(pbc=True, get_test=lambda: labels)
+    data = SimpleNamespace(pbc=True, iter_test=lambda *, chunk_atoms: (labels,))
     ema = SimpleNamespace(validation_state={}, apply_shadow=lambda _: None)
     state = {"unrelated_training_state": 1}
     params = {

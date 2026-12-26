@@ -74,6 +74,7 @@ DPA45_OPTIONS = [
     pytest.param({"l_schedule": [1, 2], "so3_readout": "glu"}, id="rising_l_schedule"),
     pytest.param({"density_floor": 8.0}, id="density_floor"),
     pytest.param({"mixing_layers": [1, 3]}, id="mixing_schedule"),
+    pytest.param({"ffn_blocks": [1, 2]}, id="ffn_block_schedule"),
     pytest.param({"readout_norm": True, "so3_readout": "glu"}, id="readout_norm"),
     pytest.param({"rcut": [1.6, 2.2]}, id="block_cutoffs"),
     pytest.param(
@@ -136,10 +137,12 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         )
         graph.edge_vec.requires_grad_(True)
         atype = torch.tensor([0, 1], dtype=torch.int64, device=self.device)
-        actual = descriptor.call_graph(graph, atype)[0]
-        reference = DPDescrptDPA4.deserialize(descriptor.serialize()).call_graph(
-            NeighborGraph(**graph_data), atype.cpu().numpy()
-        )[0]
+        actual = descriptor.call_graph(graph, atype).invariant
+        reference = (
+            DPDescrptDPA4.deserialize(descriptor.serialize())
+            .call_graph(NeighborGraph(**graph_data), atype.cpu().numpy())
+            .invariant
+        )
         np.testing.assert_allclose(
             actual.detach().cpu().numpy(), reference, rtol=1e-10, atol=1e-12
         )
@@ -190,6 +193,16 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         )
         difference = dd0(*inputs)[0] - plain(*inputs)[0]
         assert difference.abs().max() > 1e-6
+
+    def test_environment_seed_width_is_independent_of_node_width(self) -> None:
+        """The environment seed keeps its FiLM output width with a narrower edge MLP."""
+        descriptor = active_descriptor(
+            self.nt, self.sel_mix, self.rcut, channels=48, env_seed_embed_dim=32
+        ).to(self.device)
+        seed = descriptor.env_seed_embedding
+        assert (seed.embed_dim, seed.type_dim, seed.hidden_dim) == (32, 8, 64)
+        assert seed.output_proj.w.shape[-1] == 96
+        self._assert_consistent(descriptor, True, "independent environment seed width")
 
     @pytest.mark.parametrize("readout_kmax", [None, 1])  # follow kmax or set it
     def test_readout_kmax_sets_the_readout_frames(self, readout_kmax) -> None:
@@ -521,7 +534,7 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         )
 
     def test_trainable_parameters(self) -> None:
-        # `_promote_trainable_tree` must promote every weight that is a
+        # `promote_trainable_tree` must promote every weight that is a
         # trainable nn.Parameter in the reference pt SeZM implementation
         # (full 1:1 gradient parity is proven in
         # source/tests/pt/model/test_dpa4_ptexpt_grad_parity.py)

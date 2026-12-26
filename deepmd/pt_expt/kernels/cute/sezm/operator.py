@@ -282,7 +282,11 @@ def _is_supported(conv: SO2Convolution) -> bool:
         or conv.node_wise_grid_product is not None
         or conv.use_so2_attn_res
         or conv.layer_scale
+        # The fused operator gathers only the source rows.
+        or getattr(conv, "two_source_message", False)
         or conv.radial_degree_mixer is None
+        or conv.radial_degree_mixer.mode != "degree_channel"
+        or conv.radial_degree_mixer.rank != 1
         or conv.radial_hidden_proj is None
     ):
         return False

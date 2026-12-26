@@ -8,6 +8,7 @@ constant. A kernel owns its parameters; widths are stored through their
 logarithm, which keeps them positive however training moves them.
 """
 
+import math
 from typing import (
     Any,
 )
@@ -87,6 +88,20 @@ class BaseInteractionKernel(NativeOP, make_plugin_registry("interaction kernel")
         """
         raise NotImplementedError
 
+    def pair_coefficients(self, r_sq: Array, src: Array, n: int) -> dict[str, Array]:
+        """Return coefficients for pairs or broadcastable over the pair axis."""
+        return self.coefficients(r_sq)
+
+    def evaluate_multipole(
+        self, r_sq: Array, coefficients: dict[str, Array]
+    ) -> tuple[Array, Array, Array]:
+        """Return K, 2 dK/d(r²) and 4 d²K/d(r²)², including the contact limit.
+
+        For displacement r the gradient is a r and the Hessian is
+        a I + c r rᵀ, where a and c are the second and third outputs.
+        """
+        raise NotImplementedError
+
     def evaluate(self, r_sq: Array, coefficients: dict[str, Array]) -> Array:
         """Evaluate the kernel formula with given coefficients.
 
@@ -136,6 +151,10 @@ class BaseInteractionKernel(NativeOP, make_plugin_registry("interaction kernel")
         like
             An array giving the namespace, dtype and device of the result.
         """
+        raise NotImplementedError
+
+    def dipole_contact_value(self, like: Array) -> Array:
+        """Return the isotropic dipole self-interaction -K''(0) in Å⁻³."""
         raise NotImplementedError
 
     def kspace_cutoff(self, tolerance: float = 1e-8) -> float:
@@ -207,23 +226,11 @@ class BaseInteractionKernel(NativeOP, make_plugin_registry("interaction kernel")
         return {}
 
 
-# Taylor coefficients of erf(x) / x in powers of x^2, 2 / sqrt(pi) (-1)^n /
-# (n! (2n + 1)), and the square of x below which LESKernel evaluates them: there
-# the nine terms reach the float64 rounding of erf(x) / x. Above it the closed
-# form keeps the relative error of its radial derivative within 2e-14 in
-# float64 and 1e-5 in float32.
-_ERF_OVER_X_SERIES = (
-    1.1283791670955126,
-    -0.37612638903183754,
-    0.11283791670955126,
-    -0.026866170645131252,
-    0.005223977625442188,
-    -0.0008548327023450852,
-    0.00012055332981789664,
-    -1.492565035840625e-05,
-    1.6462114365889246e-06,
+# Taylor coefficients of erf(x) / x in powers of t = x².
+_ERF_OVER_X_SERIES = tuple(
+    2 / math.sqrt(math.pi) * (-1) ** n / (math.factorial(n) * (2 * n + 1))
+    for n in range(21)
 )
-_ERF_SERIES_X_SQ = 0.0625
 
 
 @BaseInteractionKernel.register("les")
@@ -260,8 +267,17 @@ class LESKernel(BaseInteractionKernel):
         return {"alpha": xp.exp(self._parameter("log_alpha", like))}
 
     def evaluate(self, r_sq: Array, coefficients: dict[str, Array]) -> Array:
+        return self._radial(r_sq, coefficients["alpha"], derivatives=False)[0]
+
+    def evaluate_multipole(
+        self, r_sq: Array, coefficients: dict[str, Array]
+    ) -> tuple[Array, Array, Array]:
+        k, a, c = self._radial(r_sq, coefficients["alpha"], derivatives=True)
+        return k, a, c
+
+    @staticmethod
+    def _radial(r_sq: Array, alpha: Array, *, derivatives: bool) -> tuple[Array, ...]:
         xp = array_api_compat.array_namespace(r_sq)
-        alpha = coefficients["alpha"]
         x_sq = alpha**2 * r_sq
         # K = alpha erf(x) / x with x = alpha r. The derivative of the closed
         # form subtracts two terms that agree to second order in x, so near
@@ -269,13 +285,41 @@ class LESKernel(BaseInteractionKernel):
         # evaluated on every pair, which keeps the shapes static; each reads a
         # value of its own domain where the other is selected, which keeps the
         # derivatives of both finite.
-        near = x_sq < _ERF_SERIES_X_SQ
-        x_far = xp.sqrt(xp.where(near, xp.ones_like(x_sq), x_sq))
+        if derivatives:
+            # The curvature subtracts nearly equal terms twice. Up to t = 1
+            # the first omitted term bounds the error even after four
+            # derivatives in t (two in the kernel and two in force training).
+            terms = 21 if x_sq.dtype == xp.float64 else 14
+            near = x_sq < 1.0
+        else:
+            # The scalar interaction reaches double precision with nine terms.
+            terms = 9
+            near = x_sq < 0.0625
+        t = xp.where(near, xp.ones_like(x_sq), x_sq)
+        x_far = xp.sqrt(t)
         x_sq_near = xp.where(near, x_sq, xp.zeros_like(x_sq))
-        series = xp.full_like(x_sq, _ERF_OVER_X_SERIES[-1])
-        for coefficient in reversed(_ERF_OVER_X_SERIES[:-1]):
+        series = xp.full_like(x_sq, _ERF_OVER_X_SERIES[terms - 1])
+        if derivatives:
+            first = second = xp.zeros_like(series)
+        # Differentiate the same Horner recurrence to avoid cancellation
+        # between the Gaussian and the error function near the origin.
+        for coefficient in reversed(_ERF_OVER_X_SERIES[: terms - 1]):
+            if derivatives:
+                second = second * x_sq_near + 2 * first
+                first = first * x_sq_near + series
             series = series * x_sq_near + coefficient
-        return alpha * xp.where(near, series, xp_erf(x_far) / x_far)
+        far = xp_erf(x_far) / x_far
+        value = alpha * xp.where(near, series, far)
+        if not derivatives:
+            return (value,)
+        gaussian = _ERF_OVER_X_SERIES[0] * xp.exp(-t)
+        a = (gaussian - far) / t
+        c = (-2 * gaussian - 3 * a) / t
+        return (
+            value,
+            alpha**3 * xp.where(near, 2 * first, a),
+            alpha**5 * xp.where(near, 4 * second, c),
+        )
 
     def kspace(self, k_sq: Array) -> Array:
         xp = array_api_compat.array_namespace(k_sq)
@@ -289,6 +333,12 @@ class LESKernel(BaseInteractionKernel):
         xp = array_api_compat.array_namespace(like)
         alpha = xp.exp(self._parameter("log_alpha", like))
         return 2.0 * alpha / np.sqrt(np.pi)
+
+    def dipole_contact_value(self, like: Array) -> Array:
+        """Return the isotropic dipole self-interaction -K''(0) in Å⁻³."""
+        xp = array_api_compat.array_namespace(like)
+        alpha = xp.exp(self._parameter("log_alpha", like))
+        return (4.0 / (3.0 * math.sqrt(math.pi))) * alpha**3
 
     def kspace_cutoff(self, tolerance: float = 1e-8) -> float:
         # exp(-k^2 / 4 alpha^2) < tolerance
@@ -381,8 +431,26 @@ class SOGKernel(BaseInteractionKernel):
 
     def evaluate(self, r_sq: Array, coefficients: dict[str, Array]) -> Array:
         xp = array_api_compat.array_namespace(r_sq)
+        return xp.sum(self._terms(r_sq, coefficients), axis=-1)
+
+    @staticmethod
+    def _terms(r_sq: Array, coefficients: dict[str, Array]) -> Array:
+        xp = array_api_compat.array_namespace(r_sq)
         gaussian = xp.exp(-r_sq[:, None] * coefficients["inv_two_width_sq"])
-        return xp.sum(coefficients["amplitude"] * gaussian, axis=-1)
+        return coefficients["amplitude"] * gaussian
+
+    def evaluate_multipole(
+        self, r_sq: Array, coefficients: dict[str, Array]
+    ) -> tuple[Array, Array, Array]:
+        xp = array_api_compat.array_namespace(r_sq)
+        terms = self._terms(r_sq, coefficients)
+        factor = -2 * coefficients["inv_two_width_sq"]
+        slope = factor * terms
+        return (
+            xp.sum(terms, axis=-1),
+            xp.sum(slope, axis=-1),
+            xp.sum(factor * slope, axis=-1),
+        )
 
     def kspace(self, k_sq: Array) -> Array:
         xp = array_api_compat.array_namespace(k_sq)
@@ -405,6 +473,14 @@ class SOGKernel(BaseInteractionKernel):
         xp = array_api_compat.array_namespace(like)
         amplitude = self._parameter("amplitude", like)
         return xp.sum(amplitude)
+
+    def dipole_contact_value(self, like: Array) -> Array:
+        """Return the isotropic dipole self-interaction -K''(0) in Å⁻³."""
+        xp = array_api_compat.array_namespace(like)
+        coefficients = self.coefficients(like)
+        return 2.0 * xp.sum(
+            coefficients["amplitude"] * coefficients["inv_two_width_sq"]
+        )
 
     def kspace_cutoff(self, tolerance: float = 1e-8) -> float:
         # the slowest-decaying mode is the NARROWEST Gaussian:

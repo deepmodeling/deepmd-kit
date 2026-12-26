@@ -5,6 +5,9 @@ import logging
 from typing import (
     Any,
 )
+from unittest.mock import (
+    Mock,
+)
 
 import pytest
 
@@ -123,44 +126,20 @@ def test_auto_batch_size_ignores_cuda_when_cpu_is_selected(monkeypatch: Any) -> 
     assert AutoBatchSize(silent=True).is_gpu_available() is False
 
 
-def test_graph_lower_output_keeps_min_nbor_dist(monkeypatch: Any) -> None:
+def test_graph_lower_output_keeps_min_nbor_dist(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """The graph-lower branch carries the value into the exported archive.
 
     ``model.serialize()`` does not include the runtime buffer, so without this
     the compressed artifact loses a value that was just recovered.
     """
-    import deepmd.pt_expt.model.graph_lower as graph_lower_mod
-    import deepmd.pt_expt.model.model as model_mod
-    import deepmd.pt_expt.utils.tabulate_ops as tabulate_ops_mod
-
-    class _Model(_FakeModel):
-        def enable_compression(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        def serialize(self) -> dict:
-            return {"type": "compressed"}
-
-    captured: dict[str, Any] = {}
-
-    monkeypatch.setattr(
-        compress_mod,
-        "serialize_from_file",
-        lambda _: {"model": {}, "@variables": {"min_nbor_dist": 1.25}},
-    )
-    monkeypatch.setattr(
-        model_mod.BaseModel, "deserialize", staticmethod(lambda _: _Model(None))
-    )
-    monkeypatch.setattr(tabulate_ops_mod, "ensure_fake_registered", lambda: None)
-    monkeypatch.setattr(graph_lower_mod, "model_uses_graph_lower", lambda _: True)
-    monkeypatch.setattr(
-        compress_mod,
-        "deserialize_to_file",
-        lambda output, data, **kwargs: captured.update(data=data),
-    )
-
-    compress_mod.enable_compression(input_file="in.pt2", output="out.pt2")
-
-    assert captured["data"]["min_nbor_dist"] == 1.25
+    with caplog.at_level(logging.INFO, logger="deepmd.utils.bibliography"):
+        data, scans, _ = _run_compression(
+            monkeypatch, saved=1.25, needs=True, flag=False, training_script=None
+        )
+    assert data["min_nbor_dist"] == 1.25
+    assert scans == []
 
 
 def test_spin_model_min_nbor_dist_reaches_the_backbone() -> None:
@@ -209,7 +188,6 @@ def _run_compression(
         The model, to inspect what the run left on it.
     """
     import deepmd.pt_expt.model.graph_lower as graph_lower_mod
-    import deepmd.pt_expt.model.model as model_mod
     import deepmd.pt_expt.utils.tabulate_ops as tabulate_ops_mod
 
     class _Model(_FakeModel):
@@ -224,20 +202,14 @@ def _run_compression(
     if saved is not None:
         model_dict["@variables"] = {"min_nbor_dist": saved}
 
-    captured: dict[str, Any] = {}
+    export = Mock(return_value=[])
     scans: list[str] = []
 
     monkeypatch.setattr(compress_mod, "serialize_from_file", lambda _: model_dict)
-    monkeypatch.setattr(
-        model_mod.BaseModel, "deserialize", staticmethod(lambda _: model)
-    )
+    monkeypatch.setattr(compress_mod, "deserialize_export_model", lambda _: model)
     monkeypatch.setattr(tabulate_ops_mod, "ensure_fake_registered", lambda: None)
-    monkeypatch.setattr(graph_lower_mod, "model_uses_graph_lower", lambda _: True)
-    monkeypatch.setattr(
-        compress_mod,
-        "deserialize_to_file",
-        lambda output, data, **kwargs: captured.update(data=data),
-    )
+    monkeypatch.setattr(graph_lower_mod, "model_exports_graph_lower", lambda _: True)
+    monkeypatch.setattr(compress_mod, "deserialize_to_file", export)
     monkeypatch.setattr(
         compress_mod,
         "_measure_min_nbor_dist",
@@ -250,7 +222,8 @@ def _run_compression(
         training_script=training_script,
         recompute_min_nbor_dist=flag,
     )
-    return captured["data"], scans, model
+    export.assert_called_once()
+    return export.call_args.args[1], scans, model
 
 
 @pytest.mark.parametrize("flag", [False, True])

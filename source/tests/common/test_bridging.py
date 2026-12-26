@@ -246,9 +246,9 @@ def test_routing_covers_the_argcheck_schema() -> None:
     )
     from deepmd.utils.bridging import (
         _COMPOSITION_KEYS,
-        _CONSUMED_KEYS,
         _LEARNED_CHILD_KEYS,
         _TRAINER_KEYS,
+        BRIDGING_OPTIONS,
     )
 
     schema_keys = {"type"}
@@ -258,7 +258,7 @@ def test_routing_covers_the_argcheck_schema() -> None:
 
     routing = [
         set(_COMPOSITION_KEYS),
-        set(_CONSUMED_KEYS),
+        set(BRIDGING_OPTIONS),
         set(_TRAINER_KEYS),
         set(_LEARNED_CHILD_KEYS),
     ]

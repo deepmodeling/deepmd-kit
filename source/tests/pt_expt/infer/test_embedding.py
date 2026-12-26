@@ -187,37 +187,23 @@ def _assert_embeddings_close(
 
 @pytest.fixture(scope="module")
 def dpa4_models(tmp_path_factory: pytest.TempPathFactory) -> dict:
-    """One DPA4 model as a pt checkpoint, a pt_expt checkpoint and a .pte."""
+    """One DPA4 model saved as a pt_expt checkpoint and a frozen ``.pte``."""
     tmp_path = tmp_path_factory.mktemp("dpa4_embedding")
     model_params = _normalize_model(_DPA4_CONFIG)
-    pt_model = pt_get_model(copy.deepcopy(model_params)).to(torch.float64)
-    _perturb(pt_model, seed=3)
-    pt_model.eval()
-    pt_path = str(tmp_path / "dpa4_pt.pt")
-    wrapper = PtModelWrapper(pt_model, model_params=copy.deepcopy(model_params))
-    torch.save({"model": wrapper.state_dict()}, pt_path)
-
-    # The pt_expt model takes the weights of the pt one through its
-    # serialization, which every dpmodel backend then reads.
-    model = BaseModel.deserialize(pt_model.serialize())
+    model = get_model(copy.deepcopy(model_params)).to(torch.float64)
+    _perturb(model, seed=3)
+    model.eval()
     pt_expt_path = _save_checkpoint(
         model, model_params, str(tmp_path / "dpa4_pt_expt.pt")
     )
     data = {"model": model.serialize()}
     pte_path = str(tmp_path / "dpa4.pte")
     deserialize_to_file(pte_path, copy.deepcopy(data))
-    return {"pt": pt_path, "pt_expt": pt_expt_path, "pte": pte_path, "data": data}
+    return {"pt_expt": pt_expt_path, "pte": pte_path, "data": data}
 
 
-def test_dpa4_matches_pt_backend(dpa4_models: dict) -> None:
-    """The graph forward reproduces the embeddings of the pt backend.
-
-    The pt backend evaluates its own implementation of the model, so the two
-    backends agree on the descriptor, on the fitting hidden activation under a
-    charge state and a frame and an atomic parameter per frame, on the zero rows
-    of a virtual atom and on the exclusion of a type from the structural feature
-    only.
-    """
+def test_dpa4_embedding_exclusions_padding_and_dtype(dpa4_models: dict) -> None:
+    """Graph embeddings respect exclusions, virtual-atom padding, and default dtype."""
     kwargs = {
         "fparam": _FPARAM,
         "aparam": _APARAM,
@@ -225,14 +211,10 @@ def test_dpa4_matches_pt_backend(dpa4_models: dict) -> None:
         "mixed_type": True,
         "dtype": "fp64",
     }
-    expected = DeepPot(dpa4_models["pt"]).eval_embedding(
+    checkpoint = DeepPot(dpa4_models["pt_expt"])
+    descriptor, atomic_feature, structural_feature = checkpoint.eval_embedding(
         _COORDS, _CELLS, _ATYPES, **kwargs
     )
-    checkpoint = DeepPot(dpa4_models["pt_expt"])
-    actual = checkpoint.eval_embedding(_COORDS, _CELLS, _ATYPES, **kwargs)
-    _assert_embeddings_close(actual, expected, rtol=1e-10, atol=1e-12)
-    # The comparison must see the excluded type and the virtual atom.
-    descriptor, atomic_feature, structural_feature = actual
     assert np.abs(atomic_feature[0, _ATYPES[0] == 1]).max() > 1e-3
     np.testing.assert_allclose(
         structural_feature, atomic_feature[:, :2].sum(axis=1), rtol=1e-12
@@ -632,7 +614,7 @@ def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
         canonical,
     )
     from deepmd.pt_expt.model.graph_lower import (
-        canonical_lower_evaluator,
+        resolve_canonical_lower,
     )
     from deepmd.pt_expt.utils.serialization import (
         _charge_state_descriptor,
@@ -652,7 +634,9 @@ def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
             route.setattr(
                 canonical, "op_available", lambda available=available: available
             )
-            assert canonical_lower_evaluator(model) == ("dpa4c" if available else None)
+            assert resolve_canonical_lower(model).evaluator == (
+                "dpa4c" if available else None
+            )
             assert _resolve_lower_kind(frozen_path, data, "auto") == (
                 "dpa_canonical" if available else "graph"
             )

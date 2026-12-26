@@ -132,6 +132,8 @@ def make_native_spin_model(T_Model: type) -> type:
                 output_def["virial"].squeeze(-2)
                 output_def["atom_virial"] = deepcopy(out_def_data[f"{var_name}_derv_c"])
                 output_def["atom_virial"].squeeze(-2)
+            if "energy_derv_r_derv_r" in out_def_data:
+                output_def["hessian"] = out_def_data["energy_derv_r_derv_r"]
             if "mask" in out_def_data:
                 output_def["mask"] = out_def_data["mask"]
             return output_def
@@ -169,19 +171,20 @@ def make_native_spin_model(T_Model: type) -> type:
             ``None`` (energy-only dpmodel); ``atom_virial`` is treated like
             ``virial``, gated on ``do_atomic_virial``.
             """
-            out: dict[str, np.ndarray | None] = {
-                "atom_energy": model_ret["energy"],
-                "energy": model_ret["energy_redu"],
-                "mask_mag": self._spin_active_mask(atype),
-            }
+            out: dict[str, np.ndarray | None] = {}
+            if "energy" in model_ret:
+                out["atom_energy"] = model_ret["energy"]
+            if "energy_redu" in model_ret:
+                out["energy"] = model_ret["energy_redu"]
+            if "energy_derv_r_derv_r" in model_ret:
+                out["hessian"] = model_ret["energy_derv_r_derv_r"].squeeze(-3)
+            out["mask_mag"] = self._spin_active_mask(atype)
             translated = [
                 ("energy_derv_r", "force"),
                 ("energy_derv_r_mag", "force_mag"),
                 ("energy_derv_c_redu", "virial"),
             ]
             if do_atomic_virial:
-                # Per-atom virial is opt-in (2.5x cost) -- only surfaced when
-                # requested, unlike the always-present reduced keys above.
                 translated.append(("energy_derv_c", "atom_virial"))
             for kk_src, kk_dst in translated:
                 src = model_ret.get(kk_src)

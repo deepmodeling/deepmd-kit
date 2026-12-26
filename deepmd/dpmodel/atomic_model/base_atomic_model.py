@@ -267,10 +267,13 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         node_mask: Any = None,
         pair_excl: Any = None,
     ) -> dict[str, Any]:
-        """Build the topologies of :meth:`required_topologies` for one batch.
+        """Build the declared topologies of a batch for the graph lower.
 
-        See :func:`~deepmd.dpmodel.utils.neighbor_graph.build_topologies`;
-        the build parameters are those of :meth:`topology_params`.
+        Every declared topology key is preserved in both periodic and cell-free
+        batches: without a cell, pair interactions stay active while reciprocal
+        topologies carry masked placeholders and skip parameter computation;
+        with a cell, pair interactions carry placeholders while reciprocal
+        topologies are built with :meth:`topology_params`.
         """
         from deepmd.dpmodel.utils.neighbor_graph import (
             build_topologies,
@@ -284,7 +287,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             node_mask,
             atype=atype,
             pair_excl=pair_excl,
-            topology_params=self.topology_params(),
+            topology_params=self.topology_params() if box is not None else None,
         )
 
     def supports_native_spin(self) -> bool:
@@ -721,6 +724,12 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         for key in ("descriptor", "atomic_feature"):
             ret[key] = xp.where(real, ret[key], xp.zeros_like(ret[key]))
         return ret
+
+    def get_embedding_dim(self) -> int:
+        """Return the descriptor width of the node embeddings."""
+        raise NotImplementedError(
+            f"{type(self).__name__} provides no descriptor embeddings."
+        )
 
     def forward_embedding_graph(
         self,

@@ -209,7 +209,7 @@ def test_graph_pt2_deepeval_parity(graph_pt2, pbc, system) -> None:
         "carry-all graph and sel-capped dense reference would diverge"
     )
 
-    dp = DeepPot(pt2_path)
+    dp = DeepPot(pt2_path, neighbor_skin=1.0)
     assert dp.deep_eval.metadata["lower_input_kind"] == "graph"
 
     e, f, v, ae, av = dp.eval(coords, box, atype, atomic=True)
@@ -251,25 +251,21 @@ def test_graph_pt2_deepeval_parity(graph_pt2, pbc, system) -> None:
 @pytest.mark.skipif(not is_vesin_torch_available(), reason="vesin[torch] not installed")
 @pytest.mark.parametrize("pbc", [True, False])  # periodic vs non-periodic
 def test_graph_pt2_deepeval_vesin_matches_dense(graph_pt2, pbc) -> None:
-    """Selecting neighbor_graph_method='vesin' at DeepEval yields identical
-    energy/force/virial to the default 'dense' builder on the SAME graph ``.pt2``
-    (the builder is a pure perf choice; neighbor sets are equal).
-    """
+    """A cached shell matches a fresh dense graph as the positions change."""
     pt2_path, _ = graph_pt2
     coords, cells, atype = _build_system(**_SYSTEMS["small_8"])
     box = cells if pbc else None
     max_nn = _max_neighbors(coords, box, atype)
     assert max_nn < SEL, "test system must be non-binding for carry-all parity"
 
-    dp_dense = DeepPot(pt2_path)  # default neighbor_graph_method == "dense"
-    dp_vesin = DeepPot(pt2_path, neighbor_graph_method="vesin")
-    assert dp_vesin.deep_eval._neighbor_graph_method == "vesin"
-
-    e_d, f_d, v_d = dp_dense.eval(coords, box, atype)
-    e_v, f_v, v_v = dp_vesin.eval(coords, box, atype)
-    np.testing.assert_allclose(e_v, e_d, rtol=1e-10, atol=1e-10, err_msg="energy")
-    np.testing.assert_allclose(f_v, f_d, rtol=1e-10, atol=1e-10, err_msg="force")
-    np.testing.assert_allclose(v_v, v_d, rtol=1e-10, atol=1e-10, err_msg="virial")
+    dp_dense = DeepPot(pt2_path, neighbor_graph_method="dense")
+    dp_vesin = DeepPot(pt2_path, neighbor_graph_method="vesin", neighbor_skin=1.0)
+    for _ in range(3):
+        coords[0, 0] += 0.015
+        expected = dp_dense.eval(coords, box, atype)
+        actual = dp_vesin.eval(coords, box, atype)
+        for left, right in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(left, right, rtol=1e-10, atol=1e-10)
 
 
 def test_graph_pt2_single_atom_no_edges(graph_pt2) -> None:
@@ -323,13 +319,15 @@ def test_graph_pt2_deepeval_aparam(tmp_path) -> None:
     natoms = atype.shape[0]
     aparam = np.linspace(0.1, 0.9, natoms).reshape(1, natoms, 1)
 
-    dp = DeepPot(pt2_path)
+    dp = DeepPot(pt2_path, neighbor_skin=1.0)
     assert dp.deep_eval.metadata["lower_input_kind"] == "graph"
     e, f, v = dp.eval(coords, cells, atype, atomic=False, aparam=aparam)[:3]
 
     # aparam must genuinely reach the fitting through the flat node axis
     e_bump = dp.eval(coords, cells, atype, atomic=False, aparam=aparam + 1.0)[0]
     assert not np.allclose(e_bump, e), "aparam bump must change the energy"
+    restored = dp.eval(coords, cells, atype, aparam=aparam)[0]
+    np.testing.assert_allclose(restored, e, rtol=1e-10, atol=1e-10)
 
     # parity vs the eager dense (sel-capped, non-binding) reference
     coord_t = torch.tensor(
@@ -354,3 +352,114 @@ def test_graph_pt2_deepeval_aparam(tmp_path) -> None:
         atol=1e-10,
         err_msg="energy (graph .pt2 + aparam vs eager dense)",
     )
+
+
+def test_graph_evaluator_physical_frame_counts() -> None:
+    """Host-side padding detection reuses ``n_node`` when unpadded and counts real atoms otherwise."""
+    from deepmd.pt_expt.infer.deep_eval import DeepEval as PtExptDeepEval
+    from deepmd.pt_expt.infer.graph_eval import (
+        GraphEvaluator,
+    )
+
+    cpu = torch.device("cpu")
+    assert (
+        GraphEvaluator._physical_frame_counts(
+            np.array([0, 1, 2], dtype=np.int64), 2, cpu
+        )
+        is None
+    )
+    assert (
+        GraphEvaluator._physical_frame_counts(
+            np.array([[0, 1], [2, 0]], dtype=np.int64), 2, cpu
+        )
+        is None
+    )
+    assert (
+        GraphEvaluator._physical_frame_counts(np.array([], dtype=np.int64), 1, cpu)
+        is None
+    )
+    tiled = GraphEvaluator._physical_frame_counts(
+        np.array([0, 1, -1, 2], dtype=np.int64), 3, cpu
+    )
+    assert tiled is not None and torch.equal(
+        tiled, torch.tensor([3, 3, 3], dtype=torch.int64)
+    )
+    ragged_pad = GraphEvaluator._physical_frame_counts(
+        np.array([[0, 1, -1, 2], [0, -1, -1, 1]], dtype=np.int64), 2, cpu
+    )
+    assert ragged_pad is not None and torch.equal(
+        ragged_pad, torch.tensor([3, 2], dtype=torch.int64)
+    )
+
+    def make_evaluator(*, reads_global: bool) -> PtExptDeepEval:
+        ev = object.__new__(PtExptDeepEval)
+        ev.metadata = {
+            "lower_input_kind": "graph",
+            "graph_reads_n_global": reads_global,
+            "dim_fparam": 0,
+            "dim_aparam": 0,
+            "dim_chg_spin": 0,
+        }
+        ev._device = cpu
+        ev._model = None
+        ev.model_path = None
+        ev._type_map = ["O", "H"]
+        ev._rcut = 3.0
+        ev._neighbor_graph_method = "dense"
+        ev._single_builder = "dense"
+        ev._charge_state_fold = None
+        ev._is_pt2 = False
+        return ev
+
+    coords = np.array(
+        [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [5.0, 5.0, 5.0]],
+            [[0.1, 0.0, 0.0], [1.1, 0.0, 0.0], [0.1, 1.0, 0.0], [5.1, 5.0, 5.0]],
+        ],
+        dtype=np.float64,
+    )
+    ev = make_evaluator(reads_global=True)
+
+    unpadded_inputs, _, _ = ev._prepare_graph_inputs(
+        coords[:, :3],
+        None,
+        np.array([0, 1, 0], dtype=np.int64),
+        None,
+        None,
+        None,
+    )
+    assert unpadded_inputs[-1] is unpadded_inputs[1]
+    assert torch.equal(unpadded_inputs[-1], torch.tensor([3, 3], dtype=torch.int64))
+
+    padded_1d, _, _ = ev._prepare_graph_inputs(
+        coords,
+        None,
+        np.array([0, 1, 0, -1], dtype=np.int64),
+        None,
+        None,
+        None,
+    )
+    assert torch.equal(padded_1d[1], torch.tensor([4, 4], dtype=torch.int64))
+    assert torch.equal(padded_1d[-1], torch.tensor([3, 3], dtype=torch.int64))
+
+    padded_2d, _, _ = ev._prepare_graph_inputs(
+        coords,
+        None,
+        np.array([[0, 1, 0, -1], [0, -1, 1, -1]], dtype=np.int64),
+        None,
+        None,
+        None,
+    )
+    assert torch.equal(padded_2d[1], torch.tensor([4, 4], dtype=torch.int64))
+    assert torch.equal(padded_2d[-1], torch.tensor([3, 2], dtype=torch.int64))
+
+    ev_no_global = make_evaluator(reads_global=False)
+    plain_inputs, _, _ = ev_no_global._prepare_graph_inputs(
+        coords,
+        None,
+        np.array([[0, 1, 0, -1], [0, -1, 1, -1]], dtype=np.int64),
+        None,
+        None,
+        None,
+    )
+    assert len(plain_inputs) == len(padded_2d) - 1

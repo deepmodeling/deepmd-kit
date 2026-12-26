@@ -34,11 +34,38 @@ See [How to control the parallelism of a job](./troubleshooting/howtoset_num_nod
 
 ## Python interface only
 
+:::{envvar} TORCH_CPP_LOG_LEVEL
+
+**Choices**: `INFO`, `WARNING`, `ERROR`, `FATAL`; **Default**: `ERROR`
+
+{{ pytorch_icon }} Minimum severity of PyTorch C++ log messages. DeePMD-kit sets
+this default before importing PyTorch, suppressing recoverable CUDA allocator
+retry warnings and other C++ INFO/WARNING messages. C++ errors, Python warnings,
+DeePMD-kit logs, and out-of-memory exceptions retain their usual behavior.
+An explicitly set value takes precedence. PyTorch reads this setting during
+initialization, so the default applies when DeePMD-kit is imported before PyTorch.
+:::
+
 :::{envvar} DP_INTERFACE_PREC
 
 **Choices**: `high`, `low`; **Default**: `high`
 
 Control high (double) or low (float) precision of training.
+:::
+
+:::{envvar} DP_CUDA_TRAIN
+
+**Choices**: `0`, `1`, `2`. **Default**: `0`
+
+{{ pytorch_icon }} Select CUDA training acceleration for `dp --pt-expt train`.
+
+- `0` disables CUDA training optimizations.
+- `1` enables individual CUDA operators.
+- `2` selects fused training when supported and otherwise uses individual operators.
+
+Unsupported model architectures automatically use individual operators or
+standard training. For mixed precision, set {ref}`training.enable_amp <training/enable_amp>`
+to `"bf16"` (compute capability 8.0 or higher) or `"fp16"` (7.0 or higher).
 :::
 
 :::{envvar} DP_AUTO_PARALLELIZATION
@@ -79,6 +106,16 @@ or guarantee the throughput-optimal batch size. Explicitly setting a positive
 Hook-based feature extraction that retries the whole input defers recovery
 probes until a complete evaluation succeeds, so a known OOM cannot cause an
 endless restart of that input.
+:::
+
+:::{envvar} DP_TEST_CHUNK_ATOMS
+
+**Default**: `1000000`
+
+Set the host-side work budget per `dp test` chunk. Each frame counts by its
+largest field extent in atoms, grid points or Hessian entries. A Cartesian
+Hessian for `N` atoms counts as `(3N)²` entries. Each chunk holds at least
+one frame.
 :::
 
 :::{envvar} DP_NEIGHBOR_STAT_BATCH_SIZE

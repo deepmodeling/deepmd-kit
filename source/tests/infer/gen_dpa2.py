@@ -24,15 +24,11 @@ from gen_common import (
 
 
 def _eval_nlist_reference(dp, coord, box, atype):
-    """Read atomic energy, force and total virial without requesting atomic virial."""
-    # DeepPot's tuple API couples atomic energy to atomic virial. Its backend
-    # result already includes atomic energy when atomic=False, so retain the
-    # independent per-atom energy check without exporting three unused
-    # atomic-virial backward passes.
+    """Read site energies from an archive exported without atomic virials."""
     natoms = len(atype)
     coord = np.asarray(coord).reshape(-1, natoms, 3)
     box = None if box is None else np.asarray(box).reshape(-1, 9)
-    output = dp.deep_eval.eval(coord, box, atype, atomic=False)
+    output = dp.deep_eval.eval(coord, box, atype, atomic=True)
     return (
         output["energy_redu"].reshape(-1, 1),
         output["energy_derv_r"].reshape(-1, natoms, 3),

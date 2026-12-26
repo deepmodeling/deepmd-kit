@@ -660,12 +660,18 @@ Use one MPI rank per GPU and make all participating GPUs visible:
 CUDA_VISIBLE_DEVICES=0,1,2,3 mpirun -np 4 lmp -in in.lammps
 ```
 
-With KOKKOS, run `mpirun -np 4 lmp -k on g 4 -sf kk -in in.lammps` instead.
+With KOKKOS, run `mpirun -np 4 lmp -k on g 4 -sf kk -in in.lammps` on one node.
+The number after `-k on g` is the number of GPUs per node.
 Both PyTorch backends export models that support multi-rank LAMMPS, including
 native spin and zone bridging.
-Use CUDA-aware MPI for GPU communication and a nonzero neighbor skin, for
-example `neighbor 2.0 bin`. For PyTorch Exportable models, choose a domain
-decomposition in which every rank has at least one local or ghost atom.
+
+Use CUDA-aware MPI and keep the default `comm_style brick`.
+For PyTorch Exportable message-passing models running with the host pair
+style, keep at least one local or ghost atom on each rank.
+Set `processors Px Py Pz` before `read_data` to keep each subdomain at least
+as wide as the model cutoff plus the neighbor skin when possible.
+With `units metal`, compare `neighbor 0.5 bin` and `neighbor 2.0 bin` to balance
+the number of ghost atoms against the frequency of neighbor list rebuilds.
 See [the MPI installation instructions](../install/install-lammps.md#mpi-for-runs-on-several-gpus).
 
 ## Embedding extraction

@@ -398,12 +398,13 @@ def _compare(
     *,
     amp: bool,
     strided: bool = False,
+    parity: bool = False,
 ) -> None:
     """Arbitrate the fused pair product against the eager composition."""
     working = torch.bfloat16 if amp else torch.float32
     runs = []
     for seed in DRAW_SEEDS:
-        case = _GridPairCase(*shape, seed=seed)
+        case = _GridPairCase(*shape, seed=seed, parity=parity)
         runs.append(
             deviations(
                 case.quantity_names(),
@@ -449,6 +450,19 @@ def test_autocast_bfloat16_matches_eager_conditioning(
 ) -> None:
     """Hold the same bound under the bfloat16 autocast of production training."""
     _compare((lmax, n_frames, n_focus, channels, n_grid), amp=True)
+
+
+@pytest.mark.parametrize("channels", (192, 320))
+@requires_cuda
+def test_l4_parity_bfloat16_matches_eager_conditioning(channels: int) -> None:
+    """Hold the degree-four inversion-parity split to the eager bfloat16 bound.
+
+    The deployed ``l = 4`` block packs 25 coefficient slots, 15 of them of even
+    degree, and evaluates them through the parity-split projectors. That split
+    is a separate operator argument, so this shape cannot ride ``GRID_SHAPES``;
+    the two production channel widths are covered here instead.
+    """
+    _compare((4, 1, 2, channels, 43), amp=True, parity=True)
 
 
 @requires_cuda

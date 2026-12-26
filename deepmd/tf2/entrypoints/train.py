@@ -23,8 +23,8 @@ from deepmd.dpmodel.train import (
     make_task_maps,
     print_data_summaries,
 )
-from deepmd.dpmodel.train.task_sampling import (
-    validate_task_sampling_backend,
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
 )
 from deepmd.tf2.env import (
     tf,
@@ -81,6 +81,8 @@ class SummaryPrinter(BaseSummaryPrinter):
 class TF2TrainEntrypoint(AbstractTrainEntrypoint):
     """TensorFlow 2 implementation of the common training entrypoint pipeline."""
 
+    backend = "tf2"
+
     def __init__(self) -> None:
         self.finetune_links: dict[str, Any] | None = None
         self.shared_links: dict[str, Any] | None = None
@@ -90,7 +92,7 @@ class TF2TrainEntrypoint(AbstractTrainEntrypoint):
         config: dict[str, Any],
         options: TrainEntrypointOptions,
     ) -> None:
-        validate_task_sampling_backend(config.get("training", {}), "tf2")
+        validate_training_backend(config.get("training", {}), "tf2")
         if options.init_frz_model:
             raise NotImplementedError(
                 "TF2 training does not support init_frz_model yet."

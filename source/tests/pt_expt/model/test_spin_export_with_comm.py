@@ -26,6 +26,9 @@ from __future__ import (
 )
 
 import ctypes
+from typing import (
+    TYPE_CHECKING,
+)
 
 import numpy as np
 import torch
@@ -35,6 +38,11 @@ from deepmd.dpmodel.model.model import get_model as get_model_dp
 from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
 )
+
+if TYPE_CHECKING:
+    from pathlib import (
+        Path,
+    )
 
 SPIN_GNN_DATA = {
     "type_map": ["O", "H", "B"],
@@ -84,6 +92,23 @@ def _build_self_comm_inputs(nloc: int, nghost: int):
         torch.tensor(nloc, dtype=torch.int32),  # nlocal
         torch.tensor(nghost, dtype=torch.int32),  # nghost
     ), keepalive
+
+
+def test_compressed_spin_snapshot(tmp_path: Path) -> None:
+    """A virtual-spin snapshot preserves compression on the dense export path."""
+    from deepmd.pt_expt.entrypoints.compress import (
+        compress_model,
+    )
+    from deepmd.pt_expt.utils.serialization import (
+        serialize_from_file,
+    )
+
+    model = SpinEnergyModel.deserialize(get_model_dp(SPIN_GNN_DATA).serialize())
+    path = str(tmp_path / "spin.pte")
+    compress_model(model, path, min_nbor_dist=0.5)
+    archive = serialize_from_file(path)
+    assert archive["lower_input_kind"] == "nlist"
+    assert archive["model"]["backbone_model"]["descriptor"]["compress"]
 
 
 def test_spin_forward_common_lower_exportable_with_comm_traces() -> None:

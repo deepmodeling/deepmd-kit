@@ -1145,6 +1145,17 @@ class DeepBaseModel {
     type_map.assign(type_map_c);
     DP_DeleteChar(type_map_c);
   };
+
+  /** Method citation keys in archive order, empty when unspecified. */
+  std::vector<std::string> get_citation_keys() const {
+    std::vector<std::string> keys;
+    while (const char* key =
+               DP_DeepBaseModelGetCitationKey(dpbase, keys.size())) {
+      keys.emplace_back(key);
+    }
+    return keys;
+  }
+
   /**
    * @brief Print the summary of DeePMD-kit, including the version and the build
    * information.
@@ -1176,6 +1187,18 @@ class DeepBaseModel {
   bool has_default_fparam() const {
     assert(dpbase);
     return has_default_fparam_;
+  }
+
+  /** Whether the current condition requires global normalization. */
+  bool requires_global_natoms() const {
+    return DP_DeepBaseModelRequiresGlobalNatoms(dpbase);
+  }
+
+  /** Set the global count of model atoms, excluding virtual types and ghosts.
+   */
+  void set_global_natoms(int64_t count) {
+    DP_DeepBaseModelSetGlobalNatoms(dpbase, count);
+    DP_CHECK_OK(DP_DeepBaseModelCheckOK, dpbase);
   }
 
  protected:
@@ -1390,12 +1413,13 @@ class DeepPot : public DeepBaseModel {
                                    const int64_t nloc,
                                    const int64_t nall_nodes,
                                    const int64_t edge_storage,
-                                   void* stream = nullptr) {
-    DP_DPA4ComputeCanonicalGraphGPU2(
+                                   void* stream = nullptr,
+                                   const DP_CanonicalStep* step = nullptr) {
+    DP_DPA4ComputeCanonicalGraphGPUStep(
         dp, d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
         index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
         d_source_order, d_coord, world, halo, box, nloc, nall_nodes,
-        edge_storage, stream);
+        edge_storage, stream, step);
     DP_CHECK_OK(DP_DeepPotCheckOK, dp);
   }
 
@@ -1943,6 +1967,16 @@ class DeepSpin : public DeepBaseModel {
     dpbase = (DP_DeepBaseModel*)dp;
   };
 
+  /** Return magnetic-type flags in model type order, or an empty vector
+   * when the backend supplies no magnetic-type metadata. */
+  std::vector<bool> get_use_spin() const {
+    std::vector<int> flags(numb_types());
+    const int n =
+        DP_DeepSpinGetUseSpin(dp, flags.data(), static_cast<int>(flags.size()));
+    DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
+    return std::vector<bool>(flags.begin(), flags.begin() + n);
+  }
+
   /**
    * @brief Get the dimension of the charge/spin embedding input.
    * @return The dimension of the charge/spin input (0 if the model has no
@@ -1999,12 +2033,13 @@ class DeepSpin : public DeepBaseModel {
                                    const int64_t nloc,
                                    const int64_t nall_nodes,
                                    const int64_t edge_storage,
-                                   void* stream = nullptr) {
-    DP_DPA4SpinComputeCanonicalGraphGPU2(
+                                   void* stream = nullptr,
+                                   const DP_CanonicalStep* step = nullptr) {
+    DP_DPA4SpinComputeCanonicalGraphGPUStep(
         dp, d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial,
         d_atype, d_source, index_width, d_edge_vec, d_destination_row_ptr,
         d_source_row_ptr, d_source_order, d_spin, world, halo, nloc, nall_nodes,
-        edge_storage, stream);
+        edge_storage, stream, step);
     DP_CHECK_OK(DP_DeepSpinCheckOK, dp);
   }
 

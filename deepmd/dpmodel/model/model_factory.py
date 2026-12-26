@@ -11,6 +11,7 @@ from typing import (
 )
 
 from deepmd.utils.bridging import (
+    contact_descriptor,
     resolve_bridging_options,
     route_canonical_learned_options,
 )
@@ -373,9 +374,8 @@ def get_linear_atomic_model(
         # The composition derives the sibling descriptor's contact clamp from
         # the inner_potential child: one source of truth for the option.
         bridging = resolve_bridging_options(children[inner_indices[0]])
-        learned_descriptor = children[learned_indices[0]]["descriptor"]
-        learned_descriptor["contact_clamp"] = bridging["clamp"]
-        learned_descriptor["contact_support"] = bridging["support"]
+        learned = children[learned_indices[0]]
+        learned["descriptor"] = contact_descriptor(learned["descriptor"], bridging)
         route_canonical_learned_options(data, children[learned_indices[0]])
         preset_out_bias = children[learned_indices[0]].get("preset_out_bias")
 

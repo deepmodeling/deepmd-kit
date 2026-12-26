@@ -238,6 +238,9 @@ def spin_args() -> list[Argument]:
         "calculations, or `native:nonsoc` if it was not. "
         "`native:soc` is equivalent to `native` and `native:orbit`; "
         "`native:nonsoc` is equivalent to `native:exchange`. "
+        "The non-SOC scheme preserves invariance under independent global spin "
+        "rotations. Native schemes derive the magnetic force from the negative "
+        "spin gradient of the energy without virtual atoms. "
         "Other models use the default `deepspin` virtual-atom representation."
     )
     doc_allow_missing_label = (
@@ -644,6 +647,20 @@ def descrpt_dpa4c_args() -> list[Argument]:
             ),
         ),
         Argument(
+            "degree_channels",
+            [list[int], None],
+            optional=True,
+            default=None,
+            doc="Per-degree channel widths `[C_0, C_1, ..., C_lmax]` (`C_0 >= 8` and divisible by 8). When omitted, derived from `channels` and `lmax`.",
+        ),
+        Argument(
+            "swiglu_width_multiple",
+            int,
+            optional=True,
+            default=8,
+            doc="Alignment multiple for SwiGLU hidden widths.",
+        ),
+        Argument(
             "seed",
             [int, None],
             optional=True,
@@ -931,7 +948,14 @@ def descrpt_se_zm_args() -> list[Argument]:
         "`4 * channels` without GLU, `(8 / 3) * channels` with GLU, "
         "then round up to a multiple of 32."
     )
-    doc_ffn_blocks = "Number of FFN sublayers per interaction block."
+    doc_ffn_blocks = (
+        "Number of FFN sublayers per interaction block. An integer applies to "
+        "every block; a list (JAX and PyTorch Exportable backends) gives one "
+        "value per block, e.g. `[1, 1, 2, 2]` with `l_schedule: [2, 3, 4, 4]` "
+        "to deepen the higher-degree blocks, whose many-body terms carry the "
+        "largest angular content. Every value must be at least 1. The hidden "
+        "width of every sublayer is set independently by `ffn_neurons`."
+    )
     doc_sandwich_norm = (
         "Pre/post-norm switches for residual branches. Use [so2_pre, so2_post, ffn_pre, ffn_post] to "
         "enable pre-norm before and post-norm after SO(2) and FFN operations."
@@ -1316,8 +1340,24 @@ def descrpt_se_zm_args() -> list[Argument]:
             doc=supported_backends("pt", "jax", "pt_expt") + doc_grid_branch,
         ),
         Argument(
-            "ffn_blocks",
+            "env_seed_embed_dim",
             int,
+            optional=True,
+            doc=supported_backends("pt_expt")
+            + "Internal width of the initial environment embedding. Zero uses "
+            "the node width capped at 128 (default).",
+        ),
+        Argument(
+            "use_element_prior",
+            bool,
+            optional=True,
+            doc=supported_backends("pt_expt")
+            + "Condition the type embeddings on standardized periodic-table "
+            "properties of the elements in `type_map` (default False).",
+        ),
+        Argument(
+            "ffn_blocks",
+            [int, list[int]],
             optional=True,
             default=1,
             doc=supported_backends("pt", "jax", "pt_expt") + doc_ffn_blocks,
@@ -3889,6 +3929,26 @@ def interaction_kernel_sog() -> list[Argument]:
     ]
 
 
+def interaction_kernel_arg() -> Argument:
+    return Argument(
+        "kernel",
+        dict,
+        [],
+        [
+            Variant(
+                "type",
+                interaction_kernel_args_plugin.get_all_argument(),
+                optional=True,
+                default_tag="les",
+                doc="The type of the kernel.",
+            )
+        ],
+        optional=True,
+        default={"type": "les"},
+        doc="The pair interaction kernel in Å^-1.",
+    )
+
+
 def latent_charge_net_args() -> list[Argument]:
     doc_neuron = "The number of neurons in each hidden layer of the charge network."
     doc_activation_function = f"The activation function in the charge network. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Defaults to the activation function of the energy fitting."
@@ -3914,7 +3974,7 @@ def latent_charge_net_args() -> list[Argument]:
     ]
 
 
-def charge_constraint_args() -> list[Argument]:
+def charge_target_args() -> list[Argument]:
     doc_source = (
         "The source of the total charge of a frame: `neutral` for zero, "
         "`charge_spin` for the charge of the frame charge/spin condition, which "
@@ -3922,7 +3982,6 @@ def charge_constraint_args() -> list[Argument]:
         "parameter at `fparam_index`."
     )
     doc_fparam_index = "The column of the frame parameters holding the total charge, used when `source` is `fparam`."
-    doc_channel = "The latent charge channel that is constrained to the total charge; the other channels stay unconstrained."
     return [
         Argument(
             "source",
@@ -3934,39 +3993,16 @@ def charge_constraint_args() -> list[Argument]:
             extra_check_errmsg="must be one of 'neutral', 'charge_spin' or 'fparam'",
         ),
         Argument("fparam_index", int, optional=True, default=0, doc=doc_fparam_index),
-        Argument("channel", int, optional=True, default=0, doc=doc_channel),
     ]
 
 
-@long_range_args_plugin.register(
-    "latent_charge",
-    doc="Interaction of latent charges predicted from the descriptor. "
-    "For a non-periodic system the kernel is summed directly over every pair "
-    "of atoms; for a periodic system (``periodic: true``) it is summed over "
-    "the images of the cell in reciprocal space. Every channel interacts "
-    "through the same kernel; every atom carries half of the interaction of "
-    "its charges with all others.",
-)
-def long_range_latent_charge() -> list[Argument]:
-    doc_channels = "The number of latent charge channels predicted per atom."
-    doc_charge_net = (
-        "The network predicting the latent charges, in units of the elementary "
-        "charge, from the descriptor; it takes the frame and atomic parameters "
-        "of the energy fitting."
-    )
-    doc_kernel = "The pair interaction kernel of the latent charges, in Å^-1."
-    doc_charge_constraint = (
-        "Shift one latent charge channel uniformly over the atoms of every frame "
-        "so that it sums to the total charge of the frame. Unconstrained if not "
-        "set."
-    )
+def periodic_interaction_args() -> list[Argument]:
+    """Reciprocal-space settings shared by periodic long-range modules."""
     doc_periodic = (
-        "Evaluate the module on periodic systems as well: the kernel is summed "
-        "over the images of the cell in reciprocal space, with the "
-        "zero-wave-number mode dropped (the tin-foil convention, which places "
-        "a uniform neutralizing background under a channel with a net "
-        "charge), less the interaction of every charge with itself. "
-        "Non-periodic systems keep the direct sum."
+        "Include periodic images for frames with a cell. The reciprocal sum "
+        "omits the zero mode and the free-space self interaction of each "
+        "source. A uniform background neutralizes any net charge. Frames "
+        "without a cell use the direct sum."
     )
     doc_kspace_tolerance = (
         "The relative weight of the slowest-decaying kernel mode at the "
@@ -4006,43 +4042,10 @@ def long_range_latent_charge() -> list[Argument]:
         "wave-number cutoff, 0.75 pi / k_max. Requires `periodic: true`."
     )
     doc_pme_order = (
-        "The order of the B-splines that spread the charges to the mesh, 8 "
+        "The order of the B-splines that spread the sources to the mesh, 8 "
         "by default. Requires `periodic: true`."
     )
     return [
-        Argument("channels", int, optional=True, default=1, doc=doc_channels),
-        Argument(
-            "charge_net",
-            dict,
-            latent_charge_net_args(),
-            optional=True,
-            doc=doc_charge_net,
-        ),
-        Argument(
-            "kernel",
-            dict,
-            [],
-            [
-                Variant(
-                    "type",
-                    interaction_kernel_args_plugin.get_all_argument(),
-                    optional=True,
-                    default_tag="les",
-                    doc="The type of the kernel.",
-                )
-            ],
-            optional=True,
-            default={"type": "les"},
-            doc=doc_kernel,
-        ),
-        Argument(
-            "charge_constraint",
-            dict,
-            charge_constraint_args(),
-            optional=True,
-            default=None,
-            doc=doc_charge_constraint,
-        ),
         Argument("periodic", bool, optional=True, default=False, doc=doc_periodic),
         Argument(
             "kspace_tolerance",
@@ -4088,6 +4091,58 @@ def long_range_latent_charge() -> list[Argument]:
             default=None,
             doc=doc_pme_order,
         ),
+    ]
+
+
+@long_range_args_plugin.register(
+    "latent_charge",
+    doc="Interaction of latent charges predicted from the descriptor. "
+    "For a non-periodic system the kernel is summed directly over every pair "
+    "of atoms; for a periodic system (``periodic: true``) it is summed over "
+    "the images of the cell in reciprocal space. Every channel interacts "
+    "through the same kernel; every atom carries half of the interaction of "
+    "its charges with all others.",
+)
+def long_range_latent_charge() -> list[Argument]:
+    doc_channels = "The number of latent charge channels predicted per atom."
+    doc_charge_net = (
+        "The network predicting the latent charges, in units of the elementary "
+        "charge, from the descriptor; it takes the frame and atomic parameters "
+        "of the energy fitting."
+    )
+    doc_charge_constraint = (
+        "Shift one latent charge channel uniformly over the atoms of every frame "
+        "so that it sums to the total charge of the frame. Unconstrained if not "
+        "set."
+    )
+    return [
+        Argument("channels", int, optional=True, default=1, doc=doc_channels),
+        Argument(
+            "charge_net",
+            dict,
+            latent_charge_net_args(),
+            optional=True,
+            doc=doc_charge_net,
+        ),
+        interaction_kernel_arg(),
+        Argument(
+            "charge_constraint",
+            dict,
+            [
+                *charge_target_args(),
+                Argument(
+                    "channel",
+                    int,
+                    optional=True,
+                    default=0,
+                    doc="The latent charge channel constrained to the total charge.",
+                ),
+            ],
+            optional=True,
+            default=None,
+            doc=doc_charge_constraint,
+        ),
+        *periodic_interaction_args(),
     ]
 
 
@@ -5577,6 +5632,15 @@ def limit_pref(item: str) -> str:
 loss_args_plugin = ArgsPlugin()
 
 
+def _check_hvp(options: dict[str, Any]) -> bool:
+    from deepmd.utils.loss import (
+        HVPConfig,
+    )
+
+    HVPConfig(**options)
+    return True
+
+
 @loss_args_plugin.register(
     "ener",
     alias=["ener_hess"],
@@ -5589,7 +5653,7 @@ def loss_ener() -> list[Argument]:
     doc_limit_pref_f = limit_pref("force")
     doc_start_pref_v = start_pref("virial", abbr="v")
     doc_limit_pref_v = limit_pref("virial")
-    doc_start_pref_h = start_pref("hessian", abbr="h")  # prefactor of hessian
+    doc_start_pref_h = "Initial Hessian loss weight. Supply a full Cartesian Hessian per frame when either Hessian weight is nonzero. Omit hvp for full-matrix supervision. PyTorch Exportable also accepts hvp for projected supervision."
     doc_limit_pref_h = limit_pref("hessian")
     doc_start_pref_ae = start_pref("atomic energy", label="atom_ener", abbr="ae")
     doc_limit_pref_ae = limit_pref("atomic energy")
@@ -5688,14 +5752,44 @@ def loss_ener() -> list[Argument]:
             [float, int],
             optional=True,
             default=0.00,
-            doc=supported_backends("pt", "jax", "pd") + doc_start_pref_h,
+            doc=supported_backends("pt", "jax", "pd", "pt_expt") + doc_start_pref_h,
         ),
         Argument(
             "limit_pref_h",
             [float, int],
             optional=True,
             default=0.00,
-            doc=supported_backends("pt", "jax", "pd") + doc_limit_pref_h,
+            doc=supported_backends("pt", "jax", "pd", "pt_expt") + doc_limit_pref_h,
+        ),
+        Argument(
+            "hvp",
+            dict,
+            optional=True,
+            doc=supported_backends("pt_expt")
+            + "Train on Hessian-vector products with full Hessian labels in LMDB. Set start_pref_h or limit_pref_h to a nonzero value.",
+            extra_check=_check_hvp,
+            sub_fields=[
+                Argument(
+                    "method",
+                    str,
+                    optional=True,
+                    default="exact",
+                    doc="Use exact energy derivatives (exact) or centered force differences (finite_difference).",
+                ),
+                Argument(
+                    "num_probes",
+                    int,
+                    optional=True,
+                    default=1,
+                    doc="Number of independent random sign vectors per frame. Must be positive.",
+                ),
+                Argument(
+                    "displacement",
+                    [float, int],
+                    optional=True,
+                    doc="Positive displacement per Cartesian component in Å. Required only for finite_difference.",
+                ),
+            ],
         ),
         Argument(
             "start_pref_ae",
@@ -6684,6 +6778,16 @@ def mixed_precision_args() -> list[Argument]:  # ! added by Denghui.
     )
 
 
+def _check_enable_amp(spec: str | None, *, backend: str | None = None) -> bool:
+    if spec is not None:
+        from deepmd.dpmodel.train.amp import (
+            AmpSchedule,
+        )
+
+        AmpSchedule.parse(spec, backend=backend)
+    return True
+
+
 def training_args(
     multi_task: bool = False,
 ) -> list[Argument]:  # ! modified by Ziyao: data configuration isolated.
@@ -7105,6 +7209,18 @@ def training_args(
             "The first training step will be slower due to one-time compilation.",
         ),
         Argument(
+            "enable_amp",
+            [str, None],
+            optional=True,
+            default=None,
+            extra_check=_check_enable_amp,
+            doc=supported_backends("pt_expt")
+            + "Use 'bf16' or 'fp16' for mixed-precision training on NVIDIA GPUs. "
+            "Append a fraction in [0, 1], such as 'bf16:0.9', to disable AMP and TF32 "
+            "for the remaining steps. The default fraction is 1. "
+            "A null value preserves the descriptor's use_amp setting.",
+        ),
+        Argument(
             "enable_tf32",
             bool,
             optional=True,
@@ -7333,9 +7449,8 @@ def validating_args() -> Argument:
         "(including regular validation and full validation). When `true`, this "
         "flag is translated into `DP_AMP_INFER=1` at trainer startup before any "
         "model is constructed. A manually exported `DP_AMP_INFER` takes "
-        "precedence over this option. This controls SeZM/DPA4 inference "
-        "independently of `descriptor.use_amp`; training AMP remains controlled "
-        "by `descriptor.use_amp`."
+        "precedence over this option. Validation precision is independent of "
+        "`training.enable_amp` and `descriptor.use_amp`."
     )
     args = [
         Argument(
@@ -7810,6 +7925,65 @@ def _apply_density_env_protection_default(data: dict[str, Any]) -> None:
         _fix(model)
 
 
+def resolve_property_model(model: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve an invariant property head when the descriptor supplies defaults.
+
+    The property and energy tasks share the descriptor contact statistics.
+    Only the energy model adds a pair potential. Explicit fitting settings
+    take precedence over the defaults for newly constructed heads.
+    """
+    fitting = model.get("fitting_net")
+    descriptor = model.get("descriptor")
+    if not isinstance(fitting, dict) or fitting.get("type") != "property":
+        return None
+    if not isinstance(descriptor, dict):
+        return None
+    model_type = str(model.get("type", "standard")).lower()
+    family = str(descriptor.get("type", model.get("type", ""))).lower()
+    if model_type in ("dpa4", "sezm") and family not in ("dpa4", "sezm"):
+        raise ValueError(f"Model type {model_type!r} requires a DPA4 descriptor.")
+    import deepmd.dpmodel.descriptor  # noqa: F401
+    from deepmd.dpmodel.descriptor.base_descriptor import (
+        BaseDescriptor,
+    )
+
+    desc_cls = BaseDescriptor.get_plugins().get(family)
+    if desc_cls is None:
+        return None
+    defaults = desc_cls.property_head_defaults(descriptor)
+    if defaults is None:
+        return None
+    if model_type not in ("standard", "dpa4", "sezm"):
+        raise ValueError(
+            "A graph property requires a descriptor and a property fitting."
+        )
+    method = str(model.get("bridging_method", "none")).lower()
+    if method not in ("none", "", "nlh"):
+        raise ValueError("A graph property accepts bridging_method 'nlh' or 'none'.")
+    if model.get("spin") is not None or model.get("long_range") is not None:
+        raise ValueError("A graph property does not support spin or long-range energy.")
+    if fitting.get("vacuum_ref") or "energy" in (model.get("preset_out_bias") or {}):
+        raise ValueError("A graph property cannot use vacuum energy or an energy bias.")
+    if fitting.get("property_name") in {"energy", "mask", "n_node"}:
+        raise ValueError("property_name must not duplicate energy, mask or n_node.")
+    if fitting.get("task_dim", 1) < 1:
+        raise ValueError("A property model requires task_dim >= 1.")
+    head = {
+        "precision": descriptor.get("precision", "float32"),
+        **defaults,
+        **fitting,
+    }
+    if "neuron" not in head:
+        width = fitting_args_plugin.get_argument("property").sub_fields["neuron"]
+        head["neuron"] = head.pop("n_neuron", list(width.default))
+    return {
+        **model,
+        "type": "standard",
+        "descriptor": {"type": family, **descriptor},
+        "fitting_net": head,
+    }
+
+
 def normalize(
     data: dict[str, Any],
     multi_task: bool = False,
@@ -7819,6 +7993,7 @@ def normalize(
 ) -> dict[str, Any]:
     """Normalize config values and optionally run strict schema checks."""
     training = data.get("training", {})
+    _check_enable_amp(training.get("enable_amp"), backend=backend)
     if "model_prob_policy" in training:
         from deepmd.dpmodel.train.task_sampling import (
             validate_model_prob_policy_backend,
@@ -7827,8 +8002,35 @@ def normalize(
         validate_model_prob_policy_backend(training, backend)
         if not multi_task or len(data.get("model", {}).get("model_dict", {})) < 2:
             raise ValueError("training.model_prob_policy requires at least two tasks")
+    if backend in (None, "pt_expt") and isinstance(data.get("model"), dict):
+        model = data["model"]
+        if multi_task and isinstance(model.get("model_dict"), dict):
+            model = {
+                **model,
+                "model_dict": {
+                    key: (resolve_property_model(branch) or branch)
+                    if isinstance(branch, dict)
+                    else branch
+                    for key, branch in model["model_dict"].items()
+                },
+            }
+        else:
+            model = resolve_property_model(model) or model
+        data = {**data, "model": model}
     base = Argument("base", dict, gen_args(multi_task=multi_task))
     data = base.normalize_value(data, trim_pattern="_*")
+    if backend is not None:
+        from deepmd.utils.loss import (
+            validate_loss_backend,
+        )
+
+        losses = (
+            data.get("loss_dict", {}).values()
+            if multi_task
+            else (data.get("loss", {}),)
+        )
+        for loss in losses:
+            validate_loss_backend(loss, backend)
     training = data.get("training", {})
     task_configs = training.get("data_dict", {}).values() if multi_task else (training,)
     group_argument = training_data_args()

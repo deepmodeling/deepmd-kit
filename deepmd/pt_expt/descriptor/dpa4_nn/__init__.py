@@ -9,6 +9,7 @@ implementation cannot express:
 - :mod:`edge_cache` -- shared endpoint CSR views for segmented kernels.
 - :mod:`embedding` -- optional fused CUDA geometric message scatter.
 - :mod:`grid_net` -- optional fused CUDA coefficient-grid pair projection.
+- :mod:`norm` -- degree-balanced normalization and its force-loss derivatives.
 - :mod:`so2` -- accelerated Triton, CUDA, CuTe, and cuTile SO(2) inference
   paths and the dynamic radial degree mixer.
 - :mod:`radial` -- a torch-native radial embedding MLP whose linear / norm
@@ -29,6 +30,7 @@ from . import (  # noqa: F401
     edge_cache,
     embedding,
     grid_net,
+    norm,
     radial,
     so2,
     wignerd,

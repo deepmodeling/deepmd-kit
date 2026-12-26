@@ -4,6 +4,9 @@
 from collections.abc import (
     Callable,
 )
+from copy import (
+    deepcopy,
+)
 from functools import (
     singledispatch,
 )
@@ -31,6 +34,7 @@ from deepmd.pt.utils.finetune import (
 )
 
 
+@torch.no_grad()
 def get_native_spin_finetune_state(
     model: torch.nn.Module,
     pretrained_model: torch.nn.Module,
@@ -39,15 +43,13 @@ def get_native_spin_finetune_state(
 ) -> dict[str, torch.Tensor]:
     """Build native-spin state from a spin-free learned atomic model.
 
-    Type maps must already agree. The learned parts are matched independently
-    of analytical bridging. Output biases and scales belong to the target's
-    subsequent statistics pass; spin-only parameters keep their constructor
-    values, while target data calibrates spin-only input statistics afterward.
-    The spin contribution starts at zero while retaining a trainable path
-    through the spin-specific parameters. DPA4 projects geometric couplings
-    onto spatially even operators; a general SO(3) source therefore requires
-    fine-tuning after the projection. DPA4C preserves the pretrained
-    geometric function.
+    Type maps must already agree. The transfer matches the learned parts
+    independently of analytical bridging. A magnetic plugin preserves the
+    source output statistics and fitting bias. Each magnetic route starts
+    with zero contribution at its interface with the pretrained model.
+    Inline spin descriptors retain the target output statistics. Conversion
+    of a general SO(3) source to spatially even operators projects out the
+    reflection-odd couplings and can change the geometric energy.
 
     Parameters
     ----------
@@ -99,13 +101,31 @@ def get_native_spin_finetune_state(
     if not random_fitting:
         _validate_fitting_networks(source.fitting_net, learned.fitting_net)
     state = model.state_dict()
+    transfer_outputs = (
+        not random_fitting
+        and isinstance(descriptor, (DescrptDPA4, DescrptDPA4C))
+        and descriptor.has_additive_spin_energy()
+    )
+    if (
+        transfer_outputs
+        and source.fitting_net.vacuum_ref != learned.fitting_net.vacuum_ref
+    ):
+        if not (
+            source.fitting_net.uniform_conditioning()
+            and learned.fitting_net.uniform_conditioning()
+        ):
+            raise ValueError(
+                "Conditional spin transfer requires matching vacuum references. "
+                "A frame- or atom-dependent reference cannot be folded into a bias."
+            )
+        if source.fitting_net.vacuum_ref:
+            source = deepcopy(source).eval()
+            source.fold_vacuum_reference()
     for key, value in source.state_dict().items():
         target_key = path + key
-        if target_key not in state or key.rsplit(".", 1)[-1] in {
-            "out_bias",
-            "out_std",
-            "bias_atom_e",
-        }:
+        if target_key not in state or key in {"out_bias", "out_std"}:
+            continue
+        if not transfer_outputs and key.endswith("bias_atom_e"):
             continue
         if random_fitting and not key.startswith("descriptor."):
             continue
@@ -114,7 +134,87 @@ def get_native_spin_finetune_state(
         else:
             _check_shape(key, value.shape, state[target_key].shape)
             state[target_key] = value.detach().clone()
+    if transfer_outputs:
+        _transfer_output_statistics(model, pretrained_model, path, source_path, state)
     return state
+
+
+def _transfer_output_statistics(
+    model: torch.nn.Module,
+    pretrained_model: torch.nn.Module,
+    path: str,
+    source_path: str,
+    state: dict[str, torch.Tensor],
+) -> None:
+    """Preserve the contribution of each bias at its own composition level."""
+    owner = model.atomic_model
+    source_owner = pretrained_model.atomic_model
+    target = model.get_submodule(path.removesuffix("."))
+    source = pretrained_model.get_submodule(source_path.removesuffix("."))
+    if source.get_type_map() != target.get_type_map():
+        raise ValueError("Spin transfer requires aligned learned-part type maps.")
+
+    def coefficient(root: torch.nn.Module, child: torch.nn.Module) -> float | None:
+        if root is child:
+            return 1.0
+        weights = root.constant_weights()
+        if weights is None:
+            return None
+        return next(
+            w for sub, w in zip(root.models, weights, strict=True) if sub is child
+        )
+
+    def add_reference(
+        child: torch.nn.Module, values: torch.Tensor, weight: float
+    ) -> None:
+        """Map the learned energy to active parent rows at its composition weight."""
+        child_types = child.get_type_map()
+        rows = [child_types.index(t) for t in owner.get_type_map()]
+        mapped = values[rows]
+        if child.atom_exclude_types:
+            excluded = [
+                i for i, row in enumerate(rows) if row in child.atom_exclude_types
+            ]
+            mapped[excluded] = 0.0
+        energy = state["atomic_model.out_bias"][owner._get_bias_index("energy")]
+        energy.add_(mapped.to(energy), alpha=weight)
+
+    source_weight = coefficient(source_owner, source)
+    if source_weight != coefficient(owner, target):
+        raise ValueError(
+            "Spin transfer requires equal learned-part composition weights."
+        )
+    for name in ("out_bias", "out_std"):
+        state["atomic_model." + name] = getattr(source_owner, name).detach().clone()
+    if target is not owner:
+        if source is source_owner:
+            state[path + "out_bias"] = torch.zeros_like(target.out_bias)
+        else:
+            for name in ("out_bias", "out_std"):
+                state[path + name] = getattr(source, name).detach().clone()
+    elif source is not source_owner:
+        add_reference(source, source.out_bias[source._get_bias_index("energy")], 1.0)
+
+    if target.fitting_net.vacuum_ref and not source.fitting_net.vacuum_ref:
+        if source_weight is None:
+            raise ValueError(
+                "Enabling a vacuum reference requires a constant learned-part weight."
+            )
+        # A live target subtracts R(t) at every step. Collect the learned
+        # part's entire isolated energy in the parent bias so the transfer
+        # preserves the initial energy and the preset can replace it.
+        probe = deepcopy(target).eval()
+        probe.load_state_dict({k: state[path + k] for k in probe.state_dict()})
+        probe.fitting_net.bias_atom_e.zero_()
+        probe.fold_vacuum_reference()
+        bias = state[path + "fitting_net.bias_atom_e"]
+        isolated = bias - probe.fitting_net.bias_atom_e.to(bias)
+        bias.zero_()
+        if target is not owner:
+            child_bias = state[path + "out_bias"][target._get_bias_index("energy")]
+            isolated.add_(child_bias.to(isolated))
+            child_bias.zero_()
+        add_reference(target, isolated, source_weight)
 
 
 def compute_native_spin_input_stats(
@@ -216,7 +316,11 @@ def _expanded_dpa4c_state(
         {}
         if random_fitting
         else _expanded_fitting_input_state(
-            source.fitting_net, target.fitting_net, start=start, width=width
+            source.fitting_net,
+            target.fitting_net,
+            start=start,
+            width=width,
+            zero_inserted=descriptor.has_additive_spin_energy(),
         )
     )
     source_state = source.state_dict()
@@ -268,6 +372,7 @@ def _expanded_fitting_input_state(
     *,
     start: int,
     width: int,
+    zero_inserted: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Expand fitting input projections without changing their residual semantics."""
     if source.nets.ndim != target.nets.ndim:
@@ -300,8 +405,6 @@ def _expanded_fitting_input_state(
                     "Use a compatible pretrained fitting architecture or select "
                     "finetune_head='RANDOM' to initialize a fresh fitting network."
                 )
-        # A closed descriptor spin gate preserves the geometric function while
-        # fresh fitting rows give that gate a nonzero gradient.
         expanded[id(target_layer)] = _insert_spin_block(
             f"fitting_net.nets[{index}].input_projection.w",
             source_layer.w,
@@ -309,6 +412,7 @@ def _expanded_fitting_input_state(
             axis=0,
             start=start,
             width=width,
+            zero_inserted=zero_inserted,
         )
     # Network collections expose multiple state-dict paths for the same layer.
     # Every alias refers to the same expanded weight, computed once per network.
@@ -364,14 +468,18 @@ def _insert_spin_block(
     axis: int,
     start: int,
     width: int,
+    zero_inserted: bool = False,
 ) -> torch.Tensor:
-    """Copy the source around an inserted block, retaining its target values."""
+    """Copy the source around an inserted block, retaining or zeroing its entries."""
     expected = list(source.shape)
     expected[axis] += width
     _check_shape(key, tuple(expected), target.shape)
     source = source.detach()
     result = target.detach().clone()
     result.narrow(axis, 0, start).copy_(source.narrow(axis, 0, start))
+    if zero_inserted and width > 0:
+        result.narrow(axis, start, width).zero_()
     tail = source.shape[axis] - start
-    result.narrow(axis, start + width, tail).copy_(source.narrow(axis, start, tail))
+    if tail > 0:
+        result.narrow(axis, start + width, tail).copy_(source.narrow(axis, start, tail))
     return result

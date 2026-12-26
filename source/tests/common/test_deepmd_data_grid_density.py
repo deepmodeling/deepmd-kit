@@ -135,6 +135,19 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
         frame = data.get_single_frame(0, 0)
         self.assertEqual(frame["find_density"], 0.0)
 
+        labelled = self.root / "set.001"
+        labelled.mkdir()
+        for name in ("coord", "box", "type", "grid"):
+            np.save(labelled / name, np.load(self.set_dir / f"{name}.npy"))
+        np.save(labelled / "density.npy", np.ones((NFRAMES, NGRID, 1)))
+        data = self.build_data(must=False)
+        data.shuffle_test = False
+        missing, present = data.iter_test(chunk_atoms=2 * NFRAMES * NGRID)
+        self.assertEqual(missing["find_density"], 0.0)
+        self.assertEqual(missing["density"].shape, (NFRAMES, 0, 1))
+        self.assertEqual(present["find_density"], 1.0)
+        self.assertEqual(present["density"].shape, (NFRAMES, NGRID, 1))
+
     def test_invalid_frame_major_layout(self) -> None:
         invalid = (
             ("wrong trailing width", (NFRAMES, NGRID, 4), "ndof"),

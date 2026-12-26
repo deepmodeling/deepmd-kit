@@ -49,6 +49,24 @@ class PropertyModel(DPModelCommon, DPPropertyModel_):
         """Whether the property is intensive."""
         return self.model_output_def()[self.get_var_name()].intensive
 
+    def _translate_eager_call(
+        self,
+        model_ret: dict[str, torch.Tensor],
+        atype: torch.Tensor,
+        do_atomic_virial: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Expose property fields on the input node axis and the frame axis."""
+        name = self.get_var_name()
+        result = {}
+        if name in model_ret:
+            result[f"atom_{name}"] = model_ret[name]
+        if f"{name}_redu" in model_ret:
+            result[name] = model_ret[f"{name}_redu"]
+        for key in ("mask", "n_node"):
+            if key in model_ret:
+                result[key] = model_ret[key]
+        return result
+
     def forward(
         self,
         coord: torch.Tensor,
@@ -68,13 +86,33 @@ class PropertyModel(DPModelCommon, DPPropertyModel_):
             charge_spin=charge_spin,
             do_atomic_virial=do_atomic_virial,
         )
-        var_name = self.get_var_name()
-        model_predict = {}
-        model_predict[f"atom_{var_name}"] = model_ret[var_name]
-        model_predict[var_name] = model_ret[f"{var_name}_redu"]
-        if "mask" in model_ret:
-            model_predict["mask"] = model_ret["mask"]
-        return model_predict
+        return self._translate_eager_call(model_ret, atype)
+
+    def forward_ragged(
+        self,
+        coord: torch.Tensor,
+        atype: torch.Tensor,
+        n_node: torch.Tensor,
+        box: torch.Tensor | None = None,
+        fparam: torch.Tensor | None = None,
+        aparam: torch.Tensor | None = None,
+        do_atomic_virial: bool = False,
+        charge_spin: torch.Tensor | None = None,
+        spin: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Evaluate frame properties on a flat, frame-major node axis."""
+        result = self.call_common_ragged(
+            coord,
+            atype,
+            n_node,
+            box,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            do_atomic_virial=do_atomic_virial,
+            spin=spin,
+        )
+        return self._translate_eager_call(result, atype)
 
     def forward_lower(
         self,
@@ -97,13 +135,7 @@ class PropertyModel(DPModelCommon, DPPropertyModel_):
             charge_spin=charge_spin,
             do_atomic_virial=do_atomic_virial,
         )
-        var_name = self.get_var_name()
-        model_predict = {}
-        model_predict[f"atom_{var_name}"] = model_ret[var_name]
-        model_predict[var_name] = model_ret[f"{var_name}_redu"]
-        if "mask" in model_ret:
-            model_predict["mask"] = model_ret["mask"]
-        return model_predict
+        return self._translate_eager_call(model_ret, extended_atype)
 
     def translated_output_def(self) -> dict[str, Any]:
         out_def_data = self.model_output_def().get_data()

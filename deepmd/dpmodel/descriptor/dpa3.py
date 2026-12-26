@@ -759,22 +759,7 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
 
         if self.add_chg_spin_ebd:
             assert charge_spin is not None
-            assert self.chg_embedding is not None
-            assert self.spin_embedding is not None
-            chg_tebd = self.chg_embedding.call()
-            spin_tebd = self.spin_embedding.call()
-            charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
-            spin = xp.astype(charge_spin[:, 1], xp.int64)
-            chg_ebd = xp.reshape(
-                xp.take(chg_tebd, xp.reshape(charge, (-1,)), axis=0),
-                (nframes, self.tebd_dim),
-            )
-            spin_ebd = xp.reshape(
-                xp.take(spin_tebd, xp.reshape(spin, (-1,)), axis=0),
-                (nframes, self.tebd_dim),
-            )
-            cs_cat = xp.concat([chg_ebd, spin_ebd], axis=-1)
-            sys_cs_embd = self.cs_activation_fn(self.mix_cs_mlp.call(cs_cat))
+            sys_cs_embd = self._charge_spin_embedding(charge_spin)
             node_ebd_ext = node_ebd_ext + xp.expand_dims(sys_cs_embd, axis=1)
 
         node_ebd_inp = xp_take_first_n(node_ebd_ext, 1, nloc)
@@ -790,6 +775,27 @@ class DescrptDPA3(NativeOP, BaseDescriptor):
         if self.concat_output_tebd:
             node_ebd = xp.concat([node_ebd, node_ebd_inp], axis=-1)
         return node_ebd, rot_mat, edge_ebd, h2, sw
+
+    def _charge_spin_embedding(self, charge_spin: Array) -> Array:
+        """Project the per-frame charge and spin condition."""
+        xp = array_api_compat.array_namespace(charge_spin)
+        nframes = charge_spin.shape[0]
+        assert self.chg_embedding is not None
+        assert self.spin_embedding is not None
+        chg_tebd = self.chg_embedding.call()
+        spin_tebd = self.spin_embedding.call()
+        charge = xp.astype(charge_spin[:, 0], xp.int64) + CHARGE_OFFSET
+        spin = xp.astype(charge_spin[:, 1], xp.int64)
+        chg_ebd = xp.reshape(
+            xp.take(chg_tebd, xp.reshape(charge, (-1,)), axis=0),
+            (nframes, self.tebd_dim),
+        )
+        spin_ebd = xp.reshape(
+            xp.take(spin_tebd, xp.reshape(spin, (-1,)), axis=0),
+            (nframes, self.tebd_dim),
+        )
+        cs_cat = xp.concat([chg_ebd, spin_ebd], axis=-1)
+        return self.cs_activation_fn(self.mix_cs_mlp.call(cs_cat))
 
     def serialize(self) -> dict:
         repflows = self.repflows

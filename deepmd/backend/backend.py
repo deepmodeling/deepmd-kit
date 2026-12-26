@@ -27,6 +27,9 @@ if TYPE_CHECKING:
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
     )
+    from deepmd.nvalchemi import (
+        NValchemiAdapter,
+    )
     from deepmd.utils.neighbor_stat import (
         NeighborStat,
     )
@@ -141,6 +144,8 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
         """Support neighbor statistics."""
         IO = auto()
         """Support IO hook."""
+        NVALCHEMI = auto()
+        """Support graph inference with NVIDIA ALCHEMI."""
 
     name: ClassVar[str] = "Unknown"
     """The formal name of the backend.
@@ -197,6 +202,15 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
         pass
 
     @property
+    def nvalchemi_adapter(self) -> type["NValchemiAdapter"]:
+        """Return the tensor adapter for the nvalchemi dynamics engine."""
+        raise NotImplementedError(
+            f"The {self.name} backend does not support nvalchemi. "
+            "Use dp convert-backend to produce a graph-native PT-expt model, "
+            "or use ASE or LAMMPS."
+        )
+
+    @property
     @abstractmethod
     def neighbor_stat(self) -> type["NeighborStat"]:
         """The neighbor statistics of the backend.
@@ -222,12 +236,12 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
 
     @property
     @abstractmethod
-    def deserialize_hook(self) -> Callable[[str, dict], None]:
+    def deserialize_hook(self) -> Callable[[str, dict], list[str] | None]:
         """The deserialize hook to convert the dictionary to a model file.
 
         Returns
         -------
-        Callable[[str, dict], None]
-            The deserialize hook of the backend.
+        Callable[[str, dict], list[str] | None]
+            The hook may return the ordered method citation keys stored in the artifact.
         """
         pass

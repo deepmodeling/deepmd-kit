@@ -24,6 +24,7 @@ from .entrypoint import (
 )
 from .metrics import (
     TrainingMetricAccumulator,
+    ValidationMetricAccumulator,
 )
 from .schedule import (
     StepSchedule,
@@ -68,6 +69,7 @@ __all__ = [
     "TrainingTaskCollection",
     "TrainingTaskConfig",
     "TrainingTimer",
+    "ValidationMetricAccumulator",
     "build_checkpoint_stores",
     "change_model_out_bias",
     "change_model_out_bias_by_task",

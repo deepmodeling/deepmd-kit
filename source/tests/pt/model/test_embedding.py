@@ -5,6 +5,9 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
 from types import (
     SimpleNamespace,
 )
@@ -12,7 +15,6 @@ from types import (
 import h5py
 import numpy as np
 import torch
-from packaging.version import parse as parse_version
 
 from deepmd.infer.deep_pot import (
     DeepPot,
@@ -20,7 +22,6 @@ from deepmd.infer.deep_pot import (
 from deepmd.pt.infer.deep_eval import DeepEval as PTDeepEval
 from deepmd.pt.model.model import (
     get_model,
-    get_sezm_model,
 )
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
@@ -28,54 +29,6 @@ from deepmd.pt.train.wrapper import (
 from deepmd.pt.utils import (
     env,
 )
-from deepmd.pt.utils.compile_compat import (
-    SUPPORTED_COMPILE_TORCH,
-)
-
-# Keep the compile-test gate aligned with the runtime allowlist.
-_TORCH_VERSION = parse_version(torch.__version__)
-_SKIP_COMPILE = (
-    _TORCH_VERSION.major,
-    _TORCH_VERSION.minor,
-) not in SUPPORTED_COMPILE_TORCH
-_SKIP_COMPILE_REASON = (
-    "SeZM's torch.compile path is only supported on torch "
-    + ", ".join(f"{major}.{minor}.x" for major, minor in SUPPORTED_COMPILE_TORCH)
-    + f"; current torch is {torch.__version__}."
-)
-
-
-def _sezm_params() -> dict:
-    """Return a small SeZM/DPA4 model configuration for fast tests."""
-    return {
-        "type": "SeZM",
-        "type_map": ["A", "B"],
-        "descriptor": {
-            "type": "SeZM",
-            "sel": [2, 2],
-            "rcut": 3.0,
-            "channels": 4,
-            "n_focus": 1,
-            "n_radial": 3,
-            "radial_mlp": [6],
-            "use_env_seed": True,
-            "l_schedule": [1, 0],
-            "mmax": 1,
-            "so2_layers": 1,
-            "n_atten_head": 1,
-            "ffn_neurons": 8,
-            "ffn_blocks": 1,
-            "use_amp": False,
-            "precision": "float32",
-            "seed": 7,
-        },
-        "fitting_net": {
-            "neuron": [8],
-            "activation_function": "silu",
-            "precision": "float32",
-            "seed": 7,
-        },
-    }
 
 
 def _se_e2_a_params() -> dict:
@@ -134,69 +87,6 @@ def _make_frame(
     return coord, atype, box
 
 
-class TestSeZMEmbeddingForward(unittest.TestCase):
-    """Validate ``forward_embedding`` against the independent energy forward."""
-
-    def setUp(self) -> None:
-        torch.manual_seed(2024)
-        self.device = env.DEVICE
-        self.model = get_sezm_model(_sezm_params()).to(self.device)
-        _randomize(self.model)
-        self.model.eval()
-        self.coord, self.atype, self.box = _make_frame(self.device)
-
-    def test_embedding_reconstructs_energy(self) -> None:
-        # Projecting the atomic / structural features through the fitting output
-        # layer reproduces the per-atom / total energy of the independent energy
-        # forward. With the per-type bias zeroed and no excluded atoms, the
-        # output layer is linear, so this validates both the atomic feature (it
-        # is the last hidden activation) and the structural feature (it is the
-        # atom-pooled feature).
-        fitting = self.model.atomic_model.fitting_net
-        with torch.no_grad():
-            fitting.bias_atom_e.zero_()
-        out = self.model(self.coord, self.atype, box=self.box)
-        emb = self.model.forward_embedding(self.coord, self.atype, box=self.box)
-        output_layer = fitting.filter_layers.networks[0].output_layer
-
-        recon_atom = output_layer(emb["atomic_feature"].to(fitting.prec))
-        torch.testing.assert_close(
-            recon_atom.double(),
-            out["atom_energy"].double(),
-            atol=1e-4,
-            rtol=1e-4,
-            check_dtype=False,
-        )
-        recon_total = output_layer(emb["structural_feature"].to(fitting.prec))
-        torch.testing.assert_close(
-            recon_total.flatten().double(),
-            out["energy"].flatten().double(),
-            atol=1e-4,
-            rtol=1e-4,
-            check_dtype=False,
-        )
-
-    @unittest.skipIf(_SKIP_COMPILE, _SKIP_COMPILE_REASON)
-    def test_compiled_matches_eager(self) -> None:
-        with unittest.mock.patch.dict(
-            os.environ, {"DP_COMPILE_INFER": "1"}, clear=False
-        ):
-            model_cmp = get_sezm_model(_sezm_params()).to(self.device)
-        model_cmp.load_state_dict(self.model.state_dict())
-        model_cmp.eval()
-        self.assertTrue(model_cmp.should_use_compile())
-
-        eager = self.model.forward_embedding(self.coord, self.atype, box=self.box)
-        compiled = model_cmp.forward_embedding(self.coord, self.atype, box=self.box)
-        # Inductor reductions can differ from eager by ~1e-3 in float32 on GPU.
-        atol = 1e-5 if self.device == torch.device("cpu") else 2e-3
-        rtol = 1e-5 if self.device == torch.device("cpu") else 3e-3
-        for key in ("descriptor", "atomic_feature", "structural_feature"):
-            torch.testing.assert_close(
-                eager[key], compiled[key], atol=atol, rtol=rtol, msg=key
-            )
-
-
 class TestEmbeddingDeepEvalAPI(unittest.TestCase):
     """Validate the ``DeepEval`` embedding API and the unsupported boundary."""
 
@@ -217,26 +107,6 @@ class TestEmbeddingDeepEvalAPI(unittest.TestCase):
         wrapper = ModelWrapper(model, model_params=params)
         torch.save({"model": wrapper.state_dict()}, path)
         return path
-
-    def test_sezm_eval_embedding(self) -> None:
-        params = _sezm_params()
-        model = get_sezm_model(params)
-        _randomize(model)
-        path = self._save_checkpoint(model, params, "sezm.pt")
-
-        dp = DeepPot(path)
-        descriptor, atomic_feature, structural_feature = dp.eval_embedding(
-            self.coord_np, self.cell_np, self.atype_np
-        )
-
-        natoms = int(self.atype_np.shape[0])
-        self.assertEqual(descriptor.shape[:2], (1, natoms))
-        self.assertEqual(atomic_feature.shape[:2], (1, natoms))
-        self.assertEqual(structural_feature.shape, (1, atomic_feature.shape[2]))
-        # Embeddings are returned as float32.
-        self.assertEqual(descriptor.dtype, np.float32)
-        self.assertEqual(atomic_feature.dtype, np.float32)
-        self.assertEqual(structural_feature.dtype, np.float32)
 
     def test_standard_model_embedding(self) -> None:
         # Standard energy models reuse the base-class embedding path; the
@@ -484,7 +354,7 @@ class TestEmbeddingDeepEvalAPI(unittest.TestCase):
 
 
 class TestEmbeddingEntrypoint(unittest.TestCase):
-    """Validate the HDF5 entrypoint without requiring on-disk systems."""
+    """Validate frame order and conditioning in HDF5 embedding output."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.mkdtemp()
@@ -496,58 +366,77 @@ class TestEmbeddingEntrypoint(unittest.TestCase):
         import importlib
 
         embedding_module = importlib.import_module("deepmd.entrypoints.embedding")
-        datafile = os.path.join(self._tmp, "systems.txt")
-        output = os.path.join(self._tmp, "embedding.hdf5")
-        with open(datafile, "w") as fp:
-            fp.write("/tmp/a/sys\n\n/tmp/b/sys\n")
+        root = Path(self._tmp)
+        systems = [root / name / "sys" for name in ("a", "b")]
+        datafile = root / "systems.txt"
+        datafile.write_text(f"{systems[0]}\n\n{systems[1]}\n")
+        output = root / "embedding.hdf5"
+        for system in systems:
+            system.mkdir(parents=True)
+            (system / "type.raw").write_text("1 0\n")
+            (system / "nopbc").touch()
+            for i in range(3):
+                part = system / f"set.{i:03d}"
+                part.mkdir()
+                np.save(part / "coord.npy", np.full((1, 6), i, dtype=np.float64))
+                if i != 1:
+                    np.save(part / "fparam.npy", [[i + 1]])
+                    np.save(part / "charge_spin.npy", [[i + 2, 1]])
 
-        class FakeData:
-            mixed_type = False
-            pbc = False
+        def features(
+            coord: np.ndarray,
+            box: np.ndarray | None,
+            atype: np.ndarray,
+            *,
+            fparam: np.ndarray | None,
+            charge_spin: np.ndarray | None,
+            **kwargs: object,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            self.assertIsNone(box)
+            np.testing.assert_array_equal(atype, [1, 0])
+            self.assertEqual(kwargs["dtype"], "fp64")
+            desc = coord.reshape(-1, 2, 3).astype(np.float64)
+            feature = np.full((len(coord), 2, 2), -1.0)
+            if fparam is not None:
+                feature[:, :, 0] = fparam
+            if charge_spin is not None:
+                feature[:, :, 1] = charge_spin[:, :1]
+            return desc, feature, feature.sum(axis=1)
 
-            def __init__(self, *args, **kwargs) -> None:
-                pass
-
-            def get_test(self) -> dict[str, np.ndarray]:
-                return {
-                    "coord": np.zeros((1, 2, 3), dtype=np.float64),
-                    "box": np.zeros((1, 9), dtype=np.float64),
-                    "type": np.array([[0, 1]], dtype=np.int32),
-                }
-
-        descriptor = np.zeros((1, 2, 3), dtype=np.float64)
-        atomic_feature = np.ones((1, 2, 4), dtype=np.float64)
-        structural_feature = atomic_feature.sum(axis=1)
         dp = unittest.mock.Mock()
         dp.get_type_map.return_value = ["A", "B"]
-        dp.get_dim_fparam.return_value = 0
+        dp.get_dim_fparam.return_value = 1
         dp.get_dim_aparam.return_value = 0
-        dp.has_chg_spin_ebd.return_value = False
-        dp.eval_embedding.return_value = (
-            descriptor,
-            atomic_feature,
-            structural_feature,
-        )
+        dp.has_chg_spin_ebd.return_value = True
+        dp.has_default_fparam.return_value = True
+        dp.has_default_chg_spin.return_value = True
+        dp.eval_embedding.side_effect = features
 
-        with (
-            unittest.mock.patch.object(embedding_module, "DeepEval", return_value=dp),
-            unittest.mock.patch.object(embedding_module, "DeepmdData", FakeData),
-        ):
+        with unittest.mock.patch.object(embedding_module, "DeepEval", return_value=dp):
             embedding_module.embedding(
                 model="model.pt",
                 system=".",
-                datafile=datafile,
-                output=output,
+                datafile=str(datafile),
+                output=str(output),
                 dtype="fp64",
             )
 
-        self.assertEqual(dp.eval_embedding.call_count, 2)
-        self.assertIsNone(dp.eval_embedding.call_args.args[1])
-        self.assertEqual(dp.eval_embedding.call_args.kwargs["dtype"], "fp64")
+        self.assertEqual(dp.eval_embedding.call_count, 6)
         with h5py.File(output, "r") as h5file:
             self.assertEqual(set(h5file.keys()), {"sys", "sys_1"})
-            self.assertEqual(h5file["sys"]["descriptor"].dtype, np.float64)
-            self.assertEqual(h5file["sys_1"].attrs["system"], "/tmp/b/sys")
+            for key, system in zip(("sys", "sys_1"), systems, strict=True):
+                group = h5file[key]
+                self.assertEqual(group.attrs["system"], str(system))
+                self.assertEqual(group.attrs["nframes"], 3)
+                self.assertEqual(group["descriptor"].dtype, np.float64)
+                np.testing.assert_array_equal(group["descriptor"][:, 0, 0], [0, 1, 2])
+                np.testing.assert_array_equal(group["atom_types"][:], [[1, 0]] * 3)
+                np.testing.assert_array_equal(
+                    group["atomic_feature"][:, 0], [[1, 2], [-1, -1], [3, 4]]
+                )
+                np.testing.assert_array_equal(
+                    group["structural_feature"][:], [[2, 4], [-2, -2], [6, 8]]
+                )
 
 
 if __name__ == "__main__":

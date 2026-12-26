@@ -43,6 +43,7 @@ from deepmd.utils.argcheck import (
 )
 from deepmd.utils.data import (
     DataRequirementItem,
+    DeepmdData,
 )
 from deepmd.utils.eval_metrics import (
     FULL_VALIDATION_PROFILES,
@@ -1006,12 +1007,7 @@ class TestFullValidationMetricProfiles(unittest.TestCase):
         self.assertNotIn("mae_fm", metrics)
 
     def test_full_validator_conditions_on_the_frame_charge_spin(self) -> None:
-        """A charge/spin-conditioned model is validated at each frame's own state.
-
-        The labels are the model's own predictions at a state other than its
-        default, so the validation error vanishes exactly when the frame's
-        charge/spin reaches the model.
-        """
+        """Mixed labels retain frame conditions and their own sample weights."""
         model = get_model(
             {
                 "type_map": ["O", "H"],
@@ -1035,58 +1031,65 @@ class TestFullValidationMetricProfiles(unittest.TestCase):
                     "default_chg_spin": [0.0, 1.0],
                     "seed": 1,
                 },
-                "fitting_net": {"neuron": [8, 8], "seed": 1},
+                "fitting_net": {
+                    "neuron": [8, 8],
+                    "seed": 1,
+                    "numb_fparam": 1,
+                    "default_fparam": [0.25],
+                },
             }
         ).to(DEVICE)
-        nframes, natoms = 2, 5
+        nframes, natoms = 4, 5
         rng = np.random.default_rng(3)
         coord = 3.0 * rng.random((nframes, natoms * 3))
         atom_types = np.tile(np.array([0, 0, 1, 1, 1]), (nframes, 1))
-        charge_spin = np.array([[1.0, 2.0], [-1.0, 2.0]])
+        charge_spin = np.array([[1.0, 2.0], [0.0, 1.0], [-1.0, 2.0], [1.0, 2.0]])
+        fparam = np.array([[0.5], [0.25], [-1.0], [2.0]])
         label = model(
             torch.tensor(coord.reshape(nframes, natoms, 3), device=DEVICE),
             torch.tensor(atom_types, device=DEVICE),
             charge_spin=torch.tensor(charge_spin, device=DEVICE),
+            fparam=torch.tensor(fparam, device=DEVICE),
         )
-        test_data = {
-            "coord": coord,
-            "type": atom_types,
-            "box": None,
-            "charge_spin": charge_spin,
-            "find_charge_spin": 1.0,
-            "energy": label["energy"].detach().cpu().numpy().reshape(nframes, 1),
-            "force": label["force"].detach().cpu().numpy().reshape(nframes, -1),
-            "find_energy": 1.0,
-            "find_force": 1.0,
-        }
-        data_system = MagicMock(pbc=False)
-        data_system.get_test.return_value = test_data
+        energy = label["energy"].detach().cpu().numpy().reshape(nframes, 1)
+        force = label["force"].detach().cpu().numpy().reshape(nframes, -1)
         with tempfile.TemporaryDirectory() as tmpdir:
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                validator = FullValidator(
-                    validating_params={
-                        "full_validation": True,
-                        "validation_freq": 1,
-                        "save_best": False,
-                        "max_best_ckpt": 1,
-                        "validation_metric": "E:MAE",
-                        "full_val_file": "val.log",
-                        "full_val_start": 0.0,
-                    },
-                    validation_data=_DummyValidationData(),
-                    model=model,
-                    state_store={},
-                    num_steps=10,
-                    rank=0,
-                    restart_training=False,
-                )
-                metrics = validator._evaluate_system(data_system)
-            finally:
-                os.chdir(old_cwd)
-        self.assertAlmostEqual(metrics["mae_e_per_atom"][0], 0.0, places=10)
-        self.assertAlmostEqual(metrics["mae_f"][0], 0.0, places=10)
+            path = Path(tmpdir)
+            np.savetxt(path / "type.raw", atom_types[0], fmt="%d")
+            (path / "nopbc").touch()
+            for i, rows in enumerate((slice(0, 1), slice(1, 2), slice(2, 4))):
+                folder = path / f"set.{i:03d}"
+                folder.mkdir()
+                np.save(folder / "coord.npy", coord[rows])
+                np.save(folder / "energy.npy", energy[rows])
+                if i != 1:
+                    np.save(folder / "charge_spin.npy", charge_spin[rows])
+                    np.save(folder / "fparam.npy", fparam[rows])
+                    np.save(folder / "force.npy", force[rows] + i)
+
+            data = DeepmdData(tmpdir, shuffle_test=False)
+            data.add("energy", 1, high_prec=True)
+            data.add("force", 3, atomic=True)
+            data.add("charge_spin", 2)
+            data.add("fparam", 1)
+            validator = FullValidator(
+                validating_params={"validation_metric": "F:MAE"},
+                validation_data=data,
+                model=model,
+                state_store={},
+                num_steps=10,
+                rank=0,
+                checkpoint_dir=path,
+                restart_training=False,
+            )
+            for budget in ("5", "1000"):
+                with patch.dict(os.environ, DP_TEST_CHUNK_ATOMS=budget):
+                    metrics = validator._evaluate_system(data)
+                    result = validator._evaluate(display_step=1)
+                self.assertAlmostEqual(metrics["mae_e_per_atom"][0], 0.0, places=10)
+                np.testing.assert_allclose(metrics["mae_f"], [4.0 / 3.0, 45])
+                np.testing.assert_allclose(metrics["rmse_f"], [np.sqrt(8.0 / 3.0), 45])
+                self.assertAlmostEqual(result.selected_metric_value, 4.0 / 3.0)
 
     def test_predict_outputs_emits_real_and_magnetic_forces(self) -> None:
         model = get_model(deepcopy(model_spin)).to(DEVICE)

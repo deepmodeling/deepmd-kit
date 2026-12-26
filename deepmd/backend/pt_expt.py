@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
     )
+    from deepmd.nvalchemi import (
+        NValchemiAdapter,
+    )
     from deepmd.utils.neighbor_stat import (
         NeighborStat,
     )
@@ -42,6 +45,7 @@ class PyTorchExportableBackend(Backend):
         | Backend.Feature.DEEP_EVAL
         | Backend.Feature.NEIGHBOR_STAT
         | Backend.Feature.IO
+        | Backend.Feature.NVALCHEMI
     )
     """The features of the backend."""
     suffixes: ClassVar[list[str]] = [".pte", ".pt2"]
@@ -117,6 +121,15 @@ class PyTorchExportableBackend(Backend):
         return DeepEval
 
     @property
+    def nvalchemi_adapter(self) -> type["NValchemiAdapter"]:
+        """Return the PT-expt graph adapter."""
+        from deepmd.pt_expt.infer.nvalchemi_adapter import (
+            PTExptAdapter,
+        )
+
+        return PTExptAdapter
+
+    @property
     def neighbor_stat(self) -> type["NeighborStat"]:
         """The neighbor statistics of the backend.
 
@@ -147,13 +160,13 @@ class PyTorchExportableBackend(Backend):
         return serialize_from_file
 
     @property
-    def deserialize_hook(self) -> Callable[[str, dict], None]:
+    def deserialize_hook(self) -> Callable[[str, dict], list[str]]:
         """The deserialize hook to convert the dictionary to a model file.
 
         Returns
         -------
-        Callable[[str, dict], None]
-            The deserialize hook of the backend.
+        Callable[[str, dict], list[str]]
+            The hook returns the ordered method citation keys stored in the artifact.
         """
         from deepmd.pt_expt.utils.serialization import (
             deserialize_to_file,

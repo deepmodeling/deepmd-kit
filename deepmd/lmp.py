@@ -15,6 +15,7 @@ from packaging.version import (
 )
 
 from deepmd.env import (
+    GLOBAL_CONFIG,
     SHARED_LIB_DIR,
 )
 
@@ -43,9 +44,15 @@ def get_library_path(module: str, filename: str) -> list[str]:
         m = import_module(module)
     except ModuleNotFoundError:
         return []
-    else:
-        libs = sorted(Path(m.__path__[0]).glob(filename))
-        return [str(lib) for lib in libs]
+    libs: list[str] = []
+    seen: set[str] = set()
+    for base in m.__path__:
+        for lib in sorted(Path(base).glob(filename)):
+            path_str = str(lib)
+            if path_str not in seen:
+                seen.add(path_str)
+                libs.append(path_str)
+    return libs
 
 
 def _get_tensorflow_library_paths() -> tuple[list[str], list[str]]:
@@ -95,23 +102,75 @@ else:
 op_dir = str(SHARED_LIB_DIR)
 
 
+_CUDA12_PRELOAD_SPECS: tuple[tuple[str, str], ...] = (
+    ("nvidia.cuda_runtime.lib", "libcudart.so*"),
+    ("nvidia.cublas.lib", "libcublasLt.so*"),
+    ("nvidia.cublas.lib", "libcublas.so*"),
+    ("nvidia.cufft.lib", "libcufft.so*"),
+    ("nvidia.curand.lib", "libcurand.so*"),
+    ("nvidia.nvjitlink.lib", "libnvJitLink.so*"),
+    ("nvidia.cusparse.lib", "libcusparse.so*"),
+    ("nvidia.cusolver.lib", "libcusolver.so*"),
+)
+
+_CUDA13_PRELOAD_SPECS: tuple[tuple[str, str], ...] = (
+    ("nvidia.cu13.lib", "libcudart.so*"),
+    ("nvidia.cu13.lib", "libcublasLt.so*"),
+    ("nvidia.cu13.lib", "libcublas.so*"),
+    ("nvidia.cu13.lib", "libcufft.so*"),
+    ("nvidia.cu13.lib", "libcurand.so*"),
+    ("nvidia.cu13.lib", "libnvJitLink.so*"),
+    ("nvidia.cu13.lib", "libcusparse.so*"),
+    ("nvidia.cu13.lib", "libcusolver.so*"),
+)
+
+_CUDNN_PRELOAD_SPEC: tuple[str, str] = ("nvidia.cudnn.lib", "libcudnn.so*")
+
+
+def _compiled_cuda_major() -> int | None:
+    """Return the compiled CUDA major version for CUDA builds."""
+    if GLOBAL_CONFIG.get("dp_variant", "").strip().lower() != "cuda":
+        return None
+    raw = GLOBAL_CONFIG.get("cuda_version", "").strip()
+    if not raw:
+        return None
+    try:
+        return Version(raw).major
+    except ValueError:
+        return None
+
+
+def _get_cuda_library_paths() -> list[str]:
+    """Collect CUDA runtime libraries matching the compiled CUDA major version."""
+    if platform.system() != "Linux":
+        return []
+    major = _compiled_cuda_major()
+    if major == 13:
+        spec_groups = (_CUDA13_PRELOAD_SPECS,)
+    elif major == 12:
+        spec_groups = (_CUDA12_PRELOAD_SPECS,)
+    else:
+        # When CUDA_VERSION is unrecorded, select exclusively from toolkit-owned
+        # libraries before appending the shared cuDNN library so CUDA 12 and
+        # CUDA 13 runtime libraries are never mixed.
+        spec_groups = (_CUDA13_PRELOAD_SPECS, _CUDA12_PRELOAD_SPECS)
+
+    toolkit_paths: list[str] = []
+    for specs in spec_groups:
+        paths = [
+            path
+            for module, pattern in specs
+            for path in get_library_path(module, pattern)
+        ]
+        if paths:
+            toolkit_paths = paths
+            break
+    return [*toolkit_paths, *get_library_path(*_CUDNN_PRELOAD_SPEC)]
+
+
 def _configure_lammps_environment() -> None:
     """Configure library paths for the installed LAMMPS backends."""
-    cuda_library_paths = []
-    if platform.system() == "Linux":
-        cuda_library_paths.extend(
-            [
-                *get_library_path("nvidia.cuda_runtime.lib", "libcudart.so*"),
-                *get_library_path("nvidia.cublas.lib", "libcublasLt.so*"),
-                *get_library_path("nvidia.cublas.lib", "libcublas.so*"),
-                *get_library_path("nvidia.cufft.lib", "libcufft.so*"),
-                *get_library_path("nvidia.curand.lib", "libcurand.so*"),
-                *get_library_path("nvidia.nvjitlink.lib", "libnvJitLink.so*"),
-                *get_library_path("nvidia.cusolver.lib", "libcusolver.so*"),
-                *get_library_path("nvidia.cusparse.lib", "libcusparse.so*"),
-                *get_library_path("nvidia.cudnn.lib", "libcudnn.so*"),
-            ]
-        )
+    cuda_library_paths = _get_cuda_library_paths()
 
     tf_library_paths, tf_preload_paths = _get_tensorflow_library_paths()
     pt_library_paths = _get_pytorch_library_paths()

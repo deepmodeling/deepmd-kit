@@ -30,6 +30,41 @@ from deepmd.dpmodel.train.ema import (
     get_ema_checkpoint_prefix,
     get_ema_validation_log_path,
 )
+from deepmd.pt.optimizer.utils.triton_runtime import (
+    TRITON_AVAILABLE,
+    device_table,
+)
+
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
+
+    from deepmd.pt.optimizer.utils.triton_runtime import (
+        lerp,
+        tile_owner,
+    )
+
+    @triton.jit
+    def _conditional_average(
+        table: tl.tensor,
+        count: tl.tensor,
+        skip: tl.tensor,
+        weight: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ) -> None:
+        if tl.load(skip):
+            return
+        tile = tl.program_id(0)
+        row = tile_owner(table, tile, count, 4)
+        shadow = tl.load(row).to(tl.pointer_type(tl.float32))
+        param = tl.load(row + 1).to(tl.pointer_type(tl.float32))
+        i = (tile - tl.load(row + 3)) * BLOCK + tl.arange(0, BLOCK)
+        valid = i < tl.load(row + 2)
+        value = lerp(
+            tl.load(shadow + i, valid, 0.0), tl.load(param + i, valid, 0.0), weight
+        )
+        tl.store(shadow + i, value, valid)
+
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -65,6 +100,15 @@ def _foreach_compatible(shadow: torch.Tensor, param: torch.Tensor) -> bool:
                 param.shape, shadow.stride(), param.stride()
             )
         )
+    )
+
+
+def _conditional_weight(
+    param: torch.Tensor, weight: float, skip: torch.Tensor
+) -> torch.Tensor:
+    """Select the interpolation coefficient in the parameter's precision."""
+    return torch.where(
+        skip.to(device=param.device), param.new_zeros(()), param.new_full((), weight)
     )
 
 
@@ -189,6 +233,9 @@ class ModelEMA:
             shadows.append(shadow)
             params.append(param)
 
+        self._average_tables: dict[
+            torch.device, tuple[list[int], torch.Tensor, int]
+        ] = {}
         self._update_groups = list(grouped.values())
         self._update_fallback = fallback
 
@@ -199,14 +246,59 @@ class ModelEMA:
         """
         self._rebuild_update_plan(model)
 
-    def update(self) -> None:
+    def _conditional_update(
+        self,
+        shadows: list[torch.Tensor],
+        params: list[torch.Tensor],
+        skip: torch.Tensor,
+    ) -> None:
+        """A single device predicate protects the shadow tensors on overflow."""
+        block = 4096
+        device = skip.device
+        # ZeRO can change parameter backing storage on a bucket rebuild.
+        pointers = [p.data_ptr() for p in params]
+        plan = self._average_tables.get(device)
+        if plan is None or plan[0] != pointers:
+            rows = []
+            tiles = 0
+            for shadow, ptr in zip(shadows, pointers, strict=True):
+                rows.extend((shadow.data_ptr(), ptr, shadow.numel(), tiles))
+                tiles += triton.cdiv(shadow.numel(), block)
+            plan = pointers, device_table(rows, device), tiles
+            self._average_tables[device] = plan
+        _, table, tiles = plan
+        if tiles:
+            with torch.cuda.device(device):
+                _conditional_average[(tiles,)](
+                    table,
+                    len(params),
+                    skip,
+                    1.0 - self.decay,
+                    block,
+                    enable_fp_fusion=False,
+                )
+            torch.autograd.graph.increment_version(shadows)
+
+    @torch.no_grad()
+    def update(self, skip: torch.Tensor | None = None) -> None:
         """Update shadows from bound parameters without walking model names."""
-        with torch.no_grad():
-            weight = 1.0 - self.decay
-            for shadows, params in self._update_groups:
+        weight = 1.0 - self.decay
+        for shadows, params in self._update_groups:
+            if skip is None:
                 torch._foreach_lerp_(shadows, params, weight)
-            for shadow, param in self._update_fallback:
-                shadow.lerp_(param.detach(), weight=weight)
+            elif (
+                TRITON_AVAILABLE
+                and params[0].is_cuda
+                and params[0].dtype == torch.float32
+                and params[0].device == skip.device
+            ):
+                self._conditional_update(shadows, params, skip)
+            else:
+                t = _conditional_weight(params[0], weight, skip)
+                torch._foreach_lerp_(shadows, params, [t] * len(params))
+        for shadow, param in self._update_fallback:
+            t = weight if skip is None else _conditional_weight(param, weight, skip)
+            shadow.lerp_(param.detach(), weight=t)
 
     def state_dict(self) -> dict[str, Any]:
         """Serialize EMA state for restart."""

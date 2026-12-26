@@ -23,11 +23,12 @@ PairStyle(deepmd/kk/host,PairDeepMDKokkos<LMPHostType>);
 #include <cstdint>
 #include <vector>
 
-#include "compact_canonical_graph_kokkos.h"
+#include "canonical_slabs_kokkos.h"
 #include "kokkos_base.h"
 #include "kokkos_type.h"
 #include "neigh_list_kokkos.h"
 #include "pair_deepmd.h"
+#include "pt2_metadata.h"
 
 namespace LAMMPS_NS {
 
@@ -67,7 +68,10 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
 
   PairDeepMDKokkos(class LAMMPS*);
 
+  void settings(int, char**) override;
   void compute(int, int) override;
+  template <class T>
+  void scatter_force(const T* force);
   void init_style() override;
   // Fold extended (ghost) node outputs onto their owners. The KOKKOS package
   // forces 'newton off' with a full neighbor list, disabling the integrator's
@@ -98,8 +102,12 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
 
  protected:
   int model_device() override;
+  SlabProfile slab_profile{};
+  int scatter_rows = 0;
+  std::vector<std::int64_t> step_layout;
   // Model node set and, for a compact canonical artifact, the graph itself.
   CompactCanonicalGraphKokkos<DeviceType> compact_graph;
+  CanonicalSlabsKokkos<DeviceType> slabs;
   Kokkos::View<int*, DeviceType>
       d_model_type;  // (nnode_model) edge-input type per model node
   bool multi_rank;   // domain-decomposed run -> extended (local+ghost) node set
@@ -127,17 +135,12 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
   int edge_capacity;     // allocated edges in d_edge_index / d_edge_vec
   bool edge_vec_fp32;    // model graph ABI consumes edge vectors in fp32
   bool canonical_graph;  // compact source-only graph artifact
-  // A canonical model of the ensemble reads the source CSR on every call, not
-  // only for the per-atom virial.
-  bool canonical_source_csr;
-  // A canonical model of the ensemble reads features of the ghost nodes of an
-  // extended node set from their owners through its halo exchange.
-  bool canonical_halo;
+  CanonicalRequirements requirements;
   bool device_path_ok;     // resolved once in init_style
   bool reverse_used_host;  // the host pack/unpack overrides ran
   // Device-packed fold that replaces the host reverse communication.
   CompactCanonicalGhostFold<DeviceType, DeepMDKokkosCommBuffer> ghost_fold;
-  // Halo exchange of the extended node set for ``canonical_halo``.
+  // The border plan serves feature exchange and force return.
   CompactCanonicalHalo<DeviceType> halo_exchange;
 
   // Store the outputs of the model evaluated last as those of model

@@ -6,6 +6,8 @@ import copy
 import functools
 import hashlib
 import logging
+import math
+import os
 from collections.abc import (
     Iterable,
     Iterator,
@@ -13,6 +15,9 @@ from collections.abc import (
 from concurrent.futures import (
     ThreadPoolExecutor,
     as_completed,
+)
+from dataclasses import (
+    dataclass,
 )
 from pathlib import (
     Path,
@@ -38,6 +43,108 @@ from deepmd.utils.path import (
 log = logging.getLogger(__name__)
 
 DataRequirementSourcePolicy = Literal["tracked", "default", "derived"]
+
+
+def frame_major_extent(
+    data: dict[str, Any],
+    requirements: dict[str, dict[str, Any]],
+    source: DPPath | str,
+    *,
+    batched: bool = False,
+) -> int:
+    """Check the shared point count of available grid and density fields.
+
+    Each frame stores either a flat array or a point axis followed by its
+    components. Missing fields have no extent and impose no shape constraint.
+    """
+    extents = {}
+    for key, requirement in requirements.items():
+        if requirement.get("special_shape") != "frame_major" or not data.get(
+            f"find_{key}"
+        ):
+            continue
+        shape = np.shape(data[key])
+        width = math.prod(shape[1:] if batched else shape)
+        points, remainder = divmod(width, requirement["ndof"])
+        if remainder or not points:
+            raise ValueError(
+                f"Invalid shape {shape} for {key} in {source}: expected a positive "
+                f"multiple of ndof {requirement['ndof']} per frame"
+            )
+        extents[key] = points
+    if len(set(extents.values())) > 1:
+        raise ValueError(
+            f"The frame-major data in {source} have inconsistent extents {extents}. "
+            "Grid and density labels must share the same number of points."
+        )
+    return next(iter(extents.values()), 0)
+
+
+DEFAULT_TEST_CHUNK_ATOMS = 1_000_000
+
+
+def test_chunk_atoms() -> int:
+    """Return the work budget for one test chunk.
+
+    A frame costs its atom count, the number of frame-major points or the
+    number of Cartesian Hessian entries, whichever is largest. A chunk
+    always accommodates one frame.
+    """
+    return max(1, int(os.environ.get("DP_TEST_CHUNK_ATOMS", DEFAULT_TEST_CHUNK_ATOMS)))
+
+
+def frames_per_test_chunk(
+    chunk_atoms: int, natoms: int, *, has_hessian: bool, frame_extent: int = 0
+) -> int:
+    """Bound a homogeneous test batch by its largest per-frame work dimension."""
+    extent = max(1, natoms, frame_extent)
+    if has_hessian:
+        extent = max(extent, (3 * natoms) ** 2)
+    return max(1, int(chunk_atoms) // extent)
+
+
+@dataclass(frozen=True)
+class _TestSources:
+    """Map each sampled occurrence to its set and local row.
+
+    Availability, grid extents and source sizes are indexed by set. The two
+    index arrays preserve the order of shuffled or repeated frames.
+    """
+
+    sets: np.ndarray
+    rows: np.ndarray
+    sizes: np.ndarray
+    flags: dict[str, np.ndarray]
+    grids: dict[str, list[np.ndarray]]
+    extents: np.ndarray
+
+    def batches(
+        self, natoms: int, chunk_atoms: int, numb_test: float, hessian_output: bool
+    ) -> Iterator[np.ndarray]:
+        """Split the selected prefix into bounded runs of uniform availability."""
+        sets = self.sets[: int(numb_test)] if np.isfinite(numb_test) else self.sets
+        if not len(sets):
+            return
+        changes = np.zeros(len(sets) - 1, dtype=bool)
+        for key, flags in self.flags.items():
+            # Copy counts have already been applied to the sampled order.
+            if key != "find_numb_copy" and np.any(flags != flags[0]):
+                present = flags[sets]
+                changes |= present[1:] != present[:-1]
+        hessian = self.flags.get("find_hessian")
+        start = 0
+        for stop in np.append(np.flatnonzero(changes) + 1, len(sets)):
+            source = sets[start]
+            step = frames_per_test_chunk(
+                chunk_atoms,
+                natoms,
+                has_hessian=hessian_output
+                or (hessian is not None and bool(hessian[source])),
+                frame_extent=int(self.extents[source]),
+            )
+            for begin in range(start, stop, step):
+                yield np.arange(begin, min(begin + step, stop), dtype=np.int64)
+            start = stop
 
 
 class DeepmdData:
@@ -261,7 +368,7 @@ class DeepmdData:
 
     def _invalidate_data_cache(self) -> None:
         """Discard arrays whose data requirements are no longer current."""
-        for key in ("batch_set", "_batch_indices", "test_set"):
+        for key in ("batch_set", "_batch_indices", "test_set", "_test_sources"):
             self.__dict__.pop(key, None)
         if hasattr(self, "_modified_frame_cache"):
             self._modified_frame_cache.clear()
@@ -580,43 +687,33 @@ class DeepmdData:
         """
         if not hasattr(self, "test_set"):
             self._load_test_set(self.shuffle_test)
-        if ntests == -1:
-            idx = None
-        else:
-            ntests_ = (
-                ntests
-                if ntests < self.test_set["type"].shape[0]
-                else self.test_set["type"].shape[0]
-            )
-            # print('ntest', self.test_set['type'].shape[0], ntests, ntests_)
-            idx = np.arange(ntests_, dtype=np.int64)
-        ret = self._get_subdata(self.test_set, idx=idx)
-        if self.modifier is not None:
-            self.modifier.modify_data(ret, self)
-        return ret
+        total = len(self._test_sources.sets)
+        count = total if ntests == -1 else min(ntests, total)
+        return self._test_batch(np.arange(count, dtype=np.int64), include_missing=True)
 
     def iter_test(
         self,
         *,
         chunk_atoms: int,
         numb_test: float = float("inf"),
+        hessian_output: bool = False,
     ) -> Iterator[dict]:
         """Yield test data in chunks bounded by ``chunk_atoms`` work units.
 
-        The complete test system is materialized first, so chunking here bounds
-        the evaluation batch and its predictions rather than source-data memory.
-        For ordinary systems one frame costs ``natoms`` work units. For
-        frame-major data such as density grids, the largest point extent also
-        contributes so grids with many more points than atoms remain bounded.
+        Scalar find flags describe contiguous runs in the sampled order.
+        Ordinary fields are materialized before chunking. Hessians are read
+        only for selected frames after the chunk size is determined.
 
         Parameters
         ----------
         chunk_atoms : int
-            Upper bound on the per-chunk work proxy. A chunk always carries at
-            least one frame, however many atoms or frame-major points it has.
+            Work budget in atoms, frame-major points or Cartesian Hessian
+            entries, whichever is largest. Each chunk holds at least one frame.
         numb_test : float, optional
             Upper bound on the number of frames served. A non-finite bound
             serves the whole test set.
+        hessian_output : bool
+            The model emits a full Hessian even on frames without a label.
 
         Yields
         ------
@@ -625,26 +722,45 @@ class DeepmdData:
         """
         if not hasattr(self, "test_set"):
             self._load_test_set(self.shuffle_test)
-        total = int(self.test_set["type"].shape[0])
-        if np.isfinite(numb_test):
-            total = min(total, int(numb_test))
-        frame_size = self.natoms
-        for key, requirement in self.data_dict.items():
-            if requirement.get("special_shape") != "frame_major":
-                continue
-            value = self.test_set.get(key)
-            if not isinstance(value, np.ndarray) or value.ndim < 2:
-                continue
-            ndof = int(requirement["ndof"])
-            extent = int(np.prod(value.shape[1:], dtype=np.int64)) // ndof
-            frame_size = max(frame_size, extent)
-        step = max(1, int(chunk_atoms) // max(1, frame_size))
-        for begin in range(0, total, step):
-            idx = np.arange(begin, min(begin + step, total), dtype=np.int64)
-            chunk = self._get_subdata(self.test_set, idx=idx)
-            if self.modifier is not None:
-                self.modifier.modify_data(chunk, self)
-            yield chunk
+        for idx in self._test_sources.batches(
+            self.natoms, chunk_atoms, numb_test, hessian_output
+        ):
+            yield self._test_batch(idx)
+
+    def _test_batch(self, idx: np.ndarray, *, include_missing: bool = False) -> dict:
+        """Select a batch in sampled order with one scalar flag per field.
+
+        A single :meth:`get_test` batch retains the dense default values of
+        missing labels. Iteration omits unavailable Hessians entirely.
+        """
+        sources = self._test_sources
+        sets = sources.sets[idx]
+        local = sources.rows[idx]
+        chunk = self._get_subdata(self.test_set, idx=idx)
+        for key, flags in sources.flags.items():
+            chunk[key] = np.float32(len(sets) > 0 and np.all(flags[sets]))
+
+        for key, arrays in sources.grids.items():
+            if chunk["find_" + key]:
+                chunk[key] = np.stack(
+                    [arrays[s][i] for s, i in zip(sets, local, strict=True)]
+                )
+            else:
+                chunk[key] = np.empty(
+                    (len(sets), 0, self.data_dict[key]["ndof"]), dtype=arrays[0].dtype
+                )
+        if "hessian" in self.data_dict and (include_missing or chunk["find_hessian"]):
+            matrices = np.empty(
+                (len(sets), (3 * self.natoms) ** 2), dtype=self._data_dtype("hessian")
+            )
+            for row, (s, i) in enumerate(zip(sets, local, strict=True)):
+                _, matrices[row] = self._load_single_data(
+                    self.dirs[s], "hessian", i, sources.sizes[s]
+                )
+            chunk["hessian"] = matrices
+        if self.modifier is not None:
+            self.modifier.modify_data(chunk, self)
+        return chunk
 
     def get_ntypes(self) -> int:
         """Number of atom types in the system."""
@@ -781,27 +897,7 @@ class DeepmdData:
         # 5. Standardize keys
         frame_data = {kk.replace("atomic", "atom"): vv for kk, vv in frame_data.items()}
 
-        # frame-major keys of one frame must agree on the point extent: a
-        # grid/density mismatch would otherwise broadcast silently (or fail
-        # with a raw size error) far downstream in the loss. The per-frame
-        # payload is (npoints, ndof) for a 3-D source array and (npoints*ndof,)
-        # for a flattened one.
-        frame_major_extents = {}
-        for kk, vv in self.data_dict.items():
-            if (
-                vv.get("special_shape") == "frame_major"
-                and kk in frame_data
-                and float(frame_data.get("find_" + kk, 0.0)) == 1.0
-            ):
-                arr = frame_data[kk]
-                extent = arr.shape[-2] if arr.ndim >= 2 else arr.shape[-1] // vv["ndof"]
-                frame_major_extents[kk] = extent
-        if len(set(frame_major_extents.values())) > 1:
-            raise ValueError(
-                f"The frame-major data in {set_dir} have inconsistent "
-                f"extents {frame_major_extents}; grid and density labels "
-                "must share the same number of points"
-            )
+        frame_major_extent(frame_data, self.data_dict, set_dir)
 
         # 6. Reshape non-atomic data to match expected format [ndof];
         # frame-major arrays keep their per-frame (npoints, ndof) layout
@@ -952,44 +1048,52 @@ class DeepmdData:
         self.iterator = 0
 
     def _load_test_set(self, shuffle_test: bool) -> None:
-        test_sets = []
-        for ii in self.dirs:
-            test_set = self._load_set(ii)
-            test_sets.append(test_set)
-        # merge test sets
-        self.test_set = {}
-        assert len(test_sets) > 0
-        for kk in test_sets[0]:
-            if "find_" in kk:
-                self.test_set[kk] = test_sets[0][kk]
-            else:
-                vv = self.data_dict.get(kk, {})
-                if vv.get("special_shape") == "frame_major":
-                    # sets of one system must agree on the frame-major extent:
-                    # numpy would otherwise fail with a raw shape error
-                    extents = {
-                        (
-                            ss[kk].shape[-2]
-                            if ss[kk].ndim >= 3
-                            else ss[kk].shape[-1] // vv["ndof"]
-                        )
-                        for ss in test_sets
-                        if float(ss.get("find_" + kk, 0.0)) == 1.0
-                    }
-                    if len(extents) > 1:
-                        raise ValueError(
-                            f"The frame-major data {kk} has inconsistent "
-                            f"extents {sorted(extents)} across the sets of "
-                            "this system; every set must carry the same "
-                            "number of points"
-                        )
-                self.test_set[kk] = np.concatenate(
-                    [test_set[kk] for test_set in test_sets], axis=0
+        test_sets = [self._load_set(path, defer_hessian=True) for path in self.dirs]
+        # A set has one flag per field. Keep these flags separate from frame
+        # arrays so a shuffle or repeated source index cannot change them.
+        flags = {}
+        grids = {}
+        extent = np.zeros(len(test_sets), dtype=np.int64)
+        data = {}
+        for key in test_sets[0]:
+            values = [part[key] for part in test_sets]
+            if key.startswith("find_"):
+                flags[key] = np.asarray(values)
+                continue
+            requirement = self.data_dict.get(key, {})
+            if requirement.get("special_shape") != "frame_major":
+                data[key] = np.concatenate(values, axis=0)
+                continue
+            # Missing grids have zero points. Retain their set-local shape
+            # without allocating a full grid for every unlabelled frame.
+            extents = np.array(
+                [math.prod(v.shape[1:]) // requirement["ndof"] for v in values]
+            )
+            sizes = set(extents[extents > 0].tolist())
+            if len(sizes) > 1:
+                raise ValueError(
+                    f"The frame-major data {key} has inconsistent "
+                    f"extents {sorted(sizes)} across the sets of this system"
                 )
+            extent = np.maximum(extent, extents)
+            grids[key] = values
         if shuffle_test:
-            self.test_set, _ = self._shuffle_data(self.test_set)
+            data, order = self._shuffle_data(data)
+        else:
+            order = np.arange(self.nframes, dtype=np.int64)
+        boundaries = np.asarray([0, *self.prefix_sum])
+        sets = np.searchsorted(boundaries[1:], order, side="right")
+        self._test_sources = _TestSources(
+            sets=sets,
+            rows=order - boundaries[sets],
+            sizes=np.diff(boundaries),
+            flags=flags,
+            grids=grids,
+            extents=extent,
+        )
+        self.test_set = data
 
-    def _shuffle_data(self, data: dict[str, Any]) -> dict[str, Any]:
+    def _shuffle_data(self, data: dict[str, Any]) -> tuple[dict[str, Any], np.ndarray]:
         ret = {}
         nframes = data["coord"].shape[0]
         idx = np.arange(nframes, dtype=np.int64)
@@ -1018,7 +1122,7 @@ class DeepmdData:
             set_name = DPPath(set_name)
         path = set_name / "coord.npy"
         if isinstance(set_name, DPH5Path):
-            nframes = path.root[path._name].shape[0]
+            shape = path.root[path._name].shape
         else:
             # Read only the header to get shape
             with open(str(path), "rb") as f:
@@ -1033,8 +1137,7 @@ class DeepmdData:
                     )
                 else:
                     raise ValueError(f"Unsupported .npy file version: {version}")
-            nframes = shape[0] if len(shape) > 1 else 1
-        return nframes
+        return shape[0] if len(shape) > 1 else 1
 
     def reformat_data_torch(self, data: dict[str, Any]) -> dict[str, Any]:
         """Modify the data format for the requirements of Torch backend.
@@ -1055,7 +1158,9 @@ class DeepmdData:
             data["box"] = None
         return data
 
-    def _load_set(self, set_name: DPPath) -> dict[str, Any]:
+    def _load_set(
+        self, set_name: DPPath, *, defer_hessian: bool = False
+    ) -> dict[str, Any]:
         # get nframes
         if not isinstance(set_name, DPPath):
             set_name = DPPath(set_name)
@@ -1071,6 +1176,13 @@ class DeepmdData:
         # load keys
         data = {}
         for kk in self.data_dict.keys():
+            if defer_hessian and kk == "hessian":
+                path = self._get_data_path(set_name, kk)
+                present = path.is_file()
+                if not present and self.data_dict[kk]["must"]:
+                    raise RuntimeError(f"{path} not found!")
+                data["find_hessian"] = np.float32(present)
+                continue
             if self.data_dict[kk]["reduce"] is None:
                 data["find_" + kk], data[kk] = self._load_data(
                     set_name,
@@ -1099,27 +1211,7 @@ class DeepmdData:
                     np.reshape(tmp_in, [nframes, self.natoms, ndof]), axis=1
                 )
 
-        # frame-major keys that share the same extent must agree on it:
-        # a grid/density pair with different npoints would only fail far
-        # downstream when the residual is formed
-        frame_major_extents = {}
-        for kk, vv in self.data_dict.items():
-            if (
-                vv.get("special_shape") == "frame_major"
-                and kk in data
-                and float(data.get("find_" + kk, 0.0)) == 1.0
-            ):
-                arr = data[kk]
-                extent = arr.shape[-2] if arr.ndim >= 3 else arr.shape[-1] // vv["ndof"]
-                frame_major_extents[kk] = extent
-        if frame_major_extents:
-            extents = set(frame_major_extents.values())
-            if len(extents) > 1:
-                raise ValueError(
-                    f"The frame-major data in {set_name} have inconsistent "
-                    f"extents {frame_major_extents}; grid and density labels "
-                    "must share the same number of points"
-                )
+        frame_major_extent(data, self.data_dict, set_name, batched=True)
 
         if self.mixed_type:
             data["type"], data["real_natoms_vec"] = self._mixed_frame_types(
@@ -1252,17 +1344,8 @@ class DeepmdData:
             data = path.load_numpy().astype(dtype)
             try:  # YWolfeee: deal with data shape error
                 if is_hessian:
-                    natoms = self.natoms
-                    idx_map = self.idx_map
-                    data = data.reshape(nframes, 3 * natoms, 3 * natoms)
-                    num_chunks, chunk_size = len(idx_map), 3
-                    idx_map_hess = np.arange(num_chunks * chunk_size)  # pylint: disable=no-explicit-dtype
-                    idx_map_hess = idx_map_hess.reshape(num_chunks, chunk_size)
-                    idx_map_hess = idx_map_hess[idx_map].flatten()
-                    data = data[:, idx_map_hess, :]
-                    data = data[:, :, idx_map_hess]
-                    data = data.reshape([nframes, -1])
-                    ndof = 9 * natoms * natoms
+                    data = self._ordered_hessian(data, nframes)
+                    ndof = data.shape[1]
                 elif atomic:
                     if type_sel is not None:
                         # check the data shape is nsel or natoms
@@ -1324,12 +1407,29 @@ class DeepmdData:
                 data = np.repeat(data, repeat).reshape([nframes, -1])
             return np.float32(0.0), data
 
+    def _ordered_hessian(self, data: np.ndarray, nframes: int) -> np.ndarray:
+        """Apply the coordinate permutation to both Cartesian axes in one gather."""
+        width = 3 * self.natoms
+        if self.sort_atoms and np.any(self.idx_map[1:] < self.idx_map[:-1]):
+            axes = (self.idx_map[:, None] * 3 + np.arange(3, dtype=np.int64)).ravel()
+            data = data.reshape(nframes, width, width)[:, axes[:, None], axes]
+        return data.reshape(nframes, width * width)
+
+    def _data_dtype(self, key: str) -> np.dtype:
+        """Resolve the requested dtype before allocating frame data."""
+        requirement = self.data_dict[key]
+        if requirement.get("dtype") is not None:
+            return np.dtype(requirement["dtype"])
+        return np.dtype(
+            GLOBAL_ENER_FLOAT_PRECISION
+            if requirement.get("high_prec")
+            else GLOBAL_NP_FLOAT_PRECISION
+        )
+
     def _load_single_data(
         self, set_dir: DPPath, key: str, frame_idx: int, set_nframes: int
     ) -> tuple[np.float32, np.ndarray]:
-        """
-        Loads and processes data for a SINGLE frame from a SINGLE key,
-        fully replicating the logic from the original _load_data method.
+        """Read one frame of a registered field in model atom order.
 
         Parameters
         ----------
@@ -1348,7 +1448,6 @@ class DeepmdData:
 
         if is_hessian:
             natoms = self.natoms
-            idx_map = self.idx_map
         elif vv["atomic"]:
             natoms = self.natoms
             idx_map = self.idx_map
@@ -1367,14 +1466,7 @@ class DeepmdData:
             idx_map_sel = None
         ndof = vv["ndof"]
 
-        # Determine target data type from requirements
-        dtype = vv.get("dtype")
-        if dtype is None:
-            dtype = (
-                GLOBAL_ENER_FLOAT_PRECISION
-                if vv.get("high_prec")
-                else GLOBAL_NP_FLOAT_PRECISION
-            )
+        dtype = self._data_dtype(key)
 
         # Branch 1: File does not exist
         if not path.is_file():
@@ -1397,13 +1489,33 @@ class DeepmdData:
                 data = np.full([ndof], vv["default"], dtype=dtype)
             return np.float32(0.0), data
 
-        # Branch 2: Data loading
-        if isinstance(path, DPH5Path):
-            # For HDF5 files, use load_numpy which handles HDF5 datasets
-            mmap_obj = path.load_numpy().astype(dtype)
-        else:
-            # For filesystem paths, use memmap for better performance
-            mmap_obj = self._get_memmap(path)
+        # Both storage backends slice the requested frame before conversion.
+        mmap_obj = (
+            path.root[path._name]
+            if isinstance(path, DPH5Path)
+            else self._get_memmap(path)
+        )
+
+        if is_hessian:
+            # Validate metadata before reading any part of the selected matrix.
+            entries = (3 * natoms) ** 2
+            if mmap_obj.size != set_nframes * entries or (
+                set_nframes > 1
+                and mmap_obj.ndim > 1
+                and mmap_obj.shape[0] != set_nframes
+            ):
+                raise ValueError(
+                    f"Invalid Hessian shape {mmap_obj.shape} in {set_dir}: "
+                    f"expected {set_nframes} frames of {entries} entries"
+                )
+            if set_nframes == 1:
+                values = mmap_obj[...]
+            elif mmap_obj.ndim == 1:
+                values = mmap_obj[frame_idx * entries : (frame_idx + 1) * entries]
+            else:
+                values = mmap_obj[frame_idx]
+            row = self._ordered_hessian(np.asarray(values), 1)[0]
+            return np.float32(1.0), row.astype(dtype, copy=not row.flags.writeable)
 
         # Validate frame-major layout before indexing, so that shuffling
         # cannot pair a structure with another frame's grid or density label.
@@ -1445,24 +1557,13 @@ class DeepmdData:
         # corner case: single frame. frame-major arrays always carry a
         # leading frame dimension (validated above), so no expansion is needed.
         if set_nframes == 1 and vv.get("special_shape") != "frame_major":
-            mmap_obj = mmap_obj[None, ...]
-        # Slice the single frame and make an in-memory copy for modification
-        data = mmap_obj[frame_idx].copy().astype(dtype, copy=False)
+            mmap_obj = np.asarray(mmap_obj)[None, ...]
+        data = np.array(mmap_obj[frame_idx], dtype=dtype, copy=True)
 
         try:
             if vv.get("special_shape") == "frame_major":
                 return np.float32(1.0), data
-            if is_hessian:
-                data = data.reshape(3 * natoms, 3 * natoms)
-                num_chunks, chunk_size = len(idx_map), 3
-                idx_map_hess = np.arange(num_chunks * chunk_size, dtype=int).reshape(
-                    num_chunks, chunk_size
-                )
-                idx_map_hess = idx_map_hess[idx_map].flatten()
-                data = data[idx_map_hess, :]
-                data = data[:, idx_map_hess]
-                data = data.reshape(-1)
-            elif vv["atomic"]:
+            if vv["atomic"]:
                 # Handle type_sel logic
                 if vv["type_sel"] is not None:
                     if mmap_obj.shape[1] == natoms_sel * ndof:
@@ -1493,7 +1594,7 @@ class DeepmdData:
             else:
                 data = data.reshape([ndof])
 
-            # Atomic: return [natoms, ndof] or flattened hessian above
+            # Atomic: return [natoms, ndof]
             # Non-atomic: return [ndof]
             return np.float32(1.0), data
 

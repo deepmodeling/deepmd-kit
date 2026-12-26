@@ -22,7 +22,9 @@
 // commonPTExpt.h.
 namespace deepmd::ptexpt {
 class ChargeStateFold;
+class GlobalAtomCount;
 class CanonicalExecution;
+class CanonicalPlanner;
 struct HaloTensors;
 }  // namespace deepmd::ptexpt
 
@@ -79,7 +81,7 @@ struct CanonicalGraphTensorPack;
  * ghost nodes before each block through the halo exchange that either ABI
  * takes as an input.
  **/
-class NativeSpinPTExpt : public DeepSpinBackend {
+class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
  public:
   NativeSpinPTExpt();
   ~NativeSpinPTExpt() override;
@@ -147,6 +149,9 @@ class NativeSpinPTExpt : public DeepSpinBackend {
    * @param[in] charge_spin The condition, of length ``dim_chg_spin()``.
    **/
   void set_charge_spin(const std::vector<double>& charge_spin) override;
+
+  bool requires_global_natoms() const override;
+  void set_global_natoms(std::int64_t count) override;
   void get_type_map(std::string& type_map) override;
   bool is_aparam_nall() const override { return false; };
   bool has_default_fparam() const override {
@@ -324,25 +329,27 @@ class NativeSpinPTExpt : public DeepSpinBackend {
    * @param[in] edge_storage Allocated edge capacity.
    * @param[in] stream Caller stream; see DeepSpin::compute_canonical_graph_gpu.
    */
-  void compute_canonical_graph_gpu(double* d_atom_energy,
-                                   double* d_force,
-                                   double* d_force_mag,
-                                   double* d_virial,
-                                   double* d_atom_virial,
-                                   const std::int64_t* d_atype,
-                                   const void* d_source,
-                                   DP_CanonicalIndexWidth index_width,
-                                   const float* d_edge_vec,
-                                   const std::int64_t* d_destination_row_ptr,
-                                   const std::int64_t* d_source_row_ptr,
-                                   const std::int64_t* d_source_order,
-                                   const float* d_spin,
-                                   void* world,
-                                   const DP_HaloExchange* halo,
-                                   const std::int64_t nloc,
-                                   const std::int64_t nall_nodes,
-                                   const std::int64_t edge_storage,
-                                   void* stream) override;
+  void compute_canonical_graph_gpu(
+      double* d_atom_energy,
+      double* d_force,
+      double* d_force_mag,
+      double* d_virial,
+      double* d_atom_virial,
+      const std::int64_t* d_atype,
+      const void* d_source,
+      DP_CanonicalIndexWidth index_width,
+      const float* d_edge_vec,
+      const std::int64_t* d_destination_row_ptr,
+      const std::int64_t* d_source_row_ptr,
+      const std::int64_t* d_source_order,
+      const float* d_spin,
+      void* world,
+      const DP_HaloExchange* halo,
+      const std::int64_t nloc,
+      const std::int64_t nall_nodes,
+      const std::int64_t edge_storage,
+      void* stream,
+      const DP_CanonicalStep* step = nullptr) override;
 
   bool uses_canonical_graph_inference() const override;
 
@@ -538,6 +545,7 @@ class NativeSpinPTExpt : public DeepSpinBackend {
   // explicitly, initialised from the archive and replaced by
   // ``set_charge_spin``.
   std::vector<double> default_chg_spin_;
+  std::unique_ptr<ptexpt::GlobalAtomCount> global_count_;
   /** Half-open row range of each charge-state value, from the archive. */
   std::vector<std::pair<double, double> > chg_spin_table_ranges_;
   double rcut;
@@ -587,12 +595,14 @@ class NativeSpinPTExpt : public DeepSpinBackend {
   // CUDA-graph replay of repeated device-resident canonical evaluations,
   // declared after the loader and the condition so that the graph is released
   // before the constants and the condition it reads.
+  std::int64_t condition_generation_ = 0;
+  std::unique_ptr<ptexpt::CanonicalPlanner> planner_;
   std::unique_ptr<deepmd::ptexpt::CanonicalExecution> canonical_execution_;
   // Serializes the runs of the model, which runs on a single-threaded runner,
   // the device-resident entry point, whose replay of canonical evaluations
   // keeps its graph across calls, and the replacement of the constants. The
   // mutex is recursive because a replayed evaluation enters the runner again.
-  std::recursive_mutex evaluation_mutex_;
+  mutable std::recursive_mutex evaluation_mutex_;
   // The charge/spin condition a compressed descriptor folded into the
   // constants of its lower, re-runnable so that a condition chosen at runtime
   // can be served.  Null for an uncompressed model, which reads its condition

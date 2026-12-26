@@ -33,10 +33,6 @@ from deepmd.utils.eval_metrics import (
     ENERGY_FULL_VALIDATION_PROFILE,
     SPIN_FULL_VALIDATION_PROFILE,
 )
-from deepmd.utils.weight_avg import (
-    merge_weighted_errors,
-    weighted_average,
-)
 
 if TYPE_CHECKING:
     from deepmd.jax.model.base_model import (
@@ -114,16 +110,7 @@ class JAXFullValidator(FullValidatorBase):
     def evaluate_all_systems(self) -> dict[str, float]:
         """Evaluate every validation system and aggregate metrics."""
         self.model.eval()
-        system_metrics = [
-            self._evaluate_system(data_system)
-            for data_system in self._iter_validation_data_systems()
-        ]
-        aggregated = weighted_average([metric for metric in system_metrics if metric])
-        return {
-            metric_key: float(aggregated[metric_key])
-            for metric_key, _, _ in self.table_column_specs
-            if metric_key in aggregated
-        }
+        return super().evaluate_all_systems()
 
     def propagate_error(self, error_message: str | None) -> str | None:
         """Broadcast rank-0 full-validation failures to all JAX processes."""
@@ -140,68 +127,6 @@ class JAXFullValidator(FullValidatorBase):
         if not bool(np.asarray(has_error).item()):
             return None
         return error_message or "Full validation failed on rank 0; see rank-0 logs."
-
-    def _iter_validation_data_systems(self) -> Any:
-        """Yield DeepmdData-like validation systems."""
-        validation_data = self.validation_data
-        if hasattr(validation_data, "data_systems"):
-            yield from validation_data.data_systems
-            return
-        if hasattr(validation_data, "get_test"):
-            yield validation_data
-            return
-        if hasattr(validation_data, "systems"):
-            for dataset in validation_data.systems:
-                yield getattr(dataset, "data_system", dataset)
-            return
-        raise TypeError(
-            "JAX full validation expects a DeepmdDataSystem, DeepmdData-like "
-            f"object, or loader set; got {type(validation_data)!r}."
-        )
-
-    def _evaluate_system(self, data_system: Any) -> dict[str, tuple[float, float]]:
-        """Evaluate one system while bounding the memory held by lazy readers."""
-        has_pbc = bool(getattr(data_system, "pbc", False))
-        batches = (
-            data_system.iter_test(chunk_atoms=self.auto_batch_size.current_batch_size)
-            if hasattr(data_system, "iter_test")
-            else (data_system.get_test(),)
-        )
-        combined: dict[str, tuple[float, float]] = {}
-        for test_data in batches:
-            current = self._evaluate_test_data(test_data, has_pbc=has_pbc)
-            combined = merge_weighted_errors([combined, current])
-        return combined
-
-    def _evaluate_test_data(
-        self, test_data: dict[str, Any], *, has_pbc: bool
-    ) -> dict[str, tuple[float, float]]:
-        """Evaluate aligned labels from one homogeneous validation chunk."""
-        natoms = int(test_data["type"].shape[1])
-        nframes = int(test_data["coord"].shape[0])
-        include_virial = has_pbc and bool(test_data.get("find_virial", 0.0))
-        prediction = self._predict_outputs(
-            coord=test_data["coord"].reshape(nframes, -1),
-            atom_types=test_data["type"],
-            box=test_data["box"] if has_pbc else None,
-            fparam=test_data["fparam"]
-            if self.model.get_dim_fparam() > 0
-            and bool(test_data.get("find_fparam", 0.0))
-            else None,
-            aparam=test_data["aparam"] if self.model.get_dim_aparam() > 0 else None,
-            spin=test_data.get("spin"),
-            charge_spin=test_data.get("charge_spin"),
-            include_virial=include_virial,
-            natoms=natoms,
-            nframes=nframes,
-        )
-        return self.profile.compute_system_metrics(
-            prediction=prediction,
-            test_data=test_data,
-            natoms=natoms,
-            has_pbc=has_pbc,
-            symm_virial=self.symm_virial,
-        )
 
     def _predict_outputs(
         self,

@@ -9,7 +9,6 @@
 #include <sstream>
 
 #include "atom.h"
-#include "citeme.h"
 #include "comm.h"
 #include "compute.h"
 #include "domain.h"
@@ -442,14 +441,10 @@ void PairDeepBaseModel::cum_sum(std::map<int, int>& sum,
 }
 
 PairDeepBaseModel::PairDeepBaseModel(LAMMPS* lmp,
-                                     const char* cite_user_package,
                                      deepmd_compat::DeepBaseModel& deep_model)
     : Pair(lmp), deep_base(deep_model), model_deviation(lmp) {
   // Folded ghost forces no longer carry the periodic image offsets.
   no_virial_fdotr_compute = 1;
-  if (lmp->citeme) {
-    lmp->citeme->add(cite_user_package);
-  }
   if (strcmp(update->unit_style, "lj") == 0) {
     error->all(FLERR,
                "Pair deepmd does not support unit style lj. Please use other "
@@ -559,8 +554,13 @@ void PairDeepBaseModel::write_restart(FILE*) {
   // path.
 }
 
+double PairDeepBaseModel::memory_usage() {
+  return Pair::memory_usage() + global_atoms.memory_usage() +
+         model_deviation.memory_usage();
+}
+
 void PairDeepBaseModel::init_style() {
-  model_deviation.start_run();
+  model_deviation.invalidate_neighbors();
 #if LAMMPS_VERSION_NUMBER >= 20220324
   neighbor->add_request(this, NeighConst::REQ_FULL);
 #else

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Differentiation of fixed-capacity, frame-segmented neighbor graphs."""
 
+import dataclasses
 import math
 
 from deepmd.dpmodel.model.edge_transform_output import (
@@ -36,6 +37,7 @@ def forward_common_atomic_graph(
     charge_spin: jnp.ndarray | None = None,
     spin: jnp.ndarray | None = None,
     topologies: dict | None = None,
+    n_global: jnp.ndarray | None = None,
 ) -> dict[str, jnp.ndarray]:
     """Differentiate atomic outputs with respect to edge and spin vectors.
 
@@ -76,6 +78,8 @@ def forward_common_atomic_graph(
         Per-node native spin vectors with shape (N, 3).
     topologies : dict, optional
         Additional topology inputs; unsupported by this backend.
+    n_global : jnp.ndarray, optional
+        Whole-frame model atom counts for intensive quantities.
 
     Returns
     -------
@@ -94,6 +98,7 @@ def forward_common_atomic_graph(
     graph = NeighborGraph(
         n_node=n_node,
         n_local=n_local,
+        n_global=n_global,
         edge_index=edge_index,
         edge_vec=edge_vec,
         edge_mask=edge_mask,
@@ -131,7 +136,7 @@ def _evaluate_graph(
     endpoint maps share the same differentiable edge vectors.
     """
     n_node, n_local = graph.n_node, graph.n_local
-    edge_vec, edge_index, edge_mask = graph.edge_vec, graph.edge_index, graph.edge_mask
+    edge_vec, edge_mask = graph.edge_vec, graph.edge_mask
     n_total = atype.shape[0]
     frame_id = frame_id_from_n_node(n_node, n_total=n_total)
     owned = (
@@ -155,15 +160,8 @@ def _evaluate_graph(
             vectors: jnp.ndarray,
             spins: jnp.ndarray | None,
         ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
-            graph = NeighborGraph(
-                n_node=n_node,
-                n_local=n_local,
-                edge_index=edge_index,
-                edge_vec=vectors,
-                edge_mask=edge_mask,
-            )
             atomic = model.atomic_model.forward_common_atomic_graph(
-                graph,
+                dataclasses.replace(graph, edge_vec=vectors),
                 atype,
                 fparam=fparam,
                 aparam=aparam,

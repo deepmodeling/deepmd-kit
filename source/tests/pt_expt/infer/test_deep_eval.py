@@ -674,7 +674,7 @@ class TestDeepEvalEner(unittest.TestCase):
         importlib.util.find_spec("ase") is not None, "ase not installed"
     )
     def test_build_nlist_ase(self) -> None:
-        """Test _build_nlist_ase produces the same neighbor sets as native."""
+        """The ASE and native builders produce the same neighbor sets."""
         import ase.neighborlist
 
         from deepmd.dpmodel.utils.nlist import (
@@ -703,7 +703,9 @@ class TestDeepEvalEner(unittest.TestCase):
 
         # ASE path
         ext_coord_ase, _ext_atype_ase, nlist_ase, _mapping_ase = (
-            deep_eval._build_nlist_ase(coords, cells, atom_types_2d)
+            deep_eval._dense_neighbors.build_ase(
+                deep_eval.neighbor_list, coords, cells, atom_types_2d
+            )
         )
 
         # Native path
@@ -2318,16 +2320,24 @@ class TestDeepEvalNlistBackend(unittest.TestCase):
             auto_neighbor_list,
         )
 
-        for method, probe, message in (
-            ("vesin", "is_vesin_torch_available", r"vesin\[torch\]"),
-            ("nv", "is_nv_available", "nvalchemi-toolkit-ops"),
+        with (
+            self.subTest(method="vesin"),
+            mock.patch.object(
+                auto_neighbor_list, "is_vesin_torch_available", return_value=False
+            ),
+            self.assertRaisesRegex(ImportError, r"vesin\[torch\]"),
         ):
-            with (
-                self.subTest(method=method),
-                mock.patch.object(auto_neighbor_list, probe, return_value=False),
-                self.assertRaisesRegex(ImportError, message),
-            ):
-                DeepPot(self.tmpfile.name, nlist_backend=method)
+            DeepPot(self.tmpfile.name, nlist_backend="vesin")
+        with (
+            self.subTest(method="nv"),
+            mock.patch.object(
+                auto_neighbor_list,
+                "require_nv_available",
+                side_effect=ImportError("nvalchemi-toolkit-ops is not installed."),
+            ),
+            self.assertRaisesRegex(ImportError, "nvalchemi-toolkit-ops"),
+        ):
+            DeepPot(self.tmpfile.name, nlist_backend="nv")
 
     def test_vesin_matches_native(self) -> None:
         if not self._vesin_available():

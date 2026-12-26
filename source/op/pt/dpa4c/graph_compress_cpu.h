@@ -27,11 +27,11 @@
 #include <malloc.h>
 #endif
 
-#include "pair_potential.h"
+#include "../pair_potential.h"
 
 namespace deepmd_dpa4c_cpu {
 
-using deepmd_dpa4c::kPairRow;
+using deepmd::kPairRow;
 
 /// Allocator placing a buffer on a cache-line boundary.
 ///
@@ -106,9 +106,10 @@ struct Layout {
   int table_width;        ///< Tabulated width \f$C_0+R\f$.
   int spline_count;       ///< Number of spline intervals.
 
-  int moment_width;     ///< Flat moment width \f$S\f$.
-  int output_width;     ///< Invariant descriptor width.
-  int gram_base;        ///< First Gram coordinate.
+  int moment_width;  ///< Flat moment width \f$S\f$.
+  int state_stride;  ///< 32-byte aligned saved-state row stride, multiple of 8.
+  int output_width;  ///< Invariant descriptor width.
+  int gram_base;     ///< First Gram coordinate.
   int bispectrum_base;  ///< First bispectrum coordinate.
   int quartic_base;     ///< First projected-quartic coordinate.
   int divisor_base;     ///< Coordinate of the scalar divisor.
@@ -198,7 +199,7 @@ struct Arguments {
   const float* contact_edges;
 
   float* descriptor;  ///< `(N, D)` output.
-  float* state;       ///< `(N, S + 2)` saved state.
+  float* state;       ///< `(N, state_stride)` saved state.
 
   const float* descriptor_gradient;  ///< `(N, D)` cotangent, backward only.
   float* edge_gradient;              ///< `(E, 3)` output, backward only.

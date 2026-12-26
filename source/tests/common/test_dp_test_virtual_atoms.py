@@ -228,7 +228,7 @@ def test_resume_per_atom_ranking(tmp_path, metric):
     )
 
     class Validator(FullValidatorBase):
-        def evaluate_all_systems(self):
+        def _predict_outputs(self, **inputs):
             raise NotImplementedError
 
     state = {

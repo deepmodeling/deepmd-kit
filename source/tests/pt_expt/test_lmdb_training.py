@@ -10,20 +10,27 @@ Covers:
 """
 
 import copy
+import gc
 import os
 import shutil
 import tempfile
 import unittest
+import weakref
+from contextlib import (
+    nullcontext,
+)
 from typing import (
     Any,
 )
 from unittest.mock import (
+    Mock,
     patch,
 )
 
 import lmdb
 import msgpack
 import numpy as np
+import torch
 
 import deepmd.utils.random as dp_random
 from deepmd.dpmodel.utils import lmdb_data as lmdb_data_module
@@ -42,14 +49,27 @@ from deepmd.pt_expt.entrypoints.main import (
     _build_data_system,
     get_trainer,
 )
+from deepmd.pt_expt.execution.model import (
+    CompiledModel,
+)
 from deepmd.pt_expt.loss import (
     EnergyLoss,
+)
+from deepmd.pt_expt.train import (
+    batches,
+)
+from deepmd.pt_expt.train.batches import (
+    Batch,
+    BatchPrefetch,
 )
 from deepmd.pt_expt.train.training import (
     Trainer,
 )
 from deepmd.pt_expt.train.validation import (
     FullValidator,
+)
+from deepmd.pt_expt.utils.env import (
+    DEVICE,
 )
 from deepmd.pt_expt.utils.lmdb_dataset import (
     LmdbDataSystem,
@@ -231,6 +251,58 @@ class TestLmdbDataSystemGetBatch(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_prefetch_releases_failed_graph_before_retransfer(self) -> None:
+        """Speculative allocations must be gone when the main thread retries."""
+        data = Mock(spec=LmdbDataSystem)
+        data.peek_batch.return_value = {"coord": np.zeros((1, 3))}
+        allocated: list[weakref.ReferenceType[torch.Tensor]] = []
+
+        def fail_graph(batch: Batch, model: torch.nn.Module) -> None:
+            allocated.append(weakref.ref(batch.inputs["coord"]))
+            raise torch.cuda.OutOfMemoryError("graph allocation failed")
+
+        def transfer(raw: dict[str, Any], *, asynchronous: bool = False) -> Batch:
+            if not asynchronous:
+                self.assertEqual(len(allocated), 1)
+                self.assertIsNone(allocated[0]())
+            return Batch({"coord": torch.from_numpy(raw["coord"])}, {})
+
+        with (
+            patch.object(torch.cuda, "Stream"),
+            patch.object(torch.cuda, "Event"),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(torch.cuda, "device", return_value=nullcontext()),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            patch.object(Batch, "geometry", fail_graph),
+            patch.object(batches, "to_device", transfer),
+        ):
+            prefetch = BatchPrefetch(data, torch.nn.Identity())
+            self.addCleanup(prefetch.close)
+            if gc.isenabled():
+                gc.disable()
+                self.addCleanup(gc.enable)
+            prefetch.submit()
+            self.assertIsNotNone(prefetch.take())
+        data.get_batch.assert_called_once_with()
+        self.assertIsNone(prefetch.take_geometry())
+
+    def test_peek_keeps_the_checkpoint_cursor(self) -> None:
+        """Speculative decoding neither consumes a frame nor survives a rewind."""
+        data = LmdbDataSystem(
+            self.lmdb_path, ["O", "H"], batch_size=2, seed=3, num_workers=1
+        )
+        self.addCleanup(data.close)
+        data.get_batch()
+        before = data.state_dict()
+        pending = data.peek_batch()
+        self.assertIsNotNone(pending)
+        self.assertEqual(before, data.state_dict())
+        self.assertIs(data.get_batch(), pending)
+        self.assertNotEqual(before, data.state_dict())
+        data.peek_batch()
+        data.load_state_dict(before)
+        np.testing.assert_array_equal(data.get_batch()["coord"], pending["coord"])
 
     def test_unaddressable_charge_state_is_rejected(self) -> None:
         """An LMDB condition indexes the same tables, so it is checked too.
@@ -1325,6 +1397,30 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         finally:
             os.chdir(cwd)
 
+    @unittest.skipUnless(DEVICE.type == "cuda", "requires CUDA streams")
+    def test_side_stream_preserves_the_training_sequence(self) -> None:
+        """The main stream consumes the queued graph and advances exactly once."""
+        config = self._config(self._dpa1())
+        config["training"]["neighbor_graph_method"] = "dense"
+        trainer = get_trainer(config)
+        self.addCleanup(trainer._close_data_systems)
+        data = trainer.training_data
+        trainer.get_data()
+        progress = data.state_dict()
+        prefetch = BatchPrefetch(data, trainer.model)
+        self.addCleanup(prefetch.close)
+        prefetch.submit()
+        batch = prefetch.take()
+        geometry = prefetch.take_geometry()
+        next_progress = data.state_dict()
+        data.load_state_dict(progress)
+        expected = trainer.get_data()
+        self.assertEqual(next_progress, data.state_dict())
+        torch.testing.assert_close(batch, expected)
+        direct = expected.geometry(trainer.model)
+        torch.testing.assert_close(geometry.graph.edge_index, direct.graph.edge_index)
+        torch.testing.assert_close(geometry.graph.edge_vec, direct.graph.edge_vec)
+
     def test_graph_model_trains_on_a_flat_node_axis(self) -> None:
         """DPA1 reads a graph lower, so its batches carry no padded row."""
         trainer, batch = self._run(self._dpa1())
@@ -1361,29 +1457,31 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         self.assertEqual(batch["coord"].ndim, 2)
         self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
 
-    def test_loss_contract_can_require_rectangular_batches(self) -> None:
-        """Generalized-force and Hessian labels keep their rectangular axes."""
-        cases = {
-            "generalized force": {
-                "start_pref_gf": 1.0,
-                "limit_pref_gf": 1.0,
-                "numb_generalized_coord": 2,
-            },
-            "Hessian": {
-                "start_pref_h": 1.0,
-                "limit_pref_h": 1.0,
-            },
-        }
+    def test_loss_layout_and_hessian_contract(self) -> None:
+        """Generalized forces need padding and both Hessian losses require labels."""
         cwd = os.getcwd()
         os.chdir(self.tmpdir)
         try:
-            for name, loss_params in cases.items():
-                with self.subTest(loss=name):
-                    config = self._config(self._dpa1())
-                    config["loss"].update(loss_params)
-                    trainer = get_trainer(config)
-                    self.addCleanup(trainer._close_data_systems)
-                    self.assertFalse(trainer.training_data._reader.ragged_batches)
+            config = self._config(self._dpa1())
+            config["loss"].update(start_pref_h=2.0, limit_pref_h=2.0)
+            with self.assertRaisesRegex(RuntimeError, "Required LMDB field 'hessian'"):
+                trainer = get_trainer(config)
+                self.addCleanup(trainer._close_data_systems)
+                trainer.training_data.get_batch()
+            config = self._config(self._dpa1())
+            config["loss"].update(start_pref_h=1.0, hvp={})
+            with self.assertRaisesRegex(ValueError, "requires a Hessian"):
+                trainer = get_trainer(config)
+                self.addCleanup(trainer._close_data_systems)
+                trainer.training_data.get_batch()
+
+            config = self._config(self._dpa1())
+            config["loss"].update(
+                start_pref_gf=1.0, limit_pref_gf=1.0, numb_generalized_coord=2
+            )
+            trainer = get_trainer(config)
+            self.addCleanup(trainer._close_data_systems)
+            self.assertFalse(trainer.training_data._reader.ragged_batches)
         finally:
             os.chdir(cwd)
 
@@ -1414,9 +1512,7 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         as independent symbols.
         """
         trainer, batch = self._run(self._dpa1(), compile=True)
-        self.assertEqual(
-            type(trainer.wrapper.model["Default"]).__name__, "_CompiledModel"
-        )
+        self.assertIsInstance(trainer.wrapper.model["Default"], CompiledModel)
         self.assertTrue((batch["atype"] >= 0).all())
         self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
 

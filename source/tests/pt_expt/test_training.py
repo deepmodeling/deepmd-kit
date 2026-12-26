@@ -40,6 +40,7 @@ from deepmd.pt.optimizer import (
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
+from deepmd.pt_expt.execution import compiler as compile_module
 from deepmd.pt_expt.infer.deep_eval import DeepEval as PtExptDeepEval
 from deepmd.pt_expt.model import (
     get_model,
@@ -109,7 +110,7 @@ def test_finalize_compiled_lower_indexing_and_tiling(monkeypatch) -> None:
     monkeypatch.setattr(torch, "compile", capture)
     graph = torch.fx.Graph()
     graph.output(graph.placeholder("value"))
-    training_module._finalize_compiled_lower(
+    compile_module.compile_lower(
         torch.fx.GraphModule(torch.nn.Module(), graph), compile_opts=None
     )
     assert called
@@ -123,9 +124,9 @@ def test_finalize_compiled_lower_relaxes_views(monkeypatch) -> None:
     graph.output(viewed)
     traced = torch.fx.GraphModule(torch.nn.Module(), graph)
 
-    monkeypatch.setattr(training_module, "apply_global_compile_patches", lambda: None)
+    monkeypatch.setattr(compile_module, "apply_global_compile_patches", lambda: None)
     monkeypatch.setattr(torch, "compile", lambda module, **_kwargs: module)
-    compiled = training_module._finalize_compiled_lower(traced, compile_opts=None)
+    compiled = compile_module.compile_lower(traced, compile_opts=None)
 
     targets = [
         node.target for node in compiled.graph.nodes if node.op == "call_function"
@@ -145,10 +146,10 @@ def test_finalize_compiled_lower_traces_element_counts_in_one_frame(
     graph.output(graph.call_function(torch.ops.aten.add.Tensor, (index, count)))
     traced = torch.fx.GraphModule(torch.nn.Module(), graph)
 
-    monkeypatch.setattr(training_module, "apply_global_compile_patches", lambda: None)
+    monkeypatch.setattr(compile_module, "apply_global_compile_patches", lambda: None)
     with monkeypatch.context() as patch:
         patch.setattr(torch, "compile", lambda module, **_kwargs: module)
-        lowered = training_module._finalize_compiled_lower(traced, compile_opts=None)
+        lowered = compile_module.compile_lower(traced, compile_opts=None)
 
     # Dynamo specializes an axis of length one, so the count is an integer;
     # ``fullgraph`` turns a graph break into an error.
@@ -468,7 +469,7 @@ def test_pt_expt_distributed_statistics_failure_reaches_peer_rank() -> None:
         ),
         pytest.raises(RuntimeError, match="Rank 0 failed during statistics"),
     ):
-        trainer._run_stat_on_chief(action, operation="statistics initialization")
+        trainer._run_on_chief(action, operation="statistics initialization")
 
     action.assert_not_called()
 
@@ -520,7 +521,7 @@ class TestTraining(unittest.TestCase):
         config["training"]["neighbor_graph_method"] = "nv"
         config = update_deepmd_input(config, warning=False)
         config = normalize(config)
-        with self.assertRaisesRegex(ValueError, "graph-eligible"):
+        with self.assertRaisesRegex(ValueError, "graph-native training"):
             get_trainer(config)
 
     def test_supported_optimizers_construct(self) -> None:
@@ -1908,7 +1909,7 @@ class TestCompiledVaryingNframesWithParams(unittest.TestCase):
     ``numb_aparam=3``) are deliberately chosen so the runtime ``nframes``
     collides with the per-frame / per-atom feature dims — this is the
     exact pattern that previously caused PyTorch's symbolic tracer to
-    specialise the batch dim (see _trace_and_compile in training.py).
+    specialise the batch dim (see compile_nlist in execution/tracing.py).
 
     ``dp_random.choice`` is mocked to alternate between the two systems
     so both are guaranteed to be sampled across ``nsteps``.

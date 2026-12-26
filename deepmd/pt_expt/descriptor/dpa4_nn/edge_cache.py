@@ -15,6 +15,69 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
         EdgeCache,
     )
+    from deepmd.dpmodel.utils.neighbor_graph import (
+        NeighborGraph,
+    )
+
+_INT32_MAX = torch.iinfo(torch.int32).max
+
+
+def canonical_slot_csr(
+    graph: NeighborGraph,
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """Extend canonical physical CSR rows to include every masked storage slot.
+
+    Both input permutations describe physical edges only. In the canonical
+    graph view, a guard at slot ``q`` has both endpoints at ``q % N``, where
+    ``N`` includes halo nodes. For a prefix of ``k`` slots the number with
+    remainder below row ``i`` is ``(k // N) * i + min(i, k % N)``.
+    Subtracting the physical-prefix count gives the offset of each extended
+    row. Physical edges retain the input CSR order; guards follow them in
+    slot order. A mask transform discards the physical CSR, in which case
+    the usual endpoint sort builds each requested view.
+    """
+    if (
+        not graph.destination_sorted
+        or graph.destination_row_ptr is None
+        or graph.source_row_ptr is None
+        or graph.source_order is None
+    ):
+        return {}
+    n_node = graph.destination_row_ptr.shape[0] - 1
+    n_slot = graph.edge_index.shape[1]
+    n_physical = graph.destination_row_ptr[-1]
+    device = graph.edge_index.device
+    rows = torch.arange(n_node + 1, dtype=torch.int64, device=device)
+    guard_prefix = (
+        (n_slot // n_node - n_physical // n_node) * rows
+        + rows.clamp_max(n_slot % n_node)
+        - torch.minimum(rows, n_physical % n_node)
+    )
+    pos = torch.arange(n_slot, dtype=torch.int64, device=device)
+    physical = pos < n_physical
+    guard_ordinal = (pos - n_physical) // n_node
+    # The source permutation need only contain the physical entries it
+    # describes. Its guard suffix is never dereferenced.
+    source_slot = torch.where(
+        physical, graph.source_order.index_select(0, torch.where(physical, pos, 0)), pos
+    )
+    result = {}
+    for endpoint, slot, row, ptr in (
+        (
+            "src",
+            source_slot,
+            graph.edge_index[0].index_select(0, source_slot),
+            graph.source_row_ptr,
+        ),
+        ("dst", pos, graph.edge_index[1], graph.destination_row_ptr),
+    ):
+        target = guard_prefix.index_select(0, row) + torch.where(
+            physical, pos, ptr.index_select(0, row + 1) + guard_ordinal
+        )
+        # Each physical edge and guard has a unique position in its row.
+        order = torch.empty_like(pos).scatter(0, target, slot)
+        result[endpoint] = order, ptr.index_select(0, rows) + guard_prefix
+    return result
 
 
 def cached_edge_csr(
@@ -45,12 +108,20 @@ def cached_edge_csr(
         edge order, which is what makes the segment reductions bitwise
         reproducible.
     """
-    store = edge_cache.csr_cache
+    store = getattr(edge_cache, "csr_cache", None)
     cached = None if store is None else store.get(endpoint)
     if cached is not None:
         return cached
     key = getattr(edge_cache, endpoint)
-    order = torch.argsort(key, dim=0, stable=True)
+    # A radix sort passes over every bit of its key type. The endpoint indices
+    # lie in [0, n_node), so below 2**31 nodes the int32 narrowing is exact and
+    # halves the passes; the stable permutation of equal key values is unique,
+    # hence identical to the int64 sort. Larger graphs keep the int64 key. A
+    # symbolic node count makes the comparison a shape guard; an exported graph
+    # keeps the int32 branch, whose node count device memory bounds far below
+    # 2**31.
+    sort_key = key.to(torch.int32) if n_node <= _INT32_MAX else key
+    order = torch.argsort(sort_key, dim=0, stable=True)
     counts = key.new_zeros(n_node).scatter_add(0, key, torch.ones_like(key))
     row_ptr = torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
     if store is not None:

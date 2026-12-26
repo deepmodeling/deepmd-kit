@@ -308,7 +308,12 @@ register_dpmodel_mapping(
 @tf2_module
 class DescrptDPA4(DescrptDPA4DP):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        from deepmd.dpmodel.descriptor.dpa4 import (
+            reject_pt_expt_only_dpa4_options,
+        )
+
         reject_moe(kwargs, "DPA4 descriptor")
+        reject_pt_expt_only_dpa4_options(kwargs)
         super().__init__(*args, **kwargs)
         self._tf2_training_mode = False
         _promote_trainable_tree(self)

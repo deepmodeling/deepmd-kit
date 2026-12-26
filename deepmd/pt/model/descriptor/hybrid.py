@@ -185,6 +185,14 @@ class DescrptHybrid(BaseDescriptor, torch.nn.Module):
             for pattern in descriptor.adam_route_patterns()
         ]
 
+    def adamw_route_patterns(self) -> list[str]:
+        """Collect child explicit AdamW override patterns under their indexed parameter paths."""
+        return [
+            f"descrpt_list.{index}.{pattern}"
+            for index, descriptor in enumerate(self.descrpt_list)
+            for pattern in descriptor.adamw_route_patterns()
+        ]
+
     def get_dim_out(self) -> int:
         """Returns the output dimension."""
         return sum([descrpt.get_dim_out() for descrpt in self.descrpt_list])

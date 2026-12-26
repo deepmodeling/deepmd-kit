@@ -13,6 +13,12 @@
 #include "DeepPotPTExpt.h"
 #if defined(BUILD_PYTORCH)
 #include "../src/commonPTExpt.h"
+#ifdef DEEPMD_TEST_LMP_KOKKOS
+#include <c10/util/tempfile.h>
+#include <caffe2/serialize/inline_container.h>
+
+#include "../../lmp/pt2_metadata.h"
+#endif
 #endif
 #include "neighbor_list.h"
 #include "test_utils.h"
@@ -145,6 +151,132 @@ TYPED_TEST(TestPtExptReciprocalNlist, AmbiguousImagesRequireOneToOneMatching) {
   const deepmd::ptexpt::ReciprocalEdge reverse[]{{1, 0, 4}, {1, 0, 5}};
   EXPECT_TRUE(
       deepmd::ptexpt::reciprocal_images_match(forward, reverse, 2, coord));
+}
+
+TEST(TestPtExptMetadata, dpa46_global_count_preserves_the_replay_slot) {
+  const std::string record = R"({
+    "canonical_evaluator": "dpa46", "graph_reads_n_global": true,
+    "canonical_slab": {"hops": 3, "node_bytes": 14400, "fixed_bytes": 1179648}
+  })";
+#ifdef DEEPMD_TEST_LMP_KOKKOS
+  const auto archive = c10::make_tempfile("deepmd-pt2-");
+  {
+    caffe2::serialize::PyTorchStreamWriter writer(archive.name);
+    writer.writeRecord("extra/metadata.json", record.data(), record.size(),
+                       true);
+  }
+  const auto slab = LAMMPS_NS::detect_canonical_slab(archive.name);
+  EXPECT_EQ(slab.hops, 3);
+  EXPECT_EQ(slab.node_bytes, 14400);
+  EXPECT_EQ(slab.fixed_bytes, 1179648);
+#endif
+  auto metadata = deepmd::ptexpt::parse_json(record);
+  auto count = deepmd::ptexpt::read_global_atom_count(metadata, torch::kCPU);
+  ASSERT_NE(count, nullptr);
+  EXPECT_TRUE(count->required({0, 1}));
+
+  metadata.obj_val["graph_neutral_requires_n_global"] =
+      deepmd::ptexpt::parse_json("false");
+  count = deepmd::ptexpt::read_global_atom_count(metadata, torch::kCPU);
+  ASSERT_NE(count, nullptr);
+  EXPECT_FALSE(count->required({0, 1}));
+  EXPECT_TRUE(count->required({1, 1}));
+
+  std::vector<torch::Tensor> inputs;
+  count->append(inputs, torch::tensor({3}, torch::kInt64));
+  const auto batch = torch::tensor({3, 5}, torch::kInt64);
+  count->append(inputs, batch);
+  count->set(8);
+  EXPECT_EQ(inputs.at(0).item<std::int64_t>(), 8);
+  EXPECT_TRUE(inputs.at(1).equal(batch));
+  count->set(0);
+  EXPECT_EQ(inputs.at(0).item<std::int64_t>(), 0);
+}
+
+TEST(TestPtExptMetadata, canonical_metadata_gating_and_slab_budget) {
+  const auto non_canonical = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa46",
+    "canonical_requires_source_csr": true,
+    "canonical_requires_reciprocal": true,
+    "canonical_slab": {"hops": 3, "node_bytes": 14400, "fixed_bytes": 1179648}
+  })");
+  const auto off = deepmd::ptexpt::read_canonical_metadata(
+      non_canonical, /*is_canonical=*/false, /*long_range=*/false);
+  EXPECT_FALSE(off.requires_source_csr);
+  EXPECT_FALSE(off.requires_reciprocal);
+  EXPECT_FALSE(off.replicated_domain);
+
+  // Presence of canonical_slab alone does not admit replicated domains.
+  const auto generic_with_slab = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "graph",
+    "canonical_requires_source_csr": true,
+    "canonical_requires_reciprocal": false,
+    "canonical_slab": {"hops": 2, "node_bytes": 4096, "fixed_bytes": 65536}
+  })");
+  const auto generic = deepmd::ptexpt::read_canonical_metadata(
+      generic_with_slab, /*is_canonical=*/true, /*long_range=*/false);
+  EXPECT_TRUE(generic.requires_source_csr);
+  EXPECT_FALSE(generic.requires_reciprocal);
+  EXPECT_FALSE(generic.replicated_domain);
+
+  const auto dpa4c_meta = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa4c",
+    "canonical_requires_source_csr": false,
+    "canonical_requires_reciprocal": true,
+    "canonical_slab": {"hops": 2, "node_bytes": 4096, "fixed_bytes": 65536}
+  })");
+  const auto dpa4c = deepmd::ptexpt::read_canonical_metadata(
+      dpa4c_meta, /*is_canonical=*/true, /*long_range=*/false);
+  EXPECT_FALSE(dpa4c.requires_source_csr);
+  EXPECT_TRUE(dpa4c.requires_reciprocal);
+  EXPECT_FALSE(dpa4c.replicated_domain);
+
+  const auto admitted_meta = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa46",
+    "canonical_requires_source_csr": true,
+    "canonical_requires_reciprocal": false
+  })");
+  const auto short_range = deepmd::ptexpt::read_canonical_metadata(
+      admitted_meta, /*is_canonical=*/true, /*long_range=*/false);
+  EXPECT_TRUE(short_range.requires_source_csr);
+  EXPECT_FALSE(short_range.requires_reciprocal);
+  EXPECT_TRUE(short_range.replicated_domain);
+
+  const auto long_range = deepmd::ptexpt::read_canonical_metadata(
+      admitted_meta, /*is_canonical=*/true, /*long_range=*/true);
+  EXPECT_TRUE(long_range.requires_source_csr);
+  EXPECT_FALSE(long_range.replicated_domain);
+
+  const auto no_source_csr = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa46",
+    "canonical_requires_source_csr": false,
+    "canonical_requires_reciprocal": false
+  })");
+  const auto disallowed = deepmd::ptexpt::read_canonical_metadata(
+      no_source_csr, /*is_canonical=*/true, /*long_range=*/false);
+  EXPECT_FALSE(disallowed.requires_source_csr);
+  EXPECT_FALSE(disallowed.requires_reciprocal);
+  EXPECT_FALSE(disallowed.replicated_domain);
+}
+
+TEST(TestPtExptMetadata, dpa4c_global_count_defaults_neutral_without_flag) {
+  const auto dpa4c = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "dpa4c",
+    "graph_reads_n_global": true
+  })");
+  auto count = deepmd::ptexpt::read_global_atom_count(dpa4c, torch::kCPU);
+  ASSERT_NE(count, nullptr);
+  EXPECT_FALSE(count->required({0.0, 1.0}));
+  EXPECT_TRUE(count->required({1.0, 1.0}));
+  EXPECT_TRUE(count->required({0.0, 3.0}));
+
+  const auto generic = deepmd::ptexpt::parse_json(R"({
+    "canonical_evaluator": "graph",
+    "graph_reads_n_global": true
+  })");
+  count = deepmd::ptexpt::read_global_atom_count(generic, torch::kCPU);
+  ASSERT_NE(count, nullptr);
+  EXPECT_TRUE(count->required({0.0, 1.0}));
 }
 
 TEST(TestPtExptMetadata, default_chg_spin_is_optional_when_dim_is_zero) {
@@ -374,8 +506,16 @@ TYPED_TEST(TestInferDeepPotAPtExpt, cpu_lmp_nlist_atomic) {
   double ener;
   std::vector<VALUETYPE> force_, atom_ener_, atom_vir_, virial;
   std::vector<VALUETYPE> force, atom_ener, atom_vir;
+  ASSERT_GT(nall, nloc);
+  atom_ener_.assign(nall, 1);
   dp.compute(ener, force_, virial, atom_ener_, atom_vir_, coord_cpy, atype_cpy,
              box, nall - nloc, inlist, 0);
+  ASSERT_EQ(atom_ener_.size(), nall);
+  for (int i = nloc; i < nall; ++i) {
+    EXPECT_EQ(atom_ener_[i], 0);
+  }
+  ASSERT_EQ(force_.size(), nall * 3);
+  ASSERT_EQ(atom_vir_.size(), nall * 9);
   _fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
   _fold_back<VALUETYPE>(atom_ener, atom_ener_, mapping, nloc, nall, 1);
   _fold_back<VALUETYPE>(atom_vir, atom_vir_, mapping, nloc, nall, 9);
@@ -398,6 +538,27 @@ TYPED_TEST(TestInferDeepPotAPtExpt, cpu_lmp_nlist_atomic) {
   for (int ii = 0; ii < natoms * 9; ++ii) {
     EXPECT_LT(fabs(atom_vir[ii] - expected_v[ii]), EPSILON);
   }
+
+  // Remove one owner and its images without changing the external list size.
+  for (int i = 0; i < nall; ++i) {
+    if (mapping[i] == 0) {
+      atype_cpy[i] = -1;
+    }
+  }
+  dp.compute(ener, force_, virial, atom_ener_, atom_vir_, coord_cpy, atype_cpy,
+             box, nall - nloc, inlist, 0);
+  ASSERT_EQ(force_.size(), nall * 3);
+  ASSERT_EQ(atom_ener_.size(), nall);
+  ASSERT_EQ(atom_vir_.size(), nall * 9);
+  _fold_back(force, force_, mapping, nloc, nall, 3);
+  _fold_back(atom_ener, atom_ener_, mapping, nloc, nall, 1);
+  _fold_back(atom_vir, atom_vir_, mapping, nloc, nall, 9);
+  dp.compute(ener, force_, virial, atom_ener_, atom_vir_,
+             std::vector<VALUETYPE>(coord.begin() + 3, coord.end()),
+             std::vector<int>(atype.begin() + 1, atype.end()), box);
+  check_removed_atom(force, force_, 3);
+  check_removed_atom(atom_ener, atom_ener_, 1);
+  check_removed_atom(atom_vir, atom_vir_, 9);
 }
 
 TYPED_TEST(TestInferDeepPotAPtExpt, cpu_lmp_nlist_2rc) {

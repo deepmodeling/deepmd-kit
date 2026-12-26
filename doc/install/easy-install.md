@@ -123,19 +123,31 @@ pip install deepmd-kit[cpu]
 
 ::::{tab-set}
 
+:::{tab-item} CUDA 13 (default)
+
+```bash
+pip install 'deepmd-kit[torch]'
+```
+
+Requires an NVIDIA R580+ driver. Add `cu13` when standalone CUDA 13 runtime libraries are needed for LAMMPS.
+:::
+
 :::{tab-item} CUDA 12
 
 ```bash
-pip install deepmd-kit[torch]
+uv pip install --torch-backend=cu126 'deepmd-kit[torch]' 'warp-lang<1.18'
 ```
+
+For NVIDIA drivers R525–R575 (using `uv`; alternatively install a CUDA 12 PyTorch wheel from PyTorch's index, then `pip install 'deepmd-kit[torch]' 'warp-lang<1.18'` or a `+cu12` wheel from NVIDIA Warp GitHub Releases).
 :::
 
 :::{tab-item} CPU
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install deepmd-kit
+uv pip install --torch-backend=cpu 'deepmd-kit[torch]'
 ```
+
+Alternatively, install a CPU PyTorch wheel from PyTorch's index first, then run `pip install 'deepmd-kit[torch]'`.
 :::
 
 ::::
@@ -146,17 +158,24 @@ pip install deepmd-kit
 
 ::::{tab-set}
 
+:::{tab-item} CUDA 13
+
+```bash
+pip install 'deepmd-kit[jax]' 'jax[cuda13]'
+```
+:::
+
 :::{tab-item} CUDA 12
 
 ```bash
-pip install deepmd-kit[jax] jax[cuda12]
+pip install 'deepmd-kit[jax]' 'jax[cuda12]'
 ```
 :::
 
 :::{tab-item} CPU
 
 ```bash
-pip install deepmd-kit[jax]
+pip install 'deepmd-kit[jax]'
 ```
 :::
 

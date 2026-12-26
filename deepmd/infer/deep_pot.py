@@ -49,43 +49,37 @@ class DeepPot(DeepEval):
     where `e`, `f` and `v` are predicted energy, force and virial of the system, respectively.
     """
 
+    @staticmethod
+    def _energy_output_def(
+        *, magnetic: bool = False, hessian: bool = False
+    ) -> ModelOutputDef:
+        """Declare only the derivatives that the loaded energy model provides."""
+        energy = OutputVariableDef(
+            "energy",
+            shape=[1],
+            reducible=True,
+            r_differentiable=True,
+            c_differentiable=True,
+            atomic=True,
+            magnetic=magnetic,
+            r_hessian=hessian,
+        )
+        return ModelOutputDef(FittingOutputDef([energy]))
+
     @property
     def output_def(self) -> ModelOutputDef:
-        """Get the output definition of this model."""
-        return ModelOutputDef(
-            FittingOutputDef(
-                [
-                    OutputVariableDef(
-                        "energy",
-                        shape=[1],
-                        reducible=True,
-                        r_differentiable=True,
-                        c_differentiable=True,
-                        atomic=True,
-                        r_hessian=True,
-                    ),
-                ]
-            )
-        )
+        """Return the energy and first derivatives."""
+        return self._energy_output_def()
 
     @property
     def output_def_mag(self) -> ModelOutputDef:
-        """Get the output definition of this model with magnetic parts."""
-        return ModelOutputDef(
-            FittingOutputDef(
-                [
-                    OutputVariableDef(
-                        "energy",
-                        shape=[1],
-                        reducible=True,
-                        r_differentiable=True,
-                        c_differentiable=True,
-                        atomic=True,
-                        magnetic=True,
-                    ),
-                ]
-            )
-        )
+        """Include derivatives with respect to magnetic moments."""
+        return self._energy_output_def(magnetic=True)
+
+    @property
+    def output_def_hessian(self) -> ModelOutputDef:
+        """Include the coordinate Hessian."""
+        return self._energy_output_def(hessian=True)
 
     @overload
     def eval(
@@ -144,6 +138,8 @@ class DeepPot(DeepEval):
         fparam: np.ndarray | None = None,
         aparam: np.ndarray | None = None,
         mixed_type: bool = False,
+        *,
+        hessian: bool = False,
         **kwargs: Any,
     ) -> tuple[np.ndarray, ...]:
         """Evaluate energy, force, and virial. If atomic is True,
@@ -167,6 +163,9 @@ class DeepPot(DeepEval):
             The atomic parameters, by default None.
         mixed_type : bool, optional
             Whether the atom_types is mixed type, by default False.
+        hessian : bool, optional
+            Request the full coordinate Hessian for this call. Models which
+            return a Hessian by default continue to do so when omitted.
         **kwargs : dict[str, Any]
             Keyword arguments.
 
@@ -185,7 +184,9 @@ class DeepPot(DeepEval):
             The atomic virial of the system, in shape (nframes, natoms, 9). Only returned
             when atomic is True.
         hessian
-            The Hessian matrix of the system, in shape (nframes, 3 * natoms, 3 * natoms). Returned when available.
+            The energy Hessian in eV/Å², with shape
+            (nframes, 3 * natoms, 3 * natoms). Both axes follow atom order
+            with x, y, z per atom. When present, it follows all other outputs.
         """
         # This method has been used by:
         # documentation python.md
@@ -203,6 +204,15 @@ class DeepPot(DeepEval):
             nframes,
             natoms,
         ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
+        default_hessian = self.has_hessian
+        if hessian and not default_hessian:
+            if not self.supports_hessian:
+                raise NotImplementedError(
+                    "This model does not support a coordinate Hessian. "
+                    "Use a differentiable pt_expt energy checkpoint or a model "
+                    "with a Hessian output."
+                )
+            kwargs["hessian"] = True
         results = self.deep_eval.eval(
             coords,
             cells,
@@ -247,11 +257,11 @@ class DeepPot(DeepEval):
             force_mag = results["energy_derv_r_mag"].reshape(nframes, natoms, 3)
             mask_mag = results["mask_mag"].reshape(nframes, natoms, 1)
             result = (*list(result), force_mag, mask_mag)
-        if self.deep_eval.get_has_hessian():
-            hessian = results["energy_derv_r_derv_r"].reshape(
+        if hessian or default_hessian:
+            matrix = results["energy_derv_r_derv_r"].reshape(
                 nframes, 3 * natoms, 3 * natoms
             )
-            result = (*list(result), hessian)
+            result = (*result, matrix)
         return result
 
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-r"""Reciprocal-space energy of latent charges in periodic cells.
+r"""Reciprocal-space interactions of charges and dipoles in periodic cells.
 
 For the charges :math:`q_i^c` of a periodic cell of volume :math:`V` and a
 pair kernel :math:`K` with Fourier transform :math:`\hat K`, the energy of the
@@ -31,6 +31,7 @@ method on a mesh.
 import math
 from typing import (
     Any,
+    NamedTuple,
 )
 
 import array_api_compat
@@ -39,8 +40,11 @@ import numpy as np
 from deepmd.dpmodel.array_api import (
     Array,
     xp_add_at,
+    xp_complex_from_parts,
 )
 from deepmd.dpmodel.utils.neighbor_graph import (
+    K_GRID,
+    PME_MESH,
     KGrid,
     MeshGrid,
 )
@@ -51,17 +55,28 @@ from .kernel import (
 )
 
 
-def _self_potential(
-    kernel: BaseInteractionKernel, charge: Array, periodic_node: Array
-) -> Array:
-    """The potential of every charge at itself, k_e K(0) q, on periodic nodes."""
-    xp = array_api_compat.array_namespace(charge)
-    return (
-        COULOMB_CONSTANT
-        * kernel.contact_value(charge)
-        * charge
-        * xp.astype(periodic_node, charge.dtype)[:, None]
-    )
+def _contact(kernel: BaseInteractionKernel, like: Array, dipoles: bool) -> Array:
+    """The diagonal of the free-space interaction removed from the lattice sum."""
+    charge = kernel.contact_value(like)
+    if not dipoles:
+        return charge
+    xp = array_api_compat.array_namespace(like)
+    dipole = kernel.dipole_contact_value(like)
+    return xp.stack([charge, dipole, dipole, dipole])
+
+
+def _multipole_spectrum(real: Array, imag: Array, wave: Array) -> tuple[Array, Array]:
+    r"""Contract the four source components and apply the adjoint projection.
+
+    For phases exp(i k.r), the structure factor of a physical dipole is
+    (q + i k.p) exp(i k.r). Its adjoint maps a potential V to (V, -i k V)
+    before reconstructing the real node response (potential, -field).
+    The FFT uses the opposite phase and therefore passes -k.
+    """
+    xp = array_api_compat.array_namespace(real)
+    re = real[..., :1] - xp.sum(wave * imag[..., 1:], axis=-1, keepdims=True)
+    im = imag[..., :1] + xp.sum(wave * real[..., 1:], axis=-1, keepdims=True)
+    return xp.concat([re, wave * im], axis=-1), xp.concat([im, -wave * re], axis=-1)
 
 
 def _strained_rows(xp: Any, rows: Array, strain: Array) -> Array:
@@ -94,6 +109,82 @@ def _strained_rows(xp: Any, rows: Array, strain: Array) -> Array:
 def _strained_volume(volume: Array, strain: Array) -> Array:
     r"""Volumes of the strained cells, :math:`V \det S = V (1 + \mathrm{tr}\,\varepsilon)` to first order."""
     return volume * (1.0 + strain[:, 0, 0] + strain[:, 1, 1] + strain[:, 2, 2])
+
+
+class KSpaceOperator(NamedTuple):
+    """Blocked Fourier sum with fixed phases and differentiable wave numbers."""
+
+    index: Array
+    valid: Array
+    cosine: Array
+    sine: Array
+    weight: Array
+    contact: Array
+    wave: Array | None
+
+    def _slot_response(self, source: Array) -> tuple[Array, Array]:
+        xp = array_api_compat.array_namespace(source)
+        slots = xp.reshape(
+            xp.take(source, self.index, axis=0),
+            (*self.valid.shape[:2], source.shape[1]),
+        )
+        slots = slots * self.valid
+        real = xp.matmul(self.cosine, slots[:, None, :, :])
+        imag = xp.matmul(self.sine, slots[:, None, :, :])
+        if self.wave is not None:
+            real, imag = _multipole_spectrum(real, imag, self.wave)
+        response = xp.matmul(xp.matrix_transpose(self.cosine), self.weight * real)
+        response = response + xp.matmul(
+            xp.matrix_transpose(self.sine), self.weight * imag
+        )
+        # The self term remains even if no mode lies within the cutoff.
+        return slots, xp.sum(response, axis=1) - self.contact * slots
+
+    def apply(self, source: Array) -> Array:
+        """Return the self-corrected response in kernel units on the node axis."""
+        xp = array_api_compat.array_namespace(source)
+        _, response = self._slot_response(source)
+        # Padded slots gather node zero and can have a nonzero potential.
+        values = xp.reshape(response * self.valid, (-1, source.shape[1]))
+        return xp_add_at(xp.zeros_like(source), self.index, values)
+
+    def interaction(self, source: Array) -> Array:
+        """Contract on the slot axis before scattering one scalar per atom."""
+        xp = array_api_compat.array_namespace(source)
+        slots, response = self._slot_response(source)
+        values = xp.reshape(xp.sum(slots * response, axis=-1), (-1,))
+        return xp_add_at(xp.zeros_like(source[:, 0]), self.index, values)
+
+
+def prepare_kspace(
+    like: Array, k_grid: KGrid, kernel: BaseInteractionKernel, dipoles: bool = False
+) -> KSpaceOperator:
+    """Build phases, spectral weights and contact terms once per forward pass."""
+    xp = array_api_compat.array_namespace(like)
+    dtype = like.dtype
+    nf, n_slot = k_grid.slot.shape
+    real = k_grid.slot >= 0
+    index = xp.reshape(xp.where(real, k_grid.slot, xp.zeros_like(k_grid.slot)), (-1,))
+    coord = xp.take(xp.astype(k_grid.coord, dtype, copy=False), index, axis=0)
+    coord = xp.reshape(coord, (nf, n_slot, 3))
+    strain = xp.astype(k_grid.strain, dtype, copy=False)
+    k_vec = xp.astype(k_grid.vec, dtype, copy=False)
+    strained_k = _strained_rows(xp, k_vec, strain)
+    volume = _strained_volume(xp.astype(k_grid.volume, dtype, copy=False), strain)
+    # The phase is invariant under simultaneous direct and reciprocal strain.
+    # The projection onto a physical Cartesian dipole uses the strained k.
+    phase = xp.matmul(k_vec, xp.matrix_transpose(coord)[:, None, :, :])
+    weight = kernel.kspace(xp.sum(strained_k * strained_k, axis=-1))
+    weight = weight / volume[:, None, None]
+    return KSpaceOperator(
+        index,
+        xp.astype(real, dtype)[:, :, None],
+        xp.cos(phase),
+        xp.sin(phase),
+        xp.where(k_grid.mask, weight, xp.zeros_like(weight))[..., None],
+        _contact(kernel, like, dipoles),
+        strained_k if dipoles else None,
+    )
 
 
 def kspace_energy(
@@ -129,53 +220,8 @@ def kspace_energy(
         whose wave numbers all lie beyond the cutoff keeps its self term; a
         non-periodic batch, whose k grid holds no nodes, has zero energy.
     """
-    xp = array_api_compat.array_namespace(charge)
-    device = array_api_compat.device(charge)
-    dtype = charge.dtype
-    n_node, n_channel = charge.shape
-    nf, n_slot = k_grid.slot.shape
-    # === Step 1. The nodes of every frame, (nf, ns, 3) and (nf, ns, C) ===
-    real = k_grid.slot >= 0
-    index = xp.reshape(xp.where(real, k_grid.slot, xp.zeros_like(k_grid.slot)), (-1,))
-    coord = xp.take(xp.astype(k_grid.coord, dtype), index, axis=0)
-    coord = xp.reshape(coord, (nf, n_slot, 3))
-    charge_slot = xp.reshape(xp.take(charge, index, axis=0), (nf, n_slot, n_channel))
-    charge_slot = charge_slot * xp.astype(real, dtype)[:, :, None]
-    # === Step 2. Strained wave numbers and volumes: k' = S^-T k, V' = V det S ===
-    # Every product over the wave numbers of a frame broadcasts the per-frame
-    # factor over the blocks, (nf, nb, kb, .), so that its sum runs over the
-    # points of a block.
-    strain = xp.astype(k_grid.strain, dtype)
-    k_vec = xp.astype(k_grid.vec, dtype)
-    strained_k = _strained_rows(xp, k_vec, strain)
-    volume = _strained_volume(xp.astype(k_grid.volume, dtype), strain)
-    # === Step 3. Structure factors, (nf, nb, kb, C) ===
-    # The phase k' . r' = k . r does not change under the strain.
-    phase = xp.matmul(k_vec, xp.matrix_transpose(coord)[:, None, :, :])
-    cos_phase = xp.cos(phase)
-    sin_phase = xp.sin(phase)
-    rho_real = xp.matmul(cos_phase, charge_slot[:, None, :, :])
-    rho_imag = xp.matmul(sin_phase, charge_slot[:, None, :, :])
-    # === Step 4. Potential at the nodes of every frame, (nf, ns, C) ===
-    weight = COULOMB_CONSTANT * kernel.kspace(xp.sum(strained_k * strained_k, axis=-1))
-    weight = weight / volume[:, None, None]
-    weight = xp.where(k_grid.mask, weight, xp.zeros_like(weight))[..., None]
-    block_potential = xp.matmul(xp.matrix_transpose(cos_phase), weight * rho_real)
-    block_potential = block_potential + xp.matmul(
-        xp.matrix_transpose(sin_phase), weight * rho_imag
-    )
-    potential = xp.sum(block_potential, axis=1)
-    # Every node of a periodic frame carries its self term, whether or not a
-    # wave number of the frame lies within the cutoff; the slots of a
-    # non-periodic batch hold no nodes and hence no charge.
-    potential = (
-        potential - COULOMB_CONSTANT * kernel.contact_value(charge) * charge_slot
-    )
-    slot_energy = 0.5 * xp.sum(charge_slot * potential, axis=-1)
-    # === Step 5. Energy on the node axis ===
-    # A padding slot carries no charge and adds a zero to the first node.
-    energy = xp.zeros((n_node,), dtype=dtype, device=device)
-    return xp_add_at(energy, index, xp.reshape(slot_energy, (-1,)))
+    operator = prepare_kspace(charge, k_grid, kernel)
+    return (0.5 * COULOMB_CONSTANT) * operator.interaction(charge)
 
 
 def bspline_integer_weights(order: int) -> np.ndarray:
@@ -255,8 +301,9 @@ def _stencil(
         if index is None:
             index, weight = m, w
         else:
-            index = xp.reshape(index[:, :, None] * n_d + m[:, None, :], (n_node, -1))
-            weight = xp.reshape(weight[:, :, None] * w[:, None, :], (n_node, -1))
+            shape = (n_node, index.shape[1] * order)
+            index = xp.reshape(index[:, :, None] * n_d + m[:, None, :], shape)
+            weight = xp.reshape(weight[:, :, None] * w[:, None, :], shape)
     return index, weight
 
 
@@ -281,6 +328,223 @@ def _assignment_factor(
             imag = imag + float(w) * xp.sin(theta * l)
         factors.append(1.0 / (real * real + imag * imag))
     return factors
+
+
+class ContactOperator(NamedTuple):
+    """The remaining lattice correction when the spectrum is identically zero."""
+
+    contact: Array
+
+    def apply(self, source: Array) -> Array:
+        return -self.contact * source
+
+    def interaction(self, source: Array) -> Array:
+        xp = array_api_compat.array_namespace(source)
+        return xp.sum(source * self.apply(source), axis=-1)
+
+
+class MeshOperator(NamedTuple):
+    """Smooth particle-mesh assignment and its adjoint on a shared FFT grid."""
+
+    dims: tuple[int, int, int]
+    full_fft: bool
+    target: Array
+    weight: Array
+    influence: Array
+    contact: Array
+    wave: Array | None
+
+    def apply(self, source: Array) -> Array:
+        """Spread sources, propagate in Fourier space and interpolate at the nodes."""
+        xp = array_api_compat.array_namespace(source)
+        nf = self.influence.shape[0]
+        channels = source.shape[1]
+        n1, n2, n3 = self.dims
+        size = nf * channels * n1 * n2 * n3
+        grid = xp.zeros(
+            (size,), dtype=source.dtype, device=array_api_compat.device(source)
+        )
+        spread = source[:, :, None] * self.weight[:, None, :]
+        grid = xp_add_at(grid, self.target, xp.reshape(spread, (-1,)))
+        grid = xp.reshape(grid, (nf * channels, n1, n2, n3))
+        transform = xp.fft.fftn if self.full_fft else xp.fft.rfftn
+        spectrum = transform(grid, axes=(-3, -2, -1))
+        spectrum = xp.reshape(spectrum, (nf, channels, *self.influence.shape[1:]))
+        if self.wave is not None:
+            density = xp.permute_dims(spectrum, (0, 2, 3, 4, 1))
+            real, imag = _multipole_spectrum(
+                xp.real(density), xp.imag(density), self.wave
+            )
+            spectrum = xp.permute_dims(
+                xp_complex_from_parts(real, imag), (0, 4, 1, 2, 3)
+            )
+        inverse = xp.fft.ifftn if self.full_fft else xp.fft.irfftn
+        potential = inverse(
+            spectrum * self.influence[:, None, ...],
+            s=self.dims,
+            axes=(-3, -2, -1),
+            norm="forward",
+        )
+        if self.full_fft:
+            potential = xp.real(potential)
+        stencil = xp.take(xp.reshape(potential, (-1,)), self.target, axis=0)
+        stencil = xp.reshape(stencil, (*source.shape, self.weight.shape[1]))
+        response = xp.sum(stencil * self.weight[:, None, :], axis=-1)
+        return response - self.contact * source
+
+    def interaction(self, source: Array) -> Array:
+        """Return the per-node contraction before the half-pair factor."""
+        xp = array_api_compat.array_namespace(source)
+        return xp.sum(source * self.apply(source), axis=-1)
+
+
+def prepare_mesh(
+    like: Array,
+    mesh: MeshGrid,
+    frame_id: Array,
+    kernel: BaseInteractionKernel,
+    order: int,
+    dipoles: bool = False,
+    channels: int = 1,
+    full_fft: bool = False,
+) -> MeshOperator | ContactOperator:
+    """Prepare the stencil, reciprocal metric and spectral weights for one batch."""
+    xp = array_api_compat.array_namespace(like)
+    device = array_api_compat.device(like)
+    dtype = like.dtype
+    periodic_node = xp.take(mesh.mask, frame_id, axis=0)
+    contact = xp.astype(periodic_node, dtype)[:, None] * _contact(kernel, like, dipoles)
+    regime = mesh.regime(full_fft=full_fft)
+    if regime == "contact":
+        return ContactOperator(contact)
+    nf = mesh.box.shape[0]
+    n_channel = 4 if dipoles else channels
+    m_full = [
+        xp.astype(m, dtype, copy=False) for m in (mesh.mode_1, mesh.mode_2, mesh.mode_3)
+    ]
+    n1, n2, n3 = (m.shape[0] for m in m_full)
+    n_mesh = n1 * n2 * n3
+    box = xp.astype(mesh.box, dtype, copy=False)
+    volume = xp.astype(mesh.volume, dtype, copy=False)
+    # === Step 1. Stencils of the nodes on the mesh ===
+    box_inv = _inverse3(xp, box)
+    # frac_d = sum_j r_j (B^-1)_jd, elementwise rather than a batched product
+    # of 3x3 matrices.
+    frac = xp.sum(
+        xp.astype(mesh.coord, dtype)[:, :, None] * xp.take(box_inv, frame_id, axis=0),
+        axis=1,
+    )
+    frac = frac - xp.floor(frac)
+    index, weight = _stencil(xp, frac, (n1, n2, n3), order)
+    # Flat targets on the frame- and channel-major meshes, (N, C, order**3).
+    channel = xp.arange(n_channel, dtype=xp.int64, device=device)
+    first = (frame_id[:, None] * n_channel + channel[None, :]) * n_mesh
+    target = first[:, :, None] + index[:, None, :]
+    # === Step 2. Influence function on the Fourier modes ===
+    use_full_fft = regime == "full_fft"
+    modes = m_full
+    if not use_full_fft:
+        modes = [m_full[0], m_full[1], m_full[2][: n3 // 2 + 1]]
+    strain = xp.astype(mesh.strain, dtype)
+    # The rows of A^T = B^-T S^-1 are the reciprocal vectors of the strained
+    # cell, strained like wave numbers; W = A^T A.
+    a_t = _strained_rows(xp, xp.matrix_transpose(box_inv), strain)
+    metric = xp.sum(a_t[:, :, None, :] * a_t[:, None, :, :], axis=-1)
+    volume = _strained_volume(volume, strain)
+    g1 = modes[0][:, None, None]
+    g2 = modes[1][None, :, None]
+    g3 = modes[2][None, None, :]
+    # Six monomials of the mode indices times six entries of the metric of
+    # every frame, elementwise.
+    monomials = (g1 * g1, g2 * g2, g3 * g3, g1 * g2, g1 * g3, g2 * g3)
+    entries = (
+        metric[:, 0, 0],
+        metric[:, 1, 1],
+        metric[:, 2, 2],
+        2.0 * metric[:, 0, 1],
+        2.0 * metric[:, 0, 2],
+        2.0 * metric[:, 1, 2],
+    )
+    k_sq = None
+    for entry, monomial in zip(entries, monomials, strict=True):
+        term = entry[:, None, None, None] * monomial[None, ...]
+        k_sq = term if k_sq is None else k_sq + term
+    k_sq = (2.0 * math.pi) ** 2 * k_sq
+    # The zero mode and the Nyquist planes carry no weight.
+    keep = (
+        (2.0 * xp.abs(g1) != n1) & (2.0 * xp.abs(g2) != n2) & (2.0 * xp.abs(g3) != n3)
+    )
+    keep = keep & ((g1 != 0.0) | (g2 != 0.0) | (g3 != 0.0))
+    keep = keep[None, ...] & mesh.mask[:, None, None, None]
+    safe_k_sq = xp.where(keep, k_sq, xp.ones_like(k_sq))
+    shape = safe_k_sq.shape
+    # One row per frame and first mode index, along which the gradients of
+    # the kernel parameters sum first.
+    rows = xp.reshape(safe_k_sq, (nf * n1, n2 * modes[2].shape[0]))
+    transform = xp.reshape(kernel.kspace(rows), shape)
+    f1, f2, f3 = _assignment_factor(modes, (n1, n2, n3), order)
+    factor = f1[:, None, None] * f2[None, :, None] * f3[None, None, :]
+    influence = (transform * factor[None, ...]) / volume[:, None, None, None]
+    influence = xp.where(keep, influence, xp.zeros_like(influence))
+    wave = None
+    if dipoles:
+        # The forward FFT uses exp(-i k.r). The strained reciprocal basis contributes
+        # to both the kernel and the Cartesian projection of the dipoles.
+        wave = (
+            -2.0
+            * math.pi
+            * (
+                g1[..., None] * a_t[:, None, None, None, 0, :]
+                + g2[..., None] * a_t[:, None, None, None, 1, :]
+                + g3[..., None] * a_t[:, None, None, None, 2, :]
+            )
+        )
+    return MeshOperator(
+        (n1, n2, n3),
+        use_full_fft,
+        xp.reshape(target, (-1,)),
+        weight,
+        influence,
+        contact,
+        wave,
+    )
+
+
+ReciprocalOperator = KSpaceOperator | MeshOperator | ContactOperator
+
+
+def prepare_reciprocal(
+    topologies: dict[str, Any],
+    k_grid_mode: str,
+    frame_id: Array,
+    kernel: BaseInteractionKernel,
+    order: int,
+    channels: int = 1,
+    dipoles: bool = False,
+    full_fft: bool = False,
+) -> ReciprocalOperator:
+    """Build the declared periodic interaction, shared by charges and multipoles.
+
+    Cancellation between the lattice and self terms requires float64 even
+    when the local networks or the real-space geometry use lower precision.
+    """
+    xp = array_api_compat.array_namespace(frame_id)
+    if k_grid_mode == "pme":
+        mesh = topologies[PME_MESH]
+        like = xp.astype(mesh.volume, xp.float64, copy=False)
+        return prepare_mesh(
+            like,
+            mesh,
+            frame_id,
+            kernel,
+            order,
+            dipoles=dipoles,
+            channels=channels,
+            full_fft=full_fft,
+        )
+    grid = topologies[K_GRID]
+    like = xp.astype(grid.volume, xp.float64, copy=False)
+    return prepare_kspace(like, grid, kernel, dipoles)
 
 
 def mesh_energy(
@@ -330,100 +594,7 @@ def mesh_energy(
         The energy of every node with shape ``(N,)``, in eV; zero in a frame
         masked out by :attr:`MeshGrid.mask`.
     """
-    xp = array_api_compat.array_namespace(charge)
-    device = array_api_compat.device(charge)
-    dtype = charge.dtype
-    nf = mesh.box.shape[0]
-    n_node, n_channel = charge.shape
-    m_full = [xp.astype(m, dtype) for m in (mesh.mode_1, mesh.mode_2, mesh.mode_3)]
-    n1, n2, n3 = (m.shape[0] for m in m_full)
-    n_mesh = n1 * n2 * n3
-    box = xp.astype(mesh.box, dtype)
-    volume = xp.astype(mesh.volume, dtype)
-    # === Step 1. Stencils of the nodes on the mesh ===
-    box_inv = _inverse3(xp, box)
-    # frac_d = sum_j r_j (B^-1)_jd, elementwise rather than a batched product
-    # of 3x3 matrices.
-    frac = xp.sum(
-        xp.astype(mesh.coord, dtype)[:, :, None] * xp.take(box_inv, frame_id, axis=0),
-        axis=1,
+    operator = prepare_mesh(
+        charge, mesh, frame_id, kernel, order, channels=charge.shape[1]
     )
-    frac = frac - xp.floor(frac)
-    index, weight = _stencil(xp, frac, (n1, n2, n3), order)
-    # Flat targets on the frame- and channel-major meshes, (N, C, order**3).
-    channel = xp.arange(n_channel, dtype=xp.int64, device=device)
-    first = (frame_id[:, None] * n_channel + channel[None, :]) * n_mesh
-    target = first[:, :, None] + index[:, None, :]
-    # === Step 2. Charge mesh and its half spectrum ===
-    q_mesh = xp.zeros((nf * n_channel * n_mesh,), dtype=dtype, device=device)
-    q_mesh = xp_add_at(
-        q_mesh,
-        xp.reshape(target, (-1,)),
-        xp.reshape(charge[:, :, None] * weight[:, None, :], (-1,)),
-    )
-    q_mesh = xp.reshape(q_mesh, (nf * n_channel, n1, n2, n3))
-    spectrum = xp.fft.rfftn(q_mesh, axes=(-3, -2, -1))
-    # === Step 3. Influence function on the half spectrum, (nf, n1, n2, h3) ===
-    m3 = m_full[2][: n3 // 2 + 1]
-    m_half = [m_full[0], m_full[1], m3]
-    strain = xp.astype(mesh.strain, dtype)
-    # The rows of A^T = B^-T S^-1 are the reciprocal vectors of the strained
-    # cell, strained like wave numbers; W = A^T A.
-    a_t = _strained_rows(xp, xp.matrix_transpose(box_inv), strain)
-    metric = xp.sum(a_t[:, :, None, :] * a_t[:, None, :, :], axis=-1)
-    volume = _strained_volume(volume, strain)
-    g1 = m_half[0][:, None, None]
-    g2 = m_half[1][None, :, None]
-    g3 = m_half[2][None, None, :]
-    # Six monomials of the mode indices times six entries of the metric of
-    # every frame, elementwise.
-    monomials = (g1 * g1, g2 * g2, g3 * g3, g1 * g2, g1 * g3, g2 * g3)
-    entries = (
-        metric[:, 0, 0],
-        metric[:, 1, 1],
-        metric[:, 2, 2],
-        2.0 * metric[:, 0, 1],
-        2.0 * metric[:, 0, 2],
-        2.0 * metric[:, 1, 2],
-    )
-    k_sq = None
-    for entry, monomial in zip(entries, monomials, strict=True):
-        term = entry[:, None, None, None] * monomial[None, ...]
-        k_sq = term if k_sq is None else k_sq + term
-    k_sq = (2.0 * math.pi) ** 2 * k_sq
-    # The zero mode and the Nyquist planes carry no weight.
-    keep = (
-        (2.0 * xp.abs(g1) != n1) & (2.0 * xp.abs(g2) != n2) & (2.0 * xp.abs(g3) != n3)
-    )
-    keep = keep & ((g1 != 0.0) | (g2 != 0.0) | (g3 != 0.0))
-    keep = keep[None, ...] & mesh.mask[:, None, None, None]
-    safe_k_sq = xp.where(keep, k_sq, xp.ones_like(k_sq))
-    shape = safe_k_sq.shape
-    # One row per frame and first mode index, along which the gradients of
-    # the kernel parameters sum first.
-    rows = xp.reshape(safe_k_sq, (nf * n1, n2 * (n3 // 2 + 1)))
-    transform = xp.reshape(kernel.kspace(rows), shape)
-    f1, f2, f3 = _assignment_factor(m_half, (n1, n2, n3), order)
-    factor = f1[:, None, None] * f2[None, :, None] * f3[None, None, :]
-    influence = (COULOMB_CONSTANT * transform * factor[None, ...]) / volume[
-        :, None, None, None
-    ]
-    influence = xp.where(keep, influence, xp.zeros_like(influence))
-    # === Step 4. Potential on the mesh and at the nodes ===
-    spectrum = xp.reshape(spectrum, (nf, n_channel, n1, n2, n3 // 2 + 1))
-    potential_mesh = xp.fft.irfftn(
-        spectrum * influence[:, None, ...],
-        s=(n1, n2, n3),
-        axes=(-3, -2, -1),
-        norm="forward",
-    )
-    stencil_potential = xp.take(
-        xp.reshape(potential_mesh, (-1,)), xp.reshape(target, (-1,)), axis=0
-    )
-    potential = xp.sum(
-        xp.reshape(stencil_potential, (n_node, n_channel, -1)) * weight[:, None, :],
-        axis=-1,
-    )
-    periodic_node = xp.take(mesh.mask, frame_id, axis=0)
-    potential = potential - _self_potential(kernel, charge, periodic_node)
-    return 0.5 * xp.sum(charge * potential, axis=-1)
+    return (0.5 * COULOMB_CONSTANT) * operator.interaction(charge)

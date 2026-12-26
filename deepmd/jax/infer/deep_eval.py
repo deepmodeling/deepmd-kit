@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
 import warnings
-from collections.abc import (
-    Callable,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,7 +17,6 @@ from deepmd.dpmodel.model.transform_output import (
 )
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
-    OutputVariableCategory,
     OutputVariableDef,
 )
 from deepmd.dpmodel.utils.default_neighbor_list import (
@@ -41,7 +37,6 @@ from deepmd.infer.deep_dos import (
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
-    _standardize_fparam_aparam,
 )
 from deepmd.infer.deep_polar import (
     DeepPolar,
@@ -374,20 +369,8 @@ class DeepEval(DeepEvalBackend):
         # convert all of the input to numpy array
         charge_spin = kwargs.pop("charge_spin", None)
         spin = kwargs.pop("spin", None)
-        atom_types = np.array(atom_types, dtype=np.int32)
-        coords = np.array(coords)
-        if cells is not None:
-            cells = np.array(cells)
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords, atom_types, len(atom_types.shape) > 1
-        )
-        fparam, aparam = _standardize_fparam_aparam(
-            fparam,
-            aparam,
-            numb_test,
-            natoms,
-            self.get_dim_fparam(),
-            self.get_dim_aparam(),
+        coords, cells, atom_types, fparam, aparam, numb_test, natoms = (
+            self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
         if self.get_has_spin() and spin is None:
             raise ValueError("This model requires eval(..., spin=spin_array).")
@@ -414,107 +397,7 @@ class DeepEval(DeepEvalBackend):
         out = self._eval_func(self._eval_model, numb_test, natoms)(
             coords, cells, atom_types, fparam, aparam, charge_spin, request_defs, spin
         )
-        # ``AutoBatchSize.execute_all`` unwraps a single-output result out of
-        # its tuple, which would make ``zip`` iterate over the array's frame
-        # axis. Re-wrap so the request-def names line up (a single request def
-        # arises for global-only DOS/property inference at atomic=False).
-        if not isinstance(out, tuple):
-            out = (out,)
-        return dict(
-            zip(
-                [x.name for x in request_defs],
-                out,
-                strict=True,
-            )
-        )
-
-    def _get_request_defs(self, atomic: bool) -> list[OutputVariableDef]:
-        """Get the requested output definitions.
-
-        When atomic is True, all output_def are requested.
-        When atomic is False, only energy (tensor), force, and virial
-        are requested.
-
-        Parameters
-        ----------
-        atomic : bool
-            Whether to request the atomic output.
-
-        Returns
-        -------
-        list[OutputVariableDef]
-            The requested output definitions.
-        """
-        if atomic:
-            output_defs = list(self.output_def.var_defs.values())
-        else:
-            output_defs = [
-                x
-                for x in self.output_def.var_defs.values()
-                if x.category
-                in (
-                    OutputVariableCategory.REDU,
-                    OutputVariableCategory.DERV_R,
-                    OutputVariableCategory.DERV_C_REDU,
-                    OutputVariableCategory.DERV_R_DERV_R,
-                    OutputVariableCategory.DERV_R_MAG,
-                )
-                or x.name == "mask_mag"
-            ]
-        # Avoid allocating the quadratic Hessian placeholder when the frozen
-        # model does not provide that output.
-        if not self.get_has_hessian():
-            output_defs = [
-                x
-                for x in output_defs
-                if x.category != OutputVariableCategory.DERV_R_DERV_R
-            ]
-        return output_defs
-
-    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
-        """Wrapper method with auto batch size.
-
-        Parameters
-        ----------
-        inner_func : Callable
-            the method to be wrapped
-        numb_test : int
-            number of tests
-        natoms : int
-            number of atoms
-
-        Returns
-        -------
-        Callable
-            the wrapper
-        """
-        if self.auto_batch_size is not None:
-
-            def eval_func(*args: Any, **kwargs: Any) -> Any:
-                return self.auto_batch_size.execute_all(
-                    inner_func, numb_test, natoms, *args, **kwargs
-                )
-
-        else:
-            eval_func = inner_func
-        return eval_func
-
-    def _get_natoms_and_nframes(
-        self,
-        coords: np.ndarray,
-        atom_types: np.ndarray,
-        mixed_type: bool = False,
-    ) -> tuple[int, int]:
-        if mixed_type:
-            natoms = len(atom_types[0])
-        else:
-            natoms = len(atom_types)
-        if natoms == 0:
-            assert coords.size == 0
-        else:
-            coords = np.reshape(np.array(coords), [-1, natoms * 3])
-        nframes = coords.shape[0]
-        return natoms, nframes
+        return self._named_outputs(request_defs, out)
 
     def _eval_model(
         self,
@@ -532,7 +415,7 @@ class DeepEval(DeepEvalBackend):
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
             natoms = len(atom_types)
-            atom_types = np.tile(atom_types, nframes).reshape(nframes, -1)
+            atom_types = self._expande_atype(atom_types, nframes, False)
         else:
             natoms = len(atom_types[0])
 
@@ -571,9 +454,7 @@ class DeepEval(DeepEvalBackend):
             else None
         )
 
-        do_atomic_virial = any(
-            x.category == OutputVariableCategory.DERV_C for x in request_defs
-        )
+        do_atomic_virial = self._needs_atomic_virial(request_defs)
         model_kwargs = {
             "box": to_jax_array(box_input),
             "fparam": to_jax_array(fparam_input),
@@ -704,33 +585,6 @@ class DeepEval(DeepEvalBackend):
             jnp.asarray(mapping),
             do_atomic_virial=atomic_virial,
         )
-
-    def _get_output_shape(
-        self, odef: OutputVariableDef, nframes: int, natoms: int
-    ) -> list[int]:
-        if odef.category == OutputVariableCategory.DERV_C_REDU:
-            # virial
-            return [nframes, *odef.shape[:-1], 9]
-        elif odef.category == OutputVariableCategory.REDU:
-            # energy
-            return [nframes, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_C:
-            # atom_virial
-            return [nframes, *odef.shape[:-1], natoms, 9]
-        elif odef.category in (
-            OutputVariableCategory.DERV_R,
-            OutputVariableCategory.DERV_R_MAG,
-        ):
-            # force
-            return [nframes, *odef.shape[:-1], natoms, 3]
-        elif odef.category == OutputVariableCategory.OUT:
-            # atom_energy, atom_tensor
-            return [nframes, natoms, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_R_DERV_R:
-            # hessian
-            return [nframes, 3 * natoms, 3 * natoms]
-        else:
-            raise RuntimeError("unknown category")
 
     def get_model_def_script(self) -> dict:
         """Get model definition script."""

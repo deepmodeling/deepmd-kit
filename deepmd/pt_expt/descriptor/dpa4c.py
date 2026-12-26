@@ -8,6 +8,10 @@ owns the mixed-precision and compressed-inference policies, and registers the
 descriptor with the pt_expt backend.
 """
 
+import warnings
+from types import (
+    ModuleType,
+)
 from typing import (
     Any,
     ClassVar,
@@ -16,7 +20,11 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DescrptDPA4CDP
+from deepmd.dpmodel.descriptor.make_base_descriptor import (
+    GraphFeatures,
+)
 from deepmd.pt_expt.common import (
+    promote_trainable_tree,
     torch_module,
 )
 from deepmd.pt_expt.descriptor.base_descriptor import (
@@ -26,6 +34,10 @@ from deepmd.pt_expt.kernels.utils import (
     fused_energy_force_enabled,
     fused_operators_enabled,
     use_amp_infer,
+)
+from deepmd.pt_expt.utils.amp import (
+    resolve_amp_mode,
+    training_dtype,
 )
 from deepmd.pt_expt.utils.canonical_graph import (
     BorderPlan,
@@ -38,10 +50,6 @@ from deepmd.pt_expt.utils.update_sel import (
 _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
     "SeZMTypeEmbedding": ("adam_type_embedding",),
     "RadialBasis": ("adam_freqs",),
-    "OrderedPairFiLM": (
-        "adam_spin_scale_anchor",
-        "adam_spin_shift_anchor",
-    ),
     "SpinChannels": (
         "adam_spin_vector_weight",
         "adam_spin_quadrupole_weight",
@@ -51,40 +59,7 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _promote_trainable_tree(module: torch.nn.Module) -> torch.nn.Module:
-    """Expose the dpmodel's learned buffers as PyTorch parameters.
-
-    The two passes cannot be merged. Freezing recurses into children, so a
-    frozen parent can only detach a trainable child's array once that array
-    has become a parameter, which the first pass guarantees for the whole
-    tree before the second pass runs.
-
-    Parameters
-    ----------
-    module
-        Descriptor tree to promote in place.
-
-    Returns
-    -------
-    torch.nn.Module
-        The same module, for use as an expression.
-    """
-    for submodule in module.modules():
-        trainable = bool(getattr(submodule, "trainable", True))
-        for name in _TRAINABLE_ATTRS.get(type(submodule).__name__, ()):
-            value = submodule._buffers.get(name)
-            if value is None or not value.is_floating_point():
-                continue
-            del submodule._buffers[name]
-            setattr(submodule, name, torch.nn.Parameter(value, requires_grad=trainable))
-
-    for submodule in module.modules():
-        if not getattr(submodule, "trainable", True):
-            for parameter in submodule.parameters(recurse=True):
-                parameter.requires_grad_(False)
-    return module
-
-
+@BaseDescriptor.register("DPA4C")
 @BaseDescriptor.register("dpa4c")
 @torch_module
 class DescrptDPA4C(DescrptDPA4CDP):
@@ -104,6 +79,7 @@ class DescrptDPA4C(DescrptDPA4CDP):
     autocast and the dpmodel therefore only records the flag.
     """
 
+    manages_amp: ClassVar[bool] = True
     _update_sel_cls = UpdateSel
 
     def adam_route_patterns(self) -> list[str]:
@@ -133,24 +109,23 @@ class DescrptDPA4C(DescrptDPA4CDP):
             Keyword arguments forwarded to the dpmodel DPA4C constructor.
         """
         super().__init__(*args, **kwargs)
-        _promote_trainable_tree(self)
+        promote_trainable_tree(self, _TRAINABLE_ATTRS)
         self.compress = False
         # Eval-time AMP is opted into through the environment and captured
         # once, so a traced graph cannot depend on a later mutation.
         self.use_amp_infer = use_amp_infer()
         self._apply_autocast_policy()
-        self.register_load_state_dict_post_hook(self._refresh_contact_edges)
+        self.register_load_state_dict_post_hook(self._refresh_compression_tables)
 
-    def _refresh_contact_edges(
+    def _refresh_compression_tables(
         self, module: torch.nn.Module, incompatible_keys: Any
     ) -> None:
-        """Refresh the frozen copy of the contact edges once a state load ends.
+        """Rebuild derived tables after loading all of the descriptor's children."""
+        if self.compress:
+            self._cache_compression_tables()
 
-        The clamp loads after the tensors of its parent, so the copy of its edges
-        that the kernels read is rebuilt after the whole subtree is loaded.
-        """
-        if not self.compress:
-            return
+    def _cache_compression_tables(self) -> None:
+        """Cache the contact edges after loading the clamp parameters."""
         from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
             contact_edges_input,
         )
@@ -193,6 +168,43 @@ class DescrptDPA4C(DescrptDPA4CDP):
                 *self._compression_scalars[info.numel() :],
             )
 
+    def _try_call_compressed_graph(
+        self,
+        graph: Any,
+        atype: torch.Tensor,
+        spin: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Evaluate a compressed graph with fused operators or folded charge tables."""
+        if not (
+            self.compress
+            and not self.training
+            and not self.exclude_types
+            and graph.destination_order is not None
+            and graph.destination_row_ptr is not None
+        ):
+            return None
+        from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+            cuda_shape_available,
+            dpa4c_graph_compress,
+            graph_layout_supported,
+            op_available,
+        )
+
+        if not graph_layout_supported(self):
+            return None
+        fused = (
+            fused_operators_enabled()
+            and op_available(self.spin is not None)
+            and cuda_shape_available(self)
+        )
+        # A charge-conditioned archive must read the folded tables even when
+        # the target lacks a compiled kernel for this shape.
+        if not fused and self.charge_spin_embedding is None:
+            return None
+        # The operator conditions raw moments with its frozen type table.
+        raw_spin = None if self.spin is None else self.require_spin(spin)
+        return dpa4c_graph_compress(self, graph, atype, raw_spin, portable=not fused)
+
     def call_graph(
         self,
         graph: Any,
@@ -201,65 +213,13 @@ class DescrptDPA4C(DescrptDPA4CDP):
         comm_dict: dict | None = None,
         spin: torch.Tensor | None = None,
         charge_spin: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, None]:
-        """Evaluate the graph descriptor with compressed CUDA dispatch.
-
-        Parameters
-        ----------
-        graph
-            NeighborGraph over the flat node axis.
-        atype
-            Flat atom types with shape ``(N,)``.
-        type_embedding
-            Optional complete DPA4 type table.
-        comm_dict
-            Border-exchange tensors of a domain-decomposed graph, read by
-            every further message-passing block.
-        spin
-            Per-node spin with shape ``(N, 3)``, mandatory for a
-            spin-conditioned descriptor.
-        charge_spin
-            Frame-level charge state with shape ``(nf, 2)``. The compressed
-            branch does not read it: its frozen tables already carry the
-            charge state that compression baked in, which is why a compressed
-            descriptor reports a zero runtime condition width.
-
-        Returns
-        -------
-        descriptor
-            Invariant descriptor with shape ``(N, get_dim_out())``.
-        rot_mat
-            ``None``.
-        """
-        if (
-            self.compress
-            and not self.training
-            and not self.exclude_types
-            and graph.destination_order is not None
-            and graph.destination_row_ptr is not None
-        ):
-            from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
-                dpa4c_graph_compress,
-                graph_operator_eligible,
-                op_available,
-            )
-
-            fused = fused_operators_enabled() and op_available(self.spin is not None)
-            if (
-                fused or self.charge_spin_embedding is not None
-            ) and graph_operator_eligible(self):
-                # The operator conditions the moment on device from its frozen
-                # per-type table, so it takes the raw input rather than the
-                # output of ``SpinChannels.conditioned_spin``.
-                return dpa4c_graph_compress(
-                    self,
-                    graph,
-                    atype,
-                    None if self.spin is None else self.require_spin(spin),
-                    portable=not fused,
-                ), None
-        if type_embedding is None:
-            type_embedding = self.type_embedding.call()
+        return_l1: bool = False,
+    ) -> GraphFeatures:
+        """Dispatch scalar compression when it supplies all requested features."""
+        if not return_l1:
+            compressed = self._try_call_compressed_graph(graph, atype, spin)
+            if compressed is not None:
+                return GraphFeatures(compressed)
         return super().call_graph(
             graph,
             atype,
@@ -267,7 +227,17 @@ class DescrptDPA4C(DescrptDPA4CDP):
             comm_dict=comm_dict,
             spin=spin,
             charge_spin=charge_spin,
+            return_l1=return_l1,
         )
+
+    @staticmethod
+    def canonical_engine() -> ModuleType:
+        """Return the compact canonical deployment kernels for this descriptor family."""
+        from deepmd.pt_expt.kernels.dpa4c import (
+            canonical,
+        )
+
+        return canonical
 
     def require_charge_spin(
         self,
@@ -284,35 +254,14 @@ class DescrptDPA4C(DescrptDPA4CDP):
         self,
         graph: Any,
         *args: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor | None, ...]:
         """Build the edge features under the DPA4C mixed-precision policy.
 
-        The per-edge stage is the only region DPA4C autocasts. It holds every
-        tensor that scales with the edge count and every large matrix product,
-        namely the radial network and the pair-conditioned mode mixing, so
-        bfloat16 halves the dominant activation footprint. Autocast leaves the
-        geometry, the cutoff envelope, and the harmonics in full precision
-        because they are elementwise.
-
-        The region ends at the returned features. The destination reduction
-        accumulates over the whole neighborhood and the readout raises the
-        moments to the fourth power, so both stay in the descriptor compute
-        precision; the ordered pair cache is likewise evaluated outside, over
-        the finite type table. A charge-conditioned descriptor is the
-        exception: its conditioning heads run on the edge axis and therefore
-        inside the region, producing their bounded outputs in bfloat16
-        alongside the amplitude they scale.
-
-        Training follows ``use_amp`` and evaluation follows ``DP_AMP_INFER``.
-        The two are independent: mixed precision at inference is a throughput
-        choice that must not require a model to have been trained with it.
-
-        A spin-conditioned descriptor never autocasts. Its scalar and
-        quadrupole families are quadratic in the magnetic moment and feed a
-        fourth-order readout, and the magnetic force differentiates them
-        twice, so the eight mantissa bits of bfloat16 are not an acceptable
-        trade for a configuration whose throughput is not the binding
-        constraint.
+        The edge network uses the selected autocast dtype. Receiver sums,
+        invariant readout and the electronic state retain their working
+        precision. Spin-conditioned features require full precision through
+        the fourth-order readout and its mixed derivatives.
 
         Parameters
         ----------
@@ -334,15 +283,18 @@ class DescrptDPA4C(DescrptDPA4CDP):
         spin_payload
             Masked per-edge spin payload, or ``None``.
         """
-        autocast = (
-            self.spin is None
-            and graph.edge_vec.device.type == "cuda"
-            and (self.use_amp if self.training else self.use_amp_infer)
-        )
-        if not autocast:
-            return super().build_edge_features(graph, *args)
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-            features = super().build_edge_features(graph, *args)
+        mode = resolve_amp_mode(self)
+        if mode is None or not graph.edge_vec.is_cuda:
+            return super().build_edge_features(graph, *args, **kwargs)
+        if self.spin is not None:
+            if self.training and training_dtype() is not None:
+                warnings.warn(
+                    "Spin-conditioned DPA4C uses full precision for training.",
+                    stacklevel=2,
+                )
+            return super().build_edge_features(graph, *args, **kwargs)
+        with torch.autocast("cuda", dtype=mode):
+            features = super().build_edge_features(graph, *args, **kwargs)
         dtype = graph.edge_vec.dtype
         return tuple(
             None if feature is None else feature.to(dtype) for feature in features
@@ -354,11 +306,10 @@ class DescrptDPA4C(DescrptDPA4CDP):
         ``NativeLayer`` restores the dtype of its input after the affine map,
         which would undo autocast at every layer of the radial network. Only
         the radial trunk and the mode head sit inside the region, so only they
-        are opted out of that restoration, and only when mixed precision can
-        actually engage. A descriptor with neither switch set, and every
-        spin-conditioned descriptor, keeps the default behavior exactly.
+        are opted out of that restoration. The per-call precision policy
+        selects whether autocast is active.
         """
-        enabled = self.spin is None and (self.use_amp or self.use_amp_infer)
+        enabled = self.spin is None
         for layer in self.radial_embedding.layers:
             layer.autocast_output = enabled
         if self.radial_mode_head is not None:
@@ -437,7 +388,7 @@ class DescrptDPA4C(DescrptDPA4CDP):
         return torch.index_select(values, 0, index)
 
     def evaluate_cutoff_envelope(self, distance: torch.Tensor) -> torch.Tensor:
-        """Evaluate the fixed C³ cutoff envelope.
+        """Evaluate the C³ cutoff envelope for the configured polynomial exponent.
 
         Parameters
         ----------
@@ -527,7 +478,7 @@ class DescrptDPA4C(DescrptDPA4CDP):
         data = data.copy()
         compression = data.pop("compress", None)
         obj = super().deserialize(data)
-        obj = _promote_trainable_tree(obj)
+        obj = promote_trainable_tree(obj, _TRAINABLE_ATTRS)
         # Deserialization rebuilds the radial modules, so the autocast policy
         # has to be reapplied to the fresh layers.
         obj._apply_autocast_policy()
@@ -560,10 +511,6 @@ class DescrptDPA4C(DescrptDPA4CDP):
         state of the descriptor rather than weights of the snapshot, so the
         buffer they land in stays out of the state dict.
         """
-        from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
-            contact_edges_input,
-        )
-
         device = self.stddev.device
         info = torch.as_tensor(artifacts["info"])
         self._compression_scalars = (
@@ -574,9 +521,7 @@ class DescrptDPA4C(DescrptDPA4CDP):
             dtype = self._COMPRESSION_BUFFER_DTYPES.get(name, torch.float32)
             value = artifacts[name].to(device=device, dtype=dtype).contiguous()
             self._store_compression_buffer(name, value)
-        self._store_compression_buffer(
-            "contact_edges", contact_edges_input(self), persistent=False
-        )
+        self._cache_compression_tables()
         self.compress = True
 
     def _store_compression_buffer(
@@ -664,19 +609,13 @@ class DescrptDPA4C(DescrptDPA4CDP):
         """Update output calibration and its compressed snapshot."""
         super().set_stat_mean_and_stddev(mean, stddev)
         if self.compress:
-            device = self.compress_output_mean.device
-            self._buffers["compress_output_mean"] = torch.as_tensor(
-                mean,
-                dtype=torch.float32,
-                device=device,
-            ).contiguous()
-            self._buffers["compress_output_inv_std"] = torch.reciprocal(
-                torch.as_tensor(
-                    stddev,
-                    dtype=torch.float32,
-                    device=device,
-                )
-            ).contiguous()
+            from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+                output_calibration,
+            )
+
+            mu, inv_std = output_calibration(self, self.compress_output_mean.device)
+            self._buffers["compress_output_mean"] = mu
+            self._buffers["compress_output_inv_std"] = inv_std
 
     def train(self, mode: bool = True) -> "DescrptDPA4C":
         """Set training mode while preserving compression immutability."""
@@ -698,6 +637,26 @@ class DescrptDPA4C(DescrptDPA4CDP):
             caller can skip the neighbor-statistics pass.
         """
         return False
+
+    def auto_compression_ineligibility_reason(self) -> str | None:
+        """Return the configuration constraint preventing a compressed snapshot."""
+        from deepmd.pt_expt.kernels.dpa4c.canonical import (
+            requires_canonical_compression,
+        )
+        from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+            compression_ineligibility_reason,
+            graph_operator_eligible,
+            op_available,
+        )
+
+        reason = compression_ineligibility_reason(self)
+        # The canonical route checks its operators and shapes on the complete
+        # model, after folding case embeddings. It needs no generic graph kernel.
+        if reason or requires_canonical_compression(self):
+            return reason
+        if not graph_operator_eligible(self) or not op_available(self.spin is not None):
+            return "the target lacks a compressed operator for this descriptor"
+        return None
 
     def enable_compression(
         self,
@@ -800,7 +759,7 @@ class DescrptDPA4C(DescrptDPA4CDP):
         if (
             not ef_op_available(self.spin is not None)
             or not graph_operator_eligible(self)
-            or not fitting_eligible(fitting)
+            or not fitting_eligible(fitting, gated=False)
         ):
             return None
         return dpa4c_graph_compress_energy_force(

@@ -49,11 +49,13 @@ class DescriptorProfile:
     spin_width: int
     spin_mode: str
     basis: int
+    split_spec: tuple[int, ...] = ()
+    has_elec: bool = False
 
     @property
     def state_width(self) -> int:
-        """Return the saved-state width: the moments plus both normalizers."""
-        return self.moment_width + 2
+        """Return the 32-byte aligned saved-state stride: moments plus both normalizers."""
+        return (self.moment_width + 2 + 7) // 8 * 8
 
     @property
     def has_spin(self) -> bool:

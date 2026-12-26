@@ -54,6 +54,8 @@ class NeighborGraph:
     """(E,) bool  real (1) vs padding (0). Always stored (no n_edge to derive from)."""
     n_local: Array | None = None
     """(nf,) int  multi-rank owned-vs-halo split; owned = first n_local[f]. None = all local."""
+    n_global: Array | None = field(default=None, kw_only=True)
+    """(nf,) int  owned model atoms across all ranks, solely for intensive quantities."""
     angle_index: Array | None = None
     """(2, A) int  [edge_a, edge_b] sharing a center; into [0, E). None if no angles."""
     angle_mask: Array | None = None
@@ -68,6 +70,16 @@ class NeighborGraph:
     """(N + 1,) int64 CSR offsets into ``source_order``."""
     destination_sorted: bool = field(default=False, kw_only=True)
     """Whether the payload is destination-major and destination_order is identity."""
+
+    @property
+    def global_count(self) -> Array:
+        """Use positive global, then owned, then total node counts per frame."""
+        xp = array_api_compat.array_namespace(self.n_node)
+        count = self.n_node
+        for owned in (self.n_local, self.n_global):
+            if owned is not None:
+                count = xp.where(owned > 0, owned, count)
+        return count
 
 
 @dataclass
@@ -279,14 +291,16 @@ def append_isolated_frames(
     padding = xp.reshape(n_total - xp.sum(n_node), (1,))
     ones = xp.ones((count,), dtype=n_node.dtype, device=device)
     fields = {"n_node": xp.concat([n_node, xp.astype(padding, n_node.dtype), ones])}
-    if graph.n_local is not None:
-        fields["n_local"] = xp.concat(
-            [
-                graph.n_local,
-                xp.zeros((1,), dtype=graph.n_local.dtype, device=device),
-                xp.ones((count,), dtype=graph.n_local.dtype, device=device),
-            ]
-        )
+    for name in ("n_local", "n_global"):
+        counts = getattr(graph, name)
+        if counts is not None:
+            fields[name] = xp.concat(
+                [
+                    counts,
+                    xp.zeros((1,), dtype=counts.dtype, device=device),
+                    xp.ones((count,), dtype=counts.dtype, device=device),
+                ]
+            )
     for name in ("destination_row_ptr", "source_row_ptr"):
         row_ptr = getattr(graph, name)
         if row_ptr is not None:
@@ -511,14 +525,21 @@ def compact_nodes(
     if graph.n_local is not None:
         raise ValueError("cannot compact the node axis of a local-plus-halo graph")
     xp = array_api_compat.array_namespace(graph.n_node, node_mask)
-    device = array_api_compat.device(graph.n_node)
     n_total = node_mask.shape[0]
 
     keep_index = xp.reshape(xp.nonzero(node_mask)[0], (-1,))
-    if n_total == 0:
+    if keep_index.shape[0] == 0:
         if bool(xp.any(graph.edge_mask)):
             raise ValueError("a graph with no nodes cannot carry an active edge")
-        return graph, keep_index
+        # A guard edge requires a valid endpoint even when its mask is false.
+        graph = dataclasses.replace(
+            graph,
+            edge_index=graph.edge_index[:, :0],
+            edge_vec=graph.edge_vec[:0],
+            edge_mask=graph.edge_mask[:0],
+            angle_index=None if graph.angle_index is None else graph.angle_index[:, :0],
+            angle_mask=None if graph.angle_mask is None else graph.angle_mask[:0],
+        )
     # Position of each retained node on the compacted axis, and -1 for the
     # nodes that go away. Renumbering by a prefix sum keeps the frame blocks
     # contiguous and in order.
@@ -588,6 +609,11 @@ def expand_node_values(values: Array, keep_index: Array, n_total: int) -> Array:
         segment_sum,
     )
 
+    # The compaction index is injective. A copy preserves Boolean masks
+    # on CUDA, where a deterministic reduction promotes Boolean sums.
+    if array_api_compat.is_torch_array(values):
+        padded = values.new_zeros((n_total, *values.shape[1:]))
+        return padded.index_copy_(0, keep_index, values)
     return segment_sum(values, keep_index, n_total)
 
 

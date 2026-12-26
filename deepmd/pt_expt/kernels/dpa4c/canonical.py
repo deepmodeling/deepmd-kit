@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import dataclasses
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -17,20 +18,36 @@ from deepmd.pt_expt.kernels.utils import (
     operator_available,
 )
 
+from .graph_compress import (
+    check_split_tensors,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
     )
 
+    from deepmd.pt_expt.model.graph_lower import (
+        CanonicalCheck,
+    )
     from deepmd.pt_expt.utils.canonical_graph import (
         BorderPlan,
         CanonicalGraph,
     )
 
+NAME = "dpa4c"
+USES_FITTING_ROUTES = True
+RUNTIME_CONSTANT_FOLDING = True
+
 _cpu_library: torch.library.Library | None = None
 
 
-def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str | None:
+def _canonical_ineligibility(
+    model: Any,
+    *,
+    device: torch.device | None = None,
+    as_compressed: bool = False,
+) -> str | None:
     """Return the condition under which the compact canonical ABI fails a model.
 
     The compact ABI exists so that a device-resident neighbor list can reach
@@ -43,6 +60,8 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
     ----------
     model
         Model to deploy.
+    device
+        Explicit target device. ``None`` reads the configured backend device.
     as_compressed
         Judge the model in the state that its compression leaves: the
         descriptor compressed and the charge state of a long-range module
@@ -54,14 +73,18 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
         The first condition that fails, as a clause, or ``None`` when the
         compact canonical operators serve the model.
     """
-    if backend_device_type() != "cuda":
+    target_type = backend_device_type() if device is None else torch.device(device).type
+    if target_type != "cuda":
         return "the compact canonical operators run on CUDA devices"
     atomic_model = getattr(model, "atomic_model", None)
     # A bridged composition deploys like its learned part: the fused operator
     # evaluates the analytical pair potential in the same edge scan.
     parts = None if atomic_model is None else atomic_model.fused_decomposition()
-    if parts is None:
-        return "the model is not one DPA4C energy model"
+    if parts is None or parts[0] is None:
+        return (
+            "the composition cannot be fused into one DPA4C energy model "
+            "and an optional pair potential"
+        )
     descriptor = parts[0].descriptor
     fitting = parts[0].fitting_net
     from deepmd.pt_expt.descriptor.dpa4c import (
@@ -70,7 +93,7 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
 
     if not isinstance(descriptor, DescrptDPA4C):
         return "the descriptor is not DPA4C"
-    if not (as_compressed or bool(getattr(descriptor, "compress", False))):
+    if not (as_compressed or descriptor.compress):
         return "the descriptor is not compressed"
     if getattr(descriptor, "exclude_types", None):
         return "the descriptor excludes type pairs"
@@ -130,6 +153,7 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
                 "of four, without resnet_dt), or the loaded library lacks it"
             )
     from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+        cuda_shape_available,
         mega_eligible,
     )
     from deepmd.pt_expt.kernels.graph_fitting import (
@@ -138,7 +162,19 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
 
     if not mega_eligible(descriptor):
         return "the fused kernels are not compiled for the descriptor profile"
-    if not fitting_eligible(fitting):
+    if not cuda_shape_available(descriptor):
+        spin = getattr(descriptor, "spin", None)
+        spin_desc = (
+            "none" if spin is None else str(getattr(descriptor, "spin_mode", "orbit"))
+        )
+        return (
+            "the loaded CUDA library was built with "
+            "DEEPMD_ENABLE_DPA4_ALL_SHAPES=OFF (official presets only) and "
+            f"omits channels={descriptor.channels}, lmax={descriptor.lmax}, "
+            f"n_blocks={descriptor.n_blocks}, spin={spin_desc}; "
+            "rebuild with -DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON for custom shapes"
+        )
+    if not fitting_eligible(fitting, gated=False):
         return (
             "the energy fitting is not one the fused fitting kernels reproduce "
             "(float32 with tanh or silu hidden layers whose widths are "
@@ -148,64 +184,106 @@ def _canonical_ineligibility(model: Any, *, as_compressed: bool = False) -> str 
     return None
 
 
-def canonical_model_unsupported_reason(
-    model: Any, *, as_compressed: bool = False
-) -> str | None:
-    """Return why a compressed DPA4C model of several blocks cannot be deployed.
+def requires_canonical_compression(
+    descriptor: Any, *, device: torch.device | None = None
+) -> bool:
+    """Only the canonical operators evaluate compressed multi-block DPA4C on CUDA."""
+    target_type = backend_device_type() if device is None else torch.device(device).type
+    return target_type == "cuda" and bool(descriptor.attentions)
 
-    On the CUDA backend, the further message-passing blocks of a compressed
-    DPA4C descriptor are evaluated by the compact canonical operators alone;
-    the operators of a generic lower evaluate one block. Such a model must
-    not fall back to a generic lower, which would silently evaluate the
-    uncompressed equations, so the deployment reports the condition under
-    which the compact canonical operators fail it instead.
+
+def check_canonical(
+    model: Any,
+    *,
+    descriptor: Any,
+    device: torch.device | None = None,
+    as_compressed: bool = False,
+) -> CanonicalCheck:
+    """Resolve compact canonical selection, fallback, or rejection for DPA4C.
+
+    On CUDA, only the compact canonical operators can evaluate a compressed
+    DPA4C descriptor with further message-passing blocks. The generic lower
+    would evaluate the uncompressed equations in that case.
 
     Parameters
     ----------
     model
         Model to deploy.
+    descriptor
+        Candidate DPA4C term, including a child of a non-fusible composition.
+    device
+        Explicit target device. ``None`` reads the configured backend device.
     as_compressed
-        Judge the model in the state that its compression leaves, as a freeze
-        does before it compresses the model (see
-        :func:`~deepmd.pt_expt.utils.serialization.compressed_export_unsupported_reason`).
+        Judge the model in its post-compression state.
 
     Returns
     -------
-    str or None
-        Diagnostic of the failing condition, or ``None`` when the compact
-        canonical path serves the model or the model does not need it.
+    CanonicalCheck
+        ``SELECTED`` when the compact canonical operators serve the model,
+        ``REJECTED`` with a diagnostic when compressed CUDA deployment cannot
+        safely fall back, or ``FALLBACK`` otherwise.
     """
-    if backend_device_type() != "cuda":
-        return None
-    atomic_model = getattr(model, "atomic_model", None)
-    parts = None if atomic_model is None else atomic_model.fused_decomposition()
-    if parts is None:
-        return None
-    descriptor = parts[0].descriptor
-    if not (
-        (as_compressed or bool(getattr(descriptor, "compress", False)))
-        and getattr(descriptor, "attentions", None)
-    ):
-        return None
-    condition = _canonical_ineligibility(model, as_compressed=as_compressed)
+    from deepmd.pt_expt.model.graph_lower import (
+        CanonicalCheck,
+        CanonicalStatus,
+    )
+
+    if not (as_compressed or descriptor.compress):
+        return CanonicalCheck(CanonicalStatus.FALLBACK)
+
+    required = requires_canonical_compression(descriptor, device=device)
+    condition = _canonical_ineligibility(
+        model, device=device, as_compressed=as_compressed
+    )
     if condition is None and not op_available():
         condition = "the loaded library lacks the compact canonical operators"
     if condition is None:
-        return None
-    return (
-        "A compressed DPA4C model with further message-passing blocks "
-        "(`n_blocks` > 1) deploys on a GPU through the compact canonical "
-        f"operators alone, which do not serve this model: {condition}. "
-        "Deploy the uncompressed archive."
-    )
+        return CanonicalCheck(CanonicalStatus.SELECTED, required=required)
+    if required:
+        return CanonicalCheck(
+            CanonicalStatus.REJECTED,
+            (
+                "A compressed DPA4C model with further message-passing blocks "
+                "(`n_blocks` > 1) deploys on a GPU through the compact canonical "
+                f"operators alone, which do not serve this model: {condition}. "
+                "Deploy the uncompressed archive."
+            ),
+        )
+    return CanonicalCheck(CanonicalStatus.FALLBACK)
 
 
-def canonical_model_eligible(model: Any) -> bool:
+def canonical_model_eligible(
+    model: Any,
+    *,
+    device: torch.device | None = None,
+) -> bool:
     """Return whether a model can use the compact source-only graph ABI.
 
     See :func:`_canonical_ineligibility` for the conditions.
     """
-    return _canonical_ineligibility(model) is None
+    return _canonical_ineligibility(model, device=device) is None
+
+
+def requires_source_csr(model: Any) -> bool:
+    """Return whether compact canonical DPA4C reads the source CSR on every call.
+
+    The fused short-range and fused long-range DPA4C operators assemble forces
+    in fixed point and read the source CSR only for per-atom virials. Only the
+    composed long-range operator path requires the source CSR unconditionally.
+    """
+    learned = model.atomic_model.fused_decomposition()[0]
+    if not learned.has_long_range():
+        return False
+    from deepmd.pt_expt.kernels.dpa4c.canonical_long_range import (
+        fused_long_range_eligible,
+    )
+
+    return not fused_long_range_eligible(learned.long_range)
+
+
+def requires_reciprocal(model: Any) -> bool:
+    """Return whether compact canonical DPA4C requires reverse edges."""
+    return bool(model.atomic_model.has_message_passing())
 
 
 def op_available() -> bool:
@@ -265,7 +343,9 @@ def _forward_fake(
     eps: float,
     degree_floor: float,
     contact_inner: float,
+    split_tensors: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    check_split_tensors(split_tensors)
     del (
         source,
         destination_row_ptr,
@@ -312,6 +392,7 @@ def _backward_fake(
     *args: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     del descriptor_gradient, state
+    check_split_tensors(*args[_DESCRIPTOR_ARGUMENT_COUNT - 1 :])
     return _backward_shapes(edge_vec, args[_SPIN_SLOT])
 
 
@@ -321,8 +402,7 @@ def _backward_inplace_fake(
     edge_vec: torch.Tensor,
     *args: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    del descriptor_gradient, state
-    return _backward_shapes(edge_vec, args[_SPIN_SLOT])
+    return _backward_fake(descriptor_gradient, state, edge_vec, *args)
 
 
 def _backward_shapes(
@@ -358,6 +438,7 @@ def _energy_force_fake(
     atype: torch.Tensor,
     *args: Any,
 ) -> tuple[torch.Tensor, ...]:
+    check_split_tensors(*args[_ENERGY_FORCE_TAIL_COUNT:])
     del source, destination_row_ptr, source_row_ptr, source_order, n_local
     spin = args[_SPIN_ARGUMENT_SLOT]
     nodes = atype.shape[0]
@@ -389,6 +470,7 @@ def _long_range_energy_force_fake(
     atype: torch.Tensor,
     *args: Any,
 ) -> tuple[torch.Tensor, ...]:
+    check_split_tensors(*args[_LONG_RANGE_TAIL_COUNT:])
     del source, destination_row_ptr, source_row_ptr, source_order, n_local, args
     nodes = atype.shape[0]
     frames = n_node.shape[0]
@@ -429,6 +511,7 @@ def _cpu_energy_force(
         node_ownership_mask,
     )
 
+    check_split_tensors(*args[_ENERGY_FORCE_TAIL_COUNT:])
     node_count = atype.shape[0]
     edge_storage = edge_vec.shape[0]
     device = edge_vec.device
@@ -479,10 +562,17 @@ def _cpu_energy_force(
     ws, bs, resnets, w_head, b_head, bias_atom_e, act, _tile, pair_table = args[
         _DESCRIPTOR_TAIL_COUNT : _DESCRIPTOR_TAIL_COUNT + 9
     ]
-    _routes, blocks, halo_send, halo_swaps, communicator = (
-        *args[_DESCRIPTOR_TAIL_COUNT + 9 :],
-        *(None,) * 5,
-    )[:5]
+    # The CPU reference consumes only the forward matrices.
+    if len(ws) == len(bs) + 1:
+        ws = ws[:-1]
+    (
+        _routes,
+        blocks,
+        halo_send,
+        halo_swaps,
+        communicator,
+        _block_rcut,
+    ) = (*args[_DESCRIPTOR_TAIL_COUNT + 9 :], *(None,) * 6)[:6]
     further = {
         "blocks_record": blocks,
         "exchange": _self_swap_exchange(
@@ -623,6 +713,10 @@ _FORCE_FIXED_LIMIT = 2.0**30
 #: CSR and the frame counts before the node types.
 _DESCRIPTOR_TAIL_COUNT = _DESCRIPTOR_ARGUMENT_COUNT - 4
 
+# Fitting, route, and halo arguments between the descriptor and split tensors.
+_ENERGY_FORCE_TAIL_COUNT = _DESCRIPTOR_TAIL_COUNT + 15
+_LONG_RANGE_TAIL_COUNT = _DESCRIPTOR_TAIL_COUNT + 32
+
 
 def _self_swap_exchange(
     send_nodes: torch.Tensor | None,
@@ -694,7 +788,10 @@ def _cpu_forward(
         _reference_forward as generic_forward,
     )
 
-    edge_vec, source, destination_row_ptr, atype, *tail = args
+    check_split_tensors(*args[_DESCRIPTOR_ARGUMENT_COUNT:])
+    edge_vec, source, destination_row_ptr, atype, *tail = args[
+        :_DESCRIPTOR_ARGUMENT_COUNT
+    ]
     edge_index, edge_mask, destination_order = _generic_topology(
         source,
         destination_row_ptr,
@@ -731,8 +828,9 @@ def _generic_backward(
         _reference_cotangents as generic_cotangents,
     )
 
+    check_split_tensors(*args[_DESCRIPTOR_ARGUMENT_COUNT + 2 :])
     descriptor_gradient, state, edge_vec, source, destination_row_ptr, atype, *tail = (
-        args
+        args[: _DESCRIPTOR_ARGUMENT_COUNT + 2]
     )
     edge_index, edge_mask, destination_order = _generic_topology(
         source,
@@ -818,6 +916,7 @@ def dpa4c_canonical_compress_energy_force(
     pair_table: torch.Tensor | None = None,
     fitting_routes: list[int] | None = None,
     border: BorderPlan | None = None,
+    charge_spin: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -891,6 +990,9 @@ def dpa4c_canonical_compress_energy_force(
         owned nodes are the leading ``n_local`` nodes of its single frame, or
         ``None`` for a node set without halo nodes. A descriptor of one block
         takes none.
+    charge_spin
+        Optional per-frame electronic state from the canonical interface.
+        Compressed DPA4C reads the state folded into its tables instead.
 
     Returns
     -------
@@ -943,7 +1045,7 @@ def dpa4c_canonical_compress_energy_force(
             "descriptor has one block"
         )
 
-    network = fitting_operator_arguments(fitting)
+    network = fitting_operator_arguments(fitting, gated=False)
     return torch.ops.deepmd.dpa4c_canonical_compress_energy_force(
         graph.edge_vec,
         graph.source,
@@ -956,7 +1058,7 @@ def dpa4c_canonical_compress_energy_force(
         *compressed_operator_arguments(descriptor, spin),
         int(descriptor.lmax),
         *descriptor._compression_scalars,
-        network.weights,
+        network.canonical_weights(),
         network.biases,
         network.residuals,
         network.head_weight,
@@ -978,4 +1080,136 @@ def dpa4c_canonical_compress_energy_force(
         [float(cutoff) for cutoff in descriptor.block_rcut[1:]]
         if descriptor.attentions
         else None,
+        None,
     )
+
+
+def evaluate(
+    model: Any,
+    learned: Any,
+    pair_potential: Any | None,
+    graph: CanonicalGraph,
+    atype: torch.Tensor,
+    atom_bias: torch.Tensor,
+    *,
+    do_atomic_virial: bool,
+    spin: torch.Tensor | None = None,
+    charge_spin: torch.Tensor | None = None,
+    coord: torch.Tensor | None = None,
+    communicator: torch.Tensor | None = None,
+    box: torch.Tensor | None = None,
+    border: BorderPlan | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor,
+]:
+    """Evaluate compressed DPA4C through the canonical engine interface."""
+    from deepmd.pt_expt.kernels.fitting_routes import (
+        fitting_routes,
+    )
+    from deepmd.pt_expt.model.make_model import (
+        check_owned_frames,
+    )
+
+    descriptor = learned.descriptor
+    fitting = learned.fitting_net
+
+    def fused_graph() -> CanonicalGraph:
+        # The two-entry source-CSR placeholder suppresses the source virial pass.
+        if do_atomic_virial:
+            return graph
+        return dataclasses.replace(
+            graph,
+            source_row_ptr=graph.source_row_ptr.new_zeros(2),
+            source_order=graph.source_order.new_zeros(2),
+        )
+
+    if learned.has_long_range():
+        from deepmd.pt_expt.kernels.dpa4c.canonical_long_range import (
+            dpa4c_canonical_compress_long_range_energy_force,
+            dpa4c_canonical_long_range_energy_force,
+            fused_long_range_eligible,
+        )
+
+        if coord is None:
+            raise ValueError(
+                "a model with a long-range module reads the node positions"
+            )
+        check_owned_frames(graph.n_node, graph.n_local, communicator, box)
+        if fused_long_range_eligible(learned.long_range):
+            # The fused operator derives the ownership mask from the frame
+            # counts itself, and the fitting-route tables measured for the
+            # energy fitting and the charge network become literals of the
+            # traced program.
+            energy, atom_energy, force, virial, atom_virial, mask = (
+                dpa4c_canonical_compress_long_range_energy_force(
+                    descriptor,
+                    fitting,
+                    learned.long_range,
+                    fused_graph(),
+                    atype,
+                    coord,
+                    communicator,
+                    box,
+                    atom_bias,
+                    fitting_routes(fitting),
+                    fitting_routes(learned.long_range.charge_net),
+                    border,
+                    None if pair_potential is None else pair_potential.pair_table,
+                    charge_spin=charge_spin,
+                )
+            )
+        else:
+            if border is not None:
+                raise ValueError(
+                    "a border plan serves further message-passing blocks, "
+                    "which the composition of long-range operators does "
+                    "not evaluate"
+                )
+            atype, output_mask = model.atomic_model._prepare_graph_nodes(
+                graph.n_node,
+                graph.n_local,
+                atype,
+                graph.edge_vec,
+            )
+            mask = output_mask.to(torch.int32)
+            energy, atom_energy, force, virial, atom_virial = (
+                dpa4c_canonical_long_range_energy_force(
+                    descriptor,
+                    fitting,
+                    learned.long_range,
+                    graph,
+                    atype,
+                    coord,
+                    communicator,
+                    box,
+                    output_mask,
+                    atom_bias,
+                    do_atomic_virial,
+                    charge_spin=charge_spin,
+                )
+            )
+        return energy, atom_energy, force, virial, atom_virial, None, mask
+
+    # The fused operator derives the ownership mask from the frame counts
+    # itself, so nothing runs on the node axis around it.
+    energy, atom_energy, force, virial, atom_virial, force_mag, mask = (
+        dpa4c_canonical_compress_energy_force(
+            descriptor,
+            fitting,
+            fused_graph(),
+            atype,
+            atom_bias,
+            spin,
+            None if pair_potential is None else pair_potential.pair_table,
+            fitting_routes(fitting),
+            border,
+            charge_spin=charge_spin,
+        )
+    )
+    return energy, atom_energy, force, virial, atom_virial, force_mag, mask

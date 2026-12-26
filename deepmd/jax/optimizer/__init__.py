@@ -79,9 +79,17 @@ def build_optimizer(
                 for pattern in model.adam_route_patterns()
             }
         )
+        adamw_patterns = sorted(
+            {
+                pattern
+                for model in models.values()
+                for pattern in model.adamw_route_patterns()
+            }
+        )
         return build_hybrid_muon(
             adam_betas=(beta1, beta2),
             adam_patterns=adam_patterns,
+            adamw_patterns=adamw_patterns,
             matrix_sharding=matrix_sharding,
             **params,
         )

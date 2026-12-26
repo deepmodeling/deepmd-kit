@@ -2,7 +2,7 @@
 """Graph-form ``.pt2`` export: the with-comm nested artifact (task 10).
 
 Message-passing graph descriptors (dpa2's repformer block) need a SECOND
-AOTI artifact -- ``model/extra/forward_lower_with_comm.pt2`` -- that accepts
+AOTI artifact -- ``model/data/deepmd/forward_lower_with_comm.pt2`` -- that accepts
 8 extra positional comm tensors and drives per-layer cross-rank ghost-atom
 exchange via ``deepmd_export::border_op``. This mirrors the dense
 with-comm flow (``test_graph_pt2_metadata.py`` covers the plain-graph
@@ -132,7 +132,7 @@ def test_dpa2_graph_pt2_embeds_with_comm_artifact(dpa2_dpmodel_data, tmp_path) -
     )
     with zipfile.ZipFile(p, "r") as zf:
         names = zf.namelist()
-    assert "model/extra/forward_lower_with_comm.pt2" in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" in names
 
     meta = _read_metadata(p)
     assert meta["lower_input_kind"] == "graph"
@@ -175,7 +175,7 @@ def test_dpa4_graph_pt2_embeds_with_comm_artifact(dpa4_pt_expt_data, tmp_path) -
     )
     with zipfile.ZipFile(p, "r") as zf:
         names = zf.namelist()
-    assert "model/extra/forward_lower_with_comm.pt2" in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" in names
 
     meta = _read_metadata(p)
     assert meta["lower_input_kind"] == "graph"
@@ -210,7 +210,7 @@ def test_dpa2_graph_with_comm_aparam_freeze(tmp_path) -> None:
     )
     with zipfile.ZipFile(p, "r") as zf:
         names = zf.namelist()
-    assert "model/extra/forward_lower_with_comm.pt2" in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" in names
 
     meta = _read_metadata(p)
     assert meta["lower_input_kind"] == "graph"
@@ -228,7 +228,7 @@ def test_dpa1_graph_pt2_has_no_comm_artifact(dpa1_dpmodel_data, tmp_path) -> Non
     )
     with zipfile.ZipFile(p, "r") as zf:
         names = zf.namelist()
-    assert "model/extra/forward_lower_with_comm.pt2" not in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
 
     meta = _read_metadata(p)
     assert meta["lower_input_kind"] == "graph"

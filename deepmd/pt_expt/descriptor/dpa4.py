@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     Any,
+    ClassVar,
 )
 
 import torch
@@ -18,7 +19,7 @@ from deepmd.dpmodel.utils.expert_linear import (
     MAP_EXPERT_ATTRS,
 )
 from deepmd.pt_expt.common import (
-    promote_buffers,
+    promote_trainable_tree,
     register_dpmodel_mapping,
     torch_module,
 )
@@ -27,7 +28,12 @@ from deepmd.pt_expt.descriptor.base_descriptor import (
 )
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
+    hvp_method,
     use_amp_infer,
+)
+from deepmd.pt_expt.utils.amp import (
+    resolve_amp_mode,
+    supports_block_kernels,
 )
 from deepmd.pt_expt.utils.aoti import (
     CUDAFreezeProfile,
@@ -85,7 +91,7 @@ register_dpmodel_mapping(GridProductDP, lambda v: GridProduct())
 # weights as non-trainable buffers (no autograd, invisible to the optimizer).
 # The table below lists, per dpmodel class name, the attributes that are
 # ``torch.nn.Parameter`` in the reference pt SeZM implementation
-# (deepmd/pt/model/descriptor/sezm_nn).  ``_promote_trainable_tree`` walks the
+# (deepmd/pt/model/descriptor/sezm_nn).  ``promote_trainable_tree`` walks the
 # fully-built module tree and re-registers those buffers as Parameters.
 #
 # Constant float buffers (e.g. ``balance_weight``, ``rotate_inv_rescale_full``,
@@ -122,6 +128,7 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
     ),
     # dpa4_nn.embedding
     "SeZMTypeEmbedding": ("adam_type_embedding",),
+    "ElementPrior": ("adamw_element_prior",),
     # dpa4_nn.attn_res
     "DepthAttnRes": ("adamw_pseudo_query",),
     # dpa4_nn.grid_net (residual_scale is None when disabled; promote_buffers
@@ -142,38 +149,36 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _promote_trainable_tree(module: torch.nn.Module) -> torch.nn.Module:
-    """Promote trainable buffers to Parameters across the whole module tree.
-
-    Must run after the tree is fully built (post ``__init__`` /
-    ``deserialize``): dpmodel deserialize may assign numpy arrays onto nested
-    attributes, which ``dpmodel_setattr`` would re-register as buffers.
-    """
-    for sub in module.modules():
-        names = _TRAINABLE_ATTRS.get(type(sub).__name__)
-        if names is not None:
-            promote_buffers(sub, names, bool(getattr(sub, "trainable", True)))
-    # Freeze every Parameter under a ``trainable=False`` module.  This covers
-    # parameters that exist regardless of the promotion table above, e.g. the
-    # ``SO2Linear.weight_m`` list, which ``_try_convert_list`` converts to a
-    # ParameterList with ``requires_grad=True`` unconditionally.
-    for sub in module.modules():
-        if getattr(sub, "trainable", True) is False:
-            for p in sub.parameters(recurse=True):
-                p.requires_grad_(False)
-    return module
-
-
 @BaseDescriptor.register("SeZM")
 @BaseDescriptor.register("sezm")
 @BaseDescriptor.register("DPA4")
 @BaseDescriptor.register("dpa4")
 @torch_module
 class DescrptDPA4(DescrptDPA4DP):
+    manages_amp: ClassVar[bool] = True
+    _kernel_policy = staticmethod(supports_block_kernels)
     _update_sel_cls = UpdateSel
 
+    def _use_fused_edge_geometry(self, edge_vec: torch.Tensor) -> bool:
+        """Select the eager tensor device or the pinned deployment target."""
+        if self._force_fused_geometry is None:
+            return edge_vec.is_cuda
+        return self._force_fused_geometry
+
+    @torch.autocast("cpu", enabled=False)
     def prepare_cuda_freeze(self) -> CUDAFreezeProfile:
-        """Prepare the sphere grid and convolution weights and select their CUDA profile."""
+        """Prepare immutable FFN, grid projection, element prior and SO(2) weights.
+
+        The composition of the FFN branch projections is exact for every
+        precision and frame order, so it precedes the float32 ``kmax = 0``
+        restriction of the remaining preparations.
+        """
+        from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
+            SeZMTypeEmbedding,
+        )
+        from deepmd.dpmodel.descriptor.dpa4_nn.ffn import (
+            EquivariantFFN,
+        )
         from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
             BaseGridNet,
         )
@@ -181,9 +186,27 @@ class DescrptDPA4(DescrptDPA4DP):
             prepare_sphere_grid,
         )
 
-        if self.kmax != 0 or self.precision != "float32" or self.use_amp_infer:
+        for module in self.modules():
+            if isinstance(module, EquivariantFFN):
+                module.prepare_inference_weights()
+        # The element prior is a constant per type: composing it into the type
+        # tables once is exact and removes the projection from every step. The
+        # fold precedes the precision gate below, because it applies to every
+        # precision.
+        for module in self.modules():
+            if isinstance(module, SeZMTypeEmbedding):
+                module.fold_element_prior()
+        if (
+            self.kmax != 0
+            or get_xp_precision(torch, self.precision) != torch.float32
+            or self.use_amp_infer
+        ):
             return CUDAFreezeProfile()
-        if self._cuda_infer_level >= 2:
+        from deepmd.pt_expt.kernels.utils import (
+            triton_infer_level,
+        )
+
+        if self._cuda_infer_level >= 2 or triton_infer_level() >= 2:
             for block in self.blocks:
                 convolution = block.so2_conv._cuda_conv_fn
                 if convolution is not None:
@@ -204,29 +227,40 @@ class DescrptDPA4(DescrptDPA4DP):
         )
 
     def adam_route_patterns(self) -> list[str]:
-        """
-        Name patterns, relative to the descriptor, of the tensors that take the
-        AdamW path under HybridMuon: the first layer of the radial embedding and
-        the radial projection of the environment seed, which read the radial
-        basis and whose rows for rarely visited separations receive almost no
-        gradient, and the task increments of the expert maps.
-        """
+        """Route sparse radial, spin, frame-condition and task projections to AdamW."""
+        charge_spin = (
+            ["charge_spin_embedding.mix_layer."] if self.add_chg_spin_ebd else []
+        )
         return [
             "radial_embedding.net.0.",
             "env_seed_embedding.rbf_proj_layer1.",
+            *charge_spin,
+            *(
+                ["env_seed_embedding.spin_output_proj."]
+                if self.use_spin is not None
+                else []
+            ),
+            *(
+                ["spin_embedding.mag_layer2.", "spin_embedding.pair_layer."]
+                if self.spin_embedding is not None
+                else []
+            ),
             *super().adam_route_patterns(),
         ]
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        # The fused convolution paths consume only the three structural rows of
-        # each Wigner degree block.
+    def __init__(
+        self, ntypes: int, sel: list[int] | int = 256, *args: Any, **kwargs: Any
+    ) -> None:
+        super().__init__(ntypes, sel, *args, **kwargs)
+        # The fused inference paths of the value and attention streams consume
+        # only the three structural rows of each Wigner degree block, so a block
+        # that binds a packed-run provider never needs the dense pair and the
+        # descriptor skips building it.
         self._wigner_free_conv = bool(self.blocks) and all(
-            getattr(block.so2_conv, "_cuda_conv_fn", None) is not None
-            and not block.so2_conv._cuda_conv_fn._compete
+            getattr(block.so2_conv, "_inference_runs", None) is not None
             for block in self.blocks
         )
-        self._packed_wigner_train = bool(self.blocks) and all(
+        self._has_packed_training = bool(self.blocks) and all(
             getattr(block.so2_conv, "_cuda_value_train", None) is not None
             and block.so2_conv._flash_atten_fn is not None
             and block.so2_conv._flash_atten_trains
@@ -238,6 +272,7 @@ class DescrptDPA4(DescrptDPA4DP):
         # every consumer and re-evaluates them there. Behind an operator
         # boundary the chain runs once per step.
         self._cuda_infer_level = cuda_infer_level()
+        self._force_fused_geometry: bool | None = None
         self._bind_radial_kernel()
         self._cuda_wigner_fn = None
         if self._cuda_infer_level >= 1:
@@ -276,7 +311,7 @@ class DescrptDPA4(DescrptDPA4DP):
             torch.tensor(self.version, dtype=torch.float64, device="cpu"),
         )
         self.use_amp_infer = use_amp_infer()
-        _promote_trainable_tree(self)
+        promote_trainable_tree(self, _TRAINABLE_ATTRS)
 
     def _bind_radial_kernel(self) -> None:
         """
@@ -310,17 +345,27 @@ class DescrptDPA4(DescrptDPA4DP):
             super().share_params(*args, **kwargs)
         self._bind_radial_kernel()
 
+    @property
+    def _packed_wigner_train(self) -> bool:
+        """Follow the device of the rotation table when a model moves between devices."""
+        return (
+            self._has_packed_training
+            and supports_block_kernels(self.training)
+            and self.blocks[0].so2_conv._cuda_run_coeff.is_cuda
+        )
+
     def _shared_wigner_runs(self, edge_cache: Any, lmax: int) -> torch.Tensor | None:
         """
         Zonal coupling taken from the packed runs the convolution already builds.
 
-        The fused convolution stages a packed block-diagonal Wigner run per
-        edge whose degree-``l`` ``m = 0`` row occupies entries ``l ** 2`` to
-        ``(l + 1) ** 2``. That is the same quantity as
-        ``Dt_full[:, row(l, m), col(l, 0)]``, so degrees ``1..lmax`` are one
-        contiguous slice and the rotation algebra runs once per step instead of
-        twice. The runs are cached on the edge cache, so whichever consumer
-        comes first pays for them.
+        The active provider -- the fused CUDA convolution, or the packed runs
+        the Triton value path reads instead of the dense pair -- stages a
+        packed block-diagonal Wigner run per edge whose degree-``l`` ``m = 0``
+        row occupies entries ``l ** 2`` to ``(l + 1) ** 2``. That is the same
+        quantity as ``Dt_full[:, row(l, m), col(l, 0)]``, so degrees ``1..lmax``
+        are one contiguous slice and the rotation algebra runs once per step
+        instead of twice. The runs are cached on the edge cache, so whichever
+        consumer comes first pays for them.
 
         Parameters
         ----------
@@ -342,9 +387,9 @@ class DescrptDPA4(DescrptDPA4DP):
                 return None
             fused = self.blocks[self._widest_block_index].so2_conv._cuda_value_train
         else:
-            if not self._wigner_free_conv:
+            if not self._wigner_free_conv or not supports_block_kernels(self.training):
                 return None
-            fused = self.blocks[self._widest_block_index].so2_conv._cuda_conv_fn
+            fused = self.blocks[self._widest_block_index].so2_conv._inference_runs
         if fused is None or lmax > self.lmax:
             return None
         return fused.edge_runs(edge_cache)[:, 1 : (lmax + 1) ** 2]
@@ -357,12 +402,18 @@ class DescrptDPA4(DescrptDPA4DP):
         # The buffer carries the version of the restored variables, not the
         # version the fresh construction started from.
         obj.version_tensor.fill_(obj.version)
-        return _promote_trainable_tree(obj)
+        return promote_trainable_tree(obj, _TRAINABLE_ATTRS)
 
     def compute_input_stats(self, merged: Any, path: Any | None = None) -> None:
         """Measure the density statistics without recording an autograd graph."""
         with torch.no_grad():
             super().compute_input_stats(merged, path)
+
+    def _rotation_angles(self, edge_vec: torch.Tensor) -> torch.Tensor | None:
+        """Keep the local frame fixed across displaced force evaluations."""
+        if hvp_method() is not None:
+            return edge_vec.new_zeros(edge_vec.shape[0])
+        return None
 
     def _in_training_mode(self) -> bool:
         """Torch runtime hook for the training-only random local-Z roll.
@@ -394,9 +445,9 @@ class DescrptDPA4(DescrptDPA4DP):
         *args: Any,
         **kwargs: Any,
     ) -> None:
-        # Back-compat: checkpoints written before the knob was persisted lack
-        # the buffer; default to the fresh module's value (graph enabled)
-        # instead of failing the strict load.
+        # Checkpoints written before the knob was persisted lack the buffer;
+        # default to the fresh module's value (graph enabled) instead of failing
+        # strict loading.
         key = prefix + "graph_lower_disabled"
         if key not in state_dict:
             state_dict[key] = self.graph_lower_disabled.detach().clone()
@@ -422,29 +473,25 @@ class DescrptDPA4(DescrptDPA4DP):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
         self.version = float(self.version_tensor.item())
 
+    def train(self, mode: bool = True) -> "DescrptDPA4":
+        """Invalidate folded evaluation weights when returning to training mode."""
+        if mode:
+            from deepmd.dpmodel.descriptor.dpa4_nn.ffn import (
+                EquivariantFFN,
+            )
+
+            for module in self.modules():
+                if isinstance(module, EquivariantFFN):
+                    module._clear_folded_weights()
+        return super().train(mode)
+
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         return self.call(*args, **kwargs)
 
     def _forward_blocks(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-        """Run the interaction blocks under the pt_expt AMP policy.
-
-        This is the torch (pt_expt) implementation of the descriptor's
-        ``use_amp`` switch, mirroring the reference pt ``_compute_mode_ctx``:
-        bfloat16 autocast wraps only the interaction-block region, while the
-        geometry, edge cache, radial, env-seed, GIE and output FFN stages stay
-        in fp32 (or higher). The dpmodel base stores ``use_amp`` only as a
-        config flag and never autocasts (array-API has no autocast), so the
-        real automatic mixed precision lives here.
-
-        Training follows ``use_amp`` and evaluation follows ``DP_AMP_INFER``
-        (captured once at construction as ``use_amp_infer``). The two are
-        independent: mixed precision at inference is a throughput choice that
-        must not require a model to have been trained with it. ``x`` is the
-        node-feature tensor entering the blocks, and its device is the working
-        device.
-        """
-        enabled = self.use_amp if self.training else self.use_amp_infer
-        if enabled and x.device.type == "cuda":
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+        """Autocast interaction blocks while retaining geometry, seed and readout precision."""
+        dtype = resolve_amp_mode(self)
+        if dtype is not None and x.is_cuda:
+            with torch.autocast("cuda", dtype=dtype):
                 return super()._forward_blocks(x, *args, **kwargs)
         return super()._forward_blocks(x, *args, **kwargs)

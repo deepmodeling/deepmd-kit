@@ -25,6 +25,7 @@ from deepmd.dpmodel.atomic_model.inner_potential import (
     ELEMENT_TO_Z,
 )
 from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+    all_shapes_available,
     ef_op_available,
 )
 from deepmd.pt_expt.model.dp_linear_model import (
@@ -638,12 +639,15 @@ def test_children_reference_the_isolated_atoms_by_the_composition_preset() -> No
 
 def _compressed_config(bridged: bool) -> dict:
     """A float32 DPA4C model the fused operators can serve."""
+    # The degree-three CUDA scan has 64 channels in the preset build.
+    # Exercise the smaller custom profile where it is compiled.
+    channels = 64 if env.DEVICE.type == "cuda" and not all_shapes_available() else 16
     config = {
         "type_map": ["O", "H"],
         "descriptor": {
             "type": "dpa4c",
             "rcut": 3.0,
-            "channels": 16,
+            "channels": channels,
             "lmax": 3,
             "n_radial": 8,
             "radial_modes": 2,

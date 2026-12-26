@@ -5,6 +5,7 @@ import copy
 import dataclasses
 import functools
 import json
+import logging
 import math
 import os
 import pathlib
@@ -41,12 +42,15 @@ from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
     _reference_descriptor,
     _reference_forward,
     _table_lookup,
+    all_shapes_available,
     build_compression_artifacts,
     build_radial_table,
     contact_edges_input,
+    cuda_shape_available,
     descriptor_profile,
     dpa4c_graph_compress_energy_force,
     ensure_registered,
+    graph_operator_eligible,
     mega_eligible,
     op_available,
 )
@@ -59,6 +63,12 @@ _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or not op_available(),
     reason="CUDA and the compiled DPA4C operator are required",
 )
+
+
+def _require_cuda_shape(descriptor: DescrptDPA4C) -> None:
+    """Skip tests whose descriptor shape is omitted when DEEPMD_ENABLE_DPA4_ALL_SHAPES=OFF."""
+    if not cuda_shape_available(descriptor):
+        pytest.skip("requires a build with DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON")
 
 
 #: Element symbols of the two test types.
@@ -150,6 +160,7 @@ def _build_descriptor(
     if descriptor.contact_clamp is not None:
         _set_contact_edges(descriptor)
     _strengthen_mode_mixing(descriptor)
+    _require_cuda_shape(descriptor)
     return descriptor
 
 
@@ -494,11 +505,11 @@ def test_compressed_matches_uncompressed_descriptor(
         graph.edge_vec,
         *arguments,
     )
-    reference, _ = descriptor.call_graph(
+    reference = descriptor.call_graph(
         graph,
         atype,
         type_embedding=descriptor.type_embedding.call(),
-    )
+    ).invariant
     torch.testing.assert_close(compressed, reference, atol=3e-5, rtol=3e-5)
 
     cotangent = torch.linspace(
@@ -519,11 +530,11 @@ def test_compressed_matches_uncompressed_descriptor(
     )
     reference_edge = graph.edge_vec.detach().clone().requires_grad_(True)
     reference_graph = dataclasses.replace(graph, edge_vec=reference_edge)
-    reference_value, _ = descriptor.call_graph(
+    reference_value = descriptor.call_graph(
         reference_graph,
         atype,
         type_embedding=descriptor.type_embedding.call(),
-    )
+    ).invariant
     (reference_gradient,) = torch.autograd.grad(
         (reference_value * cotangent).sum(),
         reference_edge,
@@ -556,7 +567,7 @@ def test_output_calibration_matches_uncompressed_descriptor() -> None:
     )
     descriptor.set_stat_mean_and_stddev(mean, stddev)
     graph, atype = _build_graph(descriptor, canonical=False)
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     actual, _state = torch.ops.deepmd.dpa4c_graph_compress(
         graph.edge_vec,
         *_arguments(descriptor, graph, atype),
@@ -572,12 +583,12 @@ def test_descriptor_compression_routing_and_serialization(
 ) -> None:
     descriptor = _build_descriptor(channels)
     graph, atype = _build_graph(descriptor, canonical=False)
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     descriptor.enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual, _ = descriptor.call_graph(graph, atype)
+    actual = descriptor.call_graph(graph, atype).invariant
     restored = DescrptDPA4C.deserialize(descriptor.serialize()).cuda().eval()
-    restored_output, _ = restored.call_graph(graph, atype)
+    restored_output = restored.call_graph(graph, atype).invariant
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
     torch.testing.assert_close(restored_output, actual)
 
@@ -632,21 +643,21 @@ def test_compression_uses_immutable_type_snapshot(
     graph, atype = _build_graph(descriptor, canonical=False)
     descriptor.enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     alternative = descriptor.type_embedding.call().detach().clone() + 0.25
-    actual, _ = descriptor.call_graph(
+    actual = descriptor.call_graph(
         graph,
         atype,
         type_embedding=alternative,
-    )
+    ).invariant
     torch.testing.assert_close(actual, reference, atol=0.0, rtol=0.0)
 
     monkeypatch.setenv("DP_CUDA_INFER", "0")
-    portable, _ = descriptor.call_graph(
+    portable = descriptor.call_graph(
         graph,
         atype,
         type_embedding=alternative,
-    )
+    ).invariant
     assert not torch.allclose(portable, reference)
 
 
@@ -663,9 +674,9 @@ def test_post_compression_statistics_update_snapshot(
     descriptor.set_stat_mean_and_stddev(mean, stddev)
 
     monkeypatch.setenv("DP_CUDA_INFER", "0")
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual, _ = descriptor.call_graph(graph, atype)
+    actual = descriptor.call_graph(graph, atype).invariant
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
 
@@ -713,6 +724,7 @@ def _build_charge_descriptor(
             * 0.5
         )
     _strengthen_mode_mixing(descriptor)
+    _require_cuda_shape(descriptor)
     return descriptor
 
 
@@ -733,14 +745,14 @@ def test_charge_condition_folds_into_the_frozen_tables(
     """
     descriptor = _build_charge_descriptor(channels, radial_modes)
     graph, atype = _build_graph(descriptor, canonical=False)
-    reference, _ = descriptor.call_graph(
+    reference = descriptor.call_graph(
         graph,
         atype,
         charge_spin=torch.tensor([[2.0, 3.0]], device="cuda"),
-    )
+    ).invariant
     descriptor.enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual, _ = descriptor.call_graph(graph, atype)
+    actual = descriptor.call_graph(graph, atype).invariant
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
 
@@ -845,7 +857,7 @@ def test_supported_surface_parity(
 
     edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
     output, _state = torch.ops.deepmd.dpa4c_graph_compress(edge_vec, *arguments)
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     _assert_close_at_scale(output, reference, atol=3e-5, rtol=3e-5)
 
     cotangent = torch.linspace(
@@ -960,7 +972,7 @@ def test_slotted_scans_match_the_portable_equations(
 
     edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
     output, _state = torch.ops.deepmd.dpa4c_graph_compress(edge_vec, *arguments)
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     _assert_close_at_scale(output, reference, atol=3e-5, rtol=3e-5)
 
     cotangent = torch.linspace(
@@ -1030,7 +1042,7 @@ def test_wrong_mode_mixing_fails_the_comparisons(
 
     edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
     output, _ = torch.ops.deepmd.dpa4c_graph_compress(edge_vec, *perturbed)
-    reference, _ = descriptor.call_graph(graph, atype)
+    reference = descriptor.call_graph(graph, atype).invariant
     with pytest.raises(AssertionError):
         _assert_close_at_scale(output, reference, atol=3e-5, rtol=3e-5)
     cotangent = torch.linspace(
@@ -1658,9 +1670,9 @@ def test_generic_compression_restores_input_dtype(
     graph64 = dataclasses.replace(graph, edge_vec=graph.edge_vec.to(torch.float64))
     descriptor.enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "0")
-    reference, _ = descriptor.call_graph(graph64, atype)
+    reference = descriptor.call_graph(graph64, atype).invariant
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    actual, _ = descriptor.call_graph(graph64, atype)
+    actual = descriptor.call_graph(graph64, atype).invariant
     assert actual.dtype == graph64.edge_vec.dtype
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
@@ -2771,6 +2783,10 @@ def test_coscheduled_scans_match_the_reference(
     co-scheduled shape on any device. The comparison and its kernel trace run
     in a process of their own (`_run_in_process`).
     """
+    if not all_shapes_available():
+        pytest.skip(
+            "co-scheduled (128, lmax=2) test requires DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON"
+        )
     scans = _run_in_process(f"_device_filling_scans({single_type}, {spin})")
     assert scans
     # Blocks of more than the four independent rows of a slotted or a spin
@@ -3298,6 +3314,7 @@ def _build_spin_descriptor(
     with torch.no_grad():
         descriptor.spin.spin_gate.fill_(1.0)
     _strengthen_mode_mixing(descriptor)
+    _require_cuda_shape(descriptor)
     return descriptor
 
 
@@ -3427,11 +3444,11 @@ def test_spin_compressed_matches_portable(
     def run() -> tuple[torch.Tensor, ...]:
         moment = spin.detach().clone().requires_grad_(True)
         edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
-        output, _ = descriptor.call_graph(
+        output = descriptor.call_graph(
             dataclasses.replace(graph, edge_vec=edge_vec),
             atype,
             spin=moment,
-        )
+        ).invariant
         cotangent = torch.linspace(
             -0.7,
             1.3,
@@ -3541,9 +3558,9 @@ def test_spin_slotted_scans_match_the_portable_equations(
     def run() -> tuple[torch.Tensor, ...]:
         moment = spin.detach().clone().requires_grad_(True)
         edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
-        output, _ = descriptor.call_graph(
+        output = descriptor.call_graph(
             dataclasses.replace(graph, edge_vec=edge_vec), atype, spin=moment
-        )
+        ).invariant
         cotangent = torch.linspace(
             -0.7, 1.3, output.numel(), dtype=output.dtype, device=output.device
         ).reshape_as(output)
@@ -3704,7 +3721,7 @@ def test_spin_magnetic_force_splits_into_onsite_and_neighbour(
 
     def run() -> tuple[torch.Tensor, torch.Tensor]:
         moment = spin.detach().clone().requires_grad_(True)
-        output, _ = descriptor.call_graph(graph, atype, spin=moment)
+        output = descriptor.call_graph(graph, atype, spin=moment).invariant
         cotangent = torch.linspace(
             -0.7,
             1.3,
@@ -3758,11 +3775,11 @@ def test_spin_bond_family_couples_the_kernel_to_the_edge_direction(
     )
 
     def run(edge_vec: torch.Tensor, moment: torch.Tensor) -> torch.Tensor:
-        output, _ = descriptor.call_graph(
+        output = descriptor.call_graph(
             dataclasses.replace(graph, edge_vec=edge_vec),
             atype,
             spin=moment,
-        )
+        ).invariant
         return output
 
     portable = run(graph.edge_vec, spin)
@@ -3907,7 +3924,7 @@ def _single_route(choice: int) -> list[int]:
     return [ROUTE_TABLE_MAGIC, *fingerprint, 1, choice]
 
 
-def _fitting_kernels(call: Callable[[], Any]) -> list[str]:
+def _fitting_kernels(call: Callable[[], Any], *, frozen: bool = False) -> list[str]:
     """Return the kinds of the fitting kernels that ``call`` launches, sorted.
 
     A trace that records no CUDA kernel at all fails the check rather than
@@ -3927,6 +3944,8 @@ def _fitting_kernels(call: Callable[[], Any]) -> list[str]:
         if event.device_type == torch.autograd.DeviceType.CUDA
     ]
     assert names, "the profiler recorded no CUDA kernel"
+    if frozen:
+        assert not any("transpose_weights_kernel" in name for name in names)
     kinds = set()
     for name in names:
         if "fused_network_kernel" in name:
@@ -4151,7 +4170,9 @@ def test_a_fitting_route_table_routes_the_network() -> None:
     }
 
 
-def _route_model(compressed: bool = True) -> Any:
+def _route_model(
+    compressed: bool = True, *, n_blocks: int = 1, resnet_dt: bool = False
+) -> Any:
     """Return a DPA4C energy model whose fitting has a hidden width of 192."""
     from deepmd.pt_expt.model.get_model import (
         get_model,
@@ -4164,6 +4185,7 @@ def _route_model(compressed: bool = True) -> Any:
                 "descriptor": {
                     "type": "dpa4c",
                     "rcut": 4.0,
+                    "n_blocks": n_blocks,
                     "channels": 8,
                     "lmax": 2,
                     "n_radial": 8,
@@ -4175,7 +4197,7 @@ def _route_model(compressed: bool = True) -> Any:
                     "neuron": [192, 192, 192],
                     "activation_function": "silu",
                     "precision": "float32",
-                    "resnet_dt": False,
+                    "resnet_dt": resnet_dt,
                     "seed": 3,
                 },
             }
@@ -4268,7 +4290,9 @@ def _frozen_route_kernels(directory: str) -> dict[str, Any]:
         runner = aoti_load_package(archive)
         results[name] = {
             "literals": [None if v is None else [int(x) for x in v] for v in literals],
-            "kernels": _fitting_kernels(lambda runner=runner: runner(*inputs)),
+            "kernels": _fitting_kernels(
+                lambda runner=runner: runner(*inputs), frozen=True
+            ),
         }
     return results
 
@@ -4297,6 +4321,51 @@ def test_the_measured_routes_reach_the_frozen_program(tmp_path: pathlib.Path) ->
         },
         "rules": {"literals": [None], "kernels": ["fused"]},
     }
+
+
+@_GPU
+def test_canonical_freeze_autotune_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed benchmark preserves the default routes without hiding an unsupported fitting."""
+    from unittest.mock import (
+        Mock,
+    )
+
+    from deepmd.pt_expt.kernels import (
+        fitting_routes,
+    )
+    from deepmd.pt_expt.utils import (
+        env,
+        serialization,
+    )
+    from deepmd.pt_expt.utils.canonical_graph import (
+        CANONICAL_LOWER_KIND,
+    )
+
+    monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
+    monkeypatch.setattr(fitting_routes, "_ROUTE_TABLES", {})
+    tune = Mock(side_effect=RuntimeError("fitting benchmark unavailable"))
+    monkeypatch.setattr(fitting_routes, "_tune_network", tune)
+    model = _route_model()
+    _require_cuda_shape(model.get_descriptor())
+    with caplog.at_level(logging.WARNING, logger="deepmd.pt_expt.kernels.autotune"):
+        traced = serialization._trace_and_export(
+            {"model": model.serialize()}, lower_kind=CANONICAL_LOWER_KIND, aoti=True
+        )
+    tune.assert_called_once()
+    assert "graph_fitting_routes" in caplog.text
+    assert not fitting_routes._ROUTE_TABLES
+    assert traced.metadata["canonical_evaluator"] == "dpa4c"
+
+    unsupported = _route_model(n_blocks=2, resnet_dt=True)
+    with pytest.raises(ValueError, match="compact canonical operators"):
+        serialization._trace_and_export(
+            {"model": unsupported.serialize()},
+            lower_kind=CANONICAL_LOWER_KIND,
+            aoti=True,
+        )
+    tune.assert_called_once()
 
 
 @_GPU
@@ -4348,7 +4417,8 @@ def test_a_measured_table_names_only_its_departures_from_the_rules() -> None:
     )
 
     fitting = _route_fitting(_build_descriptor(8, 2, 0), 192)
-    ws = list(fitting_operator_arguments(fitting).weights)
+    network = fitting_operator_arguments(fitting)
+    ws = network.weights
     device = torch.device("cuda", torch.cuda.current_device())
     largest, block = fitting_routes.MAX_RUN_NODES, fitting_routes.BLOCK
     bands = [
@@ -4371,7 +4441,7 @@ def test_a_measured_table_names_only_its_departures_from_the_rules() -> None:
         return fitting_routes.PER_LAYER if start < node_count <= end else rule
 
     bounds, choices = fitting_routes._measure(
-        types.SimpleNamespace(device=device, winner=winner), ws, largest
+        types.SimpleNamespace(device=device, winner=winner), network, largest
     )
     probes = {1, *(size + d for size in (*bands, start, end) for d in (0, 1))}
     expected_choices = []
@@ -5205,11 +5275,11 @@ def test_further_blocks_match_the_uncompressed_model(
 
     def uncompressed(model: DescrptDPA4C) -> tuple[torch.Tensor, ...]:
         edge_vec = neighbor_graph.edge_vec.detach().clone().requires_grad_(True)
-        node_descriptor, _ = model.call_graph(
+        node_descriptor = model.call_graph(
             dataclasses.replace(neighbor_graph, edge_vec=edge_vec),
             atype,
             type_embedding=model.type_embedding.call(),
-        )
+        ).invariant
         atom_energy = fitting.call_graph(node_descriptor, atype)[fitting.var_name]
         (edge_gradient,) = torch.autograd.grad(atom_energy.sum(), edge_vec)
         force, atom_virial, virial, _ = edge_force_virial(
@@ -5656,7 +5726,7 @@ def test_exchange_spin_rotates_independently_and_matches_finite_difference(
 
     def evaluate(moment: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         moment = moment.detach().requires_grad_(True)
-        output, _ = descriptor.call_graph(graph, atype, spin=moment)
+        output = descriptor.call_graph(graph, atype, spin=moment).invariant
         return output, torch.autograd.grad(
             output[:, profile.spin_slice].double().sum(), moment
         )[0]
@@ -5702,9 +5772,9 @@ def test_native_certified_basis_preserves_descriptor_and_vjp(
     def evaluate() -> tuple[torch.Tensor, ...]:
         moment = spin.detach().clone().requires_grad_(True)
         edge = graph.edge_vec.detach().clone().requires_grad_(True)
-        output, _ = descriptor.call_graph(
+        output = descriptor.call_graph(
             dataclasses.replace(graph, edge_vec=edge), atype, spin=moment
-        )
+        ).invariant
         cotangent = torch.linspace(
             -0.7, 1.3, output.numel(), dtype=output.dtype, device=output.device
         ).reshape_as(output)
@@ -5765,11 +5835,11 @@ def test_compressed_operator_reads_the_measured_density_floor() -> None:
         graph.edge_vec,
         *arguments,
     )
-    reference, _ = descriptor.call_graph(
+    reference = descriptor.call_graph(
         graph,
         atype,
         type_embedding=descriptor.type_embedding.call(),
-    )
+    ).invariant
     torch.testing.assert_close(compressed, reference, atol=3e-5, rtol=3e-5)
     # A descriptor that silently kept the default floor would disagree.
     plain, _state = torch.ops.deepmd.dpa4c_graph_compress(
@@ -5777,3 +5847,116 @@ def test_compressed_operator_reads_the_measured_density_floor() -> None:
         *(*arguments[:-2], float(descriptor._DEGREE_NORM_FLOOR), arguments[-1]),
     )
     assert (compressed - plain).abs().max() > 1.0e-3
+
+
+@_GPU
+def test_selective_compilation_preset_union_and_fallback() -> None:
+    """Every official DPA4C preset is compiled regardless of DEEPMD_ENABLE_DPA4_ALL_SHAPES.
+
+    Extended non-preset shapes match ``all_shapes_available()`` in both
+    ``cuda_shape_available`` and ``graph_operator_eligible``, and a multi-block
+    extended model emits an actionable diagnostic mentioning
+    ``DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON`` when compiled without extended shapes.
+    """
+    from deepmd.pt_expt.model.get_model import (
+        get_model,
+    )
+    from deepmd.pt_expt.model.graph_lower import (
+        CanonicalStatus,
+        resolve_canonical_lower,
+    )
+    from deepmd.utils.model_preset import (
+        expand_model_preset,
+    )
+
+    preset_cases: list[tuple[str, bool]] = [
+        ("dpa4c-nano-v20260901", False),
+        ("dpa4c-mini-v20260901", True),
+        ("dpa4c-neo-v20260901", False),
+        ("dpa4c-air-v20260901", True),
+        ("dpa4c-plus-v20260901", False),
+        ("dpa4c-mini-duo-v20260911", False),
+        ("dpa4c-neo-duo-v20260911", True),
+        ("dpa4c-air-duo-v20261111", False),
+        ("dpa4c-plus-duo-v20261111", True),
+    ]
+    for preset, with_spin in preset_cases:
+        raw: dict[str, Any] = {
+            "preset": preset,
+            "type_map": ["Fe", "O"],
+            "descriptor": {"precision": "float32", "seed": 7},
+            "fitting_net": {"precision": "float32", "seed": 7},
+        }
+        if with_spin:
+            raw["spin"] = {"scheme": "native:orbit", "use_spin": [True, False]}
+        model = get_model(expand_model_preset(raw)).to("cpu").eval()
+        desc = model.atomic_model.fused_decomposition()[0].descriptor
+        assert mega_eligible(desc), (preset, with_spin)
+        assert cuda_shape_available(desc), (preset, with_spin)
+
+    ensure_registered()
+    shape_fn = torch.ops.deepmd.dpa4c_shape_compiled
+    for channels, lmax in ((8, 2), (32, 2), (64, 2), (64, 3), (128, 3)):
+        assert bool(shape_fn(channels, lmax, False, 0)) is True
+        assert bool(shape_fn(channels, lmax, False, 1)) is True
+        assert bool(shape_fn(channels, lmax, False, 2)) is True
+        assert bool(shape_fn(channels, lmax, False, 3)) is False
+        assert bool(shape_fn(channels, lmax, False, 4)) is False
+    for channels, lmax in ((32, 2), (64, 2), (64, 3), (128, 3)):
+        assert bool(shape_fn(channels, lmax, True, 0)) is True
+        assert bool(shape_fn(channels, lmax, True, 1)) is True
+
+    extended_enabled = all_shapes_available()
+    assert bool(shape_fn(16, 4, False, 0)) is extended_enabled
+    assert bool(shape_fn(16, 4, True, 0)) is extended_enabled
+    assert bool(shape_fn(8, 2, True, 0)) is extended_enabled
+    custom_single = DescrptDPA4C(
+        rcut=3.0,
+        ntypes=2,
+        channels=16,
+        lmax=4,
+        n_radial=8,
+        precision="float32",
+        seed=7,
+        type_map=["O", "H"],
+    )
+    assert mega_eligible(custom_single)
+    assert cuda_shape_available(custom_single) is extended_enabled
+    assert graph_operator_eligible(custom_single) is extended_enabled
+
+    custom_duo = (
+        get_model(
+            {
+                "type_map": ["O", "H"],
+                "descriptor": {
+                    "type": "dpa4c",
+                    "rcut": [3.0, 2.5],
+                    "n_blocks": 2,
+                    "channels": 16,
+                    "lmax": 4,
+                    "n_radial": 8,
+                    "precision": "float32",
+                    "seed": 7,
+                },
+                "fitting_net": {
+                    "type": "ener",
+                    "neuron": [32, 32],
+                    "activation_function": "silu",
+                    "resnet_dt": False,
+                    "precision": "float32",
+                    "seed": 7,
+                },
+            }
+        )
+        .to("cpu")
+        .eval()
+    )
+    route = resolve_canonical_lower(custom_duo, as_compressed=True)
+    if extended_enabled:
+        assert route.status is CanonicalStatus.SELECTED, route
+    else:
+        assert (
+            route.status is CanonicalStatus.REJECTED
+            and route.reason is not None
+            and "DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON" in route.reason
+        ), route

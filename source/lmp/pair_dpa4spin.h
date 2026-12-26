@@ -32,6 +32,7 @@ namespace deepmd_compat = deepmd::hpp;
 #include <string>
 #include <vector>
 
+#include "global_atom_count.h"
 #include "model_deviation.h"
 #include "pair.h"
 
@@ -72,6 +73,7 @@ class PairDPA4Spin : public Pair {
   // serve. The Kokkos variant chains through this method and then adds the
   // requirements of device residency.
   void init_style() override;
+  double memory_usage() override;
   double init_one(int, int) override;
   void compute(int, int) override;
   void* extract(const char*, int&) override;
@@ -96,11 +98,12 @@ class PairDPA4Spin : public Pair {
   // model deviation of the current step.
   void write_model_deviation();
 
-  // The first model of the ensemble, which drives the dynamics, and the
-  // others, evaluated at the steps that write the model deviation.
   std::vector<double> fparam, aparam;
   std::string frame_compute_id, frame_fix_id, atom_compute_id, atom_fix_id;
   int frame_fix_index = -1;
+  GlobalAtomCount global_atoms;
+  // The first model of the ensemble, which drives the dynamics, and the
+  // others, evaluated at the steps that write the model deviation.
   deepmd_compat::DeepSpin deep_spin;
   std::deque<deepmd_compat::DeepSpin> ensemble;
   ModelDeviation model_deviation;

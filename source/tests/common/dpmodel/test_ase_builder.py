@@ -189,7 +189,11 @@ class TestAseCarryAll(unittest.TestCase):
             compacted, kept = compact_nodes(graph, torch.ones(size, dtype=torch.bool))
             torch.testing.assert_close(compacted.n_node, counts)
             torch.testing.assert_close(kept, torch.arange(size))
-            torch.testing.assert_close(compacted.edge_index, graph.edge_index)
+            if size:
+                torch.testing.assert_close(compacted.edge_index, graph.edge_index)
+            else:
+                assert compacted.edge_index.shape == (2, 0)
+                assert compacted.edge_vec.shape == (0, 3)
             assert compacted.edge_mask.sum().item() == size
 
     def test_ase_all_empty_exclusions(self):

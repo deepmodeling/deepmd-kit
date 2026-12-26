@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "engine.h"
+
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/custom_class.h>
+
+#include <algorithm>
+
+#include "../cublaslt_train.h"
+#include "../cuda_device_profile.h"
+#include "batch.h"
+#include "ops.h"
+
+namespace deepmd::training {
+namespace {
+Inputs inputs(const Batch& batch,
+              TensorList weights,
+              TensorList buffers,
+              at::IntArrayRef config,
+              at::ArrayRef<double> constants,
+              at::IntArrayRef active) {
+  TORCH_CHECK(config.size() >= 8, "Incomplete CUDA training configuration");
+  TORCH_CHECK(
+      !(config[3] || config[4]) || batch.data[Charge].numel(),
+      "Electronic conditioning requires one charge and multiplicity per frame");
+  const int major = at::cuda::getCurrentDeviceProperties()->major;
+  TORCH_CHECK(
+      config[2] != int(Precision::BF16) || major >= 8,
+      "CUDA BF16 training requires CUDA compute capability 8.0 or higher");
+  TORCH_CHECK(
+      config[2] != int(Precision::FP16) || major >= 7,
+      "CUDA FP16 training requires CUDA compute capability 7.0 or higher");
+  Inputs args;
+  if (!active.empty()) {
+    args.first_active =
+        std::find(active.begin(), active.end(), 1) - active.begin();
+  }
+  args.weights.reserve(weights.size());
+  args.buffers.reserve(buffers.size());
+  args.integers = config.vec();
+  args.reals = constants.vec();
+  for (const auto& t : weights) {
+    check_tensor(t, batch.device);
+    auto width = t.dim() ? t.size(-1) : 1;
+    TORCH_CHECK(width > 0 && width <= INT_MAX, "Invalid weight width");
+    args.weights.push_back({t.data_ptr<float>(), nullptr, nullptr, nullptr,
+                            t.numel() / width, int(width)});
+  }
+  for (const auto& t : buffers) {
+    check_tensor(t, batch.device);
+    switch (t.scalar_type()) {
+      case at::kFloat:
+        args.buffers.push_back({t.const_data_ptr<float>(), t.numel()});
+        break;
+      case at::kDouble:
+        args.buffers.push_back({t.const_data_ptr<double>(), t.numel()});
+        break;
+      case at::kBool:
+        args.buffers.push_back({t.const_data_ptr<bool>(), t.numel()});
+        break;
+      case at::kLong:
+        args.buffers.push_back({t.const_data_ptr<Index>(), t.numel()});
+        break;
+      default:
+        TORCH_CHECK(false, "Unsupported training buffer dtype ",
+                    t.scalar_type());
+    }
+  }
+  return args;
+}
+
+template <class T>
+const T* seed_ptr(const Optional& tensor, const Batch& b, Index size) {
+  if (!tensor) {
+    return nullptr;
+  }
+  check_tensor(*tensor, b.device);
+  TORCH_CHECK(tensor->numel() == size, "Invalid cotangent extent");
+  return tensor->const_data_ptr<T>();
+}
+
+using PhysicalOutput =
+    std::tuple<Tensor, Optional, Optional, Optional, Tensor, Tensor>;
+using ValueOutput = std::tuple<Tensor, Optional, Optional, Tensor, Tensor>;
+
+struct Request {
+  const Batch& batch;
+  TensorList weights, buffers;
+  at::IntArrayRef config;
+  at::ArrayRef<double> constants;
+  Program::Builder build;
+  bool save, tf32;
+};
+
+struct Pullback {
+  at::IntArrayRef active;
+  const Tensor &tape, &csr;
+  const Optional &output, &force, &virial, &force_mag;
+
+  Pass pass() const {
+    return force || virial || force_mag ? Pass::Pullback : Pass::Reverse;
+  }
+};
+
+// One traversal owns its working set until the physical or mixed adjoint
+// is complete. Only the CSR and compact activation tape survive a forward.
+class Execution {
+ public:
+  Execution(const Request& request, const Pullback* reverse, bool coupled)
+      : stream(at::cuda::getCurrentCUDAStream(request.batch.device.index())),
+        csr_(reverse ? reverse->csr
+                     : at::empty({request.batch.csr_size()},
+                                 request.batch.data[Type].options())),
+        p(request.batch.graph(csr_),
+          inputs(request.batch,
+                 request.weights,
+                 request.buffers,
+                 request.config,
+                 request.constants,
+                 reverse ? reverse->active : at::IntArrayRef{}),
+          reverse ? reverse->pass() : Pass::Forward,
+          request.build,
+          coupled) {
+    const Batch& b = request.batch;
+    const Index bytes = p.tape_bytes();
+    tape_ = reverse ? reverse->tape : b.allocate(request.save ? bytes : 0);
+    const bool retained = tape_.numel() != 0;
+    // A split reduction stores one FP32 matrix per partition. A small
+    // node batch supplies fewer independent reductions than a long one.
+    // All contractions and tuning trials reuse this common upper budget.
+    const size_t partitions = std::min<Index>(1 + b.real / 256, 16);
+    run_.workspace_bytes = 128u << 10;
+    for (const auto& w : request.weights) {
+      while (run_.workspace_bytes < kLtWorkspaceBytes &&
+             size_t(w.numel()) >
+                 run_.workspace_bytes / (partitions * sizeof(float))) {
+        run_.workspace_bytes *= 2;
+      }
+      if (run_.workspace_bytes == kLtWorkspaceBytes) {
+        break;
+      }
+    }
+    const bool suspend = coupled && p.physical();
+    std::vector<float*> gradients;
+    if (reverse) {
+      check_tensor(tape_, b.device);
+      TORCH_CHECK(tape_.scalar_type() == at::kByte && tape_.numel() == bytes,
+                  "Inconsistent activation tape");
+      TORCH_CHECK(reverse->active.size() == request.weights.size(),
+                  "Invalid CUDA training gradient mask");
+      TORCH_CHECK(
+          (!reverse->force || (p.cfg.fields & Config::force)) &&
+              (!reverse->virial || (p.cfg.fields & Config::virial)) &&
+              (!reverse->force_mag || (p.cfg.fields & Config::force_mag)),
+          "The requested cotangent has no matching physical output");
+      if (!suspend) {
+        gradients = allocate_gradients(b, request.weights, reverse->active);
+      }
+      seed_ = {seed_ptr<double>(reverse->force, b, b.real * 3),
+               seed_ptr<double>(reverse->virial, b, b.frame_count() * 9),
+               output_seed(reverse->output, b, {b.n, p.output->width}),
+               seed_ptr<double>(reverse->force_mag, b, b.real * 3)};
+    }
+    const Pass pass = p.pass;
+    const bool forward = pass == Pass::Forward;
+    // All offsets are known before launching any model work. Only the
+    // short-lived edge operands compete with the allocator's free space.
+    if (!retained) {
+      temporary_ = b.allocate(bytes);
+    }
+    WorkspaceArena saved(retained ? tape_.data_ptr() : temporary_.data_ptr(),
+                         bytes);
+    const auto* index =
+        forward ? b.data[Endpoints].const_data_ptr<Index>() : nullptr;
+    const Index sort = forward ? build_csr(p.graph, index, nullptr, stream) : 0;
+    const Index limit =
+        at::cuda::getCurrentDeviceProperties()->totalGlobalMem / 32;
+    auto prepare = [&](bool retain) {
+      WorkspaceArena scratch, sweep;
+      if (p.cfg.precision == Precision::FP16 && !p.value_only()) {
+        scale_ = scratch.take<Exponents>(1);
+      }
+      header(suspend ? sweep : scratch);
+      saved.rewind(0);
+      p.retain_edges(retain);
+      p.allocate(scratch, saved, limit, sweep.peak());
+      if (retain && !can_retain(b.device.index(), scratch.peak())) {
+        return false;
+      }
+      const auto& offsets = p.workspace_offsets();
+      std::vector<char*> bases;
+      const size_t workspace = suspend ? offsets.size() - 2 : 0;
+      for (size_t i = 1; i < offsets.size(); ++i) {
+        const Index bytes = offsets[i] - offsets[i - 1];
+        scratch_.push_back(
+            b.allocate(i - 1 == workspace ? std::max(bytes, sort) : bytes));
+        bases.push_back(reinterpret_cast<char*>(scratch_.back().data_ptr()));
+      }
+      p.bind(bases, gradients);
+      WorkspaceArena stable(bases[0], offsets[1]);
+      if (scale_) {
+        scale_ = stable.take<Exponents>(1);
+      }
+      if (suspend) {
+        sweep_bytes_ = offsets.back() - offsets[workspace];
+        WorkspaceArena local(bases[workspace], sweep_bytes_);
+        header(local);
+      } else {
+        header(stable);
+      }
+      return true;
+    };
+    bool prepared = false;
+    if (p.physical() && pass != Pass::Reverse) {
+      try {
+        prepared = prepare(true);
+      } catch (const c10::OutOfMemoryError&) {
+        // Allocator fragmentation or a process limit can invalidate the
+        // free-space estimate before any model work has been submitted.
+        scratch_.clear();
+      }
+    }
+    if (!prepared) {
+      prepare(false);
+    }
+    run_.pass = pass;
+    run_.stream = stream;
+    // In FP16 mode the seed and radial maps need the full FP32 mantissa.
+    // Their shared rounding error enters every term of the virial trace.
+    run_.tf32 = request.tf32 && p.cfg.precision != Precision::FP16;
+    run_.device = b.device.index();
+    run_.handle = current_lt_handle();
+    if (forward) {
+      build_csr(p.graph, index,
+                (suspend ? scratch_.back() : scratch_.front()).data_ptr(),
+                stream);
+    }
+    if (!p.value_only()) {
+      p.clear_adjoint(stream);
+    }
+    seed_.scale = scale_;
+    seed_.explicit_geometry = coupled;
+    initialize(p, b.data[Vector].const_data_ptr<double>(), seed_,
+               b.frame_count(), stream);
+    p.evaluate(run_);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (suspend) {
+      scratch_.pop_back();
+    }
+  }
+
+  bool backward() const { return p.pass != Pass::Forward; }
+
+  void resume(const Batch& b, TensorList weights, at::IntArrayRef active) {
+    scratch_.push_back(b.allocate(sweep_bytes_));
+    WorkspaceArena arena(scratch_.back().data_ptr(), sweep_bytes_);
+    header(arena);
+    p.resume(arena, active.empty() ? std::vector<float*>{}
+                                   : allocate_gradients(b, weights, active));
+  }
+
+  std::pair<Tensor, Optional> features(const Batch& b) const {
+    auto read = [&](const Field& field) {
+      if (p.pass == Pass::Forward) {
+        return matrix(field, b.real);
+      }
+      auto output = at::empty({b.real, field.width}, b.data[Weight].options());
+      feature_tangent(field, b.real, output.data_ptr<float>(), scale_, stream);
+      return output;
+    };
+    auto descriptor = read(*p.descriptor);
+    Optional l1;
+    if (p.l1) {
+      l1 = read(*p.l1).view({b.real, 3, p.l1->width / 3});
+    }
+    return {descriptor, l1};
+  }
+
+  ValueOutput values(const Batch& b, bool export_descriptor) {
+    TORCH_CHECK(p.value_only(), "Expected a value-only forward traversal");
+    Optional descriptor, l1;
+    if (export_descriptor) {
+      std::tie(descriptor, l1) = features(b);
+    }
+    return {matrix(*p.output, b.n), descriptor, l1, tape_, saved_csr(b)};
+  }
+
+  std::pair<Optional, Optional> tangents(const Batch& b) const {
+    if (p.pass == Pass::Reverse) {
+      return {};
+    }
+    return features(b);
+  }
+
+  PhysicalOutput physical(const Batch& b,
+                          const Optional& descriptor,
+                          const Optional& l1) {
+    TORCH_CHECK(p.pass == Pass::Forward && p.physical(),
+                "Expected a physical forward traversal");
+    reverse(b, descriptor, l1);
+    const auto& vector = b.data[Vector];
+    Optional force, virial, force_mag;
+    if (p.cfg.fields & Config::force) {
+      force = at::empty({b.real, 3}, vector.options());
+    }
+    if (p.cfg.fields & Config::virial) {
+      virial = at::zeros({b.frame_count(), 9}, vector.options());
+    }
+    if (p.cfg.fields & Config::force_mag) {
+      force_mag = at::empty({b.real, 3}, vector.options());
+    }
+    scatter(p, vector.const_data_ptr<double>(),
+            {force ? force->data_ptr<double>() : nullptr,
+             virial ? virial->data_ptr<double>() : nullptr,
+             force_mag ? force_mag->data_ptr<double>() : nullptr, scale_},
+            stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {
+        matrix(*p.output, b.n), force, virial, force_mag, tape_, saved_csr(b)};
+  }
+
+  std::vector<Tensor> pullback(const Batch& b,
+                               const Optional& descriptor,
+                               const Optional& l1) {
+    TORCH_CHECK(p.pass != Pass::Forward, "Expected a parameter traversal");
+    reverse(b, descriptor, l1);
+    if (scale_ && slab_.numel()) {
+      restore_gradients(slab_.data_ptr<float>(), slab_.numel(), scale_, stream);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return std::move(result_);
+  }
+
+  const cudaStream_t stream;
+
+ private:
+  Tensor csr_;
+  Program p;
+  Tensor tape_, temporary_, slab_;
+  std::vector<Tensor> scratch_, result_;
+  Run run_{};
+  Seeds seed_{};
+  Exponents* scale_ = nullptr;
+  Index sweep_bytes_ = 0;
+
+  // Outputs alias their immutable tape planes. Without a retained tape a
+  // compact result prevents a read-only consumer from pinning the workspace.
+  Tensor matrix(const Field& field, Index rows) const {
+    const auto& saved = tape_.numel() ? tape_ : temporary_;
+    if (!rows) {
+      return at::empty({0, field.width}, saved.options().dtype(at::kFloat));
+    }
+    const Index start =
+        reinterpret_cast<char*>(field.v) - static_cast<char*>(saved.data_ptr());
+    auto result = saved.narrow(0, start, rows * field.width * sizeof(float))
+                      .view(at::kFloat)
+                      .view({rows, field.width});
+    return tape_.numel() ? result : result.clone();
+  }
+
+  Tensor saved_csr(const Batch& b) const {
+    return tape_.numel() ? csr_ : at::empty({0}, b.data[Type].options());
+  }
+
+  static const float* output_seed(const Optional& tensor,
+                                  const Batch& b,
+                                  at::IntArrayRef shape) {
+    if (!tensor) {
+      return nullptr;
+    }
+    TORCH_CHECK(tensor->sizes() == shape,
+                "Expected a CUDA training cotangent of shape ", shape, ", got ",
+                tensor->sizes());
+    check_tensor(*tensor, b.device);
+    return tensor->const_data_ptr<float>();
+  }
+
+  void reverse(const Batch& b, const Optional& descriptor, const Optional& l1) {
+    TORCH_CHECK(!l1 || p.l1,
+                "An l=1 cotangent requires Cartesian node features");
+    const auto* scalar =
+        descriptor ? output_seed(descriptor, b, {b.real, p.descriptor->width})
+                   : nullptr;
+    const auto* vector =
+        l1 ? output_seed(l1, b, {b.real, 3, p.l1->width / 3}) : nullptr;
+    seed_output(p, b.data[Weight].const_data_ptr<float>(), seed_, scalar,
+                vector, stream);
+    p.reverse(run_);
+  }
+
+  std::vector<float*> allocate_gradients(const Batch& b,
+                                         TensorList weights,
+                                         at::IntArrayRef active) {
+    // All parameter gradients share a stream-owned allocation. Aligned
+    // slices preserve the contraction layouts and require one zero fill.
+    WorkspaceArena layout;
+    for (size_t i = 0; i < weights.size(); ++i) {
+      if (active[i]) {
+        layout.take<float>(weights[i].numel());
+      }
+    }
+    slab_ = at::zeros({layout.peak() / Index(sizeof(float))},
+                      b.data[Weight].options());
+    std::vector<float*> gradients(weights.size());
+    WorkspaceArena storage(slab_.data_ptr(), layout.peak());
+    for (size_t i = 0; i < weights.size(); ++i) {
+      if (active[i]) {
+        Index count = weights[i].numel();
+        Index offset = storage.mark() / sizeof(float);
+        gradients[i] = storage.take<float>(count);
+        result_.push_back(
+            slab_.narrow(0, offset, count).view(weights[i].sizes()));
+      }
+    }
+
+    return gradients;
+  }
+
+  void header(WorkspaceArena& arena) {
+    run_.workspace = arena.take<char>(run_.workspace_bytes);
+    run_.operands = arena.take<float>((p.operand_size() + 1) / 2 + 16);
+    run_.scratch = arena.take<float>(p.scratch_size());
+  }
+
+  bool can_retain(int device, Index needed) const {
+    cudaStreamCaptureStatus status;
+    check_cuda(cudaStreamIsCapturing(stream, &status));
+    if (status != cudaStreamCaptureStatusNone) {
+      return false;
+    }
+    const auto stats = c10::cuda::CUDACachingAllocator::getDeviceStats(device);
+    const Index reusable = std::max<Index>(
+        0, stats.reserved_bytes[0].current - stats.active_bytes[0].current);
+    // The margin covers rounding to an allocation class and concurrent streams.
+    if (reusable * 8 / 10 >= needed) {
+      return true;
+    }
+    size_t free;
+    check_cuda(deepmd::available_memory(free));
+    return (Index(free) + reusable) * 8 / 10 >= needed;
+  }
+};
+
+// The independently differentiated long-range graph runs between the two
+// sweeps. A continuation owns every tensor referenced by the suspended
+// program and releases the scratch allocation as soon as the sweep ends.
+class Coupling : public torch::CustomClassHolder {
+ public:
+  Coupling(const Request& request, const Pullback* reverse)
+      : execution(std::in_place, request, reverse, true) {
+    const auto graph = request.batch.data;
+    retained_.reserve(graph.size() + request.weights.size() +
+                      request.buffers.size() + 1);
+    for (auto list : {graph, request.weights, request.buffers}) {
+      retained_.insert(retained_.end(), list.begin(), list.end());
+    }
+    if (reverse) {
+      active_ = reverse->active.vec();
+    }
+    if (reverse && reverse->output) {
+      retained_.push_back(*reverse->output);
+    }
+  }
+
+  PhysicalOutput physical(const Optional& descriptor, const Optional& l1) {
+    return resume(&Execution::physical, descriptor, l1);
+  }
+
+  std::vector<Tensor> pullback(const Optional& descriptor, const Optional& l1) {
+    return resume(&Execution::pullback, descriptor, l1);
+  }
+
+  std::optional<Execution> execution;
+
+ private:
+  std::vector<Tensor> retained_;
+  std::vector<Index> active_;
+
+  template <class Output>
+  Output resume(Output (Execution::*finish)(const Batch&,
+                                            const Optional&,
+                                            const Optional&),
+                const Optional& descriptor,
+                const Optional& l1) {
+    TORCH_CHECK(execution,
+                "A CUDA training continuation is consumable only once");
+    const auto extent = execution->backward() ? Saved : Size;
+    const Batch b(TensorList(retained_.data(), extent), extent);
+    const c10::cuda::CUDAGuard guard(b.device);
+    TORCH_CHECK(
+        at::cuda::getCurrentCUDAStream(b.device.index()).stream() ==
+            execution->stream,
+        "A CUDA training continuation must resume on its original stream");
+    execution->resume(b, TensorList(retained_.data() + extent, active_.size()),
+                      active_);
+    Output result = ((*execution).*finish)(b, descriptor, l1);
+    execution.reset();
+    retained_.clear();
+    return result;
+  }
+};
+
+template <bool Coupled>
+struct ForwardOp {
+  Program::Builder build;
+
+  auto operator()(TensorList data,
+                  TensorList weights,
+                  TensorList buffers,
+                  at::IntArrayRef config,
+                  at::ArrayRef<double> constants,
+                  bool save,
+                  bool tf32) const {
+    const Batch b(data);
+    const c10::cuda::CUDAGuard guard(b.device);
+    const Request request{b,         weights, buffers, config,
+                          constants, build,   save,    tf32};
+    if constexpr (Coupled) {
+      auto session = c10::make_intrusive<Coupling>(request, nullptr);
+      auto [descriptor, l1] = session->execution->features(b);
+      return std::make_tuple(descriptor, l1, session);
+    } else {
+      return Execution(request, nullptr, false).physical(b, {}, {});
+    }
+  }
+};
+
+template <bool Coupled>
+struct BackwardOp {
+  Program::Builder build;
+
+  auto operator()(TensorList data,
+                  TensorList weights,
+                  TensorList buffers,
+                  at::IntArrayRef config,
+                  at::ArrayRef<double> constants,
+                  bool tf32,
+                  at::IntArrayRef active,
+                  const Tensor& tape,
+                  const Tensor& csr,
+                  const Optional& atom,
+                  const Optional& force,
+                  const Optional& virial,
+                  const Optional& force_mag) const {
+    const Batch b(data, Saved);
+    const c10::cuda::CUDAGuard guard(b.device);
+    const Request request{b,         weights, buffers, config,
+                          constants, build,   true,    tf32};
+    const Pullback reverse{active, tape, csr, atom, force, virial, force_mag};
+    if constexpr (Coupled) {
+      auto session = c10::make_intrusive<Coupling>(request, &reverse);
+      auto [descriptor, l1] = session->execution->tangents(b);
+      return std::make_tuple(descriptor, l1, session);
+    } else {
+      return Execution(request, &reverse, false).pullback(b, {}, {});
+    }
+  }
+};
+
+struct ValueForward {
+  Program::Builder build;
+
+  ValueOutput operator()(TensorList data,
+                         TensorList weights,
+                         TensorList buffers,
+                         at::IntArrayRef config,
+                         at::ArrayRef<double> constants,
+                         bool save,
+                         bool tf32,
+                         bool export_descriptor) const {
+    const Batch b(data);
+    const c10::cuda::CUDAGuard guard(b.device);
+    const Request request{b,         weights, buffers, config,
+                          constants, build,   save,    tf32};
+    return Execution(request, nullptr, export_descriptor)
+        .values(b, export_descriptor);
+  }
+};
+
+struct ValueBackward {
+  Program::Builder build;
+
+  std::vector<Tensor> operator()(TensorList data,
+                                 TensorList weights,
+                                 TensorList buffers,
+                                 at::IntArrayRef config,
+                                 at::ArrayRef<double> constants,
+                                 bool tf32,
+                                 at::IntArrayRef active,
+                                 const Tensor& tape,
+                                 const Tensor& csr,
+                                 const Optional& output,
+                                 const Optional& descriptor,
+                                 const Optional& l1,
+                                 bool coupled) const {
+    TORCH_CHECK(config.size() >= 8 && !config[6],
+                "A CUDA value pullback requires a value-only configuration");
+    TORCH_CHECK(coupled || (!descriptor && !l1),
+                "Feature cotangents require a coupled CUDA traversal");
+    const Batch b(data, Saved);
+    const c10::cuda::CUDAGuard guard(b.device);
+    const Request request{b,         weights, buffers, config,
+                          constants, build,   true,    tf32};
+    const Pullback reverse{active, tape, csr, output, {}, {}, {}};
+    return Execution(request, &reverse, coupled).pullback(b, descriptor, l1);
+  }
+};
+
+}  // namespace
+
+void register_model(torch::Library& library, Program::Builder build) {
+  static auto coupling = torch::class_<Coupling>("deepmd_train", "Coupling")
+                             .def("physical", &Coupling::physical)
+                             .def("pullback", &Coupling::pullback);
+  library.def("value_fwd", torch::dispatch(c10::kCUDA, ValueForward{build}));
+  library.def("value_bwd", torch::dispatch(c10::kCUDA, ValueBackward{build}));
+  library.def("energy_force_fwd",
+              torch::dispatch(c10::kCUDA, ForwardOp<false>{build}));
+  library.def("energy_force_bwd",
+              torch::dispatch(c10::kCUDA, BackwardOp<false>{build}));
+  library.def("coupled_fwd",
+              torch::dispatch(c10::kCUDA, ForwardOp<true>{build}));
+  library.def("coupled_bwd",
+              torch::dispatch(c10::kCUDA, BackwardOp<true>{build}));
+}
+
+}  // namespace deepmd::training

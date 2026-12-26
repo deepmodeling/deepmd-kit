@@ -123,7 +123,8 @@ class TestDpa1GraphRouting(unittest.TestCase):
         def run(fn):
             ev = graph.edge_vec.detach().clone().requires_grad_(True)
             g = dataclasses.replace(graph, edge_vec=ev)
-            grrg, rot = fn(g)
+            features = fn(g)
+            grrg, rot = features.invariant, features.rot_mat
             (gvec,) = torch.autograd.grad(grrg.sum(), ev)
             return grrg.detach(), rot.detach(), gvec.detach()
 
@@ -261,7 +262,7 @@ class TestDpa1GraphRouting(unittest.TestCase):
             os.environ["DP_TRITON_INFER"] = level
             ev = graph.edge_vec.detach().clone().requires_grad_(True)
             g = dataclasses.replace(graph, edge_vec=ev)
-            grrg, _ = des.call_graph(g, atype_local, type_embedding=tebd)
+            grrg = des.call_graph(g, atype_local, type_embedding=tebd).invariant
             (gvec,) = torch.autograd.grad(grrg.sum(), ev)
             return grrg.detach(), gvec.detach()
 
@@ -475,11 +476,11 @@ class TestDpa1TritonExcludeTypesRouting(unittest.TestCase):
         des._call_graph_triton = forbidden_triton
         tebd = des.type_embedding.call()
         graph, atype_local = self._graph(des)
-        grrg, _rot = des.call_graph(graph, atype_local, type_embedding=tebd)
+        grrg = des.call_graph(graph, atype_local, type_embedding=tebd).invariant
         # the reference path applied apply_pair_exclusion
-        ref, _rot_ref = DescrptDPA1DP.call_graph(
+        ref = DescrptDPA1DP.call_graph(
             des, graph, atype_local, type_embedding=tebd
-        )
+        ).invariant
         torch.testing.assert_close(grrg, ref, atol=0.0, rtol=0.0)
 
     def test_graph_dispatch_no_exclusions_takes_triton(self) -> None:

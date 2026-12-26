@@ -384,7 +384,12 @@ register_dpmodel_mapping(
 @flax_module
 class DescrptDPA4(DescrptDPA4DP):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        from deepmd.dpmodel.descriptor.dpa4 import (
+            reject_pt_expt_only_dpa4_options,
+        )
+
         reject_moe(kwargs, "DPA4 descriptor")
+        reject_pt_expt_only_dpa4_options(kwargs)
         super().__init__(*args, **kwargs)
         self.deterministic = True
         rng_seed = int(np.random.SeedSequence(self.seed).generate_state(1)[0])
@@ -445,11 +450,9 @@ class DescrptDPA4(DescrptDPA4DP):
     def _forward_blocks(
         self,
         x: jax.Array,
-        edge_cache: Any,
-        radial_feat_per_block: list[jax.Array],
-        comm_dict: dict[str, jax.Array] | None = None,
-        unit_routes: list[Any] | None = None,
-    ) -> jax.Array:
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
         """Use BF16 multiplicands with FP32 training activations.
 
         Master parameters retain their declared precision. Normalization
@@ -463,17 +466,5 @@ class DescrptDPA4(DescrptDPA4DP):
         enabled = self.use_amp_infer if self.deterministic else self.use_amp
         if enabled and x.dtype == jnp.float32:
             with autocast_matmul(fp32_output=not self.deterministic):
-                return super()._forward_blocks(
-                    x,
-                    edge_cache,
-                    radial_feat_per_block,
-                    comm_dict=comm_dict,
-                    unit_routes=unit_routes,
-                )
-        return super()._forward_blocks(
-            x,
-            edge_cache,
-            radial_feat_per_block,
-            comm_dict=comm_dict,
-            unit_routes=unit_routes,
-        )
+                return super()._forward_blocks(x, *args, **kwargs)
+        return super()._forward_blocks(x, *args, **kwargs)

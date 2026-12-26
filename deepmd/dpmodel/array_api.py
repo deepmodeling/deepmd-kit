@@ -127,6 +127,16 @@ def xp_take_along_axis(arr: Array, indices: Array, axis: int) -> Array:
     return xp_swapaxes(out, axis, -1)
 
 
+def xp_complex_from_parts(real: Array, imag: Array) -> Array:
+    """Construct a complex array while keeping both real inputs differentiable."""
+    xp = array_api_compat.array_namespace(real, imag)
+    if array_api_compat.is_torch_array(real):
+        # A complex Python scalar in a traced product breaks double backward
+        # in Inductor. The native constructor keeps both operands real.
+        return xp.complex(real, imag)
+    return real + 1j * imag
+
+
 def xp_matmul(left: Array, right: Array) -> Array:
     """Multiply matrices using the backend's active precision policy."""
     xp = array_api_compat.array_namespace(left, right)

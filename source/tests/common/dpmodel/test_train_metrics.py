@@ -8,6 +8,7 @@ import pytest
 
 from deepmd.dpmodel.train.metrics import (
     TrainingMetricAccumulator,
+    ValidationMetricAccumulator,
 )
 
 
@@ -58,3 +59,20 @@ def test_unknown_metric_does_not_partially_update_the_window() -> None:
     with pytest.raises(ValueError, match=r"Undeclared display metrics.*mae"):
         accumulator.add("task", {"rmse": 1.0, "mae": 2.0})
     assert accumulator.count("task") == 0
+
+
+@pytest.mark.parametrize("metric", ["rmse_h", "rmse_hvp"])
+def test_validation_weights_physical_atoms_and_valid_frames(metric: str) -> None:
+    """Unequal batches distinguish frame-pooled RMSE from per-atom averages."""
+    metrics = ValidationMetricAccumulator()
+    metrics.add(
+        {"mae_e": 10.0, metric: 2.0},
+        {"atype": np.array([[0, 1, -1], [2, 2, -1]])},
+        atom_mask=np.array([[1, 1, 0], [0, 0, 0]]),
+    )
+    metrics.add(
+        {"mae_e": 20.0, metric: 4.0},
+        {"atype": np.zeros(6, dtype=int), "n_node": np.array([2, 3, 1])},
+        frame_mask=np.array([True, True, False]),
+    )
+    assert metrics.average() == {"mae_e": 16.0, metric: math.sqrt(12.0)}

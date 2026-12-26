@@ -6,9 +6,16 @@ from typing import (
     TYPE_CHECKING,
 )
 
+import torch
+
 from deepmd.pt_expt.utils.serialization import (
+    compressed_export_unsupported_reason,
+    deserialize_export_model,
     deserialize_to_file,
     serialize_from_file,
+)
+from deepmd.utils.bibliography import (
+    log_citations,
 )
 
 if TYPE_CHECKING:
@@ -17,6 +24,28 @@ if TYPE_CHECKING:
     )
 
 log = logging.getLogger(__name__)
+
+
+def can_auto_compress(model: "BaseModel") -> bool:
+    """Select stat-free compression only when both snapshot and export are supported."""
+    if model.compression_needs_min_nbor_dist():
+        return False
+    parts = model.atomic_model.fused_decomposition()
+    if parts is None or parts[0] is None or parts[0].requires_l1():
+        return False
+    # A descriptor without a statistics pass need not implement compression.
+    descriptor = parts[0].descriptor
+    check = getattr(descriptor, "auto_compression_ineligibility_reason", None)
+    if check is None or getattr(descriptor, "compress", False):
+        return False
+    reason = compressed_export_unsupported_reason(model) or check()
+    if reason is not None:
+        log.warning(
+            "Automatic compression is unavailable: %s Freezing without compression.",
+            reason,
+        )
+        return False
+    return True
 
 
 def _read_saved_min_nbor_dist(
@@ -115,18 +144,14 @@ def enable_compression(
         warning, for a model that tabulates over an analytically bounded
         domain.
     """
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-
     model_dict = serialize_from_file(input_file)
-    model = BaseModel.deserialize(model_dict["model"])
+    model = deserialize_export_model(model_dict["model"])
     saved_min_nbor_dist, source = _read_saved_min_nbor_dist(model, model_dict)
     if saved_min_nbor_dist is not None and not recompute_min_nbor_dist:
         log.info(
             f"Minimal neighbor distance read from {source}: {saved_min_nbor_dist:f}"
         )
-    compress_model(
+    keys = compress_model(
         model,
         output,
         stride=stride,
@@ -137,6 +162,7 @@ def enable_compression(
         model_def_script=model_dict.get("model_def_script"),
         recompute_min_nbor_dist=recompute_min_nbor_dist,
     )
+    log_citations(keys)
 
 
 def compress_model(
@@ -151,7 +177,7 @@ def compress_model(
     model_def_script: dict | None = None,
     with_comm: bool = True,
     recompute_min_nbor_dist: bool = False,
-) -> None:
+) -> list[str]:
     """Compress a loaded model and export its inference artifact.
 
     Parameters
@@ -180,6 +206,11 @@ def compress_model(
         Requires ``training_script``. Only applies to a model whose
         compression consumes the statistic; it is ignored, with a warning,
         for one that tabulates over an analytically bounded domain.
+
+    Returns
+    -------
+    list[str]
+        Method citation keys of the compressed model.
     """
     # === Step 1. Resolve the domain required by the compression tables. ===
     # Branch on whether compression consumes the statistic: measuring it is a
@@ -243,7 +274,8 @@ def compress_model(
     # The vacuum reference must be resolved before a charge-conditioned
     # descriptor specializes its tables to the deployment charge state.
     model.eval()
-    model.fold_vacuum_reference()
+    with torch.no_grad():
+        model.fold_vacuum_reference()
     uncompressed_model_dict = model.serialize()
     from deepmd.pt_expt.utils.tabulate_ops import (
         ensure_fake_registered,
@@ -273,15 +305,15 @@ def compress_model(
     # ``model.json`` so ``deserialize()`` restores the compression state for the
     # Python inference path.
     from deepmd.pt_expt.model.graph_lower import (
-        model_uses_graph_lower,
+        model_exports_graph_lower,
     )
 
     # Only a measured distance is metadata; a model that never measured one
     # leaves the field out rather than carrying a placeholder.
     measured = {} if min_nbor_dist is None else {"min_nbor_dist": float(min_nbor_dist)}
-    if output.endswith(".pt2") and model_uses_graph_lower(model):
+    if output.endswith(".pt2") and model_exports_graph_lower(model):
         log.info("Re-exporting compressed graph...")
-        deserialize_to_file(
+        keys = deserialize_to_file(
             output,
             {
                 "model": compressed_model_dict,
@@ -293,7 +325,7 @@ def compress_model(
         )
     else:
         log.info("Re-exporting compressed model...")
-        deserialize_to_file(
+        keys = deserialize_to_file(
             output,
             {"model": uncompressed_model_dict, "model_def_script": model_def_script},
             model_json_override={
@@ -304,3 +336,4 @@ def compress_model(
             with_comm=with_comm,
         )
     log.info("Compressed model saved to %s", output)
+    return keys

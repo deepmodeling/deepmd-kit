@@ -42,6 +42,7 @@ class PairDeepSpin : public PairDeepBaseModel {
   ~PairDeepSpin() override;
   void settings(int, char**) override;
   void coeff(int, char**) override;
+  void init_style() override;
   void compute(int, int) override;
   int pack_reverse_comm(int, int, double*) override;
   void unpack_reverse_comm(int, int*, double*) override;

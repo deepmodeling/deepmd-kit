@@ -235,6 +235,12 @@ def make_model(
                 f"atomic_model.{p}" for p in self.atomic_model.adam_route_patterns()
             ]
 
+        def adamw_route_patterns(self) -> list[str]:
+            """Prefix the atomic model's explicit AdamW override patterns with its parameter path."""
+            return [
+                f"atomic_model.{p}" for p in self.atomic_model.adamw_route_patterns()
+            ]
+
         def model_output_def(self) -> ModelOutputDef:
             """Get the output def for the model."""
             return ModelOutputDef(self.atomic_output_def())
@@ -742,6 +748,7 @@ def make_model(
             charge_spin: Array | None = None,
             spin: Array | None = None,
             topologies: dict[str, Any] | None = None,
+            n_global: Array | None = None,
         ) -> dict[str, Array]:
             """Model-level graph forward (no type cast). Analogue of the dense
             :meth:`forward_common_atomic`.
@@ -772,6 +779,9 @@ def make_model(
                 are excluded from ``<var>_redu`` (see
                 :func:`fit_output_to_model_output_graph`); ``None`` (default)
                 is the single-rank/all-owned behavior.
+            n_global
+                Global model atom counts with shape ``(nf,)`` for intensive
+                quantities. Ownership is determined by ``n_local`` alone.
             fparam
                 Frame parameter, ``(nf, ndf)``.
             aparam
@@ -801,6 +811,7 @@ def make_model(
                 edge_vec=edge_vec,
                 edge_mask=edge_mask,
                 n_local=n_local,
+                n_global=n_global,
             )
             atomic_ret = self.atomic_model.forward_common_atomic_graph(
                 graph,
@@ -833,6 +844,7 @@ def make_model(
             charge_spin: Array | None = None,
             spin: Array | None = None,
             topologies: dict[str, Any] | None = None,
+            n_global: Array | None = None,
         ) -> dict[str, Array]:
             """Graph-native PUBLIC lower (dpa1/se_atten concat-tebd, attention included).
 
@@ -862,6 +874,9 @@ def make_model(
                 ``(nf,)``. When given, ghost rows (index ``>= n_local[frame]``)
                 are excluded from ``<var>_redu``; ``None`` (default) is the
                 single-rank/all-owned behavior.
+            n_global
+                Global model atom counts with shape ``(nf,)`` for intensive
+                quantities. Ownership is determined by ``n_local`` alone.
             fparam
                 Frame parameter, ``(nf, ndf)``.
             aparam
@@ -903,6 +918,7 @@ def make_model(
                 edge_vec,
                 edge_mask,
                 n_local=n_local,
+                n_global=n_global,
                 fparam=fparam,
                 aparam=aparam,
                 comm_dict=comm_dict,

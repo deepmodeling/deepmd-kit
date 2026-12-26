@@ -80,15 +80,16 @@ requirements from the matching official page before execution.
 Use pip for a released Python package and optional packaged LAMMPS. Start from
 the backend tab in the official easy-install page:
 
-| Backend    | Minimal package shape                                                                      |
-| ---------- | ------------------------------------------------------------------------------------------ |
-| PyTorch    | Install the selected PyTorch build, then `deepmd-kit` or `deepmd-kit[torch]` as documented |
-| TensorFlow | `deepmd-kit[cpu]` for CPU or the documented GPU/CUDA extras                                |
-| JAX        | `deepmd-kit[jax]`, plus the documented JAX accelerator package                             |
-| Paddle     | Install the documented Paddle package first, then `deepmd-kit`                             |
+| Backend    | Minimal package shape                                                      |
+| ---------- | -------------------------------------------------------------------------- |
+| PyTorch    | Install the selected PyTorch build, then `deepmd-kit[torch]` as documented |
+| TensorFlow | `deepmd-kit[cpu]` for CPU or the documented GPU/CUDA extras                |
+| JAX        | `deepmd-kit[jax]`, plus the documented JAX accelerator package             |
+| Paddle     | Install the documented Paddle package first, then `deepmd-kit`             |
 
-Add `lmp` or `ipi` to the extras only when requested and supported by the
-selected backend and platform. Normalize the selected release tag to its
+Add `lmp`, `ipi`, or `nvalchemi` to the extras only when requested and supported
+by the selected backend and platform (`cu12` and `cu13` are mutually exclusive
+CUDA runtime extras). Normalize the selected release tag to its
 package version, for example `v3.1.3` to `3.1.3`, and append an exact `==`
 constraint to the DeePMD-kit requirement after any extras. Install through the
 absolute target Python:

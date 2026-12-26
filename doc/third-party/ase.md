@@ -1,169 +1,302 @@
-# Use deep potential with ASE
+# Use DeePMD-kit with ASE
 
-> [!NOTE]
-> See [Environment variables](../env.md) for the runtime environment variables.
+Attach `deepmd.calculator.DP` to an [ASE](https://ase-lib.org/) `Atoms` object to calculate energies and forces, relax a structure or run molecular dynamics. Install ASE alongside DeePMD-kit and the backend for your model.
 
-Deep potential can be set up as a calculator with ASE to obtain potential energies and forces.
+```bash
+pip install ase
+```
+
+## Calculate energy and forces
+
+This example uses a potential trained for water. Replace `model.pt2` with your model file.
+
+```python
+from ase.build import molecule
+
+from deepmd.calculator import DP
+
+atoms = molecule("H2O")
+atoms.calc = DP(model="model.pt2")
+print(atoms.get_potential_energy())
+print(atoms.get_forces())
+```
+
+The potential energy is in eV. Forces have shape `(N, 3)` in eV/Å, in the order of the `N` atoms. ASE requests a fresh calculation when the structure changes.
+
+## Load a model
+
+The calculator selects the backend from the model file. The same ASE calls work across backends.
+
+| Backend                      | Example file                                 |
+| ---------------------------- | -------------------------------------------- |
+| PyTorch Exportable (PT-expt) | `model.pt2`, `model.pte`                     |
+| PyTorch training checkpoint  | `model.pt`                                   |
+| PyTorch TorchScript          | `model.pth`                                  |
+| TensorFlow                   | `model.pb`                                   |
+| TensorFlow 2                 | `model.savedmodeltf`                         |
+| JAX                          | `model.jax`, `model.hlo`, `model.savedmodel` |
+| Paddle                       | `model.json`, `model.pd`                     |
+
+The calculator matches chemical symbols to the model's type map. For custom type names, set `type_dict` explicitly. For example, `DP(model="model.pt2", type_dict={"O": 0, "H": 1})` assigns oxygen to type 0 and hydrogen to type 1.
+
+### Freeze a PyTorch checkpoint
+
+For repeated calculations with a graph-compatible PT-expt or PyTorch DPA4/SeZM checkpoint, use `DP(model="model.pt", freeze=True)`. For a multi-task checkpoint, select the branch with `head`.
+
+```python
+from deepmd.calculator import DP
+
+calc = DP(model="multitask.pt", head="water", freeze=True)
+```
+
+Each call with `freeze=True` recompiles an eligible checkpoint and writes `<checkpoint-stem>-ase_single.pt2` beside it. To reuse this export, load `DP(model="multitask-ase_single.pt2")` directly. Use separate processes for concurrent exports. The last export to the same path determines which branch the file contains.
+
+Supported DPA4C models are compressed automatically. If compression is unavailable, ASE logs the reason and freezes the ordinary model. The default `freeze=False` loads checkpoints directly, which avoids compilation but can make repeated calculations substantially slower. Frozen files and unsupported checkpoint types ignore `freeze`.
+
+## Evaluate structures from a file
+
+Use an ASE-readable format that preserves the cell and boundary conditions, such as extended XYZ. Set `pbc=False` for an isolated molecule. If any periodic axis is enabled, `DP` treats the cell as periodic in all three directions.
 
 ::::{tab-set}
 
-:::{tab-item} TensorFlow {{ tensorflow_icon }}
+:::{tab-item} Stress and virial
+
+For a periodic cell, `get_stress()` returns tensile-positive stress in eV/Å³ in the order `xx, yy, zz, yz, xz, xy`. Use `voigt=False` for a symmetric 3 × 3 matrix. The model virial is in eV. Stress is unavailable for an isolated system.
 
 ```python
-from ase import Atoms
+from ase.io import read
+
 from deepmd.calculator import DP
 
-water = Atoms(
-    "H2O",
-    positions=[(0.7601, 1.9270, 1), (1.9575, 1, 1), (1.0, 1.0, 1.0)],
-    cell=[100, 100, 100],
-    calculator=DP(model="frozen_model.pb"),
-)
-print(water.get_potential_energy())
-print(water.get_forces())
+atoms = read("cell.extxyz")
+atoms.calc = DP(model="model.pt2")
+print(atoms.get_stress(voigt=False))
+print(atoms.calc.get_property("virial", atoms))
 ```
 :::
 
-:::{tab-item} PyTorch-TorchScript {{ pytorch_icon }}
+:::{tab-item} Multiple frames
+
+Reuse one calculator across frames. For unrelated structures, set `neighbor_skin=0.0` to disable neighbor reuse. For batched evaluation on a GPU, see [nvalchemi](nvalchemi.md).
 
 ```python
-from ase import Atoms
+from ase.io import iread
+
 from deepmd.calculator import DP
 
-water = Atoms(
-    "H2O",
-    positions=[(0.7601, 1.9270, 1), (1.9575, 1, 1), (1.0, 1.0, 1.0)],
-    cell=[100, 100, 100],
-    calculator=DP(model="frozen_model.pth"),
-)
-print(water.get_potential_energy())
-print(water.get_forces())
-```
-:::
-
-:::{tab-item} Paddle {{ paddle_icon }}
-
-```python
-from ase import Atoms
-from deepmd.calculator import DP
-
-water = Atoms(
-    "H2O",
-    positions=[(0.7601, 1.9270, 1), (1.9575, 1, 1), (1.0, 1.0, 1.0)],
-    cell=[100, 100, 100],
-    calculator=DP(model="frozen_model.json"),
-)
-print(water.get_potential_energy())
-print(water.get_forces())
+calc = DP(model="model.pt2", neighbor_skin=0.0)
+for index, atoms in enumerate(iread("structures.extxyz", index=":")):
+    atoms.calc = calc
+    print(index, atoms.get_potential_energy())
 ```
 :::
 
 ::::
 
-Neighbor construction can be configured independently of checkpoint freezing:
+## Relax a structure
+
+Both examples start from `cell.extxyz`. The force threshold `fmax` is in eV/Å. The optimizer returns `True` if it converges within the step limit.
+
+::::{tab-set}
+
+:::{tab-item} Fixed cell
 
 ```python
-calculator = DP(
-    model="model.pt",
-    neighbor_graph_method="auto",
-    neighbor_skin=1.0,
-)
-```
-
-For PT-expt graph models, `neighbor_graph_method` accepts `auto`, `dense`, `ase`,
-`cell`, `vesin`, and `nv`. On a GPU, `auto` prefers Vesin for the single frame
-evaluated by ASE; batched `DeepPot` inference prefers NV when available. CPU
-graph inference retains the native `cell` search. PT SeZM/DPA4 checkpoints and
-their edge-vector exports support `auto`, `vesin`, and `nv`. Their `auto` policy
-prefers Vesin for a single frame and NV for multiple frames on both CPU and CUDA;
-explicit `nv` also supports both devices. Models with the traditional
-extended-coordinate input use `nlist_backend` with the same inference policy.
-
-The default `neighbor_skin=1.0`, in angstrom, enables candidate reuse for Vesin
-searches across all these input formats and requires Vesin and its torch
-bindings at version 0.6 or later (PyTorch 2.3 or later).
-Older PyTorch targets and macOS Intel installations retain native neighbor
-construction without requiring these bindings.
-If neither optional search library is available, edge-vector models use the
-native dense carry-all graph search. This slower fallback preserves every
-cutoff neighbor, including periodic images, independently of `sel`. A runtime
-warning reports its O(N²) cost and installation alternatives; large training or
-inference systems should use a cell-list backend to avoid excessive memory use.
-Candidates extend to the model cutoff plus the skin and are rebuilt when an
-atom moves more than half the skin, or when the cell or atom count changes.
-Each evaluation still updates geometry and selects neighbors at the model's
-exact cutoff. Set `neighbor_skin=0.0` to disable candidate reuse. Other search
-backends retain their own rebuild behavior. Element-to-model type mappings
-are reused until atomic numbers, atom order, or the supplied `type_dict` changes.
-
-For PT DPA4/SeZM checkpoints and graph-eligible PT-expt checkpoints, enable
-automatic freezing for production inference:
-
-```python
-from deepmd.calculator import DP
-
-calculator = DP(model="model.pt", freeze=True)
-```
-
-Each calculator construction with `freeze=True` rebuilds the artifact using
-the selected checkpoint head and the backend's normal freeze policy. The
-calculator loads a private artifact retained for its evaluator's lifetime and
-atomically publishes a separate copy as `model-ase_single.pt2` beside the
-checkpoint. Concurrent processes retain their own selected heads; the last
-publication replaces the shared copy. This requires one extra artifact copy
-per live evaluator. Concurrent exports must use separate processes because
-the backend compiler configuration is not thread-safe.
-
-The export omits the multi-rank communication artifact
-because ASE inference runs in one process. For CUDA targets, DPA4 defaults to
-`DP_CUDA_INFER=1` and `DP_TRITON_INFER=2`, with explicit environment settings
-taking precedence; DPA4C keeps its required CUDA level of 2.
-
-DPA4C checkpoints also enable compression through the same export path as
-`dp --pt-expt freeze --compress`. Supported models use the dedicated CPU or
-CUDA compression kernels. If the configuration cannot be compressed, such as
-a `float64` descriptor or one with type exclusions, ASE logs the reason and
-continues with an ordinary frozen model. Other model families keep their
-uncompressed freeze behavior. Explicit `freeze --compress` reports an error
-for an unsupported compression configuration.
-
-The default `freeze=False` loads checkpoints directly and logs a warning for
-these models: inference can be **substantially slower**. This mode is intended
-for debugging and short runs that avoid compilation overhead. To reuse an
-export without compiling again, pass the `.pt2` file directly after concurrent
-exports have finished. Already frozen models, other PT models, and PT-expt
-models without graph eligibility ignore `freeze` and keep their normal loading
-path.
-
-Optimization is also available:
-
-```python
+from ase.io import read, write
 from ase.optimize import BFGS
 
-dyn = BFGS(water)
-dyn.run(fmax=1e-6)
-print(water.get_positions())
+from deepmd.calculator import DP
+
+atoms = read("cell.extxyz")
+atoms.calc = DP(model="model.pt2")
+opt = BFGS(atoms, trajectory="positions.traj")
+converged = opt.run(fmax=0.05, steps=100)
+print(converged, atoms.get_potential_energy())
+write("relaxed.extxyz", atoms)
 ```
+:::
+
+:::{tab-item} Variable cell
+
+Use a fully periodic structure. `FrechetCellFilter` allows the optimizer to change both atomic positions and lattice vectors.
+
+```python
+from ase.filters import FrechetCellFilter
+from ase.io import read, write
+from ase.optimize import LBFGS
+
+from deepmd.calculator import DP
+
+atoms = read("cell.extxyz")
+atoms.calc = DP(model="model.pt2")
+opt = LBFGS(FrechetCellFilter(atoms))
+converged = opt.run(fmax=0.05, steps=100)
+print(converged, atoms.get_volume(), atoms.get_stress())
+write("relaxed-cell.extxyz", atoms)
+```
+:::
+
+::::
+
+## Run molecular dynamics
+
+The examples use ASE 3.29 or later. Run this setup before each example to start from the same geometry and initialize the momenta at 300 K. The time step is 0.5 fs.
+
+```python
+import numpy as np
+from ase import units
+from ase.io import read
+from ase.md.velocitydistribution import Stationary, thermalize_momenta
+
+from deepmd.calculator import DP
+
+atoms = read("cell.extxyz")
+atoms.calc = DP(model="model.pt2")
+thermalize_momenta(atoms, temperature_K=300, rng=np.random.default_rng(42))
+Stationary(atoms)
+dt = 0.5 * units.fs
+```
+
+::::{tab-set}
+
+:::{tab-item} NVE
+
+Velocity Verlet evolves the system at fixed volume. This example saves the trajectory and energy log every ten steps.
+
+```python
+from ase.md.verlet import VelocityVerlet
+
+md = VelocityVerlet(
+    atoms, timestep=dt, trajectory="nve.traj", logfile="nve.log", loginterval=10
+)
+md.run(100)
+print(atoms.get_total_energy())
+```
+:::
+
+:::{tab-item} Langevin NVT
+
+The thermostat targets 300 K with a friction coefficient of 0.01 fs⁻¹.
+
+```python
+from ase.md.langevin import Langevin
+
+md = Langevin(
+    atoms,
+    timestep=dt,
+    temperature_K=300,
+    friction=0.01 / units.fs,
+    fixcm=False,
+    rng=np.random.default_rng(43),
+    trajectory="nvt.traj",
+    loginterval=10,
+)
+md.run(100)
+print(atoms.get_temperature())
+```
+:::
+
+:::{tab-item} Isotropic NPT
+
+Use a fully periodic cell. The barostat changes the volume while preserving the cell shape. ASE takes `pressure_au` in eV/Å³. Use `units.bar` or `units.GPa` to convert the target pressure.
+
+```python
+from ase.md.nose_hoover_chain import IsotropicMTKNPT
+
+md = IsotropicMTKNPT(
+    atoms,
+    timestep=dt,
+    temperature_K=300,
+    pressure_au=1.0 * units.bar,
+    tdamp=100 * dt,
+    pdamp=1000 * dt,
+    trajectory="npt.traj",
+    loginterval=10,
+)
+md.run(100)
+print(atoms.get_volume())
+```
+:::
+
+::::
+
+## Supply model-specific inputs
+
+When a model requires additional inputs, set them in `atoms.info` before requesting energy or forces. Changing these fields triggers a fresh evaluation.
+
+::::{tab-set}
+
+:::{tab-item} Charge and multiplicity
+
+`charge_spin` contains the total charge and spin multiplicity of the system. For a charge-conditioned water model, the following example compares a neutral singlet and a singly charged doublet at the same geometry.
+
+```python
+from ase.build import molecule
+
+from deepmd.calculator import DP
+
+atoms = molecule("H2O")
+atoms.calc = DP(model="charge.pt")
+for state in ([0, 1], [1, 2]):
+    atoms.info["charge_spin"] = state
+    print(state, atoms.get_potential_energy())
+```
+:::
+
+:::{tab-item} Frame and atom parameters
+
+Match the dimensions and units used during training. This example supplies two parameters for the frame and one for each atom.
+
+```python
+import numpy as np
+from ase.build import molecule
+
+from deepmd.calculator import DP
+
+atoms = molecule("H2O")
+atoms.calc = DP(model="parameters.pt")
+atoms.info["fparam"] = np.array([1.0, 2.0])
+atoms.info["aparam"] = np.full((len(atoms), 1), 0.1)
+print(atoms.get_forces())
+```
+:::
+
+::::
 
 ## Relax magnetic moments
 
-For a spin model, set a three-component initial magnetic moment for each atom.
-Use `SpinFilter` to relax the moments at fixed positions and cell.
+A spin-aware model requires one three-component initial magnetic moment per atom. Clear any scalar initial moments before assigning vectors. `magnetic_mask` selects the atoms with active spin.
 
 ```python
 from ase.build import bulk
 from ase.optimize import BFGS
+
 from deepmd.calculator import DP, SpinFilter
 
-atoms = bulk("Fe", "bcc", a=2.87)
-atoms.calc = DP(model="spin.pt2")
+atoms = bulk("Fe", "bcc", a=2.87, cubic=True)
+atoms.calc = DP(model="iron.pt")
 atoms.set_initial_magnetic_moments(None)
-atoms.set_initial_magnetic_moments([[0.0, 0.0, 2.2]])
-BFGS(SpinFilter(atoms)).run(fmax=0.01)
+atoms.set_initial_magnetic_moments([[0.0, 0.0, 2.2]] * len(atoms))
+mask = atoms.calc.get_property("magnetic_mask", atoms)
+print(atoms.calc.get_property("magnetic_forces", atoms)[mask])
+
+opt = BFGS(SpinFilter(atoms))
+opt.run(fmax=0.01, steps=100)
 print(atoms.get_initial_magnetic_moments())
 ```
 
-To relax positions and moments together at fixed cell, use
-`SpinFilter(atoms, relax_positions=True)`. The `fmax` threshold applies to
-the largest magnetic force in eV per model spin unit and, in joint relaxation,
-to the largest atomic force in eV/Å.
+`SpinFilter(atoms)` relaxes only the active moments. Use `SpinFilter(atoms, relax_positions=True)` to relax positions and moments together at fixed cell. The threshold applies to magnetic forces in eV per model spin unit and, for joint relaxation, to atomic forces in eV/Å.
+
+## Choose a neighbor search
+
+Start with the default `auto` search. For repeated steps on the same structure, keep the default `neighbor_skin=1.0` Å. Supported searches can reuse candidates while evaluating interactions at the model's exact cutoff.
+
+| Model input                        | Calculator option       | Choices                                       |
+| ---------------------------------- | ----------------------- | --------------------------------------------- |
+| PT-expt graph model                | `neighbor_graph_method` | `auto`, `vesin`, `nv`, `cell`, `ase`, `dense` |
+| PyTorch DPA4/SeZM edge vectors     | `neighbor_graph_method` | `auto`, `vesin`, `nv`                         |
+| PyTorch models with neighbor lists | `nlist_backend`         | `auto`, `native`, `vesin`, `nv`               |
+
+Choose one option for your model. For example, `DP(model="model.pt2", neighbor_graph_method="vesin")` selects Vesin for a graph model. For PT-expt graph models, `auto` prefers Vesin on CUDA and the native cell search on CPU when available. For large systems, avoid the quadratic memory cost of a dense search.
+
+See [neighbor search options](../inference/python.md#choosing-a-neighbor-search) for optional dependencies and [environment variables](../env.md) for runtime settings.

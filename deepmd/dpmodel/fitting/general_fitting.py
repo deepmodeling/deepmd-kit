@@ -267,8 +267,17 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
             + (0 if self.use_aparam_as_mask else self.numb_aparam)
             + self.dim_case_embd
         )
+        self.nets = self._make_networks(in_dim, net_dim_out, seed)
+        self._init_experts(seed)
+
+    _network_collection = NetworkCollection
+
+    def _make_networks(
+        self, in_dim: int, net_dim_out: int, seed: int | list[int] | None
+    ) -> NetworkCollection:
+        """Build the readout networks for the conditioned input width."""
         net_kwargs = {} if self.moe is None else {"experts": self._expert_counts()}
-        self.nets = NetworkCollection(
+        return self._network_collection(
             1 if not self.mixed_types else 0,
             self.ntypes,
             network_type=(
@@ -284,13 +293,12 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                     self.precision,
                     bias_out=True,
                     seed=child_seed(seed, ii),
-                    trainable=trainable,
+                    trainable=self.trainable,
                     **net_kwargs,
                 )
                 for ii in range(self.ntypes if not self.mixed_types else 1)
             ],
         )
-        self._init_experts(seed)
 
     def _expert_units(self) -> list[Any]:
         """The fitting network, which is the one unit of the fitting."""
@@ -792,7 +800,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         variables = data.pop("@variables")
         nets = data.pop("nets")
         obj = cls(**data)
-        obj.nets = NetworkCollection.deserialize(nets)
+        obj.nets = cls._network_collection.deserialize(nets)
         variables = obj._load_task_and_router(variables)
         for kk in variables.keys():
             obj[kk] = variables[kk]
@@ -1156,6 +1164,10 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         self.dim_case_embd = 0
         self.case_embd = None
 
+    def _output_bias(self, bias: Array) -> Array:
+        """Map stored per-type biases to output units."""
+        return bias
+
     def _call_common(
         self,
         descriptor: Array,
@@ -1302,7 +1314,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         )
         outs += xp.reshape(
             xp.take(
-                bias_atom_e,
+                self._output_bias(bias_atom_e),
                 xp.reshape(atype, (-1,)),
                 axis=0,
             ),

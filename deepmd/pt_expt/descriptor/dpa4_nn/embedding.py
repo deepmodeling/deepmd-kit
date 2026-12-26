@@ -17,16 +17,32 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
     GeometricInitialEmbedding as GeometricInitialEmbeddingDP,
 )
+from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
+    SeZMTypeEmbedding as SeZMTypeEmbeddingDP,
+)
 from deepmd.pt_expt.common import (
     torch_module,
 )
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
 )
+from deepmd.pt_expt.utils.amp import (
+    supports_block_kernels,
+)
 
 from .edge_cache import (
     cached_edge_csr,
 )
+
+
+@torch_module
+class SeZMTypeEmbedding(SeZMTypeEmbeddingDP):
+    """Type embedding whose folded element-prior buffer clears on return to training."""
+
+    def train(self, mode: bool = True) -> SeZMTypeEmbedding:
+        if mode:
+            self._folded_table = None
+        return super().train(mode)
 
 
 @torch_module
@@ -63,7 +79,12 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
             if self._force_fused_scatter is None
             else self._force_fused_scatter
         )
-        return self._cuda_scatter and not self.training and target_is_cuda
+        return (
+            self._cuda_scatter
+            and not self.training
+            and target_is_cuda
+            and supports_block_kernels(self.training)
+        )
 
     def forward_fused_scatter(
         self,

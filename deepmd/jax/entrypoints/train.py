@@ -18,8 +18,8 @@ from deepmd.dpmodel.train import (
     make_task_maps,
     print_data_summaries,
 )
-from deepmd.dpmodel.train.task_sampling import (
-    validate_task_sampling_backend,
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
 )
 from deepmd.dpmodel.utils.lmdb_data_system import (
     LmdbDataSystem,
@@ -121,22 +121,11 @@ class SummaryPrinter(BaseSummaryPrinter):
 class JAXTrainEntrypoint(AbstractTrainEntrypoint):
     """JAX implementation of the common training entrypoint pipeline."""
 
+    backend = "jax"
+
     def __init__(self) -> None:
         self.finetune_links: dict[str, Any] | None = None
         self.shared_links: dict[str, Any] | None = None
-
-    def normalize_config(
-        self,
-        config: dict[str, Any],
-        *,
-        multi_task: bool,
-    ) -> dict[str, Any]:
-        """Validate model options with the JAX training capability set."""
-        from deepmd.utils.argcheck import (
-            normalize,
-        )
-
-        return normalize(config, multi_task=multi_task, backend="jax")
 
     def validate_options(
         self,
@@ -144,7 +133,7 @@ class JAXTrainEntrypoint(AbstractTrainEntrypoint):
         options: TrainEntrypointOptions,
     ) -> None:
         """Validate currently unsupported JAX train features."""
-        validate_task_sampling_backend(config.get("training", {}), "jax")
+        validate_training_backend(config.get("training", {}), "jax")
         if options.init_frz_model:
             raise NotImplementedError(
                 "JAX training does not support init_frz_model yet"

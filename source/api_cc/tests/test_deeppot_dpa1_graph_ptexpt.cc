@@ -110,6 +110,11 @@ TYPED_TEST(TestInferDpa1GraphPtExpt, cpu_build_nlist) {
   std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
   deepmd::DeepPot& dp = this->dp;
   deepmd::DeepPot& dp_ref = this->dp_ref;
+  const std::vector<std::string> citations = {
+      "Zhang_BookChap_NIPS_2018_v31_p4436",
+      "Zhang_NpjComputMater_2024_v10_p94"};
+  EXPECT_EQ(dp.get_citation_keys(), citations);
+  EXPECT_EQ(dp_ref.get_citation_keys(), citations);
   EXPECT_TRUE(dp.supports_device_edge_inference());
   EXPECT_FALSE(dp_ref.supports_device_edge_inference());
   EXPECT_FALSE(dp.uses_fp32_edge_vectors());

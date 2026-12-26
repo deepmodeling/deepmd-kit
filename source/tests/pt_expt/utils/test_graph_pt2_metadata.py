@@ -13,6 +13,9 @@ import json
 import os
 import tempfile
 import zipfile
+from pathlib import (
+    Path,
+)
 from types import (
     SimpleNamespace,
 )
@@ -334,8 +337,9 @@ def test_convert_pt_dpa4_through_dp_maps_edge_vec_to_graph(tmp_path) -> None:
     assert converted_data["lower_input_kind"] == "graph"
 
 
-def test_edge_vec_uses_dense_lower_for_non_energy_target(tmp_path) -> None:
-    """Target model capabilities, not the source spelling, select graph export."""
+@pytest.mark.parametrize("descriptor", ["dpa1", "dpa4"])
+def test_edge_vec_property_export(tmp_path: Path, descriptor: str) -> None:
+    """A property model may fall back to dense export only if sel can cap neighbors."""
     from deepmd.dpmodel.utils.serialization import (
         save_dp_model,
     )
@@ -343,12 +347,12 @@ def test_edge_vec_uses_dense_lower_for_non_energy_target(tmp_path) -> None:
         get_model,
     )
 
-    from ..model.test_dpa4_export import (
-        _DPA4_CONFIG,
+    from ...dpa4_fixtures import (
+        dpa4_model_config,
     )
 
-    config = copy.deepcopy(_DPA4_CONFIG)
-    config.pop("type")
+    config = dpa4_model_config() if descriptor == "dpa4" else copy.deepcopy(DPA1_CONFIG)
+    config.pop("type", None)
     config["fitting_net"] = {
         "type": "property",
         "task_dim": 2,
@@ -363,6 +367,14 @@ def test_edge_vec_uses_dense_lower_for_non_energy_target(tmp_path) -> None:
         str(source_model),
         {"model": model.serialize(), "lower_input_kind": "edge_vec"},
     )
+
+    if descriptor == "dpa4":
+        with pytest.raises(
+            ValueError, match="requires all neighbors within the cutoff"
+        ):
+            convert_backend(INPUT=str(source_model), OUTPUT=str(converted_model))
+        assert not converted_model.exists()
+        return
 
     convert_backend(INPUT=str(source_model), OUTPUT=str(converted_model))
 

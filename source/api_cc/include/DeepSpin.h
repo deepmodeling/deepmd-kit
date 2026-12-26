@@ -306,7 +306,8 @@ class DeepSpinBackend : public DeepBaseModelBackend {
       const std::int64_t nloc,
       const std::int64_t nall_nodes,
       const std::int64_t edge_storage,
-      void* stream);
+      void* stream,
+      const DP_CanonicalStep* step = nullptr);
   virtual bool uses_canonical_graph_inference() const;
   virtual bool canonical_graph_requires_source_csr() const;
   virtual bool canonical_graph_requires_halo() const;
@@ -704,6 +705,32 @@ class DeepSpin : public DeepBaseModel {
                                    const std::int64_t nall_nodes,
                                    const std::int64_t edge_storage,
                                    void* stream = nullptr);
+
+  /**
+   * @brief Evaluate a canonical step with engine callbacks.
+   * @param[in] step The consumer receives the spatial force followed by the
+   * magnetic force on the bound stream.
+   */
+  void compute_canonical_graph_gpu(double* d_atom_energy,
+                                   double* d_force,
+                                   double* d_force_mag,
+                                   double* d_virial,
+                                   double* d_atom_virial,
+                                   const std::int64_t* d_atype,
+                                   const void* d_source,
+                                   DP_CanonicalIndexWidth index_width,
+                                   const float* d_edge_vec,
+                                   const std::int64_t* d_destination_row_ptr,
+                                   const std::int64_t* d_source_row_ptr,
+                                   const std::int64_t* d_source_order,
+                                   const float* d_spin,
+                                   void* world,
+                                   const DP_HaloExchange* halo,
+                                   const std::int64_t nloc,
+                                   const std::int64_t nall_nodes,
+                                   const std::int64_t edge_storage,
+                                   void* stream,
+                                   const DP_CanonicalStep* step);
 
  protected:
   std::shared_ptr<deepmd::DeepSpinBackend> dp;

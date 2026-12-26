@@ -1,6 +1,8 @@
 # Freeze a model
 
 The trained neural network is extracted from a checkpoint and dumped into a model file. This process is called "freezing" a model.
+When freezing with PyTorch or PyTorch-Exportable, the log includes BibTeX entries for DeePMD-kit and the methods used by the selected model. LAMMPS reports the available references when it loads the frozen model. Use `-nocite` to suppress LAMMPS citations.
+
 To freeze a model, typically one does
 
 ::::{tab-set}

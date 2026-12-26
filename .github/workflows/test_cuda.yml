@@ -82,6 +82,8 @@ jobs:
           CUDA_VISIBLE_DEVICES: 0
         run: |
           python - <<'PY'
+          import os
+
           import torch
 
           major, minor = torch.cuda.get_device_capability()
@@ -92,23 +94,31 @@ jobs:
           # Device discovery alone does not execute a kernel from the installed wheel.
           torch.ones(1, device="cuda").add_(1)
           torch.cuda.synchronize()
+          # Test builds run on this device; only distribution builds need multiple SMs.
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"TORCH_CUDA_ARCH_LIST={major}.{minor}", file=env)
           PY
       - run: |
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
           export TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
-          source/install/uv_with_retry.sh pip install --system -v -e .[gpu,test,lmp,cu12,torch,jax] mpi4py --reinstall-package deepmd-kit
+          extras=gpu,test,lmp,cu12,torch,jax
+          if [[ "${{ matrix.shard }}" == pt_expt-other ]]; then
+            extras+=,nvalchemi
+          fi
+          source/install/uv_with_retry.sh pip install --system -v --group pin_pytorch_gpu -e ".[$extras]" mpi4py --reinstall-package deepmd-kit
           # See https://github.com/jax-ml/jax/issues/29042
           source/install/uv_with_retry.sh pip install --system -U 'nvidia-cublas-cu12>=12.9.0.13'
         env:
           DP_VARIANT: cuda
           DP_ENABLE_NATIVE_OPTIMIZATION: "0"
           DP_ENABLE_PYTORCH: 1
-          # The float64 DPA4 training kernels serve the consistency tests only.
-          CMAKE_ARGS: -DDEEPMD_ENABLE_DPA4_FP64=ON
+          # The float64 DPA4 training kernels and extended DPA4 family shapes serve
+          # the full consistency and custom-shape test suites.
+          CMAKE_ARGS: -DDEEPMD_ENABLE_DPA4_FP64=ON -DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON
       - run: dp --version
-      - name: Verify float64 CUDA kernels are enabled
+      - name: Verify float64 and extended DPA4 CUDA kernels are enabled
         run: |
-          python -c "import torch; import deepmd.pt.cxx_op; from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv_train import op_available, float64_available; assert torch.cuda.is_available(); assert op_available(); assert float64_available() is True"
+          python -c "import torch; import deepmd.pt.cxx_op; from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv_train import op_available, float64_available; from deepmd.pt_expt.kernels.dpa4c.graph_compress import all_shapes_available; assert torch.cuda.is_available(); assert op_available(); assert float64_available() is True; assert all_shapes_available() is True"
       - name: Test Python
         run: >-
           python -m pytest ${{ matrix.pytest-args }} --ignore=source/tests/pd
@@ -153,7 +163,7 @@ jobs:
           source/install/uv_with_retry.sh pip install --system torch==2.11.0 --index-url "https://download.pytorch.org/whl/$wheel"
       - run: |
           torch_version=$(python -c 'from importlib.metadata import version; print(version("torch"))')
-          source/install/uv_with_retry.sh pip install --system -e '.[torch,test]' "torch==$torch_version"
+          source/install/uv_with_retry.sh pip install --system -e '.[torch,test]' "torch==$torch_version" 'warp-lang<1.18'
         env:
           DP_ENABLE_TENSORFLOW: "0"
           DP_ENABLE_PYTORCH: "0"
@@ -223,7 +233,7 @@ jobs:
           export MPICC=$MPI_HOME/bin/mpicc
           export LD_LIBRARY_PATH=$MPI_HOME/lib:${LD_LIBRARY_PATH:-}
           echo "MPI_HOME=$MPI_HOME" >> "$GITHUB_ENV"
-          source/install/uv_with_retry.sh pip install --system -v -e .[gpu,test,lmp,cu12,torch,jax] mpi4py --reinstall-package deepmd-kit --reinstall-package mpi4py --no-binary mpi4py
+          source/install/uv_with_retry.sh pip install --system -v --group pin_pytorch_gpu -e .[gpu,test,lmp,cu12,torch,jax] mpi4py --reinstall-package deepmd-kit --reinstall-package mpi4py --no-binary mpi4py
           # See https://github.com/jax-ml/jax/issues/29042
           source/install/uv_with_retry.sh pip install --system -U 'nvidia-cublas-cu12>=12.9.0.13'
         env:
@@ -251,10 +261,11 @@ jobs:
           if comm.rank == 0:
               print(MPI.Get_library_version(), libraries)
           '
-      - name: Test the default CUDA dtype contract
+      - name: Test the default CUDA dtype and selective-shape contracts
         run: |
-          python -c "import torch; import deepmd.pt.cxx_op; from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv_train import op_available, float64_available; assert torch.cuda.is_available(); assert op_available(); assert float64_available() is False"
+          python -c "import torch; import deepmd.pt.cxx_op; from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv_train import op_available, float64_available; from deepmd.pt_expt.kernels.dpa4c.graph_compress import all_shapes_available; assert torch.cuda.is_available(); assert op_available(); assert float64_available() is False; assert all_shapes_available() is False"
           python -m pytest source/tests/pt_expt/kernels/test_so2_value_train.py -k unsupported_value_dtypes
+          python -m pytest source/tests/pt_expt/descriptor/test_dpa4c_cuda.py -k test_selective_compilation_preset_union_and_fallback
         env:
           CUDA_VISIBLE_DEVICES: 0
           OMP_NUM_THREADS: 1

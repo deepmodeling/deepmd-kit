@@ -5,10 +5,10 @@ from copy import (
     deepcopy,
 )
 
+import numpy as np
 import pytest
 import torch
 
-from deepmd.pt.model.descriptor.sezm_nn.grid_net import SO3GridNet as PTSO3GridNet
 from deepmd.pt_expt.descriptor.dpa4_nn.grid_net import (
     SO3GridNet,
     prepare_sphere_grid,
@@ -19,16 +19,19 @@ from deepmd.pt_expt.kernels.cuda.dpa4 import (
 from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv import (
     pack_conv_weight,
 )
+from deepmd.pt_expt.kernels.sphere_grid import (
+    verified_grid_tables,
+)
 from deepmd.pt_expt.kernels.utils import (
     set_dpa4_export_device,
 )
 
 
 @pytest.mark.parametrize(
-    ("degree", "points"), [(1, 6), (2, 24), (3, 32), (4, 64), (5, 84), (6, 136)]
+    ("degree", "points"), [(1, 3), (2, 12), (3, 16), (4, 32), (5, 42), (6, 68)]
 )
 def test_sphere_product(degree: int, points: int) -> None:
-    """All products of two basis vectors project to the same coefficients."""
+    """The halved parity grid keeps every product the kernel evaluates."""
     grid = SO3GridNet(
         lmax=degree,
         kmax=0,
@@ -44,14 +47,113 @@ def test_sphere_product(degree: int, points: int) -> None:
 
     def product() -> torch.Tensor:
         to_grid = grid._to_grid_mat.double()
-        return grid._from_grid_mat.double() @ (
+        tensor = grid._from_grid_mat.double() @ (
             to_grid[:, :, None] * to_grid[:, None, :]
         ).flatten(1)
+        slots = to_grid.shape[1]
+        return tensor.reshape(slots, slots, slots)
 
     before = product()
+    slots = before.shape[0]
+    parity = np.zeros(slots, dtype=np.int64)
+    parity[np.asarray(grid._grid_odd)] = 1
+    # Even output rows read equal-parity operand products and odd rows read
+    # opposite-parity ones, so the integral stays even under inversion.
+    retained = (
+        parity[:, None, None] ^ parity[None, :, None] ^ parity[None, None, :]
+    ) == 0
     prepare_sphere_grid(grid)
     assert grid._grid_size == points
-    torch.testing.assert_close(product(), before, rtol=2e-7, atol=1e-7)
+    assert grid._project_inversion
+    # The omitted triples integrate to zero over an inversion-closed rule.
+    assert before[~retained].abs().max().item() <= 1e-12
+    torch.testing.assert_close(
+        product()[retained], before[retained], rtol=2e-7, atol=1e-7
+    )
+
+    if degree in (5, 6):
+        polar, fourier, order = verified_grid_tables(grid, scalar_only=False)
+        assert not order.numel()
+        # Multiplication by the constant field preserves every coefficient.
+        indices = torch.arange(slots)
+        ell = indices.sqrt().long()
+        m = indices - ell * (ell + 1)
+        basis = polar.double()[:, :, None, :] * fourier.double()[:, degree + m]
+        diagonal = (basis[0] * basis[1]).sum((0, 1))
+        torch.testing.assert_close(
+            diagonal, torch.ones_like(diagonal), atol=2e-7, rtol=0
+        )
+
+        # A changed non-scalar analysis coefficient must retain the loaded rule.
+        grid._from_grid_t[0, -1] += 0.25
+        original = grid._to_grid_mat, grid._from_grid_t, grid._grid_order
+        torch.testing.assert_close(
+            verified_grid_tables(grid, scalar_only=False), original
+        )
+
+
+def test_halved_grid_matches_full_projection(degree: int = 3) -> None:
+    """The halved parity product reproduces the full grid product on CPU."""
+    grid = SO3GridNet(
+        lmax=degree,
+        kmax=0,
+        channels=8,
+        mode="self",
+        op_type="glu",
+        layout="ndfc",
+        parity=True,
+        precision="float32",
+        trainable=False,
+        seed=13,
+    ).cpu()
+    reference = deepcopy(grid).eval()
+    grid = grid.eval()
+    prepare_sphere_grid(grid)
+    x = torch.randn(5, (degree + 1) ** 2, 1, grid.query_channels, device="cpu")
+    torch.testing.assert_close(grid(x), reference(x), rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("degree", "points"), [(1, 3), (2, 12), (3, 16), (4, 32), (5, 42), (6, 68)]
+)
+def test_halved_grid_fused_matches_full(
+    degree: int, points: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The single-frame parity kernel serves every halved sphere grid."""
+    if not grid_pair.op_available():
+        pytest.skip("requires the DPA4 CUDA grid pair operator")
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    options = {
+        "lmax": degree,
+        "kmax": 0,
+        "channels": 64,
+        "mode": "self",
+        "op_type": "glu",
+        "layout": "ndfc",
+        "parity": True,
+        "precision": "float32",
+        "trainable": False,
+        "seed": 23,
+    }
+    grid = SO3GridNet(**options)
+    reference = deepcopy(grid).cuda().eval()
+    prepare_sphere_grid(grid)
+    grid = grid.cuda().eval()
+    assert grid._grid_size == points
+    assert grid._project_inversion
+    assert grid._grid_pair_fn is not None
+    rng = torch.Generator(device="cuda").manual_seed(29)
+    x = torch.randn(
+        5, (degree + 1) ** 2, 1, grid.query_channels, device="cuda", generator=rng
+    )
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as trace:
+        result = grid(x)
+    names = {event.key for event in trace.key_averages()}
+    assert "deepmd::dpa4_grid_pair" in names
+    torch.testing.assert_close(result, reference(x), rtol=2e-5, atol=2e-6)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -83,18 +185,17 @@ def test_sphere_grid_adjoint(slots: int, width: int) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    ("pt", "kmax", "width", "focus", "branches", "fused"),
+    ("kmax", "width", "focus", "branches", "fused"),
     [
-        (True, 0, 48, 1, 1, True),
-        (True, 0, 32, 2, 1, True),
-        (False, 0, 48, 2, 1, True),
-        (False, 1, 16, 1, 2, True),
-        (False, 1, 16, 1, 1, False),
-        (False, 1, 32, 2, 1, False),
+        (0, 48, 1, 1, True),
+        (0, 32, 2, 1, True),
+        (0, 48, 2, 1, True),
+        (1, 16, 1, 2, True),
+        (1, 16, 1, 1, False),
+        (1, 32, 2, 1, False),
     ],
 )
 def test_grid_dispatch_uses_operand_layout(
-    pt: bool,
     kmax: int,
     width: int,
     focus: int,
@@ -106,22 +207,19 @@ def test_grid_dispatch_uses_operand_layout(
     if not grid_pair.op_available():
         pytest.skip("requires the DPA4 CUDA grid pair operator")
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    options = {
-        "lmax": 2,
-        "kmax": kmax,
-        "channels": width,
-        "n_focus": focus,
-        "mode": "self",
-        "op_type": "branch" if branches > 1 else "glu",
-        "grid_branches": branches,
-        "layout": "ndfc",
-        "parity": bool(kmax),
-        "seed": 31,
-    }
-    grid = (
-        PTSO3GridNet(dtype=torch.float32, trainable=False, **options)
-        if pt
-        else SO3GridNet(precision="float32", trainable=False, **options)
+    grid = SO3GridNet(
+        lmax=2,
+        kmax=kmax,
+        channels=width,
+        n_focus=focus,
+        mode="self",
+        op_type="branch" if branches > 1 else "glu",
+        grid_branches=branches,
+        layout="ndfc",
+        parity=bool(kmax),
+        precision="float32",
+        trainable=False,
+        seed=31,
     )
     grid = grid.cuda().eval()
     dense = deepcopy(grid)
@@ -153,14 +251,14 @@ def test_grid_dispatch_on_cpu_trace(monkeypatch: pytest.MonkeyPatch) -> None:
     if not grid_pair.op_available():
         pytest.skip("requires the DPA4 CUDA grid pair operator")
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    grid = PTSO3GridNet(
+    grid = SO3GridNet(
         lmax=2,
         kmax=0,
         channels=48,
         mode="self",
         op_type="glu",
         layout="ndfc",
-        dtype=torch.float32,
+        precision="float32",
         trainable=False,
         seed=11,
     )
@@ -184,16 +282,15 @@ def test_grid_dispatch_on_cpu_trace(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    ("pt", "degree", "kmax", "channels", "full"),
+    ("degree", "kmax", "channels", "full"),
     [
-        (False, 2, 0, 32, True),
-        (False, 3, 0, 32, False),
-        (False, 2, 1, 8, True),
-        (True, 3, 0, 8, False),
+        (2, 0, 32, True),
+        (3, 0, 32, False),
+        (2, 1, 8, True),
+        (3, 0, 8, False),
     ],
 )
 def test_underintegrated_scalar_readout(
-    pt: bool,
     degree: int,
     kmax: int,
     channels: int,
@@ -204,22 +301,18 @@ def test_underintegrated_scalar_readout(
     if not grid_pair.op_available():
         pytest.skip("requires the DPA4 CUDA operators")
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    options = {
-        "lmax": degree,
-        "kmax": kmax,
-        "lebedev_precision": 3,
-        "channels": channels,
-        "mode": "self",
-        "op_type": "glu",
-        "layout": "ndfc",
-        "parity": True,
-        "trainable": False,
-        "seed": 31,
-    }
-    grid = (
-        PTSO3GridNet(dtype=torch.float32, **options)
-        if pt
-        else SO3GridNet(precision="float32", **options)
+    grid = SO3GridNet(
+        lmax=degree,
+        kmax=kmax,
+        lebedev_precision=3,
+        channels=channels,
+        mode="self",
+        op_type="glu",
+        layout="ndfc",
+        parity=True,
+        precision="float32",
+        trainable=False,
+        seed=31,
     )
     grid = grid.cuda().eval()
     rng = torch.Generator(device="cuda").manual_seed(19)
@@ -227,12 +320,8 @@ def test_underintegrated_scalar_readout(
         5, (degree + 1) ** 2, 1, grid.query_channels, device="cuda", generator=rng
     )
     expected_grid = grid(x)[:, :1]
-    if pt:
-        expected_inner_product = grid._forward(x, None, scalar_only=True)
-        actual = grid.forward_scalar(x)
-    else:
-        expected_inner_product = grid._forward(x, None, None, scalar_only=True)
-        actual = grid.call_scalar(x)
+    expected_inner_product = grid._forward(x, None, None, scalar_only=True)
+    actual = grid.call_scalar(x)
     assert (expected_grid - expected_inner_product).abs().max() > 1e-5
     expected = expected_grid if full else expected_inner_product
     torch.testing.assert_close(actual, expected)

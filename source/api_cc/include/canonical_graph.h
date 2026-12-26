@@ -24,6 +24,12 @@ typedef enum DP_CanonicalIndexWidth {
  * order, so a swap may send halo nodes that an earlier swap received. The
  * arrays of the swaps reside in host memory and the send list on the model
  * device.
+ *
+ * A single-device step for a model admitting replicated domains may instead
+ * provide an explicitly empty exchange for a complete replica domain. The first
+ * nloc nodes own the energies. Additional rows cover the entire message
+ * dependency closure, including the initial embedding. The caller sets the
+ * frame atom count and accumulates force and atomic virial from every replica.
  */
 typedef struct DP_HaloExchange {
   /** Number of swaps. */
@@ -40,7 +46,48 @@ typedef struct DP_HaloExchange {
   const int* firstrecv;
   /** Nodes the swaps send, concatenated in swap order, on the device. */
   const int* d_sendlist;
+  /** Nonzero identity of an immutable border plan within this partition.
+   * Advance on every rank at each rebuild, including changes to the device,
+   * domain or plan producer that reuse storage. Zero disables caching. */
+  uint64_t plan_generation;
+  /** Optional device mask of shape ``(nall_nodes)``. A nonzero ghost entry
+   * denotes a possible source before the next rebuild, including the neighbor
+   * skin. Intermediate forwarding nodes are inferred from the swaps. */
+  const int* d_required;
+  /** All ranks of the partition participate in the same rebuild and model
+   * evaluations. Required for collective preparation and pruning. */
+  int collective;
 } DP_HaloExchange;
+
+/** Borrowed, contiguous three-component vector field on the model device. */
+typedef struct DP_DeviceField {
+  const void* data;
+  int item_size;
+} DP_DeviceField;
+
+/** Stream-ordered operations of one engine step.
+ *
+ * The producer fills a preallocated graph and the consumer enqueues reads of
+ * the contiguous force rows while the evaluator still owns them. Components
+ * are IEEE floating-point values of the indicated byte width. Both callbacks
+ * enqueue on the caller stream and retain no borrowed storage. Before
+ * recording, bind_stream selects a non-blocking capture stream for both
+ * callbacks. A null stream restores the ordinary caller stream. During graph
+ * replay only their recorded device work executes. The layout therefore
+ * includes every captured device address, extent and scalar of the callbacks.
+ */
+typedef struct DP_CanonicalStep {
+  void* context;
+  void (*bind_stream)(void*, void*);
+  void (*fill)(void*);
+  void (*consume)(void*, const DP_DeviceField*, int);
+  const int64_t* layout;
+  int64_t layout_size;
+  /** Sorted, unique model indices of all mapped real elements on the host.
+   * Empty when the set may change between calls without a host update. */
+  const int64_t* mapped_types;
+  int64_t mapped_count;
+} DP_CanonicalStep;
 
 #ifdef __cplusplus
 namespace deepmd {

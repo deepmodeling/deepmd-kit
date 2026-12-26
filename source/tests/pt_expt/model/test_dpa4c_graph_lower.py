@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 import re
+from pathlib import (
+    Path,
+)
 from types import (
     SimpleNamespace,
 )
@@ -9,7 +12,13 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.pt_expt.entrypoints.compress import (
+    can_auto_compress,
+)
 from deepmd.pt_expt.kernels.dpa4c import canonical as dpa4c_canonical
+from deepmd.pt_expt.kernels.dpa4c import (
+    graph_compress,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
@@ -21,9 +30,13 @@ from deepmd.pt_expt.utils.canonical_graph import (
 )
 from deepmd.pt_expt.utils.serialization import (
     _resolve_lower_kind,
+    _resolve_target_lower_kind,
+    _select_graph_lower_kind,
     _trace_and_export,
+    _trace_and_export_impl,
     build_synthetic_graph_inputs,
     compressed_export_unsupported_reason,
+    deserialize_to_file,
 )
 
 #: The compact canonical ABI and the fused spin backward are CUDA-only routes,
@@ -56,11 +69,11 @@ def _config() -> dict:
     }
 
 
-def _compressed_config(channels: int = 8) -> dict:
+def _compressed_config(channels: int = 8, lmax: int | None = None) -> dict:
     config = _config()
     descriptor = config["descriptor"]
     descriptor["channels"] = channels
-    descriptor["lmax"] = 2
+    descriptor["lmax"] = (3 if channels == 128 else 2) if lmax is None else lmax
     descriptor["n_radial"] = 8
     descriptor["precision"] = "float32"
     fitting = config["fitting_net"]
@@ -456,7 +469,6 @@ def test_multiblock_compiled_lower_keeps_node_and_edge_axes_dynamic(
     compiled = _CompiledModel(
         model,
         _get_model_structure_key(model),
-        task_buf_order=tuple(task_buffers),
         task_buffers=task_buffers,
     ).train()
 
@@ -590,7 +602,6 @@ def test_shared_weights_preserve_task_local_compiled_outputs(task_state: str) ->
         compiled = _CompiledModel(
             model,
             key,
-            task_buf_order=tuple(buffers),
             task_buffers=buffers,
             compiled_by_structure=shared_graphs,
         )
@@ -644,9 +655,9 @@ def test_vacuum_descriptor_never_materializes_the_neighbor_capacity(
     graph, atype_all, _, _ = am.append_vacuum_frames(
         graph, atype.reshape(-1), None, None
     )
-    gg, _ = am.descriptor.call_graph(
+    gg = am.descriptor.call_graph(
         graph, atype_all, type_embedding=am.descriptor.graph_type_embedding_table()
-    )
+    ).invariant
     torch.testing.assert_close(vacuum, gg[3:], rtol=0.0, atol=0.0)
 
 
@@ -736,9 +747,20 @@ def test_graph_export() -> None:
     assert isinstance(lower.program, torch.export.ExportedProgram)
 
 
-def test_compressed_graph_export(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fold_charge", [False, True])
+def test_compressed_graph_export(
+    monkeypatch: pytest.MonkeyPatch, fold_charge: bool
+) -> None:
+    from deepmd.pt_expt.utils.serialization import (
+        _match_charge_state_constants,
+    )
+
     monkeypatch.setenv("DP_CUDA_INFER", "1")
-    model = get_model(_compressed_config()).to("cpu").eval()
+    config = _compressed_config()
+    if fold_charge:
+        config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[2.0, 3.0])
+        monkeypatch.setattr(graph_compress, "cuda_shape_available", lambda _: False)
+    model = get_model(config).to("cpu").eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     lower = _trace_and_export(
         {"model": model.serialize()},
@@ -747,6 +769,8 @@ def test_compressed_graph_export(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert isinstance(lower.program, torch.export.ExportedProgram)
     assert lower.metadata["graph_edge_dtype"] == "float32"
+    if fold_charge:
+        assert _match_charge_state_constants(model.get_descriptor(), lower.program)
 
 
 def test_charge_state_with_comm_is_rejected_before_compilation(
@@ -868,7 +892,7 @@ def test_a_multi_block_export_reads_its_border_plan(
     the reverse edges that the fused operator of several blocks reads.
     """
     monkeypatch.setenv("DP_CUDA_INFER", "2")
-    config = _compressed_config(8)
+    config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
     model = get_model(config).to("cpu").eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
@@ -918,7 +942,7 @@ def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
     test targets CUDA on any device.
     """
     monkeypatch.setattr(dpa4c_canonical, "backend_device_type", lambda: "cuda")
-    config = _compressed_config(8)
+    config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
     for key, value in change.items():
         if isinstance(value, dict):
@@ -933,20 +957,82 @@ def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
         _resolve_lower_kind("model.pt2", {"model": model.serialize()}, "auto")
 
 
+@pytest.mark.parametrize("dense", [False, True])
+def test_compression_checks_each_term_of_a_linear_model(dense: bool) -> None:
+    """A multi-block term needs a canonical evaluator for the entire composition."""
+    first = _compressed_config(32)
+    if dense:
+        from .test_export_with_comm import (
+            _DPA3_CONFIG,
+        )
+
+        first["descriptor"] = _DPA3_CONFIG["descriptor"].copy()
+    second = _compressed_config(32)
+    second["descriptor"]["n_blocks"] = 2
+    config = {
+        "type": "linear_ener",
+        "type_map": first["type_map"],
+        "models": [first, second],
+        "weights": "mean",
+    }
+    model = get_model(config).to("cpu").eval()
+    cuda = torch.device("cuda")
+    reason = compressed_export_unsupported_reason(model, device=cuda)
+    assert reason is not None and "composition cannot be fused" in reason
+    if dense:
+        model.atomic_model.models[1].descriptor.enable_compression(0.5)
+    else:
+        model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
+    data = {"model": model.serialize()}
+    for allow in (True, False):
+        with pytest.raises(ValueError, match=re.escape(reason)):
+            _select_graph_lower_kind(data, allow_canonical=allow, device=cuda)
+    cpu = _select_graph_lower_kind(
+        data, allow_canonical=True, device=torch.device("cpu")
+    )
+    assert cpu == (None if dense else "graph")
+
+
 def test_compression_preflight_checks_canonical_operator_availability(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(dpa4c_canonical, "backend_device_type", lambda: "cuda")
-    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
-    config = _compressed_config(8)
+    config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
     model = get_model(config).to("cpu").eval()
+    # The generic single-block operator is not part of this deployment.
+    monkeypatch.setattr(graph_compress, "op_available", lambda spin=False: False)
+    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
+    assert can_auto_compress(model)
+
+    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
+    assert not can_auto_compress(model)
     assert (
         "lacks the compact canonical operators"
         in compressed_export_unsupported_reason(model)
     )
+    plain = {"model": model.serialize()}
     model.get_descriptor().enable_compression(0.5)
     assert dpa4c_canonical.canonical_model_eligible(model)
+
+    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
+    data = {"model": model.serialize()}
+    assert _resolve_lower_kind("model.pt2", data, "auto") == "dpa_canonical"
+    with pytest.raises(ValueError, match="requires the compact canonical"):
+        _resolve_target_lower_kind("model.pt2", data, "edge_vec")
+    with pytest.raises(ValueError, match="requires the compact canonical"):
+        deserialize_to_file(
+            str(tmp_path / "model.pt2"),
+            plain,
+            model_json_override=data,
+            lower_kind="graph",
+        )
+    for kind in ("graph", "nlist"):
+        with pytest.raises(ValueError, match="requires the compact canonical"):
+            _trace_and_export_impl(
+                data, lower_kind=kind, target_device=torch.device("cuda")
+            )
 
 
 def test_a_freeze_judges_a_case_embedding_as_the_export_folds_it(
@@ -961,7 +1047,7 @@ def test_a_freeze_judges_a_case_embedding_as_the_export_folds_it(
     """
     monkeypatch.setattr(dpa4c_canonical, "backend_device_type", lambda: "cuda")
     monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
-    config = _compressed_config(8)
+    config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
     config["fitting_net"]["dim_case_embd"] = 2
     model = get_model(config).to("cpu").eval()
@@ -1255,7 +1341,7 @@ def test_compressed_level_two_matches_autograd(
         torch.testing.assert_close(actual[key], reference[key])
 
 
-def _spin_config(channels: int = 16) -> dict:
+def _spin_config(channels: int = 8) -> dict:
     config = _compressed_config(channels)
     config["descriptor"]["use_spin"] = [True, False]
     return config

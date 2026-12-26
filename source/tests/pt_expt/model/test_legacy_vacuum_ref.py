@@ -44,7 +44,7 @@ def test_graph_vacuum_reference_preserves_parameter_gradients(kind) -> None:
     graph, atype = graph_from_dense_quartet(coord, atype, nlist, None)
     gg = descriptor.call_graph(
         graph, atype, type_embedding=descriptor.graph_type_embedding_table()
-    )[0]
+    ).invariant
     reference = model.vacuum_descriptor()
     parameters = tuple(p for p in model.parameters() if p.requires_grad)
     reference_grad = torch.autograd.grad(

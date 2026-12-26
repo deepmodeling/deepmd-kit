@@ -72,6 +72,7 @@ doc/install/easy-install-dev.md
 doc/install/install-from-source.md
 doc/install/install-from-c-library.md
 doc/install/install-lammps.md
+doc/third-party/nvalchemi.md
 pyproject.toml
 ```
 

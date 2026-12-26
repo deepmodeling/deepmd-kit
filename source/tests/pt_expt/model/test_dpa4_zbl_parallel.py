@@ -310,7 +310,7 @@ class TestBridgedGraphWithCommExport:
         with zipfile.ZipFile(p, "r") as zf:
             names = zf.namelist()
             meta = json.loads(zf.read("model/extra/metadata.json"))
-        assert "model/extra/forward_lower_with_comm.pt2" in names
+        assert "model/data/deepmd/forward_lower_with_comm.pt2" in names
         assert meta["has_comm_artifact"] is True
         assert meta["lower_input_kind"] == "graph"
 
@@ -477,6 +477,6 @@ class TestBridgedSpinGraphSelfComm:
         with zipfile.ZipFile(p, "r") as zf:
             names = zf.namelist()
             meta = json.loads(zf.read("model/extra/metadata.json"))
-        assert "model/extra/forward_lower_with_comm.pt2" not in names
+        assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
         assert meta["has_comm_artifact"] is False
         assert meta["has_message_passing"] is True

@@ -60,9 +60,9 @@ class ModelDeviation : protected Pointers {
              double ener_unit_cvt_factor,
              double force_unit_cvt_factor);
 
-  // Forget the neighbor list the further models hold, at the start of every
-  // run, whose neighbor builds LAMMPS counts afresh.
-  void start_run() { evaluated_builds = -1; }
+  // A run restart resets the LAMMPS build counter. A membership edit can
+  // invalidate the compact list between output steps without changing it.
+  void invalidate_neighbors() { evaluated_builds = -1; }
   // Number of models of the ensemble.
   int models() const { return nmodels; }
   // Whether the current step evaluates every model and writes the deviation.
@@ -83,6 +83,9 @@ class ModelDeviation : protected Pointers {
              const std::vector<double>& force,
              const std::vector<double>& virial,
              const std::vector<double>& force_mag = {});
+  std::size_t memory_usage() const {
+    return (rows_.capacity() + virials.capacity()) * sizeof(double);
+  }
   // The stored rows, (nall * width()) in atom order.
   std::vector<double>& rows() { return rows_; }
 
@@ -116,6 +119,9 @@ class ModelDeviation : protected Pointers {
   std::ofstream fp;
 };
 
+// CiteMe deduplicates references across models, pair styles and runs.
+void cite_model(CiteMe* citeme, const std::vector<std::string>& keys);
+
 // Load the models of an ensemble, named by ``paths``: the first into
 // ``first``, which drives the dynamics, and the others into ``others``.
 // ``init(model, path)`` loads one model. Every model reads the same frame and
@@ -128,7 +134,7 @@ double load_ensemble(const std::vector<std::string>& paths,
                      std::deque<Model>& others,
                      Init init,
                      const std::string& style,
-                     Error* error) {
+                     LAMMPS* lmp) {
   init(first, paths[0]);
   others.clear();
   for (std::size_t ii = 1; ii < paths.size(); ++ii) {
@@ -139,11 +145,18 @@ double load_ensemble(const std::vector<std::string>& paths,
   for (Model& model : others) {
     if (model.dim_fparam() != first.dim_fparam() ||
         model.dim_aparam() != first.dim_aparam()) {
-      error->all(FLERR, "pair style " + style +
-                            ": ensemble models must have the same frame and "
-                            "atomic parameter dimensions.");
+      lmp->error->all(FLERR,
+                      "pair style " + style +
+                          ": ensemble models must have the same frame and "
+                          "atomic parameter dimensions.");
     }
     cutoff = std::max(cutoff, model.cutoff());
+  }
+  if (lmp->citeme) {
+    cite_model(lmp->citeme, first.get_citation_keys());
+    for (const Model& model : others) {
+      cite_model(lmp->citeme, model.get_citation_keys());
+    }
   }
   return cutoff;
 }

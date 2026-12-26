@@ -17,10 +17,62 @@ from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     triton_train_level,
 )
+from deepmd.pt_expt.utils.amp import (
+    supports_block_kernels,
+)
+
+
+def _antipodal_half(
+    points: np.ndarray, weights: np.ndarray
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Keep one point of every antipodal pair and fold the partner weight into it.
+
+    Returns ``None`` when the set is not closed under exact inversion with
+    matching weights, in which case halving the sphere would not integrate an
+    even integrand exactly. The nearest antipode must lie within ``1e-6`` of
+    the exact inversion: a merely nearby point would shift the quadrature
+    without any weight change to reveal it.
+    """
+    used = np.zeros(len(points), dtype=bool)
+    keep: list[int] = []
+    for index in range(len(points)):
+        if used[index]:
+            continue
+        partner = int(np.abs(points + points[index]).max(axis=1).argmin())
+        if (
+            partner == index
+            or used[partner]
+            or np.linalg.norm(points[partner] + points[index]) > 1e-6
+            or abs(weights[partner] - weights[index]) > 1e-12
+        ):
+            return None
+        used[index] = True
+        used[partner] = True
+        keep.append(index)
+    index_array = np.asarray(keep)
+    return points[index_array], 2.0 * weights[index_array]
+
+
+def _host_array(value: Any) -> np.ndarray:
+    """Copy a tensor or array attribute into host memory."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
 
 
 def prepare_sphere_grid(module: Any) -> None:
-    """Substitute a smaller quadrature only if its full product tensor agrees."""
+    """Substitute a smaller quadrature only if its product tensor agrees.
+
+    Two reductions are attempted. A full product quadrature of the model degree
+    may replace a larger checkpoint grid when every entry of the bilinear
+    coefficient map agrees. A parity grid whose bilinear product splits into
+    even and odd degree reads may instead keep one point of every antipodal
+    pair with the partner weight folded in: even output rows pair operands of
+    equal parity and odd output rows pair operands of opposite parity, so every
+    retained integrand stays even and the halved quadrature is exact. The
+    entries outside that split vanish for an inversion-closed rule and are
+    never evaluated by the parity kernel.
+    """
     from deepmd.dpmodel.utils.lebedev import (
         product_quadrature,
     )
@@ -29,27 +81,69 @@ def prepare_sphere_grid(module: Any) -> None:
     if projector.n_frames != 1 or module._project_inversion or projector.lmax > 6:
         return
     points, weights = product_quadrature(projector.lmax)
-    if len(points) >= module._grid_size:
-        return
-    to_grid, from_grid = projector.sphere_projection_matrices(points, weights)
-    dtype = module._to_grid_mat.detach().numpy().dtype
-    matrices = (
-        np.ascontiguousarray(to_grid, dtype=dtype),
-        np.ascontiguousarray(from_grid, dtype=dtype),
-    )
+    to_original = _host_array(module._to_grid_mat)
+    from_original = _host_array(module._from_grid_mat)
+    dtype = to_original.dtype
+    slots = int(to_original.shape[1])
 
     def product_tensor(synthesis: np.ndarray, analysis: np.ndarray) -> np.ndarray:
         synthesis = synthesis.astype(np.float64)
         products = synthesis[:, :, None] * synthesis[:, None, :]
-        return analysis.astype(np.float64) @ products.reshape(len(synthesis), -1)
+        tensor = analysis.astype(np.float64) @ products.reshape(len(synthesis), -1)
+        return tensor.reshape(slots, slots, slots)
 
     # The actual checkpoint can use a deliberately underintegrated grid, or a
     # truncated order layout. Compare every coefficient of its bilinear map.
-    original = product_tensor(
-        module._to_grid_mat.detach().numpy(), module._from_grid_mat.detach().numpy()
-    )
-    if np.allclose(product_tensor(*matrices), original, rtol=2e-7, atol=1e-7):
+    original = product_tensor(to_original, from_original)
+    parity = np.zeros(slots, dtype=np.int64)
+    parity[_host_array(module._grid_odd).astype(np.int64)] = 1
+    retained = (
+        parity[:, None, None] ^ parity[None, :, None] ^ parity[None, None, :]
+    ) == 0
+    scale = float(np.abs(original[retained]).max()) if retained.any() else 0.0
+    # A single-branch grid branch is a plain bilinear product: the router
+    # softmax is identically one and the channel projections act on the
+    # operands, so the coefficient-slot parity split still applies. Multi-branch
+    # routing mixes branch values after the product and is excluded.
+    pair_branch = getattr(module.grid_op, "n_branches", 1) == 1
+    bilinear = module.parity and module.op_type != "mlp" and pair_branch
+    candidates = []
+    if bilinear:
+        half = _antipodal_half(points, weights)
+        if half is not None:
+            candidates.append((half[0], half[1], True))
+    candidates.append((points, weights, False))
+    for candidate, candidate_weights, halved in candidates:
+        if len(candidate) >= module._grid_size:
+            continue
+        to_grid, from_grid = projector.sphere_projection_matrices(
+            candidate, candidate_weights
+        )
+        matrices = (
+            np.ascontiguousarray(to_grid, dtype=dtype),
+            np.ascontiguousarray(from_grid, dtype=dtype),
+        )
+        tensor = product_tensor(*matrices)
+        if halved:
+            # The parity kernel evaluates only the retained parity triples; the
+            # omitted ones are zero for an inversion-closed rule, a property of
+            # the checkpoint grid itself rather than of the halved candidate.
+            agrees = np.allclose(
+                tensor[retained], original[retained], rtol=2e-7, atol=1e-7
+            ) and bool(np.abs(original[~retained]).max(initial=0.0) <= 1e-6 * scale)
+        else:
+            agrees = np.allclose(tensor, original, rtol=2e-7, atol=1e-7)
+        if not agrees:
+            continue
         module._set_grid_projection(matrices)
+        if halved:
+            # ``_set_grid_projection`` derives the flag from the projector; the
+            # halved grid is closed under inversion by construction, so the
+            # parity kernel serves it and the pair binding must follow.
+            module._project_inversion = True
+            module.grid_op.project_inversion = True
+            _bind_grid_pair(module)
+        return
 
 
 def _refresh_grid_projection(module: Any, incompatible_keys: Any) -> None:
@@ -70,6 +164,7 @@ def _bind_grid_pair(module: Any) -> None:
     """
     if module.projector.to_grid_mat.dtype is not torch.float32:
         return
+    module._kernel_policy = supports_block_kernels
     slots = int(module.projector.to_grid_mat.shape[1])
     if cuda_infer_level() >= 1:
         from deepmd.pt_expt.kernels.cuda.dpa4.grid_pair import (

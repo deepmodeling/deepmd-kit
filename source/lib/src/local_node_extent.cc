@@ -5,9 +5,12 @@
 
 namespace deepmd {
 thread_local LocalNodeExtent::Bound LocalNodeExtent::current_{};
-LocalNodeExtent::LocalNodeExtent(const void* counts, std::int64_t rows)
+LocalNodeExtent::LocalNodeExtent(const void* counts,
+                                 std::int64_t rows,
+                                 Virial virial,
+                                 Species* species)
     : previous_(current_) {
-  current_ = {counts, rows};
+  current_ = {counts, rows, virial, species};
 }
 LocalNodeExtent::~LocalNodeExtent() { current_ = previous_; }
 std::int64_t LocalNodeExtent::lookup(const void* counts,
@@ -16,4 +19,38 @@ std::int64_t LocalNodeExtent::lookup(const void* counts,
              ? std::min(current_.rows, fallback)
              : fallback;
 }
+LocalNodeExtent::Virial LocalNodeExtent::virial(const void* counts) {
+  return counts && counts == current_.counts ? current_.virial : Virial::Atomic;
+}
+LocalNodeExtent::Species* LocalNodeExtent::species(const void* counts) {
+  return counts && counts == current_.counts ? current_.species : nullptr;
+}
+
+template <class Value>
+thread_local const CanonicalBinding<Value>* CanonicalBinding<Value>::current_ =
+    nullptr;
+
+template <class Value>
+CanonicalBinding<Value>::CanonicalBinding(const void* key, Value value)
+    : key_(key), value_(value), previous_(current_) {
+  current_ = this;
+}
+
+template <class Value>
+CanonicalBinding<Value>::~CanonicalBinding() {
+  current_ = previous_;
+}
+
+template <class Value>
+Value CanonicalBinding<Value>::lookup(const void* key) {
+  return current_ && key && current_->key_ == key ? current_->value_ : Value{};
+}
+
+template class CanonicalBinding<std::int32_t>;
+template class CanonicalBinding<std::int64_t>;
+template class CanonicalBinding<std::uint64_t>;
+template class CanonicalBinding<bool>;
+template class CanonicalBinding<CanonicalRetry*>;
+template class CanonicalBinding<CanonicalWorkspace*>;
+
 }  // namespace deepmd

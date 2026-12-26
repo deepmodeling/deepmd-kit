@@ -152,7 +152,7 @@ def main():
     assert md["lower_input_kind"] == "graph"
     # Multi-rank capable: the nested with-comm artifact is embedded.
     assert md["has_comm_artifact"] is True
-    assert "model/extra/forward_lower_with_comm.pt2" in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" in names
 
     # ---- 4. Evaluate (PBC + NoPbc) ----
     dp = DeepPot(pt2_path)

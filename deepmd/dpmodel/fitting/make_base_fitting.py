@@ -131,6 +131,10 @@ def make_base_fitting(
             """
             return []
 
+        def adamw_route_patterns(self) -> list[str]:
+            """Return fitting-relative explicit AdamW override patterns for HybridMuon."""
+            return []
+
         def __new__(cls: type, *args: Any, **kwargs: Any) -> Any:
             if cls is BF:
                 cls = cls.get_class_by_type(j_get_type(kwargs, cls.__name__))

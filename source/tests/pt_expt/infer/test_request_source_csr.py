@@ -25,6 +25,7 @@ from deepmd.pt_expt.kernels.dpa4c.canonical import (
 )
 from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
     build_compression_artifacts,
+    cuda_shape_available,
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
@@ -193,7 +194,7 @@ def test_multi_frame_and_reciprocity_without_source_csr(reciprocal: bool) -> Non
                 "topologies": ("all_pairs", "pme_mesh"),
             },
             False,
-            True,
+            False,
         ),
         (
             {
@@ -236,7 +237,7 @@ def test_multi_frame_and_reciprocity_without_source_csr(reciprocal: bool) -> Non
 def test_wants_source_csr_gates(
     metadata: dict, do_atomic_virial: bool, expected: bool
 ) -> None:
-    """Omission follows layout, explicit capability, topology, and request."""
+    """The source ordering depends on the graph ABI and the requested outputs."""
     evaluator = _make_evaluator(**metadata)
     assert evaluator._wants_source_csr(do_atomic_virial) is expected
 
@@ -258,6 +259,7 @@ def test_real_vesin_request_sequence_packs_source_csr(
     evaluator._neighbor_graph_method = "vesin"
     evaluator._vesin_search = VesinNeighborSearch(skin=0.0, sorted=True)
     evaluator._rcut = 1.1
+    evaluator.model_path = "model.pte"
     evaluator._is_pt2 = False
     packed = []
 
@@ -272,14 +274,15 @@ def test_real_vesin_request_sequence_packs_source_csr(
     atom_types = np.zeros((1, 4), dtype=np.int32)
     spins = np.zeros((1, 4, 3), dtype=np.float64)
     for outputs in ([_OUT, _DERV_C_REDU], [_OUT, _DERV_C], [_OUT, _DERV_C_REDU]):
-        if native_spin:
-            evaluator._eval_model_graph_spin(
-                coords, None, atom_types, spins, None, None, outputs, None
-            )
-        else:
-            evaluator._eval_model_graph(
-                coords, None, atom_types, None, None, outputs, None
-            )
+        evaluator._eval_model_graph(
+            coords,
+            None,
+            atom_types,
+            None,
+            None,
+            outputs,
+            spins=spins if native_spin else None,
+        )
     assert [int(inputs[5][-1]) for inputs in packed] == [6, 6, 6]
     assert [inputs[7].numel() for inputs in packed] == (
         [6, 6, 6] if requires_source_csr else [2, 6, 2]
@@ -456,6 +459,10 @@ def frozen_dpa4c_archive(tmp_path_factory, request):
     if native_spin:
         config["spin"] = {"use_spin": [True, False], "scheme": "native"}
     model = get_model(config).cuda().eval()
+    if not cuda_shape_available(model.get_descriptor()):
+        pytest.skip(
+            "custom non-preset DPA4C Duo shape requires DEEPMD_ENABLE_DPA4_ALL_SHAPES=ON"
+        )
     generator = torch.Generator(device="cpu").manual_seed(29)
     with torch.no_grad():
         for parameter in model.parameters():
@@ -567,8 +574,8 @@ def test_gpu_frozen_request_sequence(
     assert [inputs[6].numel() for inputs in packed] == (
         [rows] * 3 if requires_source_csr else [2, rows, 2]
     )
-    if evaluator.metadata["canonical_requires_reciprocal"]:
-        assert reciprocal_checks == [inputs[7].numel() for inputs in packed]
+    # Vesin emits both orientations of each image pair.
+    assert not reciprocal_checks
     for inputs in packed:
         assert all(value.is_cuda for value in inputs)
 

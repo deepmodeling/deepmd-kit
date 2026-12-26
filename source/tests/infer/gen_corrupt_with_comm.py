@@ -3,7 +3,7 @@
 """Generate ``deeppot_*_corrupt_with_comm.pt2`` fixtures.
 
 The fixtures are copies of the corresponding multi-rank ``.pt2`` archives
-in which the nested ``model/extra/forward_lower_with_comm.pt2`` entry has
+in which the nested ``model/data/deepmd/forward_lower_with_comm.pt2`` entry has
 been overwritten with garbage bytes. The outer metadata still claims
 ``has_comm_artifact: true``, so:
 
@@ -21,7 +21,7 @@ Consumed by ``source/api_cc/tests/test_with_comm_load_failure_ptexpt.cc``.
 import os
 import zipfile
 
-WITH_COMM_ENTRY = "model/extra/forward_lower_with_comm.pt2"
+WITH_COMM_ENTRY = "model/data/deepmd/forward_lower_with_comm.pt2"
 GARBAGE = b"NOT_A_VALID_AOTI_ARCHIVE_" * 32
 
 

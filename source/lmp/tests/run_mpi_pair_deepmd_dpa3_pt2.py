@@ -26,8 +26,8 @@ from mpi4py import (
 )
 
 
-def check_padded_rows(lmp, model):
-    """Observe the extended node axis seen by the fused operator on this rank."""
+def check_domain_rows(lmp: lammps, model: str, reusable: bool) -> None:
+    """Check the force return and the associated node extent on this rank."""
     from pathlib import (
         Path,
     )
@@ -48,12 +48,16 @@ def check_padded_rows(lmp, model):
             activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True
         ) as prof:
             lmp.command(command)
-        assert lmp.extract_setting("neigh_ago") == 0
+        assert lmp.extract_setting("neigh_ago") == (step if reusable else 0)
         if step == 1:
-            assert lmp.get_thermo("nbuild") == 1
+            assert lmp.get_thermo("nbuild") == int(not reusable)
         nodes = lmp.extract_setting("nlocal") + lmp.extract_setting("nghost")
-        expected = (nodes + 255) // 256 * 256
-        assert expected > nodes and lmp.extract_setting("nghost") > 0
+        padded = (nodes + 255) // 256 * 256
+        assert padded > nodes and lmp.extract_setting("nghost") > 0
+        expected = nodes if reusable else padded
+        if step == 0:
+            folded = any(e.name == "deepmd::border_accumulate_" for e in prof.events())
+            assert folded == reusable
         # The atype tensor has one entry for each model row supplied by deepmd/kk.
         rows = [
             event.input_shapes[7][0]
@@ -199,9 +203,9 @@ parser.add_argument(
     "three Kokkos steps with --neigh-every 2.",
 )
 parser.add_argument(
-    "--check-padded-rows",
+    "--check-domain-rows",
     action="store_true",
-    help="Check the fused node extent and static reference outputs through a forced rebuild.",
+    help="Check single-block force return with a reused or rebuilt neighbor list.",
 )
 args = parser.parse_args()
 if args.check_halo_cadence:
@@ -275,8 +279,8 @@ if args.pair_extra:
     pair_style_line += f" {args.pair_extra}"
 lmp.command(f"pair_style {pair_style_line}")
 lmp.command(f"pair_coeff {args.pair_coeff}")
-if args.check_padded_rows:
-    check_padded_rows(lmp, args.PB_FILE)
+if args.check_domain_rows:
+    check_domain_rows(lmp, args.PB_FILE, args.neigh_every > 1)
     library = lmp.lib
     lmp.close()
     library.lammps_kokkos_finalize()

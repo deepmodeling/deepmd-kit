@@ -65,10 +65,8 @@ class Loss(NativeOP, ABC, make_plugin_registry("loss")):
     def frame_transform(self, type_map: list[str], stream: str = "default"):  # noqa: ANN201
         """Return a per-frame data transform this objective needs, or None.
 
-        Self-supervised objectives build their own labels by corrupting the
-        input, which has to happen while the data is read rather than inside
-        the loss. A trainer installs whatever this returns on the datasets of
-        the corresponding task. Supervised losses need nothing and return None.
+        The trainer installs the transform on each dataset of the task.
+        It constructs or projects labels before frames are batched.
 
         Parameters
         ----------

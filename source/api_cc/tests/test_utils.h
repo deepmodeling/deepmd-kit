@@ -85,6 +85,48 @@ inline void _build_nlist(std::vector<std::vector<int>>& nlist_data,
   coord_cpy.assign(coord_cpy_.begin(), coord_cpy_.end());
 }
 
+template <typename T>
+void check_removed_atom(const std::vector<T>& rows,
+                        const std::vector<T>& live,
+                        int width) {
+  ASSERT_EQ(rows.size(), live.size() + width);
+  for (int i = 0; i < width; ++i) {
+    EXPECT_EQ(rows[i], 0);
+  }
+  constexpr double tolerance = std::is_same<T, double>::value ? 1e-10 : 1e-4;
+  for (std::size_t i = 0; i < live.size(); ++i) {
+    EXPECT_NEAR(rows[i + width], live[i], tolerance);
+  }
+}
+
+// Reuse the external-list outputs after dropping the first atom. The
+// standalone calculation on the retained cluster supplies every live row.
+template <typename Model, typename T>
+void check_filtered_spin_rows(Model& model,
+                              const std::vector<T>& coord,
+                              const std::vector<T>& spin,
+                              std::vector<int> types,
+                              const deepmd::InputNlist& list,
+                              std::vector<T>& force,
+                              std::vector<T>& magnetic,
+                              std::vector<T>& energy,
+                              std::vector<T>& virial) {
+  double total;
+  std::vector<T> cell_virial, f, m, e, v;
+  const std::vector<T> box;
+  types.front() = -1;
+  model.compute(total, force, magnetic, cell_virial, energy, virial, coord,
+                spin, types, box, 0, list, 0);
+  model.compute(total, f, m, cell_virial, e, v,
+                std::vector<T>(coord.begin() + 3, coord.end()),
+                std::vector<T>(spin.begin() + 3, spin.end()),
+                std::vector<int>(types.begin() + 1, types.end()), box);
+  check_removed_atom(force, f, 3);
+  check_removed_atom(magnetic, m, 3);
+  check_removed_atom(energy, e, 1);
+  check_removed_atom(virial, v, 9);
+}
+
 /**
  * @brief Pad each atom's neighbor list with -1 entries and shuffle.
  *

@@ -71,8 +71,10 @@ void DeepSpinPT::init(const std::string& model,
     std::cout << "load model from: " << model << " to gpu " << gpu_id
               << std::endl;
   }
-  std::unordered_map<std::string, std::string> metadata = {{"type", ""}};
+  std::unordered_map<std::string, std::string> metadata = {
+      {"type", ""}, {"citation_keys", ""}};
   module = torch::jit::load(model, device, metadata);
+  citation_keys_ = torchscript_citation_keys(metadata.at("citation_keys"));
   module.eval();
   do_message_passing = module.run_method("has_message_passing").toBool();
   torch::jit::FusionStrategy strategy;

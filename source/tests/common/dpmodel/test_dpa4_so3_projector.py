@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Parity tests for the dpmodel ``SO3GridProjector`` (Wigner-D grid quadrature).
+"""Unit tests for the dpmodel ``SO3GridProjector`` (Wigner-D grid quadrature).
 
-Compares the dpmodel port against the reference pt implementation
-(``deepmd.pt.model.descriptor.sezm_nn.projection.SO3GridProjector``) and checks
-the legal-frame round-trip identity, serialization round-trip, and the kmax=0
-zonal convention. pt imports live inside the test functions to satisfy the
-``source/tests/common`` import-isolation rule (ruff TID253).
+Checks the legal-frame round-trip identity, serialization round-trip, and the
+``kmax=0`` zonal convention.
 """
 
 import numpy as np
@@ -34,36 +31,6 @@ def _legal_so3_frame_mask(projector: SO3GridProjector) -> np.ndarray:
 
 # (lmax, kmax, mmax): max degree, frame-index half-width, retained order
 _CASES = [(1, 1, 1), (2, 1, 1), (2, 2, 2), (3, 1, 1)]
-
-
-@pytest.mark.parametrize("lmax,kmax,mmax", _CASES)
-def test_projection_matrices_match_pt(lmax, kmax, mmax) -> None:
-    """Dpmodel projection matrices match the pt buffers at fp64."""
-    import torch
-
-    from deepmd.pt.model.descriptor.sezm_nn.projection import (
-        SO3GridProjector as PTSO3GridProjector,
-    )
-
-    dp = SO3GridProjector(lmax=lmax, mmax=mmax, kmax=kmax, precision="float64")
-    pt = PTSO3GridProjector(lmax=lmax, mmax=mmax, kmax=kmax, dtype=torch.float64)
-
-    np.testing.assert_allclose(
-        dp.to_grid_mat,
-        pt.to_grid_mat.detach().cpu().numpy(),
-        atol=1e-12,
-        rtol=1e-12,
-    )
-    np.testing.assert_allclose(
-        dp.from_grid_mat,
-        pt.from_grid_mat.detach().cpu().numpy(),
-        atol=1e-12,
-        rtol=1e-12,
-    )
-    assert dp.n_frames == pt.n_frames
-    assert dp.coeff_dim == pt.coeff_dim
-    assert dp.grid_size == pt.grid_size
-    assert dp.frame_set == pt.frame_set
 
 
 @pytest.mark.parametrize("lmax", [1, 2, 3, 4, 5, 6])  # max degree

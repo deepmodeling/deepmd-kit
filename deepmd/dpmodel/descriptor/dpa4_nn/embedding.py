@@ -50,6 +50,10 @@ from deepmd.utils.charge_state import (
     CHARGE_TABLE_ROWS,
     MULTIPLICITY_TABLE_ROWS,
 )
+from deepmd.utils.element_prior import (
+    ELEMENT_PRIOR_FEATURES,
+    element_prior,
+)
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -63,6 +67,167 @@ if TYPE_CHECKING:
     from .edge_cache import (
         EdgeCache,
     )
+
+
+class ElementPrior(NativeOP):
+    r"""Residual prior of the standardized periodic-table descriptors of a type.
+
+    Every element type contributes the same projection of its eight
+    standardized descriptors to the embedding it feeds:
+
+    .. math::
+
+        p_t = f_t W, \\qquad f_t = (d_t - \\mu) / \\sigma,
+
+    with the descriptors ``d_t`` of :func:`deepmd.utils.element_prior.element_descriptors`, their per-column
+    mean ``\\mu`` and scale ``\\sigma`` over the full periodic table, and a
+    projection ``W`` of shape ``(8, embed_dim)``. ``W`` starts at zero, so a
+    fresh model adds exactly zero and reproduces the embedding it was built
+    from bit for bit; only training moves the prior away from zero.
+
+    The prior is a constant per type at inference. :meth:`SeZMTypeEmbedding.
+    fold_element_prior` adds the table into the gathered type table at export,
+    after which the projection is no longer evaluated per step.
+
+    Parameters
+    ----------
+    type_map
+        Element symbols; the index in this list is the ``atype`` value.
+    ntypes
+        Number of atom types.
+    embed_dim
+        Width of the embedding the prior feeds.
+    precision
+        Parameter precision.
+    trainable
+        Whether the projection is trainable.
+    padding
+        Whether the embedding it feeds appends one all-zero padding row.
+
+    Notes
+    -----
+    The ``adamw_`` prefix routes the projection to AdamW. The standardization
+    buffers are persistent, non-trainable state: the per-column mean and scale
+    document the standardization, and the standardized descriptors are the
+    values the projection reads, so a loaded model reproduces the table of the
+    model that trained it.
+    """
+
+    def __init__(
+        self,
+        *,
+        type_map: list[str],
+        ntypes: int,
+        embed_dim: int,
+        precision: str = DEFAULT_PRECISION,
+        trainable: bool = True,
+        padding: bool = True,
+    ) -> None:
+        self.ntypes = int(ntypes)
+        self.embed_dim = int(embed_dim)
+        self.type_map = list(type_map)
+        self.precision = precision
+        self.trainable = bool(trainable)
+        self.padding = bool(padding)
+        if self.ntypes <= 0:
+            raise ValueError("`ntypes` must be positive")
+        if len(self.type_map) != self.ntypes:
+            raise ValueError(
+                f"`type_map` holds {len(self.type_map)} elements, expected {self.ntypes}"
+            )
+        if self.embed_dim <= 0:
+            raise ValueError("`embed_dim` must be positive")
+        prec = PRECISION_DICT[self.precision.lower()]
+
+        # === Step 1. Select standardized rows in model type order ===
+        standardized, mean, scale = element_prior(self.type_map)
+        self.prior_features = standardized.astype(prec)
+        self.prior_mean = mean.astype(prec)
+        self.prior_scale = scale.astype(prec)
+
+        # === Step 2. Register the projection at zero ===
+        self.adamw_element_prior = np.zeros(
+            (len(ELEMENT_PRIOR_FEATURES), self.embed_dim), dtype=prec
+        )
+
+    def call(self) -> Any:
+        """Return the prior of every type.
+
+        Returns
+        -------
+        Array
+            Prior with shape ``(ntypes + int(padding), embed_dim)``, whose
+            padding row is zero.
+        """
+        xp = array_api_compat.array_namespace(self.adamw_element_prior)
+        device = array_api_compat.device(self.adamw_element_prior)
+        features = xp_asarray_nodetach(xp, self.prior_features, device=device)
+        weight = xp_asarray_nodetach(xp, self.adamw_element_prior, device=device)
+        prior = xp_matmul(features, weight)  # (ntypes, embed_dim)
+        # The gathered table must be dense before anything indexes it: the
+        # runtime constant folding of AOTInductor densifies a strided view
+        # while the compiled template keeps the original strides, which
+        # miscompiles a frozen graph (see ``SpinEdgeStream``). A ``take`` over
+        # the full index range returns a dense array on every backend.
+        prior = xp.take(
+            prior,
+            xp_asarray_nodetach(
+                xp, np.arange(self.ntypes, dtype=np.int64), device=device
+            ),
+            axis=0,
+        )
+        if not self.padding:
+            return prior
+        zeros = xp.zeros((1, self.embed_dim), dtype=prior.dtype, device=device)
+        return xp.concat((prior, zeros), axis=0)
+
+    def variables(self) -> dict[str, np.ndarray]:
+        """Return the stored arrays keyed by their state-dict names."""
+        return {
+            "prior_features": to_numpy_array(self.prior_features),
+            "prior_mean": to_numpy_array(self.prior_mean),
+            "prior_scale": to_numpy_array(self.prior_scale),
+            "adamw_element_prior": to_numpy_array(self.adamw_element_prior),
+        }
+
+    def load_variables(self, variables: dict[str, Any]) -> None:
+        """Load the stored arrays keyed by their state-dict names."""
+        prec = PRECISION_DICT[self.precision.lower()]
+        self.prior_features = np.asarray(variables["prior_features"], dtype=prec)
+        self.prior_mean = np.asarray(variables["prior_mean"], dtype=prec)
+        self.prior_scale = np.asarray(variables["prior_scale"], dtype=prec)
+        self.adamw_element_prior = np.asarray(
+            variables["adamw_element_prior"], dtype=prec
+        )
+
+    def serialize(self) -> dict[str, Any]:
+        """Serialize the ElementPrior to a dict."""
+        return {
+            "@class": "ElementPrior",
+            "@version": 1,
+            "config": {
+                "type_map": self.type_map,
+                "ntypes": self.ntypes,
+                "embed_dim": self.embed_dim,
+                "precision": np.dtype(PRECISION_DICT[self.precision.lower()]).name,
+                "trainable": self.trainable,
+                "padding": self.padding,
+            },
+            "@variables": self.variables(),
+        }
+
+    @classmethod
+    def deserialize(cls, data: dict[str, Any]) -> ElementPrior:
+        """Deserialize an ElementPrior from a dict."""
+        data = data.copy()
+        data_cls = data.pop("@class")
+        if data_cls != "ElementPrior":
+            raise ValueError(f"Invalid class for ElementPrior: {data_cls}")
+        version = int(data.pop("@version"))
+        check_version_compatibility(version, 1, 1)
+        obj = cls(**data.pop("config"))
+        obj.load_variables(data.pop("@variables"))
+        return obj
 
 
 class SeZMTypeEmbedding(NativeOP):
@@ -83,11 +248,16 @@ class SeZMTypeEmbedding(NativeOP):
         Whether parameters are trainable.
     padding
         Whether to append one all-zero padding row.
+    element_prior
+        Residual prior added to every gathered row (see :class:`ElementPrior`),
+        or None for a plain learned table.
 
     Notes
     -----
     The parameter is named with ``adam_`` prefix so HybridMuon routes it to Adam.
     """
+
+    CONFIG_DERIVED_ARRAYS = ("_folded_table",)
 
     def __init__(
         self,
@@ -98,6 +268,7 @@ class SeZMTypeEmbedding(NativeOP):
         seed: int | list[int] | None = None,
         trainable: bool = True,
         padding: bool = True,
+        element_prior: ElementPrior | None = None,
     ) -> None:
         self.ntypes = int(ntypes)
         self.embed_dim = int(embed_dim)
@@ -105,6 +276,12 @@ class SeZMTypeEmbedding(NativeOP):
         self.seed = seed
         self.trainable = bool(trainable)
         self.padding = bool(padding)
+        self.element_prior = element_prior
+        # Freeze-time composition of the table and the element prior. It is a
+        # plain attribute, like the folded weight of ``EquivariantFFN``: it is
+        # resolved at export, never serialized, and leaves the parameters and
+        # the checkpoint untouched.
+        self._folded_table: Any | None = None
         if self.ntypes <= 0:
             raise ValueError("`ntypes` must be positive")
         if self.embed_dim <= 0:
@@ -149,19 +326,26 @@ class SeZMTypeEmbedding(NativeOP):
             ``atype`` is provided. Otherwise, the complete table with shape
             ``(ntypes + int(padding), embed_dim)``.
         """
+        use_folded = self._folded_table is not None and not getattr(
+            self, "training", False
+        )
+        source = self._folded_table if use_folded else self.adam_type_embedding
+
         # === Step 1. Return the complete graph-native lookup table ===
         if atype is None:
-            xp = array_api_compat.array_namespace(self.adam_type_embedding)
-            return xp_asarray_nodetach(
+            xp = array_api_compat.array_namespace(source)
+            table = xp_asarray_nodetach(
                 xp,
-                self.adam_type_embedding[...],
-                device=array_api_compat.device(self.adam_type_embedding),
+                source[...],
+                device=array_api_compat.device(source),
             )
+            prior = None if use_folded else self._element_prior_table()
+            return table if prior is None else table + prior
 
         # === Step 2. Gather rows for an explicit atom-type tensor ===
         xp = array_api_compat.array_namespace(atype)
         weight = xp_asarray_nodetach(
-            xp, self.adam_type_embedding[...], device=array_api_compat.device(atype)
+            xp, source[...], device=array_api_compat.device(atype)
         )
         # Flattening provides one backend-neutral gather while preserving every
         # leading batch or graph dimension on restoration.
@@ -169,24 +353,76 @@ class SeZMTypeEmbedding(NativeOP):
         if self.padding:
             index = remap_atype_to_padding(index, self.ntypes + 1)
         out = xp.take(weight, index, axis=0)
+        prior = None if use_folded else self._element_prior_table()
+        if prior is not None:
+            # Both tables carry the padding row, so the remapped index reads a
+            # zero prior for a padded type.
+            out = out + xp.take(prior, index, axis=0)
         return xp.reshape(out, (*atype.shape, self.embed_dim))
+
+    def _element_prior_table(self) -> Any | None:
+        """Return the prior of every row, or None without an active prior."""
+        if self.element_prior is None:
+            return None
+        return self.element_prior()
+
+    def fold_element_prior(self) -> None:
+        """Compose the element prior into the type table for export.
+
+        The prior is a constant per type, so one addition is exact: every
+        gathered row is the sum the unfolded call forms, in the same precision
+        and the same order. Stored as a non-persistent buffer so device moves
+        follow the module while training always differentiates the live tables.
+
+        Raises
+        ------
+        RuntimeError
+            In training mode, where a frozen table would diverge from the
+            projection the optimizer keeps updating.
+        """
+        if getattr(self, "training", False):
+            raise RuntimeError("the element prior folds only in evaluation mode")
+        if self.element_prior is None:
+            return
+        prior = self.element_prior()
+        xp = array_api_compat.array_namespace(self.adam_type_embedding)
+        table = xp_asarray_nodetach(
+            xp,
+            self.adam_type_embedding[...],
+            device=array_api_compat.device(self.adam_type_embedding),
+        )
+        # Assign a NumPy array so ``dpmodel_setattr`` registers ``_folded_table``
+        # as a non-persistent buffer on the module's current device in pt_expt.
+        self._folded_table = to_numpy_array(table + prior)
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the SeZMTypeEmbedding to a dict."""
+        config = {
+            "ntypes": self.ntypes,
+            "embed_dim": self.embed_dim,
+            "precision": np.dtype(PRECISION_DICT[self.precision]).name,
+            "trainable": self.trainable,
+            "padding": self.padding,
+            "seed": None,
+        }
+        variables = {
+            "adam_type_embedding": to_numpy_array(self.adam_type_embedding),
+        }
+        if self.element_prior is not None:
+            # The prior variables stay one flat level below the descriptor so
+            # that the variable maps of the descriptor remain arrays.
+            config["element_prior"] = self.element_prior.serialize()["config"]
+            variables.update(
+                {
+                    f"element_prior.{key}": value
+                    for key, value in self.element_prior.variables().items()
+                }
+            )
         return {
             "@class": "SeZMTypeEmbedding",
             "@version": 1,
-            "config": {
-                "ntypes": self.ntypes,
-                "embed_dim": self.embed_dim,
-                "precision": np.dtype(PRECISION_DICT[self.precision]).name,
-                "trainable": self.trainable,
-                "padding": self.padding,
-                "seed": None,
-            },
-            "@variables": {
-                "adam_type_embedding": to_numpy_array(self.adam_type_embedding),
-            },
+            "config": config,
+            "@variables": variables,
         }
 
     @classmethod
@@ -198,13 +434,23 @@ class SeZMTypeEmbedding(NativeOP):
             raise ValueError(f"Invalid class for SeZMTypeEmbedding: {data_cls}")
         version = int(data.pop("@version"))
         check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config = dict(data.pop("config"))
+        variables = dict(data.pop("@variables"))
+        prior_config = config.pop("element_prior", None)
+        prior_variables = {
+            key.split(".", 1)[1]: value
+            for key, value in variables.items()
+            if key.startswith("element_prior.")
+        }
         obj = cls(**config)
         prec = PRECISION_DICT[obj.precision.lower()]
         obj.adam_type_embedding = np.asarray(
             variables["adam_type_embedding"], dtype=prec
         )
+        if prior_config is not None:
+            prior = ElementPrior(**prior_config)
+            prior.load_variables(prior_variables)
+            obj.element_prior = prior
         return obj
 
 
@@ -472,7 +718,10 @@ class SharesLearnedLayers:
             Embedding of the same class that owns the shared layers.
         """
         for name in self.LEARNED_LAYERS:
-            if getattr(self, name, None) is not None:
+            if (
+                getattr(self, name, None) is not None
+                and getattr(base, name, None) is not None
+            ):
                 setattr(self, name, getattr(base, name))
 
 
@@ -536,6 +785,8 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         Whether parameters are trainable.
     seed : int | list[int] | None
         Random seed for reproducibility.
+    element_prior : ElementPrior, optional
+        Residual prior of the independent edge type embedding, by default None.
     """
 
     CONFIG_DERIVED_ARRAYS = ("spin_mask",)
@@ -567,6 +818,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
         seed: int | list[int] | None = None,
+        element_prior: ElementPrior | None = None,
     ) -> None:
         # === Validate parameters ===
         if axis_dim >= embed_dim:
@@ -631,6 +883,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
             precision=self.precision,
             seed=seed_type_embed,
             trainable=self.trainable,
+            element_prior=element_prior,
         )
 
         # === G network: (rbf_out_dim + 2*type_dim) -> hidden_dim -> embed_dim ===
@@ -676,7 +929,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         # === Native spin: masked densities and independent invariant readout ===
         if self.spin_flags is not None:
             self.spin_mask = np.array(
-                [1.0 if flag else 0.0 for flag in self.spin_flags],
+                [*map(float, self.spin_flags), 0.0],
                 dtype=PRECISION_DICT[self.precision.lower()],
             )
             spin_width = self.embed_dim * (1 + 2 * self.axis_dim)
@@ -752,9 +1005,13 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
                 # Gate by source type: a non-magnetic neighbor must not enter
                 # the energy, so its magnetic force ``-dE/ds`` stays exactly zero.
                 spin_mask = xp_asarray_nodetach(xp, self.spin_mask[...], device=device)
+                src_atype = xp.take(xp.astype(atype_flat, xp.int64), src_i, axis=0)
+                n_spin = len(self.spin_flags)
                 mask = xp.take(
                     spin_mask,
-                    xp.take(xp.astype(atype_flat, xp.int64), src_i, axis=0),
+                    xp.where(
+                        (src_atype >= 0) & (src_atype < n_spin), src_atype, n_spin
+                    ),
                     axis=0,
                 )[:, None]  # (E, 1)
                 spin_chan = edge_env * spin_environment_coordinates(spin_src * mask)
@@ -862,6 +1119,14 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
             variables["spin_output_proj.matrix"] = to_numpy_array(
                 self.spin_output_proj.w
             )
+        prior = self.env_type_embed.element_prior
+        if prior is not None:
+            variables.update(
+                {
+                    f"env_type_embed.element_prior.{key}": value
+                    for key, value in prior.variables().items()
+                }
+            )
         return variables
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
@@ -876,6 +1141,13 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         self.env_type_embed.adam_type_embedding = np.asarray(
             variables["env_type_embed.adam_type_embedding"], dtype=prec
         )
+        prior_variables = {
+            key.split("env_type_embed.element_prior.", 1)[1]: value
+            for key, value in variables.items()
+            if key.startswith("env_type_embed.element_prior.")
+        }
+        if prior_variables:
+            self.env_type_embed.element_prior.load_variables(prior_variables)
         self.g_layer1.w = np.asarray(variables["g_layer1.matrix"], dtype=prec)
         self.g_layer2.w = np.asarray(variables["g_layer2.matrix"], dtype=prec)
         self.output_proj.w = np.asarray(variables["output_proj.matrix"], dtype=prec)
@@ -912,6 +1184,11 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
                 "precision": np.dtype(PRECISION_DICT[self.precision]).name,
                 "trainable": self.trainable,
                 "seed": None,
+                "element_prior": (
+                    None
+                    if self.env_type_embed.element_prior is None
+                    else self.env_type_embed.element_prior.serialize()["config"]
+                ),
             },
             "@variables": self._variables(),
         }
@@ -925,8 +1202,13 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
             raise ValueError(f"Invalid class: {data_cls}")
         version = int(data.pop("@version"))
         check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
+        config = dict(data.pop("config"))
         variables = data.pop("@variables")
+        prior_config = config.get("element_prior")
+        if prior_config is not None:
+            # The record carries the constructor arguments of the prior; the
+            # stored arrays replace its rebuilt standard tables below.
+            config["element_prior"] = ElementPrior(**prior_config)
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
@@ -1152,9 +1434,7 @@ class SpinEmbedding(SharesLearnedLayers, NativeOP):
         # Configuration-derived (hence ``CONFIG_DERIVED_ARRAYS``): rebuilt on
         # construction and moved with the module, so the deterministic mask
         # never enters the serialized state.
-        self.spin_mask = np.array(
-            [1.0 if bool(flag) else 0.0 for flag in use_spin], dtype=prec
-        )
+        self.spin_mask = np.array([*map(float, use_spin), 0.0], dtype=prec)
 
         # === l=0 magnitude network: |s|^2 -> channels ===
         # The leading ``1 -> channels`` layer carries a singleton input
@@ -1202,9 +1482,11 @@ class SpinEmbedding(SharesLearnedLayers, NativeOP):
         mask = xp_asarray_nodetach(
             xp, self.spin_mask, device=array_api_compat.device(spin)
         )
+        atype_i = xp.astype(atype, xp.int64)
+        rows = xp.where((atype_i >= 0) & (atype_i < self.ntypes), atype_i, self.ntypes)
         return (
             xp.astype(spin, get_xp_precision(xp, self.precision))
-            * xp.take(mask, xp.astype(atype, xp.int64), axis=0)[:, None]
+            * xp.take(mask, rows, axis=0)[:, None]
         )
 
     def call(self, spin: Any, atype: Any) -> Any:

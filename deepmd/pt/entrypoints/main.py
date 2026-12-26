@@ -25,8 +25,8 @@ from deepmd.common import (
     expand_sys_str,
     j_loader,
 )
-from deepmd.dpmodel.train.task_sampling import (
-    validate_task_sampling_backend,
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
 )
 from deepmd.env import (
     GLOBAL_CONFIG,
@@ -78,6 +78,9 @@ from deepmd.pt.utils.lmdb_dataset import (
 from deepmd.pt.utils.multi_task import (
     preprocess_shared_params,
 )
+from deepmd.pt.utils.serialization import (
+    save_torchscript,
+)
 from deepmd.pt.utils.stat import (
     make_stat_input,
 )
@@ -86,6 +89,9 @@ from deepmd.pt.utils.utils import (
 )
 from deepmd.utils.argcheck import (
     normalize,
+)
+from deepmd.utils.bibliography import (
+    log_citations,
 )
 from deepmd.utils.compat import (
     update_deepmd_input,
@@ -156,7 +162,7 @@ def get_trainer(
     shared_links: dict[str, Any] | None = None,
     finetune_links: dict[str, Any] | None = None,
 ) -> training.Trainer:
-    validate_task_sampling_backend(config.get("training", {}), "pt")
+    validate_training_backend(config.get("training", {}), "pt")
     multi_task = "model_dict" in config.get("model", {})
 
     def prepare_trainer_input_single(
@@ -315,7 +321,7 @@ def train(
     if is_node_main_process():
         SummaryPrinter()()
     config = j_loader(input_file)
-    validate_task_sampling_backend(config.get("training", {}), "pt")
+    validate_training_backend(config.get("training", {}), "pt")
     config["model"] = expand_model_preset(config["model"])
     # ensure suffix, as in the command line help, we say "path prefix of checkpoint files"
     if init_model is not None and not init_model.endswith(".pt"):
@@ -382,7 +388,7 @@ def train(
 
     # argcheck
     config = update_deepmd_input(config, warning=True, dump="input_v2_compat.json")
-    config = normalize(config, multi_task=multi_task)
+    config = normalize(config, multi_task=multi_task, backend="pt")
 
     # do neighbor stat
     min_nbor_dist = None
@@ -483,12 +489,9 @@ def freeze(
             buffer,
         )
         extra_files = {dm_output: buffer.getvalue()}
-    torch.jit.save(
-        model,
-        output,
-        extra_files,
-    )
+    keys = save_torchscript(model, output, tester.model_params, extra_files=extra_files)
     log.info(f"Saved frozen model to {output}")
+    log_citations(keys)
 
 
 def change_bias(
@@ -510,7 +513,10 @@ def change_bias(
             model_state_dict["_extra_state"]["model_params"]
         )
     elif input_file.endswith(".pth"):
-        old_model = torch.jit.load(input_file, map_location=env.DEVICE)
+        extra_files = {"citation_keys": ""}
+        old_model = torch.jit.load(
+            input_file, map_location=env.DEVICE, _extra_files=extra_files
+        )
         model_params_string = old_model.get_model_def_script()
         model_params = json.loads(model_params_string)
         old_state_dict = old_model.state_dict()
@@ -619,11 +625,7 @@ def change_bias(
             output if output is not None else input_file.replace(".pth", "_updated.pth")
         )
         model = torch.jit.script(model)
-        torch.jit.save(
-            model,
-            output_path,
-            {},
-        )
+        torch.jit.save(model, output_path, extra_files)
     log.info(f"Saved model to {output_path}")
 
 

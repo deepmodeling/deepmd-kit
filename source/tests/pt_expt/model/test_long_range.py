@@ -20,7 +20,9 @@ from deepmd.dpmodel.long_range import (
 )
 from deepmd.dpmodel.utils.neighbor_graph import (
     ALL_PAIRS,
+    PME_MESH,
     build_pair_graph,
+    build_topologies,
 )
 from deepmd.infer import (
     DeepPot,
@@ -28,15 +30,21 @@ from deepmd.infer import (
 from deepmd.pt_expt.descriptor.dpa4 import (
     DescrptDPA4,
 )
+from deepmd.pt_expt.execution.tracing import (
+    compile_graph,
+)
 from deepmd.pt_expt.kernels import long_range as long_range_kernels
 from deepmd.pt_expt.kernels.dpa4c import canonical as dpa4c_canonical
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
+from deepmd.pt_expt.model.graph_lower import (
+    CanonicalStatus,
+    resolve_canonical_lower,
+)
 from deepmd.pt_expt.train.training import (
     _CompiledModel,
     _get_model_structure_key,
-    _trace_and_compile_graph,
     model_change_out_bias,
 )
 from deepmd.pt_expt.train.wrapper import (
@@ -95,21 +103,23 @@ def _config(
     kernel: str = "les",
     constraint: dict | None = NEUTRAL,
     descriptor: str = "dpa4c",
+    module: str = "latent_charge",
 ) -> dict:
-    """Small float64 model of ``descriptor`` with a latent-charge long-range module."""
+    """Small float64 model with a long-range module."""
     descriptor_block, fitting_block = _descriptor_blocks(descriptor)
     config = {
         "type_map": ["A", "B"],
         "descriptor": descriptor_block,
         "fitting_net": fitting_block,
         "long_range": {
-            "type": "latent_charge",
-            "channels": CHANNELS[kernel],
+            "type": module,
             "charge_net": {"neuron": [8, 8], "precision": "float64", "seed": 23},
             "kernel": copy.deepcopy(KERNELS[kernel]),
             "charge_constraint": copy.deepcopy(constraint),
         },
     }
+    if module == "latent_charge":
+        config["long_range"]["channels"] = CHANNELS[kernel]
     if descriptor == "dpa4":
         # The dedicated DPA4 model type selects the DPA4 builder, which passes
         # the long-range block to the same module factory as every other model.
@@ -521,6 +531,52 @@ def test_les_kernel_derivatives_down_to_contact(dtype: torch.dtype) -> None:
             err_msg=str(order),
         )
 
+    # The curvature and its derivatives involve higher-order cancellation
+    # than the scalar interaction. Check both sides of each series boundary.
+    t = _tensor(np.array([0.0624, 0.0625, 0.066, 0.999, 1.0, 1.001]), dtype)
+    r_sq = (t / alpha**2).requires_grad_()
+    _, _, curvature = kernel.evaluate_multipole(r_sq, kernel.coefficients(r_sq))
+
+    def radial(s: mpmath.mpf) -> mpmath.mpf:
+        return les(mpmath.sqrt(s))
+
+    with mpmath.workdps(40):
+        for order in (2, 3, 4):
+            if order > 2:
+                (curvature,) = torch.autograd.grad(
+                    curvature.sum(), r_sq, create_graph=True
+                )
+            expected = np.array(
+                [
+                    float(4 * mpmath.diff(radial, mpmath.mpf(float(s)), order))
+                    for s in r_sq.detach().cpu()
+                ]
+            )
+            np.testing.assert_allclose(
+                curvature.detach().cpu().numpy(), expected, rtol=rtol, atol=rtol
+            )
+
+
+@pytest.mark.parametrize("kernel", ["les", "sog"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_radial_coefficients_at_contact(kernel: str, dtype: torch.dtype) -> None:
+    """The Cartesian gradient and Hessian coefficients stay finite at contact."""
+    interaction = _model(kernel).atomic_model.long_range.kernel
+    radii = np.r_[0.0, np.geomspace(1e-5, 6.0, 80)]
+    r_sq = _tensor(radii**2, dtype).requires_grad_()
+    k, a, c = interaction.evaluate_multipole(r_sq, interaction.coefficients(r_sq))
+    # Differentiating the scalar closed form twice in float32 loses
+    # precision near the boundary of its shorter series.
+    reference_sq = r_sq.detach().double().requires_grad_()
+    expected = interaction(reference_sq)
+    da = 2 * torch.autograd.grad(expected.sum(), reference_sq, create_graph=True)[0]
+    dc = 2 * torch.autograd.grad(da.sum(), reference_sq)[0]
+    rtol = 2e-5 if dtype == torch.float32 else 1e-11
+    torch.testing.assert_close(k, expected.to(dtype))
+    torch.testing.assert_close(a, da.to(dtype), rtol=rtol, atol=rtol)
+    torch.testing.assert_close(c, dc.to(dtype), rtol=rtol, atol=rtol)
+    assert torch.isfinite(torch.autograd.grad(c.sum(), r_sq)[0]).all()
+
 
 def test_owned_frames_across_domains() -> None:
     """Halo nodes are rejected on a single domain and kept across domains."""
@@ -543,9 +599,6 @@ def test_graph_lower_rejects_halo_nodes() -> None:
     The halo nodes of a graph without communication would carry no charge and
     remove their interactions from the sum of a frame held whole.
     """
-    from deepmd.dpmodel.utils.neighbor_graph import (
-        build_topologies,
-    )
     from deepmd.pt_expt.utils.graph_builder import (
         build_neighbor_graph_for_method,
     )
@@ -1266,7 +1319,7 @@ def _two_block_config(
         config["type_map"] = ["O", "H"]
         config["bridging_method"] = "ZBL"
     config["descriptor"].update(
-        n_radial=8, precision="float32", n_blocks=2, rcut=[3.0, 2.5]
+        channels=32, n_radial=8, precision="float32", n_blocks=2, rcut=[3.0, 2.5]
     )
     config["fitting_net"].update(
         neuron=[width, width], activation_function="silu", resnet_dt=False
@@ -1421,8 +1474,10 @@ def test_a_freeze_judges_a_long_range_model_as_compressed(
     model = get_model(config).to("cpu").eval()
     before = compressed_export_unsupported_reason(model)
     model.atomic_model.enable_compression(0.5)
-    after = dpa4c_canonical.canonical_model_unsupported_reason(model)
-    assert (before is not None) == (after is not None) == refused, (before, after)
+    after = resolve_canonical_lower(model)
+    assert (
+        (before is not None) == (after.status is CanonicalStatus.REJECTED) == refused
+    ), (before, after)
 
 
 @pytest.mark.skipif(
@@ -1619,6 +1674,75 @@ def test_compiled_matches_eager(kernel: str) -> None:
             actual = torch.autograd.grad(loss(result), parameters)
             for expected_grad, actual_grad in zip(expected, actual, strict=True):
                 torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@REQUIRES_SUPPORTED_COMPILE
+def test_compiled_long_range_partial_derivatives() -> None:
+    """One graph differentiates the live parameters and all node features across sizes."""
+    from deepmd.pt_expt.model.batch_graph import (
+        build_batch_graph,
+    )
+    from deepmd.pt_expt.model.edge_transform_output import (
+        releaf_topologies,
+    )
+    from deepmd.pt_expt.train.long_range import (
+        CompiledLongRange,
+        prepare_long_range,
+    )
+
+    model = _model("sog").train()
+    learned = model.atomic_model
+    parameters = tuple(learned.long_range.parameters())
+    compiler = CompiledLongRange(model)
+    coord, atype = _batch()
+    for positions in (coord[:1], coord):
+        size = positions.shape[0]
+        graph, types, index = build_batch_graph(
+            model, "dense", positions, atype[:size], None, None
+        )
+        topology = learned.build_topologies(
+            positions.reshape(-1, 3)[index], graph.n_node, None, atype=types
+        )
+        batch = prepare_long_range(
+            learned,
+            graph,
+            types,
+            types >= 0,
+            None,
+            None,
+            None,
+            releaf_topologies(topology),
+        )
+        rng = np.random.default_rng(size)
+        descriptor = learned.descriptor
+        invariant = _tensor(
+            rng.normal(size=(types.numel(), descriptor.get_dim_out()))
+        ).requires_grad_()
+        args = (
+            invariant,
+            None,
+            *(p.detach().requires_grad_() for p in batch.parameters),
+        )
+        expected = batch.evaluate(*args)
+        with compiler.activate():
+            actual = batch.evaluate(*args)
+        torch.testing.assert_close(actual, expected)
+        assert expected.l1 is None
+        leaves = tuple(x for x in args if x is not None)
+        outputs = tuple(x for x in expected if x is not None)
+        compiled = tuple(x for x in actual if x is not None)
+        seeds = tuple(_tensor(rng.normal(size=x.shape)) for x in outputs)
+        torch.testing.assert_close(
+            torch.autograd.grad(compiled, leaves, seeds),
+            torch.autograd.grad(outputs, leaves, seeds),
+        )
+        assert all(
+            p is q
+            for p, q in zip(parameters, learned.long_range.parameters(), strict=True)
+        )
+        with torch.no_grad():
+            parameters[0].add_(0.1)
+    assert len(compiler._graphs) == 1
 
 
 def test_unsupported_combinations_fail() -> None:
@@ -1965,14 +2089,22 @@ def test_periodic_model_serves_non_periodic_batches(kernel: str) -> None:
     torch.testing.assert_close(periodic_enabled["force"], plain_out["force"])
 
 
-@pytest.mark.parametrize("kernel", ["les", "sog"])
-def test_periodic_frames_are_independent(kernel: str) -> None:
-    """Each frame's k grid and energy are independent of the rest of the batch."""
-    model = _periodic_model(kernel)
+@pytest.mark.parametrize(
+    ("kernel", "mode"),
+    [("les", "ragged"), ("sog", "ragged"), ("les", "fixed"), ("sog", "pme")],
+)
+def test_periodic_frames_are_independent(kernel: str, mode: str) -> None:
+    """Empty frames contribute neither physical outputs nor parameter gradients."""
     coord, atype, box = _periodic_case()
     coord2 = np.concatenate([coord, coord + 0.1], axis=0)
     atype2 = np.concatenate([atype, atype], axis=0)
     box2 = np.concatenate([box, box * 1.1], axis=0)
+    if mode == "fixed":
+        model = _periodic_fixed_model(kernel, box2)
+    elif mode == "pme":
+        model = _periodic_pme_model(kernel, pme_spacing=2.0)
+    else:
+        model = _periodic_model(kernel)
     batched = model(_tensor(coord2), _tensor(atype2, torch.int64), box=_tensor(box2))
     for frame in range(2):
         alone = model(
@@ -1983,6 +2115,23 @@ def test_periodic_frames_are_independent(kernel: str) -> None:
         torch.testing.assert_close(
             alone["energy"][0], batched["energy"][frame], rtol=1e-10, atol=1e-10
         )
+
+    model.train()
+    types = _tensor(atype2, torch.int64)
+    empty = torch.full_like(types, -1)
+    mixed = torch.cat((types[:1], empty[1:]))
+    for cell in (None, _tensor(box2)):
+        for batch in (mixed, empty):
+            model.zero_grad(set_to_none=True)
+            out = model(_tensor(coord2), batch, box=cell)
+            fields = [out[k] for k in ("energy", "atom_energy", "force", "virial")]
+            for value in fields:
+                assert not value[1].count_nonzero()
+            sum(value.sum() for value in fields).backward()
+            grads = [p.grad for p in model.parameters() if p.grad is not None]
+            assert grads and all(g.isfinite().all() for g in grads)
+            if batch is empty:
+                assert all(not t.count_nonzero() for t in (*fields, *grads))
 
 
 @pytest.mark.parametrize("kernel", ["les", "sog"])
@@ -2660,6 +2809,7 @@ def test_the_route_tuner_measures_the_charge_network(
         fitting_routes,
     )
     from deepmd.pt_expt.kernels.graph_fitting import (
+        FittingArguments,
         fitting_operator_arguments,
     )
 
@@ -2686,8 +2836,10 @@ def test_the_route_tuner_measures_the_charge_network(
 
     measured = []
 
-    def measure(bench, ws, largest):
-        measured.append(int(ws[0].shape[1]))
+    def measure(
+        bench: object, network: FittingArguments, largest: int
+    ) -> tuple[list[int], list[int]]:
+        measured.append(int(network.weights[0].shape[1]))
         return [], [fitting_routes.RULES]
 
     tables: dict = {}
@@ -2706,36 +2858,68 @@ def test_the_route_tuner_measures_the_charge_network(
 def test_library_without_the_fused_operator_keeps_the_composition(monkeypatch) -> None:
     """A library without the fused long-range operator evaluates the composition.
 
-    The fused operator is optional beside the short-range suite: without it,
-    a module that it would serve takes the composition of operators, and the
-    archive records that its compact lower reads the source CSR.
+    The fused operator is optional beside the short-range suite: with it, the
+    resolved canonical route and archive metadata mark the source CSR unneeded;
+    without it, the same fuseable model takes the composition of operators and
+    marks the source CSR required.
     """
     from deepmd.pt_expt.kernels.dpa4c import (
         canonical,
         canonical_long_range,
     )
+    from deepmd.pt_expt.utils.canonical_graph import (
+        CANONICAL_LOWER_KIND,
+    )
     from deepmd.pt_expt.utils.serialization import (
-        _canonical_requires_source_csr,
+        _collect_metadata,
     )
 
     config = _config("les")
-    config["descriptor"]["precision"] = "float32"
+    config["descriptor"].update(n_radial=8, precision="float32")
     config["fitting_net"].update(
-        neuron=[32, 32], activation_function="silu", resnet_dt=False
+        neuron=[32, 32],
+        activation_function="silu",
+        resnet_dt=False,
+        precision="float32",
     )
-    config["fitting_net"]["precision"] = "float32"
-    model = get_model(config)
-    monkeypatch.setattr(
-        canonical,
-        "operator_available",
-        lambda name: name != "dpa4c_canonical_compress_long_range_energy_force",
-    )
-    assert canonical.op_available()
-    assert not canonical.long_range_op_available()
-    assert not canonical_long_range.fused_long_range_eligible(
-        model.atomic_model.long_range
-    )
-    assert _canonical_requires_source_csr(model, "dpa4c")
+    config["long_range"]["charge_net"] = {
+        "neuron": [16, 16],
+        "precision": "float32",
+        "seed": 23,
+    }
+    model = get_model(config).to("cpu").eval()
+    model.atomic_model.enable_compression(0.5)
+    monkeypatch.setattr(long_range_kernels, "op_available", lambda: True)
+
+    target = torch.device("cuda")
+    for fused_available in (True, False):
+        monkeypatch.setattr(
+            canonical,
+            "operator_available",
+            lambda name, fused_available=fused_available: (
+                fused_available
+                or name != "dpa4c_canonical_compress_long_range_energy_force"
+            ),
+        )
+        assert canonical.op_available()
+        assert canonical.long_range_op_available() is fused_available
+        assert (
+            canonical_long_range.fused_long_range_eligible(
+                model.atomic_model.long_range
+            )
+            is fused_available
+        )
+        route = resolve_canonical_lower(model, device=target)
+        assert route.status is CanonicalStatus.SELECTED
+        assert route.evaluator == "dpa4c"
+        assert route.requires_source_csr is (not fused_available)
+        metadata = _collect_metadata(
+            model,
+            spin_scheme=None,
+            lower_kind=CANONICAL_LOWER_KIND,
+            canonical_route=route,
+        )
+        assert metadata["canonical_requires_source_csr"] is (not fused_available)
 
 
 # ---------------------------------------------------------------------------
@@ -3131,26 +3315,104 @@ def test_periodic_pme_frames_are_independent(kernel: str) -> None:
             )
 
 
-@pytest.mark.parametrize("kernel", ["les", "sog"])
-def test_periodic_pme_serves_non_periodic_batches(kernel: str) -> None:
-    """A PME model keeps its non-periodic pair evaluation."""
-    model = _periodic_pme_model(kernel)
-    plain = _model(kernel)
-    plain.load_state_dict(model.state_dict(), strict=False)
+@pytest.mark.parametrize(
+    ("kernel", "module"),
+    [("les", "latent_charge"), ("sog", "latent_charge")],
+)
+def test_periodic_pme_serves_non_periodic_batches(
+    kernel: str, module: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A minimal mesh skips interpolation but retains real cells' self terms."""
+    from deepmd.dpmodel.long_range import (
+        reciprocal,
+    )
+
+    def unexpected_stencil(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("A mesh without spectral modes needs no stencil")
+
+    model = _periodic_pme_model(kernel, module=module)
+    plain = _model(kernel, module=module)
+    plain.load_state_dict(model.state_dict())
     coord, atype = _batch()
+    monkeypatch.setattr(reciprocal, "_stencil", unexpected_stencil)
     mesh_out = model(coord, atype)
     plain_out = plain(coord, atype)
-    torch.testing.assert_close(mesh_out["energy"], plain_out["energy"])
-    torch.testing.assert_close(mesh_out["force"], plain_out["force"])
+    for key in ("energy", "force", "virial"):
+        torch.testing.assert_close(mesh_out[key], plain_out[key])
+
+    if kernel == "les":
+        # A wide Gaussian leaves only the self correction in this cell.
+        with torch.no_grad():
+            model.atomic_model.long_range.kernel.log_alpha.fill_(np.log(0.03))
+        explicit = _periodic_model(kernel, module=module)
+        explicit.load_state_dict(model.state_dict())
+        coord, atype, box = _periodic_case()
+        inputs = (_tensor(coord), _tensor(atype, torch.int64))
+        expected = explicit(*inputs, box=_tensor(box))
+        periodic = model(*inputs, box=_tensor(box))
+        for key in ("energy", "force", "virial"):
+            torch.testing.assert_close(periodic[key], expected[key])
+        # Self-energy retains full gradients w.r.t. sources, kernel,
+        # and descriptor on a real 2x2x2 periodic mesh.
+        lr = model.atomic_model.long_range
+        checked_params = [
+            ("charge_net", next(lr.charge_net.parameters())),
+            ("kernel", next(lr.kernel.parameters())),
+            ("descriptor", next(model.atomic_model.descriptor.parameters())),
+        ]
+        pme_grads = torch.autograd.grad(
+            periodic["energy"].sum(), [p for _, p in checked_params]
+        )
+        exp_lr = explicit.atomic_model.long_range
+        exp_params = [
+            next(exp_lr.charge_net.parameters()),
+            next(exp_lr.kernel.parameters()),
+            next(explicit.atomic_model.descriptor.parameters()),
+        ]
+        exp_grads = torch.autograd.grad(expected["energy"].sum(), exp_params)
+        for (name, _), g_pme, g_exp in zip(
+            checked_params, pme_grads, exp_grads, strict=True
+        ):
+            torch.testing.assert_close(g_pme, g_exp, msg=f"2x2x2 grad {name}")
+            if name in ("charge_net", "kernel"):
+                assert torch.count_nonzero(g_pme) > 0, f"zero 2x2x2 grad for {name}"
+
+    # Missing declared reciprocal topology must raise instead of silently
+    # dropping the periodic contribution.
+    coord_m, atype_m, box_m = _periodic_case()
+    flat_c = _tensor(coord_m).reshape(-1, 3)
+    flat_a = _tensor(atype_m, torch.int64).reshape(-1)
+    n_node = torch.tensor([flat_a.shape[0]], dtype=torch.int64, device=env.DEVICE)
+    full_topos = model.atomic_model.build_topologies(
+        flat_c, n_node, _tensor(box_m), atype=flat_a
+    )
+    assert set(full_topos) == {ALL_PAIRS, PME_MESH}
+    lr = model.atomic_model.long_range
+    dummy_d = torch.zeros(
+        (flat_a.shape[0], lr.charge_net.dim_descrpt),
+        dtype=torch.float64,
+        device=env.DEVICE,
+    )
+    with pytest.raises(KeyError, match=PME_MESH):
+        lr.call_graph(
+            dummy_d,
+            flat_a,
+            flat_a >= 0,
+            n_node,
+            {ALL_PAIRS: full_topos[ALL_PAIRS]},
+        )
 
 
-@pytest.mark.parametrize("kernel", ["les", "sog"])
-def test_periodic_pme_serialization_round_trip(kernel: str) -> None:
+@pytest.mark.parametrize(
+    ("kernel", "module"),
+    [("les", "latent_charge"), ("sog", "latent_charge")],
+)
+def test_periodic_pme_serialization_round_trip(kernel: str, module: str) -> None:
     """The record keeps the pme mode and the order, and evaluates identically."""
     from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
 
     coord, atype, box = _periodic_case()
-    model = _periodic_pme_model(kernel, pme_order=6)
+    model = _periodic_pme_model(kernel, pme_order=6, module=module)
     record = model.serialize()
     assert record["long_range"]["k_grid_mode"] == "pme"
     assert record["long_range"]["pme_order"] == 6
@@ -3166,34 +3428,82 @@ def test_periodic_pme_serialization_round_trip(kernel: str) -> None:
     )
 
 
-@pytest.mark.parametrize("kernel", ["les", "sog"])
+@pytest.mark.parametrize(
+    ("kernel", "module"),
+    [("les", "latent_charge"), ("sog", "latent_charge")],
+)
 @REQUIRES_SUPPORTED_COMPILE
-def test_periodic_pme_compiled_matches_eager(kernel: str) -> None:
-    """The compiled graph lower evaluates the PME model like the eager one."""
+def test_periodic_pme_compiled_matches_eager(kernel: str, module: str) -> None:
+    """PME training preserves the energy derivatives and force-loss gradients."""
     if not mesh_compile_supported(env.DEVICE):
         pytest.skip(f"torch {torch.__version__} miscompiles the mesh virial here")
-    model = _periodic_pme_model(kernel)
-    coord, atype, box = _periodic_case()
-    coord_t, atype_t, box_t = (
-        _tensor(coord),
-        _tensor(atype, torch.int64),
-        _tensor(box),
+    model = _periodic_pme_model(kernel, module=module, pme_spacing=4.5).train()
+    coord, atype, _ = _periodic_case()
+    coord_t = _tensor(coord)
+    atype_t = _tensor(atype, torch.int64)
+    box_normal = _tensor(np.diag([24.0, 24.0, 24.0])[None])
+    box_2x2x2 = _tensor(np.diag([7.2, 7.2, 7.2])[None])
+    box_4x4x2 = _tensor(np.diag([15.0, 15.0, 7.2])[None])
+    runner = _CompiledModel(model, _get_model_structure_key(model)).train()
+
+    def gradients(result: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        loss = (
+            result["energy"].square().sum()
+            + result["force"].square().sum()
+            + result["virial"].square().sum()
+        )
+        parameters = tuple(model.atomic_model.long_range.parameters())
+        return torch.autograd.grad(loss, parameters)
+
+    # The same model alternates boxless, normal periodic, real 2^3, and 4x4x2.
+    cells = (None, box_normal, box_2x2x2, box_4x4x2, None)
+    for cell in cells:
+        reference = model(coord_t, atype_t, box=cell)
+        out = runner(coord_t, atype_t, box=cell)
+        for key in ("energy", "force", "virial"):
+            torch.testing.assert_close(out[key], reference[key], rtol=1e-6, atol=1e-8)
+        torch.testing.assert_close(
+            gradients(out), gradients(reference), rtol=1e-5, atol=1e-7
+        )
+    assert set(runner._compiled_lower_by_mode) == {
+        True,
+        (True, "neighbor-graph/pme-contact"),
+        (True, "neighbor-graph/pme-full_fft"),
+    }
+    runner.discard_training_graph()
+    assert not runner._compiled_lower_by_mode
+    assert not runner._compiled_by_structure
+
+
+@REQUIRES_SUPPORTED_COMPILE
+def test_compiled_pme_hessian() -> None:
+    """Full Cartesian directions retain the reciprocal charge response and its gradients."""
+    from deepmd.pt_expt.execution.graph import (
+        forward_hessian,
     )
-    model.train()
-    runner = _CompiledModel(model, _get_model_structure_key(model))
-    runner.train()
-    reference = model.eval()(coord_t, atype_t, box=box_t)
-    model.train()
-    out = runner(coord_t, atype_t, box=box_t)
-    for key in ("energy", "force", "virial"):
-        torch.testing.assert_close(out[key], reference[key], rtol=1e-6, atol=1e-8)
-    # the backward reaches the charge network and the kernel through the
-    # compiled graph
-    loss = out["energy"].square().sum() + out["force"].square().sum()
-    loss.backward()
-    grads = [parameter.grad for parameter in model.atomic_model.long_range.parameters()]
-    assert grads and all(grad is not None for grad in grads)
-    assert all(torch.isfinite(grad).all() for grad in grads)
+    from deepmd.pt_expt.utils.amp import (
+        MatmulPrecisionPolicy,
+    )
+
+    if not mesh_compile_supported(env.DEVICE):
+        pytest.skip(f"torch {torch.__version__} does not support compiled PME here")
+    model = _periodic_pme_model("les", pme_spacing=4.5).train()
+    runner = _CompiledModel(model, _get_model_structure_key(model)).train()
+    coord, atype, box = _periodic_case()
+    inputs = (
+        _tensor(coord[:, :3]),
+        _tensor(atype[:, :3], torch.long),
+        _tensor(box * 1.5),
+    )
+    parameters = tuple(model.atomic_model.long_range.parameters())
+    with MatmulPrecisionPolicy(False).projected("exact"):
+        reference = forward_hessian(model, *inputs)["hessian"]
+        actual = forward_hessian(runner, *inputs)["hessian"]
+    torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.square().sum(), parameters),
+        torch.autograd.grad(reference.square().sum(), parameters),
+    )
 
 
 @pytest.mark.parametrize(
@@ -3262,4 +3572,4 @@ def test_periodic_pme_compile_checks_the_torch_version(monkeypatch) -> None:
     model = _periodic_pme_model("les")
     monkeypatch.setattr(serialization, "mesh_compile_supported", lambda device: False)
     with pytest.raises(RuntimeError, match=r"torch >= 2\.13"):
-        _trace_and_compile_graph(model, None, None, None, None)
+        compile_graph(model, None, None, None, None)

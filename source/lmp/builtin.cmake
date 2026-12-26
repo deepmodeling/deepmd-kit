@@ -52,6 +52,8 @@ endfunction()
 
 _get_lammps_version(${LAMMPS_SOURCE_DIR}/version.h LAMMPS_VERSION_NUMBER)
 
+include("${CMAKE_CURRENT_LIST_DIR}/citations.cmake")
+deepmd_citation_header("${CMAKE_CURRENT_BINARY_DIR}/deepmd_citations.h")
 configure_file("${CMAKE_CURRENT_LIST_DIR}/deepmd_version.h.in"
                "${CMAKE_CURRENT_BINARY_DIR}/deepmd_version.h" @ONLY)
 
@@ -69,6 +71,19 @@ target_sources(
           ${LAMMPS_SOURCE_DIR}/EXTRA-FIX/fix_ttm.cpp # for ttm
 )
 target_link_libraries(lammps PUBLIC DeePMD::deepmd_c)
+if(PKG_KOKKOS AND TARGET DeePMD::deepmd)
+  get_target_property(_core_includes DeePMD::deepmd
+                      INTERFACE_INCLUDE_DIRECTORIES)
+  find_path(
+    _binding_include deepmd/canonical_binding.h
+    PATHS ${_core_includes}
+    NO_DEFAULT_PATH NO_CACHE)
+  if(_binding_include)
+    target_include_directories(lammps PRIVATE "${_binding_include}")
+    target_link_libraries(lammps PRIVATE "$<TARGET_LINKER_FILE:DeePMD::deepmd>")
+    target_compile_definitions(lammps PRIVATE DEEPMD_CANONICAL_BINDING)
+  endif()
+endif()
 target_include_directories(
   lammps PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_LIST_DIR}
                  ${LAMMPS_SOURCE_DIR}/KSPACE ${LAMMPS_SOURCE_DIR}/EXTRA-FIX)

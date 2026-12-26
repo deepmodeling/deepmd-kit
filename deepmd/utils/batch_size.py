@@ -286,6 +286,8 @@ class AutoBatchSize(ABC):
         assert returned_dict is not None
 
         def concate_result(r: list[Any]) -> Any:
+            if len(r) == 1:
+                return r[0]
             if array_api_compat.is_array_api_obj(r[0]):
                 xp = array_api_compat.array_namespace(r[0])
                 ret = xp.concat(r, axis=0)

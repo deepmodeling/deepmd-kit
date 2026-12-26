@@ -20,11 +20,11 @@ import h5py
 from deepmd.common import (
     j_loader,
 )
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
 from deepmd.dpmodel.train.schedule import (
     resolve_step_schedule,
-)
-from deepmd.dpmodel.train.task_sampling import (
-    validate_task_sampling_backend,
 )
 from deepmd.dpmodel.utils import (
     compute_total_numb_batch,
@@ -136,7 +136,7 @@ def train(
 
     # load json database
     jdata = j_loader(INPUT)
-    validate_task_sampling_backend(jdata.get("training", {}), "tf")
+    validate_training_backend(jdata.get("training", {}), "tf")
 
     origin_type_map = None
     if run_opt.finetune is not None:
@@ -180,7 +180,7 @@ def train(
         jdata["model"] = json.loads(t_training_script)["model"]
 
     jdata = update_deepmd_input(jdata, warning=True, dump="input_v2_compat.json")
-    jdata = normalize(jdata)
+    jdata = normalize(jdata, backend="tf")
 
     if not is_compress and not skip_neighbor_stat:
         jdata = update_sel(jdata)

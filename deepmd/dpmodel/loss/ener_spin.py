@@ -151,6 +151,12 @@ class EnergySpinLoss(EnergyLoss):
         self.has_fr = self.has_f
         self.has_fm = start_pref_fm != 0.0 or limit_pref_fm != 0.0
 
+    @property
+    def required_outputs(self) -> frozenset[str]:
+        """Magnetic supervision adds the local field and its active-site mask."""
+        outputs = super().required_outputs
+        return outputs.union(("force_mag", "mask_mag")) if self.has_fm else outputs
+
     def _atom_energy_coefficients(
         self, coefficients: Array, mask: Array | None
     ) -> Array:
@@ -177,7 +183,9 @@ class EnergySpinLoss(EnergyLoss):
         mask = xp.astype(xp.reshape(model_dict["mask_mag"], (-1,)), prediction.dtype)
         # The magnetic mask describes physical spin degrees of freedom, even
         # at atoms whose own energy is excluded from the atomic-energy sum.
-        residual = (reference - prediction) * mask[:, None]
+        residual = xp.where(
+            mask[:, None] != 0, reference - prediction, xp.zeros_like(prediction)
+        )
         error = (
             xp.square(residual) if self.loss_func == "mse" else absolute_error(residual)
         )

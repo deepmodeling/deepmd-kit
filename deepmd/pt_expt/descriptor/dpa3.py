@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+import torch
+
 from deepmd.dpmodel.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3DP
 from deepmd.dpmodel.utils.env_mat_stat import (
     merge_env_stat,
@@ -19,6 +21,11 @@ from deepmd.pt_expt.utils.update_sel import (
 @torch_module
 class DescrptDPA3(DescrptDPA3DP):
     _update_sel_cls = UpdateSel
+
+    @torch.autocast("cuda", enabled=False)
+    def _charge_spin_embedding(self, charge_spin: torch.Tensor) -> torch.Tensor:
+        """Keep electronic conditioning in the descriptor precision."""
+        return super()._charge_spin_embedding(charge_spin)
 
     def share_params(
         self,

@@ -56,11 +56,8 @@ def softplus_t(x):  # noqa: ANN001, ANN201
     xp = array_api_compat.array_namespace(x)
     positive = x > 0
     exp_neg_abs = xp.exp(xp.where(positive, -x, x))
-    return xp.where(
-        positive,
-        x + xp.log(1 + exp_neg_abs),
-        xp.log(1 + exp_neg_abs),
-    )
+    tail = xp.log1p(exp_neg_abs)
+    return xp.where(positive, x + tail, tail)
 
 
 class Identity(NativeOP):

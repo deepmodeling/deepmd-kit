@@ -27,7 +27,9 @@
 namespace deepmd::ptexpt {
 class TempFile;
 class ChargeStateFold;
+class GlobalAtomCount;
 class CanonicalExecution;
+class CanonicalPlanner;
 class PinnedCell;
 struct HaloTensors;
 }  // namespace deepmd::ptexpt
@@ -41,7 +43,7 @@ namespace deepmd {
  * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
  *Potential.
  **/
-class DeepPotPTExpt : public DeepPotBackend {
+class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
  public:
   /**
    * @brief DP constructor without initialization.
@@ -158,6 +160,9 @@ class DeepPotPTExpt : public DeepPotBackend {
    * @param[in] charge_spin The condition, of length ``dim_chg_spin()``.
    **/
   void set_charge_spin(const std::vector<double>& charge_spin) override;
+
+  bool requires_global_natoms() const override;
+  void set_global_natoms(std::int64_t count) override;
   void get_type_map(std::string& type_map);
   bool is_aparam_nall() const {
     assert(inited);
@@ -381,25 +386,27 @@ class DeepPotPTExpt : public DeepPotBackend {
                          const std::vector<double>& aparam,
                          const int nall_nodes,
                          const InputNlist* comm_nlist) override;
-  void compute_canonical_graph_gpu(double* d_atom_energy,
-                                   double* d_force,
-                                   double* d_virial,
-                                   double* d_atom_virial,
-                                   const std::int64_t* d_atype,
-                                   const void* d_source,
-                                   DP_CanonicalIndexWidth index_width,
-                                   const float* d_edge_vec,
-                                   const std::int64_t* d_destination_row_ptr,
-                                   const std::int64_t* d_source_row_ptr,
-                                   const std::int64_t* d_source_order,
-                                   const double* d_coord,
-                                   void* world,
-                                   const DP_HaloExchange* halo,
-                                   const double* box,
-                                   const std::int64_t nloc,
-                                   const std::int64_t nall_nodes,
-                                   const std::int64_t edge_storage,
-                                   void* stream) override;
+  void compute_canonical_graph_gpu(
+      double* d_atom_energy,
+      double* d_force,
+      double* d_virial,
+      double* d_atom_virial,
+      const std::int64_t* d_atype,
+      const void* d_source,
+      DP_CanonicalIndexWidth index_width,
+      const float* d_edge_vec,
+      const std::int64_t* d_destination_row_ptr,
+      const std::int64_t* d_source_row_ptr,
+      const std::int64_t* d_source_order,
+      const double* d_coord,
+      void* world,
+      const DP_HaloExchange* halo,
+      const double* box,
+      const std::int64_t nloc,
+      const std::int64_t nall_nodes,
+      const std::int64_t edge_storage,
+      void* stream,
+      const DP_CanonicalStep* step = nullptr) override;
   /**
    * @brief FP32 edge-vector overload for compressed graph artifacts.
    *
@@ -466,7 +473,8 @@ class DeepPotPTExpt : public DeepPotBackend {
       const std::int64_t nloc,
       const std::int64_t nall_nodes,
       const std::int64_t edge_storage,
-      void* stream);
+      void* stream,
+      const DP_CanonicalStep* step = nullptr);
   bool inited;
   // Every width below is a property of the loaded archive.  They read as zero
   // until ``init`` has run, so that a query on an uninitialised backend
@@ -485,6 +493,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   bool has_default_fparam_;
   std::vector<double> default_fparam_;
   std::vector<double> default_chg_spin_;
+  std::unique_ptr<ptexpt::GlobalAtomCount> global_count_;
   /** Half-open row range of each charge-state value, from the archive. */
   std::vector<std::pair<double, double> > chg_spin_table_ranges_;
   double rcut;
@@ -501,6 +510,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   // the source CSR an input of every evaluation rather than of the per-atom
   // virial alone.
   bool canonical_requires_source_csr_ = false;
+  bool canonical_replicated_domain_ = false;
   // Whether the compact lower reads the reverse of every edge, which a
   // single-domain neighbor list then has to hold.
   bool canonical_requires_reciprocal_ = false;
@@ -537,6 +547,8 @@ class DeepPotPTExpt : public DeepPotBackend {
   // which a changed mesh is evaluated eagerly before it is captured again.
   std::optional<std::array<std::int64_t, 3> > long_range_mesh_;
   std::int64_t long_range_mesh_calls_ = 0;
+  std::unique_ptr<ptexpt::CanonicalPlanner> planner_;
+  std::int64_t condition_generation_ = 0;
   // CUDA-graph replay of repeated device-resident canonical evaluations,
   // declared after the loader, the cell and the condition so that the graph
   // is released before the constants, the cell and the condition it reads.
@@ -545,7 +557,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   // the device-resident entry points, whose replay of canonical evaluations
   // keeps its graph across calls, and the replacement of the constants. The
   // mutex is recursive because a replayed evaluation enters the runner again.
-  std::recursive_mutex evaluation_mutex_;
+  mutable std::recursive_mutex evaluation_mutex_;
   // Optional AOTInductor artifact for multi-rank message-passing inference,
   // loaded only when the .pt2 metadata declares ``has_comm_artifact``. It is
   // required when ghost features must be exchanged across ranks inside the

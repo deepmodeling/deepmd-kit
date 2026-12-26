@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import dataclasses
+from types import (
+    ModuleType,
+)
 from typing import (
     Any,
 )
@@ -13,6 +16,9 @@ from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
 from deepmd.dpmodel.descriptor.dpa1 import (
     build_dpa1_degree_weights,
     build_dpa1_moment_basis,
+)
+from deepmd.dpmodel.descriptor.make_base_descriptor import (
+    GraphFeatures,
 )
 from deepmd.dpmodel.utils.env_mat_stat import (
     merge_env_stat,
@@ -61,6 +67,9 @@ from deepmd.pt_expt.kernels.triton.env_mat import env_mat as _env_mat_triton
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     triton_infer_level,
+)
+from deepmd.pt_expt.utils.amp import (
+    supports_block_kernels,
 )
 from deepmd.pt_expt.utils.update_sel import (
     UpdateSel,
@@ -367,6 +376,15 @@ class DescrptDPA1(DescrptDPA1DP):
             requires_grad=bool(block.trainable),
         )
 
+    @staticmethod
+    def canonical_engine() -> ModuleType:
+        """Return the compact canonical deployment kernels for this descriptor family."""
+        from deepmd.pt_expt.kernels.cuda.dpa1 import (
+            canonical,
+        )
+
+        return canonical
+
     @classmethod
     def deserialize(cls, data: dict) -> "DescrptDPA1":
         obj = super().deserialize(data)
@@ -588,7 +606,7 @@ class DescrptDPA1(DescrptDPA1DP):
         type_embedding: torch.Tensor | None = None,
         static_nnei: int | None = None,
         comm_dict: dict | None = None,
-    ) -> Any:
+    ) -> GraphFeatures:
         """Graph-native forward, routed through the fused edge kernel when eligible.
 
         Concat and strip attention-free blocks are all graph-eligible. A
@@ -614,7 +632,11 @@ class DescrptDPA1(DescrptDPA1DP):
         # Fused kernels apply to inference with a type embedding; backend
         # capability is decided by :meth:`_fused_eligible`, and this method only
         # routes among the eligible implementations.
-        fused = not self.training and type_embedding is not None
+        fused = (
+            not self.training
+            and type_embedding is not None
+            and supports_block_kernels(self.training)
+        )
         # CUDA consumes the fp64 leaf directly. Eligibility already encodes the
         # compressed / MLP rule split; dispatch selects the matching kernel.
         cuda_graph_eligible = not self.geo_compress or _has_graph_fields(
@@ -934,7 +956,7 @@ class DescrptDPA1(DescrptDPA1DP):
         graph: Any,
         atype: torch.Tensor,
         type_embedding: torch.Tensor,
-    ) -> Any:
+    ) -> GraphFeatures:
         """Reference geo-compressed strip descriptor on the edge stream (attn-free).
 
         The ``DP_CUDA_INFER == 0`` graph path and the CPU / trace-time fallback.
@@ -1046,14 +1068,14 @@ class DescrptDPA1(DescrptDPA1DP):
         grrg = grrg.to(graph.edge_vec.dtype)
         if self.concat_output_tebd:
             grrg = torch.cat([grrg, type_embedding[atype]], dim=-1)
-        return grrg, rot_mat
+        return GraphFeatures(grrg, rot_mat)
 
     def _call_graph_cuda_compress(
         self,
         graph: Any,
         atype: torch.Tensor,
         type_embedding: torch.Tensor,
-    ) -> Any:
+    ) -> GraphFeatures:
         """Fused CUDA graph-native geo-compressed strip descriptor (attn-free).
 
         Numerically equivalent to :meth:`DescrptDPA1._call_compressed` through
@@ -1063,14 +1085,14 @@ class DescrptDPA1(DescrptDPA1DP):
         mega kernel whose registered backward exposes the ``edge_vec`` gradient
         for the analytic force / virial assembly.
         """
-        return dpa1_graph_compress(self, graph, atype, type_embedding)
+        return GraphFeatures(*dpa1_graph_compress(self, graph, atype, type_embedding))
 
     def _call_graph_cuda(
         self,
         graph: Any,
         atype: torch.Tensor,
         type_embedding: torch.Tensor,
-    ) -> Any:
+    ) -> GraphFeatures:
         """Fused CUDA graph-native descriptor (concat, attn-free).
 
         Numerically equivalent to :meth:`DescrptDPA1DP.call_graph` through the
@@ -1081,7 +1103,7 @@ class DescrptDPA1(DescrptDPA1DP):
         force / virial assembly. Composes under ``make_fx`` / ``torch.export``
         so the operator is baked into the pt_expt graph-form ``.pt2``.
         """
-        return dpa1_graph_descriptor(self, graph, atype, type_embedding)
+        return GraphFeatures(*dpa1_graph_descriptor(self, graph, atype, type_embedding))
 
     def fused_energy_force_graph(
         self,
@@ -1137,7 +1159,7 @@ class DescrptDPA1(DescrptDPA1DP):
 
         if not (
             self._fused_eligible("cuda")
-            and fitting_eligible(fit)
+            and fitting_eligible(fit, gated=False)
             and _has_graph_fields(graph, _DUAL_CSR_FIELDS)
         ):
             return None
@@ -1191,7 +1213,7 @@ class DescrptDPA1(DescrptDPA1DP):
         graph: Any,
         atype: torch.Tensor,
         type_embedding: torch.Tensor,
-    ) -> Any:
+    ) -> GraphFeatures:
         """Fused graph-native environment convolution (concat / strip, attn-free).
 
         Bit-exact analogue of :meth:`DescrptDPA1DP.call_graph`: builds the
@@ -1323,4 +1345,4 @@ class DescrptDPA1(DescrptDPA1DP):
         if self.concat_output_tebd:
             atype_embd = type_embedding[atype]  # (N, tebd_dim)
             grrg = torch.cat([grrg, atype_embd], dim=-1)
-        return grrg, rot_mat
+        return GraphFeatures(grrg, rot_mat)

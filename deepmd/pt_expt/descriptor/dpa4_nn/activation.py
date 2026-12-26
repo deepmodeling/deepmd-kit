@@ -29,6 +29,9 @@ from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
     triton_train_level,
 )
+from deepmd.pt_expt.utils.amp import (
+    supports_block_kernels,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -90,6 +93,7 @@ class GatedActivation(GatedActivationDP):
             and gate is None
             and x.is_cuda
             and active_level >= 1
+            and supports_block_kernels(self.training)
         ):
             n_focus, n_edge = x.shape[0], x.shape[1]
             weight = self.gate_linear.weight.view(

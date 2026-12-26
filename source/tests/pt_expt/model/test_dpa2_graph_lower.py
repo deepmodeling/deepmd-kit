@@ -1,17 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""pt_expt DPA2 graph-lower Task 8 tests.
+"""DPA2 graph execution, derivative parity, compilation and export.
 
-The pt_expt model plumbing that routes ``forward_common`` through the
-carry-all graph (default-flip ``_resolve_graph_method``, autograd force/
-virial via ``forward_common_lower_graph``, compiled training
-``_trace_and_compile_graph``, the freeze gate) is GENERIC: it keys off
-``descriptor.uses_graph_lower()`` and was implemented once (Task 7). DPA2
-inherits it with ZERO new plumbing code -- these tests PROVE that
-inheritance (routing/parity), plus cover the one piece of real code this
-task adds: ``DescrptBlockRepformers._exchange_ghosts_graph``, the pt_expt
-override that performs the per-layer MPI ghost refresh via
-``deepmd_export::border_op`` on the graph path (see
-``deepmd/pt_expt/descriptor/repformers.py``).
+The descriptor selects the graph lower through ``uses_graph_lower()``.
+Repformer layers refresh ghost features through ``deepmd_export::border_op``.
 """
 
 import ctypes
@@ -253,21 +244,11 @@ class TestDpa2GraphLower:
         )
 
     def test_graph_native_hessian_matches_dense(self) -> None:
-        """The graph route computes the Hessian natively and it matches the
-        dense route bit-tight.
+        """Check that graph and dense Hessians agree in FP64.
 
-        A Hessian-enabled graph-eligible DPA2 model default-flips to the graph
-        route; ``_call_common_graph`` now runs its own ``_cal_hessian_ext_graph``
-        loop (differentiating the reduced energy w.r.t. the LOCAL coords by
-        rebuilding the carry-all graph inside the autograd wrapper), so
-        ``energy_derv_r_derv_r`` is produced without falling back to dense.
-        The result must equal the dense route (forced via the
-        ``disable_graph_lower`` escape hatch on the same weights) at fp64
-        parity, in the same ``(nf, 1, nloc*3, nloc*3)`` layout.
-
-        A non-binding repformer sel is used so graph and dense agree on the
-        first derivatives too (attention off -- the fixture default); the
-        Hessian parity would otherwise inherit the binding-sel divergence.
+        Both routes differentiate the same energy at non-binding repformer
+        selection and fixed cell. The graph uses compact local coordinates,
+        while the dense result folds the Hessian of the extended system.
         """
         from deepmd.pt_expt.model.graph_lower import (
             model_uses_graph_lower as _model_uses_graph_lower,
@@ -647,21 +628,9 @@ class TestDpa2GraphLower:
         )
 
     def test_compiled_training_graph_smoke(self) -> None:
-        """``_trace_and_compile_graph`` inductor-compiles the graph lower;
-        one synthetic batch matches the eager graph lower at fp64 1e-10.
-
-        NOTE: torch 2.11.0+cpu on an AVX2-only box can make inductor's C++
-        vectorizer assert on the per-frame virial scatter
-        (``AssertionError ... assert index.is_vec``, cpp.py:2980).
-        ``_trace_and_compile_graph`` already disables CPU SIMD for the
-        graph-lower compile internally (``extra_options={"cpp.simdlen":
-        0}``) to route around this, so no test-side workaround is normally
-        needed; the accepted fallback (project memory: torch 2.11 AVX2
-        inductor bug) is ``torch._inductor.config.cpp.simdlen = 1`` if it
-        ever resurfaces here.
-        """
-        from deepmd.pt_expt.train.training import (
-            _trace_and_compile_graph,
+        """The compiled graph reproduces the eager outputs on a synthetic batch."""
+        from deepmd.pt_expt.execution.tracing import (
+            compile_graph,
         )
         from deepmd.pt_expt.utils.serialization import (
             build_synthetic_graph_inputs,
@@ -670,11 +639,8 @@ class TestDpa2GraphLower:
         model = self._make_model().to("cpu")
         model.eval()
 
-        compiled_lower, buf_order = _trace_and_compile_graph(
-            model, None, None, None, None
-        )
+        compiled_lower = compile_graph(model, None, None, None, None)
         assert isinstance(compiled_lower, torch.nn.Module)
-        assert buf_order == ()
 
         sample = build_synthetic_graph_inputs(
             model,
@@ -874,22 +840,8 @@ class TestDpa2GraphLower:
             f"(the reason for the gate); got {diff:.3e}"
         )
 
-    def test_non_energy_model_stays_off_graph_compiled_path(self) -> None:
-        """A graph-eligible DPA2 descriptor paired with a NON-energy fitting
-        (property) must stay OFF the graph compiled-training path AND off
-        the eager default-flip.
-
-        ``_trace_and_compile_graph`` and the trainer's public-key
-        translation are energy-specific (``do_grad_r('energy')``,
-        ``_translate_energy_keys``), so a property model routed onto the
-        graph compiled path raised ``KeyError('energy')`` at its first
-        batch while its eager forward (the output-agnostic graph lower)
-        succeeded -- an eager != compiled split.  The default-flip gate
-        keeps BOTH on dense for non-energy outputs: eager default must be
-        bit-identical to ``neighbor_graph_method="legacy"``, and the
-        compiled first batch must produce property outputs via the dense
-        compiler.
-        """
+    def test_compiled_graph_property(self) -> None:
+        """Bounded selection does not truncate an eager or compiled property graph."""
         from deepmd.pt_expt.fitting import (
             PropertyFittingNet,
         )
@@ -897,13 +849,16 @@ class TestDpa2GraphLower:
             PropertyModel,
         )
         from deepmd.pt_expt.model.graph_lower import (
-            model_uses_graph_lower as _model_uses_graph_lower,
+            model_exports_graph_lower,
+            model_uses_graph_lower,
         )
         from deepmd.pt_expt.train.training import (
             _CompiledModel,
         )
 
-        ds = _make_dpa2_descriptor(ntypes=self.nt).to(self.device)
+        ds = _make_dpa2_descriptor(ntypes=self.nt, repinit_nsel=4, repformer_nsel=2).to(
+            self.device
+        )
         ft = PropertyFittingNet(
             self.nt,
             ds.get_dim_out(),
@@ -912,32 +867,15 @@ class TestDpa2GraphLower:
             seed=GLOBAL_SEED,
         ).to(self.device)
         model = PropertyModel(ds, ft, type_map=self.type_map).to(self.device)
-        model.eval()
+        assert model_uses_graph_lower(model)
+        assert not model_exports_graph_lower(model)
 
-        # graph-eligible DESCRIPTOR, but non-energy MODEL -> gated off.
-        assert model.atomic_model.descriptor.uses_graph_lower() is True
-        assert _model_uses_graph_lower(model) is False
-
-        # eager default-flip mirrors the gate: default == legacy (dense).
         box = self.cell.reshape(1, 9)
-        out_default = model.forward_common(self.coord, self.atype, box)
-        out_legacy = model.forward_common(
-            self.coord, self.atype, box, neighbor_graph_method="legacy"
-        )
-        torch.testing.assert_close(
-            out_default["property_redu"],
-            out_legacy["property_redu"],
-            rtol=0.0,
-            atol=0.0,
-        )
-
-        # compiled first batch: routed to the DENSE compiler; used to raise
-        # KeyError('energy') from the energy-specific graph trace.
-        cm = _CompiledModel(model, structure_key=("dpa2-property-regression",))
-        out_c = cm(self.coord, self.atype, box=box)
-        assert any("property" in k for k in out_c), (
-            f"compiled property forward must emit property keys; got {list(out_c)}"
-        )
+        expected = model(self.coord, self.atype, box=box)
+        compiled = _CompiledModel(model, structure_key=("dpa2-property",))
+        actual = compiled(self.coord, self.atype, box=box)
+        for key in ("property", "atom_property", "mask"):
+            torch.testing.assert_close(actual[key], expected[key])
 
     def test_compiled_training_graph_small_sel(self) -> None:
         """The compiled-training trace capacity derives from the synthetic
@@ -953,8 +891,8 @@ class TestDpa2GraphLower:
         compiled lower must match the eager graph lower (compiled and eager
         are the SAME route, so parity holds even at binding sel).
         """
-        from deepmd.pt_expt.train.training import (
-            _trace_and_compile_graph,
+        from deepmd.pt_expt.execution.tracing import (
+            compile_graph,
         )
         from deepmd.pt_expt.utils.serialization import (
             build_synthetic_graph_inputs,
@@ -963,7 +901,7 @@ class TestDpa2GraphLower:
         model = self._make_model(repinit_nsel=10, repformer_nsel=6).to("cpu")
         model.eval()
 
-        compiled_lower, _ = _trace_and_compile_graph(model, None, None, None, None)
+        compiled_lower = compile_graph(model, None, None, None, None)
 
         sample = build_synthetic_graph_inputs(
             model,
@@ -1016,8 +954,8 @@ class TestDpa2GraphLower:
         so both the graph ``.pt2`` export and compiled training failed for any
         fparam model. Both must now trace/compile and match eager bit-tight.
         """
-        from deepmd.pt_expt.train.training import (
-            _trace_and_compile_graph,
+        from deepmd.pt_expt.execution.tracing import (
+            compile_graph,
         )
         from deepmd.pt_expt.utils.serialization import (
             build_synthetic_graph_inputs,
@@ -1082,7 +1020,7 @@ class TestDpa2GraphLower:
         )
 
         # (b) compiled-training path (fparam threaded through the compile)
-        compiled_lower, _ = _trace_and_compile_graph(model, fp, None, None, None)
+        compiled_lower = compile_graph(model, fp, None, None, None)
         compiled_out = compiled_lower(
             atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs, None
         )

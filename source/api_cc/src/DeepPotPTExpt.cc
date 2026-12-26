@@ -40,24 +40,6 @@ namespace {
 // ``extend_graph_aparam`` and ``check_graph_aparam_flat`` live in commonPT.h
 // (deepmd namespace), which NativeSpinPTExpt.cc shares for its graph route.
 
-// Wait for the evaluation that the calling thread enqueued on its current
-// stream of ``device``, on which the device-resident entry points without a
-// caller's stream enqueue all of their work; the work and the CUDA graph
-// captures of other threads on the device proceed meanwhile.
-void synchronize_current_accelerator_stream(const int device) {
-#if defined(DEEPMD_TORCH_HAS_CUDA)
-  c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device))
-      .synchronize();
-#elif defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM)
-  (void)device;
-  DPErrcheck(gpuDeviceSynchronize());
-#else
-  (void)device;
-  throw deepmd::deepmd_exception(
-      "GPU-resident inference requires a GPU-enabled DeePMD-kit build.");
-#endif
-}
-
 template <typename VALUETYPE>
 at::Tensor make_aparam_tensor(const std::vector<VALUETYPE>& aparam,
                               std::int64_t nloc,
@@ -119,16 +101,6 @@ FrameParameterLayout resolve_frame_parameter_layout(const char* name,
       " values, but the model expects " + std::to_string(frame_size) +
       " for frame broadcasting or " + std::to_string(full_size) +
       " for frame-specific values.");
-}
-
-// The communicator input of the compact lower of a long-range model: an int64
-// CPU tensor holding the address of the ``MPI_Comm`` that ``world`` points to,
-// or zero for a system that one rank holds whole. The handle itself is read
-// only by the operator, with the width of ``MPI_Comm`` in its MPI library.
-at::Tensor communicator_tensor(const void* world) {
-  return torch::full(
-      {1}, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(world)),
-      torch::TensorOptions().dtype(torch::kInt64));
 }
 
 // A capture waits for the device, empties the cache of the allocator and
@@ -293,22 +265,16 @@ void DeepPotPTExpt::init(const std::string& model,
     lower_input_is_edge_ = lower_input_kind == "edge_vec";
     lower_input_is_graph_ = lower_input_kind == "graph";
     lower_input_is_canonical_ = lower_input_kind == ptexpt::kCanonicalLowerKind;
-    // What the compact lower reads beyond the destination-major graph, as the
-    // archive records it: the source CSR on every call, and the reverse of
-    // every edge.
-    canonical_requires_source_csr_ =
-        lower_input_is_canonical_ &&
-        metadata["canonical_requires_source_csr"].as_bool();
-    canonical_requires_reciprocal_ =
-        lower_input_is_canonical_ &&
-        metadata["canonical_requires_reciprocal"].as_bool();
   } else {
     lower_input_is_edge_ = false;
     lower_input_is_graph_ = false;
     lower_input_is_canonical_ = false;
-    canonical_requires_source_csr_ = false;
-    canonical_requires_reciprocal_ = false;
   }
+  const auto canonical_meta = ptexpt::read_canonical_metadata(
+      metadata, lower_input_is_canonical_, long_range_);
+  canonical_requires_source_csr_ = canonical_meta.requires_source_csr;
+  canonical_requires_reciprocal_ = canonical_meta.requires_reciprocal;
+  canonical_replicated_domain_ = canonical_meta.replicated_domain;
   // A model with a long-range module reads the all-pairs topology of the
   // frame after its other inputs, and, when the module serves periodic
   // systems, the mesh of the cell, sized by the spacing of the metadata.
@@ -366,16 +332,9 @@ void DeepPotPTExpt::init(const std::string& model,
     }
   }
 
-  type_map.clear();
-  for (const auto& v : metadata["type_map"].as_array()) {
-    type_map.push_back(v.as_string());
-  }
-
-  // Parse output keys from metadata
-  output_keys.clear();
-  for (const auto& v : metadata["output_keys"].as_array()) {
-    output_keys.push_back(v.as_string());
-  }
+  type_map = metadata["type_map"].as_strings();
+  output_keys = metadata["output_keys"].as_strings();
+  citation_keys_ = ptexpt::read_citation_keys(metadata);
 
   // Load the AOTInductor model package. An instance runs its model one call
   // at a time (evaluation_mutex_), so the model runs on the single-threaded
@@ -386,6 +345,12 @@ void DeepPotPTExpt::init(const std::string& model,
       model, "model", /*run_single_threaded=*/true, 1,
       gpu_enabled ? static_cast<c10::DeviceIndex>(gpu_id)
                   : static_cast<c10::DeviceIndex>(-1));
+
+  if (gpu_enabled && lower_input_is_canonical_ &&
+      metadata.has("canonical_checkpoint")) {
+    planner_ = std::make_unique<ptexpt::CanonicalPlanner>(
+        model, metadata["canonical_checkpoint"]);
+  }
 
   // The optional with-comm artifact drives multi-rank message-passing
   // inference. Archives without ``has_comm_artifact`` default to false. When
@@ -441,12 +406,12 @@ void DeepPotPTExpt::init(const std::string& model,
   }
   if (has_comm_artifact_) {
     try {
-      // Extract the nested ``extra/forward_lower_with_comm.pt2`` into a
+      // Extract the nested ``forward_lower_with_comm.pt2`` into a
       // temp file and load it as a second AOTI module. The TempFile
       // unlinks the temp file on destruction.
       with_comm_tempfile_ = std::make_unique<deepmd::ptexpt::TempFile>(
           deepmd::ptexpt::TempFile::from_zip_entry(
-              model, "extra/forward_lower_with_comm.pt2"));
+              model, "forward_lower_with_comm.pt2"));
       with_comm_loader =
           std::make_unique<torch::inductor::AOTIModelPackageLoader>(
               with_comm_tempfile_->path(), "model", false, 1,
@@ -516,10 +481,25 @@ void DeepPotPTExpt::init(const std::string& model,
     }
   }
 
+  global_count_ = ptexpt::read_global_atom_count(
+      metadata, gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
+                            : torch::Device(torch::kCPU));
   inited = true;
 }
 
 DeepPotPTExpt::~DeepPotPTExpt() {}
+
+bool DeepPotPTExpt::requires_global_natoms() const {
+  const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
+  return global_count_ && global_count_->required(default_chg_spin_);
+}
+
+void DeepPotPTExpt::set_global_natoms(std::int64_t count) {
+  const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
+  if (global_count_) {
+    translate_error([&] { global_count_->set(count); });
+  }
+}
 
 void DeepPotPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
   assert(inited);
@@ -537,9 +517,15 @@ void DeepPotPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
   // All allocation completes before the compiled constants change. The final
   // vector swap is non-throwing, so the visible default follows the installed
   // constants without opening a second failure point.
+  const std::lock_guard<std::recursive_mutex> state_lock(evaluation_mutex_);
   std::vector<double> next_charge_spin(charge_spin);
+  // Both folded constants and an explicit condition change the evaluation
+  // generation. The next collective submission retires the old transport
+  // schedule before it warms the new condition.
+  if (canonical_execution_) {
+    translate_error([&] { canonical_execution_->invalidate(); });
+  }
   if (charge_state_fold_) {
-    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
     translate_error([&] {
       // Evaluations still in flight on a caller's stream, and a captured
       // evaluation, read the constants the fold replaces, and the next
@@ -547,9 +533,6 @@ void DeepPotPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
       // fold therefore waits for the device on both sides.
       if (gpu_enabled) {
         ptexpt::synchronize_device(gpu_id);
-      }
-      if (canonical_execution_) {
-        canonical_execution_->invalidate();
       }
       charge_state_fold_->apply(charge_spin,
                                 gpu_enabled
@@ -562,7 +545,6 @@ void DeepPotPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
     });
   }
   if (canonical_charge_spin_.defined()) {
-    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
     translate_error([&] {
       // Evaluations still in flight, and a captured evaluation, read the
       // condition in place, so it changes once the device has finished them;
@@ -574,6 +556,7 @@ void DeepPotPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
           charge_spin, dchgspin, torch::Device(torch::kCPU)));
     });
   }
+  ++condition_generation_;
   default_chg_spin_.swap(next_charge_spin);
 }
 
@@ -672,6 +655,9 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_graph(
       inputs.insert(inputs.end(), mesh.begin(), mesh.end());
     }
   }
+  if (global_count_) {
+    global_count_->append(inputs, n_local);
+  }
   const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
   return loader->run(inputs);
 }
@@ -707,7 +693,9 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_canonical_graph(
     inputs.push_back(coord);
   }
   if (long_range_ || reads_halo) {
-    inputs.push_back(communicator_tensor(world));
+    inputs.push_back(halo.communicator.defined()
+                         ? halo.communicator
+                         : ptexpt::communicator_tensor(world));
   }
   if (long_range_) {
     inputs.push_back(cell);
@@ -716,7 +704,14 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_canonical_graph(
     inputs.push_back(halo.send_nodes);
     inputs.push_back(halo.swaps);
   }
+  if (global_count_) {
+    global_count_->append(inputs, n_local);
+  }
   const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
+  if (planner_) {
+    return planner_->select(*loader, gpu_id, atype.size(0), source.size(0))
+        .run(inputs);
+  }
   return loader->run(inputs);
 }
 
@@ -918,6 +913,9 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_graph_with_comm(
   for (const auto& ct : comm_tensors) {
     inputs.push_back(ct);
   }
+  if (global_count_) {
+    global_count_->append(inputs, n_local);
+  }
   return with_comm_loader->run(inputs);
 }
 
@@ -975,15 +973,11 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
   // float64 and AOTInductor does not auto-cast.  We only cast outputs back
   // to VALUETYPE at the end.
   auto options = torch::TensorOptions().dtype(torch::kFloat64);
-  torch::ScalarType floatType = torch::kFloat64;
-  if (std::is_same<VALUETYPE, float>::value) {
-    floatType = torch::kFloat32;
-  }
   auto int_option =
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64);
 
   // Select real atoms (filter NULL-type atoms)
-  std::vector<VALUETYPE> dcoord, dforce, aparam_, datom_energy, datom_virial;
+  std::vector<VALUETYPE> dcoord, aparam_;
   std::vector<int> datype, fwd_map, bkw_map;
   int nghost_real, nall_real, nloc_real;
   int nall = natoms;
@@ -1602,78 +1596,9 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
     }
   }
 
-  if (phantom_n > 0) {
-    // Strip the phantom local prefix and zero the empty rank's energy.  The
-    // phantom atoms carry no edges, so their force / per-atom virial are
-    // already zero and the global virial reduces to zero; only the per-type
-    // bias in energy_redu must be cleared so it does not enter the MPI-reduced
-    // total. After stripping, the extended force / atom virial regain their
-    // original (nf, nall_real, ...) extent and the local atom energy becomes
-    // empty, matching the real rank's nloc == 0.
-    output_map["energy_redu"] = torch::zeros_like(output_map["energy_redu"]);
-    output_map["energy_derv_r"] =
-        output_map["energy_derv_r"].slice(1, phantom_n).contiguous();
-    if (atomic) {
-      output_map["energy"] =
-          output_map["energy"].slice(1, phantom_n).contiguous();
-      output_map["energy_derv_c"] =
-          output_map["energy_derv_c"].slice(1, phantom_n).contiguous();
-    }
-  }
-
-  // Extract energy: energy_redu (nf, 1)
-  torch::Tensor flat_energy_ =
-      output_map["energy_redu"].view({-1}).to(torch::kCPU);
-  ener.assign(flat_energy_.data_ptr<ENERGYTYPE>(),
-              flat_energy_.data_ptr<ENERGYTYPE>() + flat_energy_.numel());
-
-  // Extract force: energy_derv_r (nf, nall, 1, 3) -> squeeze dim -2 -> (nf,
-  // nall, 3)
-  torch::Tensor force_tensor =
-      output_map["energy_derv_r"].squeeze(-2).view({-1}).to(floatType);
-  torch::Tensor cpu_force_ = force_tensor.to(torch::kCPU);
-  dforce.assign(cpu_force_.data_ptr<VALUETYPE>(),
-                cpu_force_.data_ptr<VALUETYPE>() + cpu_force_.numel());
-
-  // Extract virial: energy_derv_c_redu (nf, 1, 9) -> squeeze dim -2 -> (nf, 9)
-  torch::Tensor virial_tensor =
-      output_map["energy_derv_c_redu"].squeeze(-2).view({-1}).to(floatType);
-  torch::Tensor cpu_virial_ = virial_tensor.to(torch::kCPU);
-  virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
-                cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
-
-  // bkw map: map force from real atoms back to full atom list (including
-  // NULL-type)
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
-                        nall_real);
-
-  if (atomic) {
-    // Extract atom_energy: energy (nf, nloc, 1)
-    torch::Tensor atom_energy_tensor =
-        output_map["energy"].view({-1}).to(floatType);
-    torch::Tensor cpu_atom_energy_ = atom_energy_tensor.to(torch::kCPU);
-    datom_energy.resize(nall_real, 0.0);
-    datom_energy.assign(
-        cpu_atom_energy_.data_ptr<VALUETYPE>(),
-        cpu_atom_energy_.data_ptr<VALUETYPE>() + cpu_atom_energy_.numel());
-
-    // Extract atom_virial: energy_derv_c (nf, nall, 1, 9) -> squeeze dim -2 ->
-    // (nf, nall, 9)
-    torch::Tensor atom_virial_tensor =
-        output_map["energy_derv_c"].squeeze(-2).view({-1}).to(floatType);
-    torch::Tensor cpu_atom_virial_ = atom_virial_tensor.to(torch::kCPU);
-    datom_virial.assign(
-        cpu_atom_virial_.data_ptr<VALUETYPE>(),
-        cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
-
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
-    atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
-    select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
-                          fwd_map.size(), nall_real);
-    select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,
-                          fwd_map.size(), nall_real);
-  }
+  const ptexpt::NlistOutputs outputs{output_map, bkw_map, fwd_map.size(),
+                                     phantom_n};
+  outputs.copy(ener, force, virial, atom_energy, atom_virial, atomic);
 }
 
 template void DeepPotPTExpt::compute<double, std::vector<ENERGYTYPE>>(
@@ -2828,9 +2753,11 @@ void DeepPotPTExpt::compute_edges_gpu_impl(double* d_atom_energy,
     }
     if (nnode > 0) {
       torch::from_blob(d_force, {nnode, 3}, opt_f64).copy_(force_t);
-      torch::from_blob(d_atom_virial, {nnode, 9}, opt_f64).copy_(av);
+      if (d_atom_virial) {
+        torch::from_blob(d_atom_virial, {nnode, 9}, opt_f64).copy_(av);
+      }
     }
-    synchronize_current_accelerator_stream(gpu_id);
+    ptexpt::synchronize_current_accelerator_stream(gpu_id);
   });
 }
 
@@ -2853,28 +2780,18 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
     const std::int64_t nloc,
     const std::int64_t nall_nodes,
     const std::int64_t edge_storage,
-    void* stream) {
+    void* stream,
+    const DP_CanonicalStep* step) {
   if (!lower_input_is_canonical_) {
     throw deepmd::deepmd_exception(
         "compute_canonical_graph_gpu requires a compact canonical artifact.");
   }
-  // Further message-passing blocks read features of the sources of their
-  // edges, which the halo nodes of a node set receive from their owners
-  // through its halo exchange; every other model reads none.
   const bool reads_halo = canonical_graph_requires_halo();
-  if (halo != nullptr && !reads_halo) {
-    throw deepmd::deepmd_exception(
-        "compute_canonical_graph_gpu: a halo exchange was given, but the "
-        "model has no further message-passing blocks that read it.");
-  }
-  if (reads_halo && halo == nullptr && nall_nodes > nloc) {
-    throw deepmd::deepmd_exception(
-        "compute_canonical_graph_gpu: a model with further message-passing "
-        "blocks reads features of the halo nodes from their owners, so a node "
-        "set with " +
-        std::to_string(nall_nodes - nloc) +
-        " halo nodes requires its halo exchange.");
-  }
+  const bool long_range = has_long_range();
+  const ptexpt::CanonicalSubmission submission(halo, step, d_atom_virial,
+                                               long_range);
+  ptexpt::check_canonical_halo(halo, reads_halo, nloc, nall_nodes,
+                               submission.fold_force);
   if (!gpu_enabled) {
     throw deepmd::deepmd_exception(
         "compute_canonical_graph_gpu requires a CUDA device.");
@@ -2912,7 +2829,7 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       const ptexpt::CallerStreamScope stream_scope(stream, gpu_id);
       join_long_range_exchange(world, long_range_box);
       if (stream == nullptr) {
-        synchronize_current_accelerator_stream(gpu_id);
+        ptexpt::synchronize_current_accelerator_stream(gpu_id);
       }
     });
     return;
@@ -2922,9 +2839,16 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
         "invalid compact canonical graph dimensions.");
   }
   ptexpt::check_canonical_index(d_source, index_width, nall_nodes);
-  if (d_force == nullptr || d_atype == nullptr || d_source == nullptr ||
-      d_edge_vec == nullptr || d_destination_row_ptr == nullptr ||
-      (nloc > 0 && d_atom_energy == nullptr)) {
+  if (step && (!step->bind_stream || !step->consume || !stream ||
+               !step->layout || step->layout_size <= 0)) {
+    throw deepmd_exception(
+        "A canonical engine step requires a stream, "
+        "consumer and nonempty layout key.");
+  }
+  if ((!step && d_force == nullptr) || d_atype == nullptr ||
+      d_source == nullptr || d_edge_vec == nullptr ||
+      d_destination_row_ptr == nullptr ||
+      (!step && nloc > 0 && d_atom_energy == nullptr)) {
     throw deepmd::deepmd_exception(
         "compute_canonical_graph_gpu: the energy and force outputs and the "
         "graph inputs must not be null; only the virial, the per-atom virial "
@@ -2970,7 +2894,6 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
         has_source_csr ? d_source_order : source_order_placeholder_.data_ptr();
     // A model with a long-range module takes the cell in pinned memory, which
     // the evaluation of a periodic system reads on the device.
-    const bool long_range = has_long_range();
     if (long_range && !long_range_cell_) {
       long_range_cell_ = std::make_unique<ptexpt::PinnedCell>();
     }
@@ -2981,18 +2904,55 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
     if (!canonical_execution_) {
       canonical_execution_ = std::make_unique<ptexpt::CanonicalExecution>();
     }
+    // A complete replica domain contains the dependency closure of
+    // every owned center. The model computes features on all rows and
+    // seeds the energy derivative only on the owned prefix.
+    const bool replicated = canonical_replicated_domain_ && step && !world &&
+                            halo && !halo->nswap && !halo->collective &&
+                            !halo->plan_generation && !halo->d_sendlist &&
+                            !halo->d_required && nloc > 0;
+    if (replicated) {
+      if (!global_count_ || global_count_->value() < nall_nodes) {
+        throw deepmd_exception(
+            "A replicated canonical domain requires the full frame atom count");
+      }
+      halo = nullptr;
+    }
     auto& execution = *canonical_execution_;
-    execution.prepare(!reads_halo && !long_range, nloc, nall_nodes, stream,
-                      opt_i64);
+    execution.acquire();
+    execution.prepare_species(step, condition_generation_);
+    execution.prepare(!halo && !long_range && !replicated, nloc, nall_nodes,
+                      stream, opt_i64);
     const auto rows = execution.rows;
+    const auto* exchange =
+        halo ? &execution.prepare_halo(*halo, device, world, nloc, nall_nodes,
+                                       !long_range)
+             : nullptr;
+    if (planner_ && !planner_->matches(nall_nodes, edge_storage)) {
+      // Retire the old private pool before measuring reusable memory.
+      execution.invalidate();
+    }
+    auto& program =
+        planner_ ? planner_->select(*loader, gpu_id, nall_nodes, edge_storage)
+                 : *loader;
+    execution.prepare_workspace(&program, nall_nodes, edge_storage, gpu_id,
+                                replicated || (halo && halo->nswap),
+                                d_destination_row_ptr);
+    deepmd::CanonicalWorkspace piece;
+    piece.replicated = true;
+    piece.panel_bytes = execution.replica_panel_bytes;
+    auto* workspace = replicated ? &piece : &execution.workspace;
     // The tensors over the caller's buffers are built inside the evaluation,
     // which a replay skips: wrapping a device buffer queries the driver for
     // the device that holds it.
     const auto evaluate = [&] {
-      const auto opt_f32 =
-          torch::TensorOptions().dtype(torch::kFloat32).device(device);
+      if (step && step->fill) {
+        step->fill(step->context);
+      }
       const auto opt_f64 =
           torch::TensorOptions().dtype(torch::kFloat64).device(device);
+      const auto opt_f32 =
+          torch::TensorOptions().dtype(torch::kFloat32).device(device);
       auto atype = torch::from_blob(const_cast<std::int64_t*>(d_atype),
                                     {nall_nodes}, opt_i64);
       auto source = torch::from_blob(const_cast<void*>(d_source),
@@ -3012,58 +2972,41 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
               ? torch::from_blob(const_cast<std::int64_t*>(d_source_order),
                                  {edge_storage}, opt_i64)
               : source_order_placeholder_;
-      // The node counts are allocated inside the evaluation, so that a
-      // captured graph owns them.
-      auto n_node = torch::full({1}, nall_nodes, opt_i64);
-      auto n_local = execution.count(nloc, opt_i64);
-      const deepmd::LocalNodeExtent local_extent(
-          n_local.data_ptr(), execution.domain() ? rows : nall_nodes);
+      // A prepared exchange owns its immutable counts. Otherwise the graph
+      // owns the constants allocated during capture.
+      auto n_node =
+          exchange ? exchange->n_node : torch::full({1}, nall_nodes, opt_i64);
+      auto n_local =
+          exchange ? exchange->n_local : execution.count(nloc, opt_i64);
+      using Extent = deepmd::LocalNodeExtent;
+      const auto tally = d_atom_virial ? Extent::Virial::Atomic
+                         : d_virial    ? Extent::Virial::Global
+                                       : Extent::Virial::None;
+      const auto launch_rows = reads_halo || long_range ? nall_nodes : rows;
+      const Extent local_extent(n_local.data_ptr(), launch_rows, tally,
+                                &execution.species);
+      const deepmd::CanonicalWorkspace::Binding storage(n_local.data_ptr(),
+                                                        workspace);
       const auto coord = d_coord != nullptr
                              ? torch::from_blob(const_cast<double*>(d_coord),
                                                 {nall_nodes, 3}, opt_f64)
                              : torch::Tensor();
       std::map<std::string, torch::Tensor> output;
       extract_outputs(
-          output, run_model_canonical_graph(
-                      atype, n_node, n_local, source, edge_vec,
-                      destination_row_ptr, source_row_ptr, source_order,
-                      canonical_charge_spin_, coord, world, cell,
-                      halo != nullptr ? ptexpt::halo_tensors(*halo, device,
-                                                             nloc, nall_nodes)
-                                      : ptexpt::empty_halo(device)));
-      auto atom_energy = output["atom_energy"]
-                             .reshape({nall_nodes})
-                             .slice(0, 0, rows)
-                             .contiguous();
-      auto force = output["force"].reshape({nall_nodes, 3}).contiguous();
-      // The results reach the fp64 outputs through ptexpt::copy_results. The
-      // DPA4C operator returns the force, the virial and the atomic energy in
-      // fp64, a list of one dtype; the DPA1 assembly returns its force and
-      // virial in fp32 beside an fp64 atomic energy, which the copy converts
-      // one tensor at a time.
-      std::vector<torch::Tensor> targets = {
-          torch::from_blob(d_force, {nall_nodes, 3}, opt_f64)};
-      std::vector<torch::Tensor> results = {force};
-      if (d_virial != nullptr) {
-        targets.push_back(torch::from_blob(d_virial, {9}, opt_f64));
-        results.push_back(output["virial"].reshape({9}));
-      }
-      if (rows > 0) {
-        targets.push_back(
-            torch::from_blob(execution.energy(d_atom_energy), {rows}, opt_f64));
-        results.push_back(atom_energy);
-      }
-      ptexpt::copy_results(targets, results, nall_nodes);
-      if (d_atom_virial != nullptr) {
-        torch::from_blob(d_atom_virial, {nall_nodes, 9}, opt_f64)
-            .copy_(output["atom_virial"].reshape({nall_nodes, 9}));
-      }
+          output,
+          run_model_canonical_graph(
+              atype, n_node, n_local, source, edge_vec, destination_row_ptr,
+              source_row_ptr, source_order, canonical_charge_spin_, coord,
+              world, cell, exchange ? *exchange : ptexpt::empty_halo(device)));
+      execution.deliver(step, output, nall_nodes, d_atom_energy, d_force,
+                        d_virial, d_atom_virial,
+                        submission.fold_force ? exchange : nullptr);
     };
     // Independent short-range domains may replay while their buffers, total
     // node extent, and owned bucket stay stable. Their exact ownership mask
-    // and final copy length are updated outside capture. Models that exchange
-    // halo features or long-range messages between kernels still run eagerly.
-    bool replay = execution.can_replay(nloc, nall_nodes, halo) &&
+    // and final copy length are updated outside capture. Prepared NCCL
+    // exchanges use a collective epoch on the partition communicator.
+    bool replay = !replicated && execution.can_replay(nloc, nall_nodes, halo) &&
                   !(long_range && world != nullptr);
     std::array<std::int64_t, 3> mesh = {};
     if (long_range) {
@@ -3085,27 +3028,38 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       }
     }
     if (!replay) {
-      evaluate();
+      if (!submission.retry || !submission.retry->overflow()) {
+        evaluate();
+      }
     } else {
       auto key =
           execution.key(d_atom_energy, d_force, d_virial, d_atom_virial,
                         d_atype, d_source, d_edge_vec, d_destination_row_ptr,
                         source_row_data, source_order_data);
+      key.insert(key.end(),
+                 {ptexpt::address_key(&program), condition_generation_,
+                  ptexpt::address_key(stream), step && step->fill});
+      if (halo) {
+        key.push_back(submission.fold_force);
+      }
       if (long_range) {
         key.push_back(ptexpt::address_key(d_coord));
         key.push_back(ptexpt::address_key(cell.data_ptr()));
         key.insert(key.end(), mesh.begin(), mesh.end());
       }
       execution.run(std::move(key), nall_nodes, edge_storage, index_width,
-                    gpu_id, evaluate);
+                    gpu_id, evaluate, step, halo, submission.retry);
     }
     execution.copy_energy(d_atom_energy, nloc);
+    // The next piece can grow its neighbor arrays. The panel sizes
+    // remain stable across pieces, preserving each CSR reduction order.
+    if (replicated) {
+      execution.replica_panel_bytes = piece.panel_bytes;
+    }
     if (long_range_periodic_) {
       long_range_cell_->record();
     }
-    if (stream == nullptr) {
-      synchronize_current_accelerator_stream(gpu_id);
-    }
+    execution.finish(stream, gpu_id);
   });
 }
 
@@ -3179,12 +3133,13 @@ void DeepPotPTExpt::compute_canonical_graph_gpu(
     const std::int64_t nloc,
     const std::int64_t nall_nodes,
     const std::int64_t edge_storage,
-    void* stream) {
+    void* stream,
+    const DP_CanonicalStep* step) {
   compute_canonical_graph_gpu_impl(
       d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
       index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
       d_source_order, d_coord, world, halo, box, nloc, nall_nodes, edge_storage,
-      stream);
+      stream, step);
 }
 
 bool DeepPotPTExpt::uses_fp32_edge_vectors() const {

@@ -36,7 +36,9 @@ def preprocess_shared_params(
                 Lower for more params to share, 0 means to share all params in this item.
             This list are sorted by "shared_level".
     """
-    return preprocess_shared_params_common(model_config, get_class_name)
+    return preprocess_shared_params_common(
+        model_config, get_class_name, cascade_defaults=True
+    )
 
 
 def get_class_name(item_key: str, item_params: dict[str, Any]) -> type:

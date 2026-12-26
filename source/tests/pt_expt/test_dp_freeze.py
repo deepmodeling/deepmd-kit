@@ -334,6 +334,14 @@ def test_dpa4_variant_default_freeze_is_multi_rank(tmp_path, add_native_spin) ->
     (``has_comm_artifact is False``).  A variant that silently dropped either
     would freeze fine, pass every single-rank test, and only fail (or worse,
     silently mis-answer) on multi-rank LAMMPS.
+
+    The numerical comparison below is a real gate only when the freeze targets
+    CUDA on a CUDA host. Runtime constant folding -- the pass that densifies a
+    folded constant while the compiled template keeps its view strides -- is
+    enabled by ``serialization.py`` only when the target device is CUDA and the
+    freeze resolved a tuned profile, so a CPU-targeted freeze never runs it and
+    would pass this assertion with the defect present. Treat a green CPU run as
+    a regression check on the dense path, not as coverage of the folding path.
     """
     import json
     import zipfile
@@ -344,9 +352,18 @@ def test_dpa4_variant_default_freeze_is_multi_rank(tmp_path, add_native_spin) ->
 
     config = deepcopy(ZBL_CONFIG)
     if add_native_spin:
-        config["spin"] = {"use_spin": [True, False], "scheme": "native"}
+        config["spin"] = {"use_spin": [True, False], "scheme": "native:exchange"}
 
     model = get_model(deepcopy(config))
+    # Give the zero-initialized weights a nonzero value so the frozen graph
+    # actually exercises the learned and magnetic paths; a zero model would
+    # evaluate identically even after a miscompile.
+    generator = torch.Generator(device=next(model.parameters()).device)
+    generator.manual_seed(2024)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            if parameter.requires_grad and not torch.count_nonzero(parameter):
+                parameter.normal_(std=0.05, generator=generator)
     wrapper = ModelWrapper(model, model_params=deepcopy(config))
     ckpt = tmp_path / "model.pt"
     torch.save({"model": wrapper.state_dict()}, ckpt)
@@ -362,6 +379,39 @@ def test_dpa4_variant_default_freeze_is_multi_rank(tmp_path, add_native_spin) ->
     assert metadata["has_message_passing"] is True
     assert metadata["has_comm_artifact"] is (not add_native_spin)
 
+    # Metadata cannot see a folded constant that densified while the compiled
+    # template kept its view strides: that miscompiles silently. Evaluate the
+    # same frames through the checkpoint and the archive as well.
+    import numpy as np
 
-if __name__ == "__main__":
-    unittest.main()
+    from deepmd.infer import (
+        DeepPot,
+    )
+
+    coord = np.array(
+        [[0.0, 0.0, 0.0], [1.55, 0.0, 0.0], [0.0, 1.62, 0.0], [1.55, 1.62, 0.0]]
+    )
+    atype = np.array([0, 1, 0, 1], dtype=np.int32)
+    cells = (np.eye(3) * 12.0).reshape(1, 9)
+    extra = {}
+    if add_native_spin:
+        extra["spin"] = np.array(
+            [
+                [
+                    [1.0, 0.0, 0.3],
+                    [0.0, 0.0, 0.0],
+                    [0.0, -0.8, 0.0],
+                    [0.0, 0.0, 0.7],
+                ]
+            ],
+            dtype=np.float64,
+        )
+    eager = DeepPot(str(ckpt), auto_batch_size=False)
+    frozen = DeepPot(str(pt2), auto_batch_size=False)
+    want = eager.eval(coord[None], cells, atype, **extra)
+    got = frozen.eval(coord[None], cells, atype, **extra)
+    assert len(got) == len(want)
+    for index, (reference, deployed) in enumerate(zip(want, got, strict=True)):
+        np.testing.assert_allclose(
+            deployed, reference, rtol=1e-6, atol=1e-8, err_msg=f"frozen output {index}"
+        )

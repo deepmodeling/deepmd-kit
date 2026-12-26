@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
 // Host side of the fused DPA4 / SeZM SO(2) convolution: validation, topology,
-// and the PyTorch operator schema.
+// and the PyTorch operator schemas.
+//
+// ``dpa4_so2_conv`` gathers the source row of every edge; its two-source form
+// ``dpa4_so2_conv_dual`` gathers ``x[src] + x_dst[dst]`` and its backward
+// additionally returns the cotangent of ``x_dst``. Both share one host path
+// and one set of kernels, in which the destination operand is a null pointer
+// for the one-sided operator.
 //
 // The kernels live in ``so2_conv_kernel.cuh`` and are instantiated per
 // focus width in ``so2_conv_c{32,64}.cu``; see ``so2_conv_launch.h``
@@ -22,6 +28,7 @@
 #include <tuple>
 
 #include "../fp32_ridge.h"
+#include "sezm_train_ops.cuh"
 #include "so2_conv_launch.h"
 
 namespace {
@@ -147,6 +154,16 @@ void check_csr(const torch::Tensor& order,
       what, ": the CSR row pointer must hold n_node + 1 offsets");
 }
 
+/// Validate the destination operand of a two-source message against ``x``.
+void check_destination(const torch::Tensor& x,
+                       const torch::Tensor& x_dst,
+                       const char* what) {
+  TORCH_CHECK(x_dst.sizes() == x.sizes() &&
+                  x_dst.scalar_type() == x.scalar_type() &&
+                  x_dst.device() == x.device(),
+              what, ": x_dst must match x in shape, dtype and device");
+}
+
 /// Evaluate a quaternion monomial basis over all edges.
 ///
 /// Consecutive threads cover consecutive basis elements of one edge, so the
@@ -239,6 +256,16 @@ dpa4::ConvArgs make_args(const ConvConfig& c,
   return a;
 }
 
+/// Point the kernels at the destination operand of a two-source message.
+void bind_destination(dpa4::ConvArgs& a, const torch::Tensor& x_dst) {
+  if (!x_dst.defined()) {
+    return;
+  }
+  a.x_dst = x_dst.data_ptr<float>();
+  a.xd_sn = static_cast<int>(x_dst.stride(0));
+  a.xd_sd = static_cast<int>(x_dst.stride(1));
+}
+
 /// Build the packed runs of every edge: one monomial sweep and one product.
 torch::Tensor build_runs(const torch::Tensor& quat,
                          const torch::Tensor& mono_coeff,
@@ -318,38 +345,47 @@ bool conv_shape_instantiated(int lmax, int focus_dim) {
 
 }  // namespace dpa4
 
+namespace {
+
+/// Forward of the one-sided and the two-source operator; ``x_dst`` is
+/// undefined for a one-sided message.
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-dpa4_so2_conv(torch::Tensor x,
-              torch::Tensor src,
-              torch::Tensor dst,
-              torch::Tensor dst_order,
-              torch::Tensor dst_rowptr,
-              torch::Tensor src_order,
-              torch::Tensor src_rowptr,
-              torch::Tensor runs,
-              torch::Tensor kc,
-              torch::Tensor cb,
-              torch::Tensor w0,
-              torch::Tensor w1,
-              torch::Tensor gw,
-              torch::Tensor q,
-              torch::Tensor k,
-              torch::Tensor logit_w,
-              torch::Tensor null_logit,
-              torch::Tensor env,
-              torch::Tensor rad0,
-              torch::Tensor fscale,
-              torch::Tensor head_gate,
-              torch::Tensor rescale,
-              int64_t lmax,
-              int64_t focus_dim,
-              int64_t rank) {
+conv_forward(torch::Tensor x,
+             torch::Tensor x_dst,
+             torch::Tensor src,
+             torch::Tensor dst,
+             torch::Tensor dst_order,
+             torch::Tensor dst_rowptr,
+             torch::Tensor src_order,
+             torch::Tensor src_rowptr,
+             torch::Tensor runs,
+             torch::Tensor kc,
+             torch::Tensor cb,
+             torch::Tensor w0,
+             torch::Tensor w1,
+             torch::Tensor gw,
+             torch::Tensor q,
+             torch::Tensor k,
+             torch::Tensor logit_w,
+             torch::Tensor null_logit,
+             torch::Tensor env,
+             torch::Tensor rad0,
+             torch::Tensor fscale,
+             torch::Tensor head_gate,
+             torch::Tensor rescale,
+             int64_t lmax,
+             int64_t focus_dim,
+             int64_t rank) {
   const at::cuda::OptionalCUDAGuard device_guard(x.device());
   x = x.contiguous();
   kc = kc.contiguous().flatten(1);
   const ConvConfig c =
       resolve_config(x, runs, kc, cb, w0, head_gate, lmax, focus_dim, rank);
   check_inputs(x, runs, kc, cb, w0, w1, gw, head_gate, c);
+  if (x_dst.defined()) {
+    x_dst = x_dst.contiguous();
+    check_destination(x, x_dst, "dpa4_so2_conv");
+  }
   TORCH_CHECK(q.numel() == static_cast<long>(c.n_node) * c.c_wide &&
                   k.numel() == q.numel(),
               "dpa4_so2_conv: q and k must be (N, C_wide)");
@@ -399,6 +435,7 @@ dpa4_so2_conv(torch::Tensor x,
   auto stream = at::cuda::getCurrentCUDAStream();
   auto args = make_args(c, x, order, row_ptr, src, runs, kc, cb, w0, w1, gw,
                         head_gate, rescale, z_all);
+  bind_destination(args, x_dst);
   args.q = q.data_ptr<float>();
   args.k = k.data_ptr<float>();
   args.logit_w = logit_w.data_ptr<float>();
@@ -415,6 +452,185 @@ dpa4_so2_conv(torch::Tensor x,
               "dpa4_so2_conv: no instantiation for the resolved shape");
   DPA4_CHECK_LAUNCH("dpa4_so2_conv");
   return {out, alpha, pre_gate, z_all};
+}
+
+/// Backward of the one-sided and the two-source operator. A two-source call
+/// passes ``x_dst`` with the destination CSR view and receives the
+/// destination cotangent, reduced from the per-edge rows the kernel stores;
+/// a one-sided call leaves all three undefined and receives an undefined
+/// destination cotangent.
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+conv_backward(torch::Tensor grad_out,
+              torch::Tensor z_all,
+              torch::Tensor x,
+              torch::Tensor x_dst,
+              torch::Tensor src,
+              torch::Tensor dst,
+              torch::Tensor src_order,
+              torch::Tensor src_rowptr,
+              torch::Tensor dst_order,
+              torch::Tensor dst_rowptr,
+              torch::Tensor runs,
+              torch::Tensor kc,
+              torch::Tensor cb,
+              torch::Tensor w0,
+              torch::Tensor w1,
+              torch::Tensor gw,
+              torch::Tensor alpha,
+              torch::Tensor head_gate,
+              torch::Tensor rescale,
+              int64_t lmax,
+              int64_t focus_dim,
+              int64_t rank) {
+  const at::cuda::OptionalCUDAGuard device_guard(x.device());
+  x = x.contiguous();
+  kc = kc.contiguous().flatten(1);
+  const ConvConfig c =
+      resolve_config(x, runs, kc, cb, w0, head_gate, lmax, focus_dim, rank);
+  check_inputs(x, runs, kc, cb, w0, w1, gw, head_gate, c);
+  TORCH_CHECK(alpha.dim() == 3 && alpha.size(0) == c.n_edge &&
+                  alpha.size(1) == c.n_focus && alpha.size(2) == c.n_head,
+              "dpa4_so2_conv_backward: alpha must be (E, F, H)");
+  TORCH_CHECK(grad_out.is_cuda() && grad_out.scalar_type() == torch::kFloat,
+              "dpa4_so2_conv_backward: grad_out must be cuda fp32");
+  if (x_dst.defined()) {
+    x_dst = x_dst.contiguous();
+    check_destination(x, x_dst, "dpa4_so2_conv_backward");
+    check_csr(dst_order, dst_rowptr, c, "dpa4_so2_conv_backward");
+  }
+
+  grad_out = grad_out.contiguous();
+  z_all = z_all.contiguous();
+  src = src.to(torch::kLong).contiguous();
+  dst = dst.to(torch::kLong).contiguous();
+  runs = runs.contiguous();
+  cb = cb.contiguous();
+  alpha = alpha.contiguous();
+  head_gate = head_gate.contiguous();
+  rescale = rescale.contiguous();
+
+  // The run and degree-kernel cotangents are accumulated across the focus
+  // streams, so they start at zero, as does the node cotangent, which is
+  // accumulated across incident edges.
+  auto g_x = torch::zeros_like(x);
+  auto g_runs = torch::zeros_like(runs);
+  auto g_kc = torch::zeros_like(kc);
+  auto g_alpha = torch::empty_like(alpha);
+  // Every edge belongs to exactly one source segment, which writes each of
+  // its rows once, so the per-edge cotangent needs no zero fill.
+  torch::Tensor g_edge;
+  if (x_dst.defined()) {
+    g_edge = torch::empty({c.n_edge, c.dim, c.c_wide}, x.options());
+  }
+  if (c.n_node <= 0) {
+    return {g_x, x_dst.defined() ? torch::zeros_like(x_dst) : torch::Tensor(),
+            g_runs, g_kc, g_alpha};
+  }
+
+  auto order = src_order.contiguous();
+  auto row_ptr = src_rowptr.contiguous();
+  check_csr(order, row_ptr, c, "dpa4_so2_conv_backward");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto args = make_args(c, x, order, row_ptr, dst, runs, kc, cb, w0, w1, gw,
+                        head_gate, rescale, z_all);
+  bind_destination(args, x_dst);
+  if (g_edge.defined()) {
+    args.g_edge = g_edge.data_ptr<float>();
+  }
+  args.alpha = alpha.data_ptr<float>();
+  args.a_se = static_cast<int>(alpha.stride(0));
+  args.a_sf = static_cast<int>(alpha.stride(1));
+  args.a_sh = static_cast<int>(alpha.stride(2));
+  const bool launched = dispatch_backward(
+      c, args, grad_out.data_ptr<float>(), args.w0 + w0.stride(0),
+      args.w1 + w1.stride(0), args.gw + gw.stride(0), g_x.data_ptr<float>(),
+      g_runs.data_ptr<float>(), g_kc.data_ptr<float>(),
+      g_alpha.data_ptr<float>(), stream);
+  TORCH_CHECK(
+      launched,
+      "dpa4_so2_conv_backward: no instantiation for the resolved shape");
+  DPA4_CHECK_LAUNCH("dpa4_so2_conv_backward");
+  // The destination cotangent reduces the per-edge rows over the destination
+  // segments in their stable order, which keeps it bitwise reproducible.
+  torch::Tensor g_x_dst;
+  if (x_dst.defined()) {
+    g_x_dst = c.n_edge > 0
+                  ? dpa4_sezm::segment_sum_csr(g_edge, dst_order.contiguous(),
+                                               dst_rowptr.contiguous())
+                  : torch::zeros_like(x_dst);
+  }
+  return {g_x, g_x_dst, g_runs, g_kc, g_alpha};
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+dpa4_so2_conv(torch::Tensor x,
+              torch::Tensor src,
+              torch::Tensor dst,
+              torch::Tensor dst_order,
+              torch::Tensor dst_rowptr,
+              torch::Tensor src_order,
+              torch::Tensor src_rowptr,
+              torch::Tensor runs,
+              torch::Tensor kc,
+              torch::Tensor cb,
+              torch::Tensor w0,
+              torch::Tensor w1,
+              torch::Tensor gw,
+              torch::Tensor q,
+              torch::Tensor k,
+              torch::Tensor logit_w,
+              torch::Tensor null_logit,
+              torch::Tensor env,
+              torch::Tensor rad0,
+              torch::Tensor fscale,
+              torch::Tensor head_gate,
+              torch::Tensor rescale,
+              int64_t lmax,
+              int64_t focus_dim,
+              int64_t rank) {
+  return conv_forward(x, torch::Tensor(), src, dst, dst_order, dst_rowptr,
+                      src_order, src_rowptr, runs, kc, cb, w0, w1, gw, q, k,
+                      logit_w, null_logit, env, rad0, fscale, head_gate,
+                      rescale, lmax, focus_dim, rank);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+dpa4_so2_conv_dual(torch::Tensor x,
+                   torch::Tensor x_dst,
+                   torch::Tensor src,
+                   torch::Tensor dst,
+                   torch::Tensor dst_order,
+                   torch::Tensor dst_rowptr,
+                   torch::Tensor src_order,
+                   torch::Tensor src_rowptr,
+                   torch::Tensor runs,
+                   torch::Tensor kc,
+                   torch::Tensor cb,
+                   torch::Tensor w0,
+                   torch::Tensor w1,
+                   torch::Tensor gw,
+                   torch::Tensor q,
+                   torch::Tensor k,
+                   torch::Tensor logit_w,
+                   torch::Tensor null_logit,
+                   torch::Tensor env,
+                   torch::Tensor rad0,
+                   torch::Tensor fscale,
+                   torch::Tensor head_gate,
+                   torch::Tensor rescale,
+                   int64_t lmax,
+                   int64_t focus_dim,
+                   int64_t rank) {
+  return conv_forward(x, x_dst, src, dst, dst_order, dst_rowptr, src_order,
+                      src_rowptr, runs, kc, cb, w0, w1, gw, q, k, logit_w,
+                      null_logit, env, rad0, fscale, head_gate, rescale, lmax,
+                      focus_dim, rank);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -437,59 +653,43 @@ dpa4_so2_conv_backward(torch::Tensor grad_out,
                        int64_t lmax,
                        int64_t focus_dim,
                        int64_t rank) {
-  const at::cuda::OptionalCUDAGuard device_guard(x.device());
-  x = x.contiguous();
-  kc = kc.contiguous().flatten(1);
-  const ConvConfig c =
-      resolve_config(x, runs, kc, cb, w0, head_gate, lmax, focus_dim, rank);
-  check_inputs(x, runs, kc, cb, w0, w1, gw, head_gate, c);
-  TORCH_CHECK(alpha.dim() == 3 && alpha.size(0) == c.n_edge &&
-                  alpha.size(1) == c.n_focus && alpha.size(2) == c.n_head,
-              "dpa4_so2_conv_backward: alpha must be (E, F, H)");
-  TORCH_CHECK(grad_out.is_cuda() && grad_out.scalar_type() == torch::kFloat,
-              "dpa4_so2_conv_backward: grad_out must be cuda fp32");
+  auto g = conv_backward(grad_out, z_all, x, torch::Tensor(), src, dst,
+                         src_order, src_rowptr, torch::Tensor(),
+                         torch::Tensor(), runs, kc, cb, w0, w1, gw, alpha,
+                         head_gate, rescale, lmax, focus_dim, rank);
+  return {std::get<0>(g), std::get<2>(g), std::get<3>(g), std::get<4>(g)};
+}
 
-  grad_out = grad_out.contiguous();
-  z_all = z_all.contiguous();
-  src = src.to(torch::kLong).contiguous();
-  dst = dst.to(torch::kLong).contiguous();
-  runs = runs.contiguous();
-  cb = cb.contiguous();
-  alpha = alpha.contiguous();
-  head_gate = head_gate.contiguous();
-  rescale = rescale.contiguous();
-
-  // The run and degree-kernel cotangents are accumulated across the focus
-  // streams, so they start at zero, as does the node cotangent, which is
-  // accumulated across incident edges.
-  auto g_x = torch::zeros_like(x);
-  auto g_runs = torch::zeros_like(runs);
-  auto g_kc = torch::zeros_like(kc);
-  auto g_alpha = torch::empty_like(alpha);
-  if (c.n_node <= 0) {
-    return {g_x, g_runs, g_kc, g_alpha};
-  }
-
-  auto order = src_order.contiguous();
-  auto row_ptr = src_rowptr.contiguous();
-  check_csr(order, row_ptr, c, "dpa4_so2_conv_backward");
-  auto stream = at::cuda::getCurrentCUDAStream();
-  auto args = make_args(c, x, order, row_ptr, dst, runs, kc, cb, w0, w1, gw,
-                        head_gate, rescale, z_all);
-  args.alpha = alpha.data_ptr<float>();
-  args.a_se = static_cast<int>(alpha.stride(0));
-  args.a_sf = static_cast<int>(alpha.stride(1));
-  args.a_sh = static_cast<int>(alpha.stride(2));
-  const bool launched = dispatch_backward(
-      c, args, grad_out.data_ptr<float>(), args.w0 + w0.stride(0),
-      args.w1 + w1.stride(0), args.gw + gw.stride(0), g_x.data_ptr<float>(),
-      g_runs.data_ptr<float>(), g_kc.data_ptr<float>(),
-      g_alpha.data_ptr<float>(), stream);
-  TORCH_CHECK(
-      launched,
-      "dpa4_so2_conv_backward: no instantiation for the resolved shape");
-  DPA4_CHECK_LAUNCH("dpa4_so2_conv_backward");
-  return {g_x, g_runs, g_kc, g_alpha};
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+dpa4_so2_conv_dual_backward(torch::Tensor grad_out,
+                            torch::Tensor z_all,
+                            torch::Tensor x,
+                            torch::Tensor x_dst,
+                            torch::Tensor src,
+                            torch::Tensor dst,
+                            torch::Tensor src_order,
+                            torch::Tensor src_rowptr,
+                            torch::Tensor dst_order,
+                            torch::Tensor dst_rowptr,
+                            torch::Tensor runs,
+                            torch::Tensor kc,
+                            torch::Tensor cb,
+                            torch::Tensor w0,
+                            torch::Tensor w1,
+                            torch::Tensor gw,
+                            torch::Tensor alpha,
+                            torch::Tensor head_gate,
+                            torch::Tensor rescale,
+                            int64_t lmax,
+                            int64_t focus_dim,
+                            int64_t rank) {
+  return conv_backward(grad_out, z_all, x, x_dst, src, dst, src_order,
+                       src_rowptr, dst_order, dst_rowptr, runs, kc, cb, w0, w1,
+                       gw, alpha, head_gate, rescale, lmax, focus_dim, rank);
 }
 
 torch::Tensor dpa4_wigner_runs(torch::Tensor quat,
@@ -546,6 +746,27 @@ TORCH_LIBRARY_FRAGMENT(deepmd, m) {
       "int lmax, int focus_dim, int rank) "
       "-> (Tensor g_x, Tensor g_runs, Tensor g_kc, Tensor g_alpha)");
   m.impl("dpa4_so2_conv_backward", torch::kCUDA, &dpa4_so2_conv_backward);
+  // The two-source forms are separate operators, so the schemas recorded by
+  // frozen one-sided models stay unchanged.
+  m.def(
+      "dpa4_so2_conv_dual(Tensor x, Tensor x_dst, Tensor src, Tensor dst, "
+      "Tensor dst_order, Tensor dst_rowptr, Tensor src_order, "
+      "Tensor src_rowptr, Tensor runs, Tensor kc, Tensor cb, Tensor w0, "
+      "Tensor w1, Tensor gw, Tensor q, Tensor k, Tensor logit_w, "
+      "Tensor null_logit, Tensor env, Tensor rad0, Tensor fscale, "
+      "Tensor head_gate, Tensor rescale, int lmax, int focus_dim, int rank) "
+      "-> (Tensor out, Tensor alpha, Tensor pre_gate, Tensor z_all)");
+  m.impl("dpa4_so2_conv_dual", torch::kCUDA, &dpa4_so2_conv_dual);
+  m.def(
+      "dpa4_so2_conv_dual_backward(Tensor grad_out, Tensor z_all, Tensor x, "
+      "Tensor x_dst, Tensor src, Tensor dst, Tensor src_order, "
+      "Tensor src_rowptr, Tensor dst_order, Tensor dst_rowptr, Tensor runs, "
+      "Tensor kc, Tensor cb, Tensor w0, Tensor w1, Tensor gw, Tensor alpha, "
+      "Tensor head_gate, Tensor rescale, int lmax, int focus_dim, int rank) "
+      "-> (Tensor g_x, Tensor g_x_dst, Tensor g_runs, Tensor g_kc, "
+      "Tensor g_alpha)");
+  m.impl("dpa4_so2_conv_dual_backward", torch::kCUDA,
+         &dpa4_so2_conv_dual_backward);
   m.def(
       "dpa4_wigner_runs(Tensor quat, Tensor mono_coeff, Tensor mono_exp, "
       "int lmax) -> Tensor");

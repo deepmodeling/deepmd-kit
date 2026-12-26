@@ -10,7 +10,6 @@
 
 #include "atom.h"
 #include "brick_neighbor_list.h"
-#include "citeme.h"
 #include "comm.h"
 #include "deepmd_version.h"
 #include "domain.h"
@@ -25,88 +24,6 @@
 #include "utils.h"
 
 using namespace LAMMPS_NS;
-
-static const char cite_user_deepmd_package[] =
-    "USER-DEEPMD package:\n\n"
-    "@article{Wang_ComputPhysCommun_2018_v228_p178,\n"
-    "  author = {Wang, Han and Zhang, Linfeng and Han, Jiequn and E, Weinan},\n"
-    "  doi = {10.1016/j.cpc.2018.03.016},\n"
-    "  url = {https://doi.org/10.1016/j.cpc.2018.03.016},\n"
-    "  year = 2018,\n"
-    "  month = {jul},\n"
-    "  publisher = {Elsevier {BV}},\n"
-    "  volume = 228,\n"
-    "  journal = {Comput. Phys. Commun.},\n"
-    "  title = {{DeePMD-kit: A deep learning package for many-body potential "
-    "energy representation and molecular dynamics}},\n"
-    "  pages = {178--184}\n"
-    "}\n"
-    "@article{Zeng_JChemPhys_2023_v159_p054801,\n"
-    "  title  = {{DeePMD-kit v2: A software package for deep potential "
-    "models}},\n"
-    "  author =   {Jinzhe Zeng and Duo Zhang and Denghui Lu and Pinghui Mo and "
-    "Zeyu Li\n"
-    "         and Yixiao Chen and Mari{\\'a}n Rynik and Li'ang Huang and Ziyao "
-    "Li and \n"
-    "         Shaochen Shi and Yingze Wang and Haotian Ye and Ping Tuo and "
-    "Jiabin\n"
-    "         Yang and Ye Ding and Yifan Li and Davide Tisi and Qiyu Zeng and "
-    "Han \n"
-    "         Bao and Yu Xia and Jiameng Huang and Koki Muraoka and Yibo Wang "
-    "and \n"
-    "         Junhan Chang and Fengbo Yuan and Sigbj{\\o}rn L{\\o}land Bore "
-    "and "
-    "Chun\n"
-    "         Cai and Yinnian Lin and Bo Wang and Jiayan Xu and Jia-Xin Zhu "
-    "and \n"
-    "         Chenxing Luo and Yuzhi Zhang and Rhys E A Goodall and Wenshuo "
-    "Liang\n"
-    "         and Anurag Kumar Singh and Sikai Yao and Jingchao Zhang and "
-    "Renata\n"
-    "         Wentzcovitch and Jiequn Han and Jie Liu and Weile Jia and Darrin "
-    "M\n"
-    "         York and Weinan E and Roberto Car and Linfeng Zhang and Han "
-    "Wang},\n"
-    "  journal =  {J. Chem. Phys.},\n"
-    "  volume =   159,\n"
-    "  issue =    5,  \n"
-    "  year =    2023,\n"
-    "  pages  =   054801,\n"
-    "  doi =      {10.1063/5.0155600},\n"
-    "}\n"
-    "@Article{Zeng_JChemTheoryComput_2025_v21_p4375,\n"
-    "  author =   {Jinzhe Zeng and Duo Zhang and Anyang Peng and Xiangyu "
-    "Zhang and Sensen\n"
-    "             He and Yan Wang and Xinzijian Liu and Hangrui Bi and Yifan "
-    "Li and Chun\n"
-    "             Cai and Chengqian Zhang and Yiming Du and Jia-Xin Zhu and "
-    "Pinghui Mo\n"
-    "             and Zhengtao Huang and Qiyu Zeng and Shaochen Shi and "
-    "Xuejian Qin and\n"
-    "             Zhaoxi Yu and Chenxing Luo and Ye Ding and Yun-Pei Liu and "
-    "Ruosong Shi\n"
-    "             and Zhenyu Wang and Sigbj{\\o}rn L{\\o}land Bore and Junhan "
-    "Chang and\n"
-    "             Zhe Deng and Zhaohan Ding and Siyuan Han and Wanrun Jiang "
-    "and Guolin\n"
-    "             Ke and Zhaoqing Liu and Denghui Lu and Koki Muraoka and "
-    "Hananeh Oliaei\n"
-    "             and Anurag Kumar Singh and Haohui Que and Weihong Xu and "
-    "Zhangmancang\n"
-    "             Xu and Yong-Bin Zhuang and Jiayu Dai and Timothy J. Giese "
-    "and Weile\n"
-    "             Jia and Ben Xu and Darrin M. York and Linfeng Zhang and Han "
-    "Wang},\n"
-    "    title =    {{DeePMD-kit v3: A Multiple-Backend Framework for Machine "
-    "Learning\n"
-    "             Potentials}},\n"
-    "  journal =  {J. Chem. Theory Comput.},\n"
-    "  year =     2025,\n"
-    "  volume =   21,\n"
-    "  number =   9,\n"
-    "  pages =    {4375--4385},\n"
-    "  doi =      {10.1021/acs.jctc.5c00340},\n"
-    "}\n\n";
 
 namespace {
 // Reduced Planck constant in eV.ps, which scales the stored magnetic force.
@@ -125,9 +42,6 @@ PairDPA4Spin::PairDPA4Spin(LAMMPS* lmp)
       scale(nullptr),
       cutoff(0.0),
       is_restart(false) {
-  if (lmp->citeme) {
-    lmp->citeme->add(cite_user_deepmd_package);
-  }
   if (strcmp(update->unit_style, "metal") != 0) {
     error->all(FLERR, "Pair style dpa4spin requires units metal");
   }
@@ -209,6 +123,11 @@ int PairDPA4Spin::get_node_rank() const {
 #endif
 }
 
+double PairDPA4Spin::memory_usage() {
+  return Pair::memory_usage() + global_atoms.memory_usage() +
+         model_deviation.memory_usage() + sizeof(int) * type_idx_map.capacity();
+}
+
 void PairDPA4Spin::allocate() {
   allocated = 1;
   const int ntypes = atom->ntypes;
@@ -255,7 +174,7 @@ void PairDPA4Spin::settings(int narg, char** arg) {
           error->one(FLERR, e.what());
         }
       },
-      style, error);
+      style, lmp);
   cutoff = ensemble_cutoff * dist_unit_cvt_factor;
 
   // The artifact determines how many values follow charge_spin.
@@ -497,11 +416,12 @@ void PairDPA4Spin::coeff(int narg, char** arg) {
 }
 
 void PairDPA4Spin::init_style() {
+  global_atoms.setup(type_idx_map, deep_spin, ensemble);
   if (strcmp(update->unit_style, "metal") != 0) {
     error->all(FLERR, "Pair style dpa4spin requires units metal");
   }
   neighbor->add_request(this, NeighConst::REQ_FULL);
-  model_deviation.start_run();
+  model_deviation.invalidate_neighbors();
 
   const std::string style = force->pair_style;
   if (!atom->sp_flag) {
@@ -575,6 +495,22 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   } else if (!aparam.empty()) {
     make_uniform_aparam(atomic_params, aparam, nlocal);
   }
+  std::vector<int> dtype(nall);
+  const int* type = atom->type;
+  for (int ii = 0; ii < nall; ++ii) {
+    dtype[ii] = type_idx_map[type[ii] - 1];
+  }
+  std::vector<int> mapping;
+  BrickNeighborList::map_owners(atom, comm, mapping);
+  if (!mapping.empty()) {
+    lmp_list.set_mapping(mapping.data());
+  }
+  const int ago =
+      global_atoms.update_host(deep_spin, ensemble, atom->natoms, dtype, nlocal,
+                               neighbor->ago, world, comm->nprocs > 1, mapping);
+  if (ago == 0) {
+    model_deviation.invalidate_neighbors();
+  }
   if (nall == 0) {
     // A rank holding no atom at all contributes nothing to any output; at a
     // step that writes the model deviation it takes part in its reductions
@@ -592,21 +528,18 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   double** f = atom->f;
   double** sp = atom->sp;
   double** fm = atom->fm;
-  const int* type = atom->type;
 
   // === Step 1. Marshal the model inputs ===
   // Coordinates are referred to the box origin, and the moment is the LAMMPS
   // unit direction scaled by its magnitude.
   std::vector<double> dcoord(static_cast<size_t>(nall) * 3);
   std::vector<double> dspin(static_cast<size_t>(nall) * 3);
-  std::vector<int> dtype(nall);
   for (int ii = 0; ii < nall; ++ii) {
     for (int dd = 0; dd < 3; ++dd) {
       dcoord[ii * 3 + dd] =
           (x[ii][dd] - domain->boxlo[dd]) / dist_unit_cvt_factor;
       dspin[ii * 3 + dd] = sp[ii][dd] * sp[ii][3];
     }
-    dtype[ii] = type_idx_map[type[ii] - 1];
   }
 
   std::vector<double> dbox(9, 0.0);
@@ -618,17 +551,6 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   dbox[3] = domain->h[5] / dist_unit_cvt_factor;  // yx
 
   lmp_list.set_mask(NEIGHMASK);
-  // A single rank folds every ghost onto the local atom that owns it, an
-  // ownership the atom map resolves. Domain decomposition gives each ghost a
-  // node of its own and needs no such map.
-  std::vector<int> mapping;
-  if (comm->nprocs == 1) {
-    mapping.resize(nall);
-    for (int ii = 0; ii < nall; ++ii) {
-      mapping[ii] = atom->map(atom->tag[ii]);
-    }
-    lmp_list.set_mapping(mapping.data());
-  }
 
   // === Step 2. Evaluate the model ===
   // LAMMPS resets ago to zero on every neighbor-list rebuild, which is when
@@ -641,11 +563,11 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   try {
     if (eflag_atom || cvflag_atom) {
       deep_spin.compute(dener, dforce, dforce_mag, dvirial, deatom, dvatom,
-                        dcoord, dspin, dtype, dbox, nghost, lmp_list,
-                        neighbor->ago, fparam, atomic_params);
+                        dcoord, dspin, dtype, dbox, nghost, lmp_list, ago,
+                        fparam, atomic_params);
     } else {
       deep_spin.compute(dener, dforce, dforce_mag, dvirial, dcoord, dspin,
-                        dtype, dbox, nghost, lmp_list, neighbor->ago, fparam,
+                        dtype, dbox, nghost, lmp_list, ago, fparam,
                         atomic_params);
     }
   } catch (deepmd_compat::deepmd_exception& e) {

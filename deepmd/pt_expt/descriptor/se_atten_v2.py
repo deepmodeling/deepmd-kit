@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from types import (
+    ModuleType,
+)
 from typing import (
     Any,
 )
 
+from deepmd.dpmodel.descriptor.make_base_descriptor import (
+    GraphFeatures,
+)
 from deepmd.dpmodel.descriptor.se_atten_v2 import DescrptSeAttenV2 as DescrptSeAttenV2DP
 from deepmd.pt_expt.common import (
     torch_module,
@@ -92,35 +98,37 @@ class DescrptSeAttenV2(DescrptSeAttenV2DP):
     # Graph-lower routing and the fused-kernel helpers it dispatches to,
     # forwarded to DescrptDPA1 so the accelerated CUDA / Triton / tabulated
     # graph paths serve se_atten_v2 rather than only the dpmodel reference.
-    def call_graph(self, *args: Any, **kwargs: Any) -> Any:
+    def call_graph(self, *args: Any, **kwargs: Any) -> GraphFeatures:
         from deepmd.pt_expt.descriptor.dpa1 import (
             DescrptDPA1,
         )
 
         return DescrptDPA1.call_graph(self, *args, **kwargs)
 
-    def _call_graph_cuda(self, *args: Any, **kwargs: Any) -> Any:
+    def _call_graph_cuda(self, *args: Any, **kwargs: Any) -> GraphFeatures:
         from deepmd.pt_expt.descriptor.dpa1 import (
             DescrptDPA1,
         )
 
         return DescrptDPA1._call_graph_cuda(self, *args, **kwargs)
 
-    def _call_graph_cuda_compress(self, *args: Any, **kwargs: Any) -> Any:
+    def _call_graph_cuda_compress(self, *args: Any, **kwargs: Any) -> GraphFeatures:
         from deepmd.pt_expt.descriptor.dpa1 import (
             DescrptDPA1,
         )
 
         return DescrptDPA1._call_graph_cuda_compress(self, *args, **kwargs)
 
-    def _call_graph_triton(self, *args: Any, **kwargs: Any) -> Any:
+    def _call_graph_triton(self, *args: Any, **kwargs: Any) -> GraphFeatures:
         from deepmd.pt_expt.descriptor.dpa1 import (
             DescrptDPA1,
         )
 
         return DescrptDPA1._call_graph_triton(self, *args, **kwargs)
 
-    def _call_graph_compress_reference(self, *args: Any, **kwargs: Any) -> Any:
+    def _call_graph_compress_reference(
+        self, *args: Any, **kwargs: Any
+    ) -> GraphFeatures:
         from deepmd.pt_expt.descriptor.dpa1 import (
             DescrptDPA1,
         )
@@ -140,3 +148,11 @@ class DescrptSeAttenV2(DescrptSeAttenV2DP):
         )
 
         return DescrptDPA1._call_compressed(self, *args, **kwargs)
+
+    @staticmethod
+    def canonical_engine() -> ModuleType:
+        from deepmd.pt_expt.descriptor.dpa1 import (
+            DescrptDPA1,
+        )
+
+        return DescrptDPA1.canonical_engine()

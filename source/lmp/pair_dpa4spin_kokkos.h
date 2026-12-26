@@ -70,6 +70,7 @@ class PairDPA4SpinKokkos : public PairDPA4Spin, public KokkosBase {
 
   void compute(int, int) override;
   void init_style() override;
+  double memory_usage() override;
   // Fold extended (ghost) node outputs onto their owners. The KOKKOS package
   // forces 'newton off' with a full neighbor list, disabling the integrator's
   // automatic reverse communication, so the extended multi-domain path drives
@@ -91,10 +92,31 @@ class PairDPA4SpinKokkos : public PairDPA4Spin, public KokkosBase {
   // non-public members.
   void gather_moment_device(int rows);
 
+  // The captured scatter reads both LAMMPS views through a stable record.
+  // The moment magnitude retains the precision of the SPIN atom storage.
+  struct MagneticTarget {
+    typename CompactCanonicalGraphKokkos<DeviceType>::ForceTarget fm;
+    const KK_FLOAT* spin;
+    std::size_t row_stride, column_stride;
+  };
+
+  // Device lambdas must be launched by public members. The magnetic field
+  // and the spatial force can have independent floating-point widths.
+  void bind_magnetic_target();
+  template <class Force, class MagneticForce>
+  void scatter_force(const Force* force,
+                     const MagneticForce* force_mag,
+                     bool owned_fm);
+
  protected:
   int model_device() override;
   // Model node set and the compact canonical graph over it.
   CompactCanonicalGraphKokkos<DeviceType> compact_graph;
+  int scatter_rows = 0;
+  int build_model_graph(bool source_csr,
+                        bool defer,
+                        bool rebuild_halo,
+                        const DP_HaloExchange*& halo);
   bool multi_rank;  // domain-decomposed run -> extended (local+ghost) node set
   // A model of the ensemble reads the source CSR on every evaluation.
   bool canonical_source_csr;
@@ -115,6 +137,10 @@ class PairDPA4SpinKokkos : public PairDPA4Spin, public KokkosBase {
   // Virial of the whole compact canonical graph.
   Kokkos::View<double[9], DeviceType> d_graph_virial;
 
+  mutable Kokkos::View<double[9], Kokkos::HostSpace> h_graph_virial_;
+  MagneticTarget magnetic_target_{};
+  Kokkos::View<MagneticTarget, DeviceType> d_magnetic_target_;
+  std::vector<std::int64_t> step_layout_;
   bool reverse_used_host;  // the host pack/unpack overrides ran
   // Device-packed fold that replaces the host reverse communication.
   CompactCanonicalGhostFold<DeviceType, DPA4SpinKokkosCommBuffer> ghost_fold;
@@ -127,6 +153,14 @@ class PairDPA4SpinKokkos : public PairDPA4Spin, public KokkosBase {
   // Store the outputs of the model evaluated last as those of model
   // ``model`` of the ensemble.
   void store_outputs(int model);
+  // Deviation evaluations retain their outputs for later consumers.
+  // An ordinary evaluation can instead deliver both vector fields directly.
+  void evaluate_model_device(deepmd_compat::DeepSpin& model,
+                             bool source_csr,
+                             const DP_HaloExchange* halo,
+                             bool need_atom_virial,
+                             int rows,
+                             const DP_CanonicalStep* step = nullptr);
 };
 
 }  // namespace LAMMPS_NS

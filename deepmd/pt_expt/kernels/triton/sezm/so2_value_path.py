@@ -19,11 +19,17 @@ inference step.  This module fuses it into two functional operators:
     reduces the per-edge node gradient with a contention-free CSR segment sum
     (``sezm_triton::segment_sum``) instead of ``index_add_``: at typical
     neighbor counts (~10^2 colliding edges per atom) row-atomic scatters
-    serialize and are several times slower.  On narrow hidden widths the
+    serialize and are several times slower.  A two-source block gathers
+    ``x[src] + x_dst[dst]`` through ``sezm_triton::so2_rotate_mix_dual``: the
+    same kernels add the destination row in registers before the rotation,
+    and its backward reduces the per-edge cotangent onto both endpoints.  On
+    narrow hidden widths the
     backward dispatches to an edge-block kernel that replaces the per-edge
     cross-lane ``tl.sum`` chains with batched axis-1 reductions; the win-list
     table :func:`~.tile_configs.rotate_mix_bwd_block_config` decides per
-    ``(C_wide, lmax)`` key.
+    ``(C_wide, lmax)`` key, and both mixers up to rank two reach it.  The
+    compact degree kernel is addressed through compile-time slot tables
+    (:func:`_kernel_layout`) shared by the forward and backward kernels.
 
 ``sezm_triton::so2_mixing_stack``
     The whole mixing stack -- ``n_layers - 1`` gated layers followed by one
@@ -42,6 +48,17 @@ block GEMM with the gate/residual epilogue fused in.  The final identity
 layer is two GEMM launches whose epilogue adds the residual, applies the
 competition weight, and stores straight into the edge-major ``(E, F, ROW)``
 layout the fused attention aggregation consumes -- no reassembly copy.
+
+Wigner operand
+--------------
+Every rotation in these operators is block diagonal, and the rotate-to-local
+contraction forms its three reduced rows from one structural row of each degree
+block. The operand is therefore either the dense ``(E, D, D)`` pair or, where
+the value stream is the only consumer, one packed run with shape
+``(E, 3 D - 2)`` per edge (:mod:`.wigner_packed`). The kernels address both
+layouts through ``PACKED``; a dense operand costs three strided loads per
+degree, a packed one three contiguous loads, and the two produce bitwise the
+same value because the accumulation order does not change.
 
 Layout contract
 ---------------
@@ -82,15 +99,17 @@ of the gate forward/backward spills (``CP`` is ``Cf`` padded to a power of
 two), so the sigmoid projection and the gate-logit contraction run as cuBLAS
 batched matmuls inside the op while the Triton kernels keep the pointwise
 work.  Non-power-of-two focus widths (e.g. ``Cf = 96``) are supported by the
-same padding plus column masks; block GEMM kernels handle any ``Cf`` through
-their edge masks, and their K loops stay exact because ``(lmax + 1) * Cf``
-and ``2 * lmax * Cf`` remain multiples of the K tile.
+same padding plus column masks. Block GEMMs mask both operands along the
+reduction axis so a partial tile cannot read the next order or weight plane.
 """
 
 from __future__ import (
     annotations,
 )
 
+from functools import (
+    cache,
+)
 from typing import (
     TYPE_CHECKING,
     NamedTuple,
@@ -102,6 +121,18 @@ from torch import (
 )
 from torch.library import (
     wrap_triton,
+)
+
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    compact_degree_kernel_entries,
+    destination_operand,
+)
+from deepmd.pt_expt.descriptor.dpa4_nn.edge_cache import (
+    cached_edge_csr,
+)
+from deepmd.pt_expt.kernels.autotune import (
+    TRITON_LOWER_KINDS,
+    register_autotuner,
 )
 
 from .gated_activation import (
@@ -130,8 +161,16 @@ from .tile_configs import (
     stack_fp32_configs,
     stack_m0_gate_config,
 )
+from .wigner_packed import (
+    dense_to_packed,
+    packed_to_dense,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
     from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
         EdgeCache,
     )
@@ -145,6 +184,8 @@ __all__ = [
     "make_triton_rotate_mix",
     "make_triton_value_path",
     "prepare_triton_value_path_weights",
+    "split_precomposed_radial",
+    "value_wigner_operand",
 ]
 
 try:
@@ -160,6 +201,45 @@ _MAX_LMAX = 6
 _MAX_MIXER_RANK = 4
 
 _ROTATE_MIX_BWD_CONFIG = (1, 2)  # per-edge backward (warps, stages)
+
+
+def _compact_entries(lmax: int) -> list[tuple[int, int, int, int, int]]:
+    """Enumerate dense entries of the compact ``mmax == 1`` degree kernel."""
+    return compact_degree_kernel_entries(lmax, 1)
+
+
+@cache
+def _kernel_layout(
+    lmax: int, rank: int
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """Column offsets, column counts and basis rows of the compact kernel.
+
+    The compact slots are numbered in the dense enumeration order of
+    :func:`_compact_entries`. Each slot owns ``rank`` consecutive columns,
+    with one basis row per column.
+
+    Parameters
+    ----------
+    lmax : int
+        Maximum degree.
+    rank : int
+        Channel-basis rank; zero returns three empty tables.
+
+    Returns
+    -------
+    tuple of tuple
+        ``(KCOL, KNB, KBAS)``: the first column of every compact slot, the
+        number of columns it owns, and the channel-basis row of every
+        ``(slot, column)`` pair.
+    """
+    if rank <= 0:
+        return (), (), ()
+    n_slots = len({slot for slot, *_ in _compact_entries(lmax)})
+    return (
+        tuple(range(0, n_slots * rank, rank)),
+        (rank,) * n_slots,
+        tuple(range(rank)) * n_slots,
+    )
 
 
 # ======================================================================
@@ -184,6 +264,8 @@ def _rotate_mix_reference(
     """
     n_edge = src.shape[0]
     c_wide = x.shape[2]
+    if wigner.dim() == 2:
+        wigner = packed_to_dense(wigner, int(lmax))
     focus_dim = c_wide // n_focus
     dim = (lmax + 1) ** 2
     n_deg = lmax + 1
@@ -244,6 +326,9 @@ def _rotate_mix_backward_reference(
     """
     n_edge = src.shape[0]
     c_wide = x.shape[2]
+    packed = wigner.dim() == 2
+    if packed:
+        wigner = packed_to_dense(wigner, int(lmax))
     focus_dim = c_wide // n_focus
     dim = (lmax + 1) ** 2
     n_deg = lmax + 1
@@ -305,6 +390,8 @@ def _rotate_mix_backward_reference(
     grad_block.index_copy_(1, coeff, grad_rows)
     grad_wigner = torch.zeros_like(wigner)
     grad_wigner[:, :dim, :dim] = grad_block
+    if packed:
+        grad_wigner = dense_to_packed(grad_wigner, int(lmax))
     return grad_x_edge, grad_wigner, grad_kc
 
 
@@ -539,6 +626,27 @@ def _mixing_stack_backward_reference(
 if SO2_VALUE_PATH_TRITON_AVAILABLE:
 
     @triton.jit
+    def _rotation_entry_offset(
+        output_row,
+        input_row,
+        packed_index,
+        row_stride,
+        column_stride,
+        PACKED: tl.constexpr,
+    ):
+        """Map a structural Wigner entry to dense or packed storage.
+
+        The packing rule is documented in :mod:`.wigner_packed`. The copy in
+        :mod:`.flash_atten` must stay identical: Triton resolves a kernel's
+        globals from its own module, and Inductor rebuilds that namespace when
+        it precompiles a kernel for a frozen archive, so neither module can
+        import the other's helper.
+        """
+        if PACKED:
+            return packed_index * column_stride
+        return output_row * row_stride + input_row * column_stride
+
+    @triton.jit
     def _rotate_mix_fwd_kernel(
         x_ptr,  # (N, D, C_wide), strides (x_sn, x_sd, 1)
         src_ptr,  # (E,)
@@ -557,17 +665,36 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
         CW: tl.constexpr,  # true C_wide; BC = next_power_of_2(CW) lanes with mask
         BC: tl.constexpr,
         RANK: tl.constexpr,
+        KCW: tl.constexpr,
+        NBAS: tl.constexpr,
+        FOLD: tl.constexpr,
+        KCOL: tl.constexpr,
+        KNB: tl.constexpr,
+        KBAS: tl.constexpr,
+        PACKED: tl.constexpr,
+        xd_ptr=None,  # (N, D, C_wide) destination operand, strides (xd_sn, xd_sd, 1)
+        dst_ptr=None,  # (E,) destination endpoint
+        xd_sn=0,
+        xd_sd=0,
+        src_stride=1,
+        dst_stride=1,
+        HAS_DST: tl.constexpr = False,
     ):
         """One program per edge, channels vectorized.
 
         Phase 1 rotates the gathered source features over the structural
-        block-diagonal non-zeros only, holding the ``3 * L + 1`` reduced rows
-        in registers.  Phase 2 applies the low-rank degree mixing
-        ``K_eff[i, o, c] = sum_r kc[i, o, r] * cb[r, c]`` (for ``RANK == 1``
-        the channel basis factors out of the degree contraction and is applied
-        once per output row) and stores focus-major with channel decode
-        ``c = f * CF + cf``.  ``RANK == 0`` is the mixer-free variant: each
-        reduced row is multiplied by the radial feature of its degree.
+        block-diagonal non-zeros only -- three rows per degree, read densely or
+        from the packed run -- holding the ``3 * L + 1`` reduced rows in
+        registers.  A two-source message (``HAS_DST``) adds the destination
+        row ``xd[dst[e]]`` to every gathered source row before the rotation.  Phase 2 applies the low-rank degree mixing
+        ``K_eff[i, o, c] = sum_r kc[i, o, r] * cb[r, c]`` (for ``FOLD`` -- a
+        uniform ``RANK == 1`` mixer -- the channel basis factors out of the
+        degree contraction and is applied once per output row) and stores
+        focus-major with channel decode ``c = f * CF + cf``.  ``RANK == 0`` is
+        the mixer-free variant: each reduced row is multiplied by the radial
+        feature of its degree.  ``KCOL``, ``KNB`` and ``KBAS`` carry the
+        compile-time layout of the compact kernel (see
+        :func:`_kernel_layout`).
         """
         NS0: tl.constexpr = L + 1
         RED: tl.constexpr = 3 * L + 1
@@ -577,16 +704,22 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
         edge = tl.program_id(0).to(tl.int64)
         chan = tl.arange(0, BC)
         cmask = chan < CW
-        src = tl.load(src_ptr + edge).to(tl.int64)
+        src = tl.load(src_ptr + edge * src_stride).to(tl.int64)
         x_base = x_ptr + src * x_sn
         d_base = w_ptr + edge * w_se
+        xd_base = x_base
+        if HAS_DST:
+            xd_base = xd_ptr + tl.load(dst_ptr + edge * dst_stride).to(tl.int64) * xd_sn
 
         # === Phase 1. Rotate to the local frame (registers) ===
         xrows = ()
         for r in tl.static_range(DIM):
-            xrows = xrows + (
-                tl.load(x_base + r * x_sd + chan, mask=cmask, other=0.0).to(tl.float32),
-            )
+            xv = tl.load(x_base + r * x_sd + chan, mask=cmask, other=0.0).to(tl.float32)
+            if HAS_DST:
+                xv += tl.load(xd_base + r * xd_sd + chan, mask=cmask, other=0.0).to(
+                    tl.float32
+                )
+            xrows = xrows + (xv,)
         rows0 = ()
         rows_m = ()
         rows_p = ()
@@ -597,11 +730,34 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
             accm = tl.zeros((BC,), dtype=tl.float32)
             accp = tl.zeros((BC,), dtype=tl.float32)
             for j in tl.static_range(2 * l + 1):
+                col = base + j
                 xv = xrows[l * l + j]
-                acc0 += tl.load(d_base + r0 * w_sr + (base + j) * w_sk) * xv
+                acc0 += (
+                    tl.load(
+                        d_base
+                        + _rotation_entry_offset(r0, col, col, w_sr, w_sk, PACKED)
+                    )
+                    * xv
+                )
                 if l >= 1:
-                    accm += tl.load(d_base + (r0 - 1) * w_sr + (base + j) * w_sk) * xv
-                    accp += tl.load(d_base + (r0 + 1) * w_sr + (base + j) * w_sk) * xv
+                    accm += (
+                        tl.load(
+                            d_base
+                            + _rotation_entry_offset(
+                                r0 - 1, col, DIM + col - 1, w_sr, w_sk, PACKED
+                            )
+                        )
+                        * xv
+                    )
+                    accp += (
+                        tl.load(
+                            d_base
+                            + _rotation_entry_offset(
+                                r0 + 1, col, 2 * DIM + col - 2, w_sr, w_sk, PACKED
+                            )
+                        )
+                        * xv
+                    )
             rows0 = rows0 + (acc0,)
             if l >= 1:
                 rows_m = rows_m + (accm,)
@@ -629,46 +785,57 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                 )
             return
         cb = ()
-        for r in tl.static_range(RANK):
+        for r in tl.static_range(NBAS):
             cb = cb + (
                 tl.load(cb_ptr + r * CW + chan, mask=cmask, other=0.0).to(tl.float32),
             )
-        kc_base = kc_ptr + edge * (NS0 * NS0 + L * L) * RANK
-        for o in tl.static_range(NS0):
-            acc = tl.zeros((BC,), dtype=tl.float32)
-            for i in tl.static_range(NS0):
-                if RANK == 1:
+        kc_base = kc_ptr + edge * KCW
+        if FOLD == 1:
+            for o in tl.static_range(NS0):
+                acc = tl.zeros((BC,), dtype=tl.float32)
+                for i in tl.static_range(NS0):
                     acc += tl.load(kc_base + i * NS0 + o) * xl[i]
-                else:
-                    keff = tl.zeros((BC,), dtype=tl.float32)
-                    for r in tl.static_range(RANK):
-                        keff += tl.load(kc_base + (i * NS0 + o) * RANK + r) * cb[r]
-                    acc += keff * xl[i]
-            if RANK == 1:
                 acc = acc * cb[0]
-            tl.store(u_ptr + f_off + o * CF, acc, mask=cmask)
-        for o in tl.static_range(L):
-            accn = tl.zeros((BC,), dtype=tl.float32)
-            accq = tl.zeros((BC,), dtype=tl.float32)
-            for i in tl.static_range(L):
-                if RANK == 1:
+                tl.store(u_ptr + f_off + o * CF, acc, mask=cmask)
+            for o in tl.static_range(L):
+                accn = tl.zeros((BC,), dtype=tl.float32)
+                accq = tl.zeros((BC,), dtype=tl.float32)
+                for i in tl.static_range(L):
                     k_val = tl.load(kc_base + NS0 * NS0 + i * L + o)
                     accn += k_val * xl[NS0 + i]
                     accq += k_val * xl[NS0 + L + i]
-                else:
-                    keff = tl.zeros((BC,), dtype=tl.float32)
-                    for r in tl.static_range(RANK):
-                        keff += (
-                            tl.load(kc_base + (NS0 * NS0 + i * L + o) * RANK + r)
-                            * cb[r]
-                        )
-                    accn += keff * xl[NS0 + i]
-                    accq += keff * xl[NS0 + L + i]
-            if RANK == 1:
                 accn = accn * cb[0]
                 accq = accq * cb[0]
-            tl.store(u_ptr + f_off + (NS0 + o) * CF, accn, mask=cmask)
-            tl.store(u_ptr + f_off + (NS0 + L + o) * CF, accq, mask=cmask)
+                tl.store(u_ptr + f_off + (NS0 + o) * CF, accn, mask=cmask)
+                tl.store(u_ptr + f_off + (NS0 + L + o) * CF, accq, mask=cmask)
+        else:
+            for o in tl.static_range(NS0):
+                acc = tl.zeros((BC,), dtype=tl.float32)
+                for i in tl.static_range(NS0):
+                    keff = tl.zeros((BC,), dtype=tl.float32)
+                    for r in tl.static_range(RANK):
+                        if r < KNB[i * NS0 + o]:
+                            keff += (
+                                tl.load(kc_base + KCOL[i * NS0 + o] + r)
+                                * cb[KBAS[(i * NS0 + o) * RANK + r]]
+                            )
+                    acc += keff * xl[i]
+                tl.store(u_ptr + f_off + o * CF, acc, mask=cmask)
+            for o in tl.static_range(L):
+                accn = tl.zeros((BC,), dtype=tl.float32)
+                accq = tl.zeros((BC,), dtype=tl.float32)
+                for i in tl.static_range(L):
+                    keff = tl.zeros((BC,), dtype=tl.float32)
+                    for r in tl.static_range(RANK):
+                        if r < KNB[NS0 * NS0 + i * L + o]:
+                            keff += (
+                                tl.load(kc_base + KCOL[NS0 * NS0 + i * L + o] + r)
+                                * cb[KBAS[(NS0 * NS0 + i * L + o) * RANK + r]]
+                            )
+                    accn += keff * xl[NS0 + i]
+                    accq += keff * xl[NS0 + L + i]
+                tl.store(u_ptr + f_off + (NS0 + o) * CF, accn, mask=cmask)
+                tl.store(u_ptr + f_off + (NS0 + L + o) * CF, accq, mask=cmask)
 
     @triton.jit
     def _rotate_mix_bwd_kernel(
@@ -695,16 +862,33 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
         CW: tl.constexpr,
         BC: tl.constexpr,
         RANK: tl.constexpr,
+        KCW: tl.constexpr,
+        NBAS: tl.constexpr,
+        FOLD: tl.constexpr,
+        KCOL: tl.constexpr,
+        KNB: tl.constexpr,
+        KBAS: tl.constexpr,
+        PACKED: tl.constexpr,
+        xd_ptr=None,  # (N, D, CW) destination operand (HAS_DST)
+        dst_ptr=None,  # (E,) destination endpoint (HAS_DST)
+        xd_sn=0,
+        xd_sd=0,
+        src_stride=1,
+        dst_stride=1,
+        HAS_DST: tl.constexpr = False,
     ):
         """Backward of the fused front end (one program per edge).
 
         The rotated pre-mix rows are recomputed from ``x`` / ``W`` in
         registers (the program reads both anyway), so the forward saves no
-        per-edge intermediate.  The node gradient is written densely per edge
+        per-edge intermediate.  With ``HAS_DST`` the recomputed input row is
+        the two-source sum ``x[src] + xd[dst]``; the per-edge node gradient is
+        the cotangent of that sum and is reduced onto both endpoints outside.  The node gradient is written densely per edge
         and reduced by a segment sum outside: a direct row-atomic scatter
         serializes on the colliding edges of each atom.  ``RANK == 0``: the
         degree-kernel phase becomes the degree-wise product rule on the radial
         features.
+
         """
         NS0: tl.constexpr = L + 1
         RED: tl.constexpr = 3 * L + 1
@@ -714,28 +898,34 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
         edge = tl.program_id(0).to(tl.int64)
         chan = tl.arange(0, BC)
         cmask = chan < CW
-        src = tl.load(src_ptr + edge).to(tl.int64)
+        src = tl.load(src_ptr + edge * src_stride).to(tl.int64)
         cb = ()
-        for r in tl.static_range(RANK):
+        for r in tl.static_range(NBAS):
             cb = cb + (
                 tl.load(cb_ptr + r * CW + chan, mask=cmask, other=0.0).to(tl.float32),
             )
         x_base = x_ptr + src * x_sn
+        xd_base = x_base
+        if HAS_DST:
+            xd_base = xd_ptr + tl.load(dst_ptr + edge * dst_stride).to(tl.int64) * xd_sn
         d_base = w_ptr + edge * w_se
         if RANK == 0:
             kc_base = kc_ptr + edge * NS0 * CW
             gkc_base = gkc_ptr + edge * NS0 * CW
         else:
-            kc_base = kc_ptr + edge * (NS0 * NS0 + L * L) * RANK
-            gkc_base = gkc_ptr + edge * (NS0 * NS0 + L * L) * RANK
+            kc_base = kc_ptr + edge * KCW
+            gkc_base = gkc_ptr + edge * KCW
         f_off = (chan // CF).to(tl.int64) * n_edge * ROW + edge * ROW + (chan % CF)
 
         # === Phase 0. Recompute the rotated rows; load the upstream rows ===
         xrows = ()
         for r in tl.static_range(DIM):
-            xrows = xrows + (
-                tl.load(x_base + r * x_sd + chan, mask=cmask, other=0.0).to(tl.float32),
-            )
+            xv = tl.load(x_base + r * x_sd + chan, mask=cmask, other=0.0).to(tl.float32)
+            if HAS_DST:
+                xv += tl.load(xd_base + r * xd_sd + chan, mask=cmask, other=0.0).to(
+                    tl.float32
+                )
+            xrows = xrows + (xv,)
         rows0 = ()
         rows_m = ()
         rows_p = ()
@@ -746,24 +936,47 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
             accm = tl.zeros((BC,), dtype=tl.float32)
             accp = tl.zeros((BC,), dtype=tl.float32)
             for j in tl.static_range(2 * l + 1):
+                col = base + j
                 xv = xrows[l * l + j]
-                acc0 += tl.load(d_base + r0 * w_sr + (base + j) * w_sk) * xv
+                acc0 += (
+                    tl.load(
+                        d_base
+                        + _rotation_entry_offset(r0, col, col, w_sr, w_sk, PACKED)
+                    )
+                    * xv
+                )
                 if l >= 1:
-                    accm += tl.load(d_base + (r0 - 1) * w_sr + (base + j) * w_sk) * xv
-                    accp += tl.load(d_base + (r0 + 1) * w_sr + (base + j) * w_sk) * xv
+                    accm += (
+                        tl.load(
+                            d_base
+                            + _rotation_entry_offset(
+                                r0 - 1, col, DIM + col - 1, w_sr, w_sk, PACKED
+                            )
+                        )
+                        * xv
+                    )
+                    accp += (
+                        tl.load(
+                            d_base
+                            + _rotation_entry_offset(
+                                r0 + 1, col, 2 * DIM + col - 2, w_sr, w_sk, PACKED
+                            )
+                        )
+                        * xv
+                    )
             rows0 = rows0 + (acc0,)
             if l >= 1:
                 rows_m = rows_m + (accm,)
                 rows_p = rows_p + (accp,)
         xl = rows0 + rows_m + rows_p
-        # For RANK == 1 the channel basis is folded into the upstream rows
-        # once; the generic path applies cb inside the contractions.
+        # For FOLD the channel basis is folded into the upstream rows once;
+        # the generic path applies cb inside the contractions.
         gy = ()
         for r in tl.static_range(RED):
             gval = tl.load(gu_ptr + f_off + r * CF, mask=cmask, other=0.0).to(
                 tl.float32
             )
-            if RANK == 1:
+            if FOLD == 1:
                 gval = gval * cb[0]
             gy = gy + (gval,)
 
@@ -779,15 +992,19 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                 tl.store(gkc_base + d * CW + chan, t, mask=cmask)
         for i in tl.static_range(NS0 if RANK > 0 else 0):
             for o in tl.static_range(NS0):
-                if RANK == 1:
+                if FOLD == 1:
                     tl.store(gkc_base + i * NS0 + o, tl.sum(gy[o] * xl[i]))
                 else:
                     t = gy[o] * xl[i]
                     for r in tl.static_range(RANK):
-                        tl.store(gkc_base + (i * NS0 + o) * RANK + r, tl.sum(t * cb[r]))
+                        if r < KNB[i * NS0 + o]:
+                            tl.store(
+                                gkc_base + KCOL[i * NS0 + o] + r,
+                                tl.sum(t * cb[KBAS[(i * NS0 + o) * RANK + r]]),
+                            )
         for i in tl.static_range(L if RANK > 0 else 0):
             for o in tl.static_range(L):
-                if RANK == 1:
+                if FOLD == 1:
                     tl.store(
                         gkc_base + NS0 * NS0 + i * L + o,
                         tl.sum(gy[NS0 + o] * xl[NS0 + i])
@@ -796,10 +1013,13 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                 else:
                     t = gy[NS0 + o] * xl[NS0 + i] + gy[NS0 + L + o] * xl[NS0 + L + i]
                     for r in tl.static_range(RANK):
-                        tl.store(
-                            gkc_base + (NS0 * NS0 + i * L + o) * RANK + r,
-                            tl.sum(t * cb[r]),
-                        )
+                        if r < KNB[NS0 * NS0 + i * L + o]:
+                            tl.store(
+                                gkc_base + KCOL[NS0 * NS0 + i * L + o] + r,
+                                tl.sum(
+                                    t * cb[KBAS[(NS0 * NS0 + i * L + o) * RANK + r]]
+                                ),
+                            )
 
         # === Phase 2. Rotation backward with g_local formed on the fly ===
         gd_base = gw_ptr + edge * gw_se
@@ -813,12 +1033,16 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                 )
                 g0 = gy[l] * rad_l
             for o in tl.static_range(NS0 if RANK > 0 else 0):
-                if RANK == 1:
+                if FOLD == 1:
                     g0 += tl.load(kc_base + l * NS0 + o) * gy[o]
                 else:
                     keff = tl.zeros((BC,), dtype=tl.float32)
                     for r in tl.static_range(RANK):
-                        keff += tl.load(kc_base + (l * NS0 + o) * RANK + r) * cb[r]
+                        if r < KNB[l * NS0 + o]:
+                            keff += (
+                                tl.load(kc_base + KCOL[l * NS0 + o] + r)
+                                * cb[KBAS[(l * NS0 + o) * RANK + r]]
+                            )
                     g0 += keff * gy[o]
             gm = tl.zeros((BC,), dtype=tl.float32)
             gp = tl.zeros((BC,), dtype=tl.float32)
@@ -827,33 +1051,62 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                     gm = gy[NS0 + l - 1] * rad_l
                     gp = gy[NS0 + L + l - 1] * rad_l
                 for o in tl.static_range(L if RANK > 0 else 0):
-                    if RANK == 1:
+                    if FOLD == 1:
                         k_val = tl.load(kc_base + NS0 * NS0 + (l - 1) * L + o)
                         gm += k_val * gy[NS0 + o]
                         gp += k_val * gy[NS0 + L + o]
                     else:
                         keff = tl.zeros((BC,), dtype=tl.float32)
                         for r in tl.static_range(RANK):
-                            keff += (
-                                tl.load(
-                                    kc_base + (NS0 * NS0 + (l - 1) * L + o) * RANK + r
+                            if r < KNB[NS0 * NS0 + (l - 1) * L + o]:
+                                keff += (
+                                    tl.load(
+                                        kc_base + KCOL[NS0 * NS0 + (l - 1) * L + o] + r
+                                    )
+                                    * cb[KBAS[(NS0 * NS0 + (l - 1) * L + o) * RANK + r]]
                                 )
-                                * cb[r]
-                            )
                         gm += keff * gy[NS0 + o]
                         gp += keff * gy[NS0 + L + o]
             for j in tl.static_range(2 * l + 1):
                 col = base + j
                 xv = xrows[l * l + j]
-                w0 = tl.load(d_base + r0 * w_sr + col * w_sk)
+                w0 = tl.load(
+                    d_base + _rotation_entry_offset(r0, col, col, w_sr, w_sk, PACKED)
+                )
                 gx_row = w0 * g0
-                tl.store(gd_base + r0 * gw_sr + col * gw_sk, tl.sum(g0 * xv))
+                tl.store(
+                    gd_base
+                    + _rotation_entry_offset(r0, col, col, gw_sr, gw_sk, PACKED),
+                    tl.sum(g0 * xv),
+                )
                 if l >= 1:
-                    wmv = tl.load(d_base + (r0 - 1) * w_sr + col * w_sk)
-                    wpv = tl.load(d_base + (r0 + 1) * w_sr + col * w_sk)
+                    wmv = tl.load(
+                        d_base
+                        + _rotation_entry_offset(
+                            r0 - 1, col, DIM + col - 1, w_sr, w_sk, PACKED
+                        )
+                    )
+                    wpv = tl.load(
+                        d_base
+                        + _rotation_entry_offset(
+                            r0 + 1, col, 2 * DIM + col - 2, w_sr, w_sk, PACKED
+                        )
+                    )
                     gx_row += wmv * gm + wpv * gp
-                    tl.store(gd_base + (r0 - 1) * gw_sr + col * gw_sk, tl.sum(gm * xv))
-                    tl.store(gd_base + (r0 + 1) * gw_sr + col * gw_sk, tl.sum(gp * xv))
+                    tl.store(
+                        gd_base
+                        + _rotation_entry_offset(
+                            r0 - 1, col, DIM + col - 1, gw_sr, gw_sk, PACKED
+                        ),
+                        tl.sum(gm * xv),
+                    )
+                    tl.store(
+                        gd_base
+                        + _rotation_entry_offset(
+                            r0 + 1, col, 2 * DIM + col - 2, gw_sr, gw_sk, PACKED
+                        ),
+                        tl.sum(gp * xv),
+                    )
                 tl.store(
                     gxe_ptr + edge * DIM * CW + col * CW + chan, gx_row, mask=cmask
                 )
@@ -883,7 +1136,21 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
         CW: tl.constexpr,
         CP: tl.constexpr,  # next power of two >= CW (vector lane count)
         RANK: tl.constexpr,
+        KCW: tl.constexpr,
+        NBAS: tl.constexpr,
+        FOLD: tl.constexpr,
+        KCOL: tl.constexpr,
+        KNB: tl.constexpr,
+        KBAS: tl.constexpr,
         BLOCK_E: tl.constexpr,
+        PACKED: tl.constexpr,
+        xd_ptr=None,  # (N, D, CW) destination operand (HAS_DST)
+        dst_ptr=None,  # (E,) destination endpoint (HAS_DST)
+        xd_sn=0,
+        xd_sd=0,
+        src_stride=1,
+        dst_stride=1,
+        HAS_DST: tl.constexpr = False,
     ):
         """Edge-block variant of the rotate+mix backward.
 
@@ -902,8 +1169,13 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
 
         The schedule wins only where the reduction overhead of the per-edge
         kernel dominates; :func:`tile_configs.rotate_mix_bwd_block_config`
-        acts as the win list, and ``RANK`` must be at most 1 (the per-focus
-        upstream fold applies a single channel basis).
+        acts as the win list.  ``FOLD`` marks the uniform ``RANK == 1`` mixer,
+        whose channel basis folds into the upstream rows; every other rank
+        applies ``cb`` inside the contractions through the compile-time
+        ``KCOL`` / ``KNB`` / ``KBAS`` layout.  ``HAS_DST`` adds the
+        destination rows to the recomputed input exactly as the per-edge
+        kernel does.
+
         """
         NS0: tl.constexpr = L + 1
         RED: tl.constexpr = 3 * L + 1
@@ -925,8 +1197,14 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
             em = e_mask[:, None]
             chan_c = chan
 
-        src = tl.load(src_ptr + eq, mask=e_mask, other=0).to(tl.int64)
+        src = tl.load(src_ptr + eq * src_stride, mask=e_mask, other=0).to(tl.int64)
         x_base = x_ptr + (src * x_sn)[:, None]
+        xd_base = x_base
+        if HAS_DST:
+            dnode = tl.load(dst_ptr + eq * dst_stride, mask=e_mask, other=0).to(
+                tl.int64
+            )
+            xd_base = xd_ptr + (dnode * xd_sn)[:, None]
         d_base = w_ptr + eq * w_se
         gd_base = gw_ptr + eq * gw_se
         gxe_base = gxe_ptr + (eq * DIM * CW)[:, None]
@@ -934,8 +1212,8 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
             kc_base = kc_ptr + (eq * NS0 * CW)[:, None]
             gkc_base = gkc_ptr + (eq * NS0 * CW)[:, None]
         else:
-            kc_base = kc_ptr + eq * KSZ
-            gkc_base = gkc_ptr + eq * KSZ
+            kc_base = kc_ptr + eq * KCW
+            gkc_base = gkc_ptr + eq * KCW
 
         # Focus-major upstream offset of channel c = f * CF + cf.
         f_off = (
@@ -944,13 +1222,21 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
             + (eq * ROW)[:, None]
         )
 
-        # === Phase 0. Upstream rows (channel basis folded once, RANK == 1) ===
+        # === Phase 0. Upstream rows (channel basis folded once under FOLD) ===
         gy = ()
-        if RANK == 1:
+        if FOLD == 1:
             cbv = tl.load(cb_ptr + chan, mask=(chan < CW), other=0.0)[None, :]
+        else:
+            cbs = ()
+            for r in tl.static_range(NBAS):
+                cbs = cbs + (
+                    tl.load(cb_ptr + r * CW + chan, mask=(chan < CW), other=0.0)[
+                        None, :
+                    ],
+                )
         for r in tl.static_range(RED):
             gval = tl.load(f_off + r * CF, mask=em, other=0.0)
-            if RANK == 1:
+            if FOLD == 1:
                 gval = gval * cbv
             gy = gy + (gval,)
 
@@ -961,30 +1247,44 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
 
             xrows = ()
             for j in tl.static_range(2 * l + 1):
-                xrows = xrows + (
-                    tl.load(
-                        x_base + (base + j) * x_sd + chan_c[None, :],
+                xv = tl.load(
+                    x_base + (base + j) * x_sd + chan_c[None, :],
+                    mask=em,
+                    other=0.0,
+                )
+                if HAS_DST:
+                    xv += tl.load(
+                        xd_base + (base + j) * xd_sd + chan_c[None, :],
                         mask=em,
                         other=0.0,
-                    ),
-                )
+                    )
+                xrows = xrows + (xv,)
             xl0 = tl.zeros((BLOCK_E, CP), dtype=tl.float32)
             xlm = tl.zeros((BLOCK_E, CP), dtype=tl.float32)
             xlp = tl.zeros((BLOCK_E, CP), dtype=tl.float32)
             for j in tl.static_range(2 * l + 1):
+                col = base + j
                 xv = xrows[j]
                 w0 = tl.load(
-                    d_base + r0 * w_sr + (base + j) * w_sk, mask=e_mask, other=0.0
+                    d_base + _rotation_entry_offset(r0, col, col, w_sr, w_sk, PACKED),
+                    mask=e_mask,
+                    other=0.0,
                 )
                 xl0 += w0[:, None] * xv
                 if l >= 1:
                     wm = tl.load(
-                        d_base + (r0 - 1) * w_sr + (base + j) * w_sk,
+                        d_base
+                        + _rotation_entry_offset(
+                            r0 - 1, col, DIM + col - 1, w_sr, w_sk, PACKED
+                        ),
                         mask=e_mask,
                         other=0.0,
                     )
                     wp = tl.load(
-                        d_base + (r0 + 1) * w_sr + (base + j) * w_sk,
+                        d_base
+                        + _rotation_entry_offset(
+                            r0 + 1, col, 2 * DIM + col - 2, w_sr, w_sk, PACKED
+                        ),
                         mask=e_mask,
                         other=0.0,
                     )
@@ -998,7 +1298,7 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                 else:
                     t = gy[l] * xl0 + gy[NS0 + l - 1] * xlm + gy[NS0 + L + l - 1] * xlp
                 tl.store(gkc_base + l * CW + chan[None, :], t, mask=em)
-            else:
+            elif FOLD == 1:
                 for o in tl.static_range(NS0):
                     tl.store(
                         gkc_base + l * NS0 + o,
@@ -1012,6 +1312,34 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                             tl.sum(gy[NS0 + o] * xlm + gy[NS0 + L + o] * xlp, axis=1),
                             mask=e_mask,
                         )
+            else:
+                for o in tl.static_range(NS0):
+                    t = gy[o] * xl0
+                    for r in tl.static_range(RANK):
+                        if r < KNB[l * NS0 + o]:
+                            tl.store(
+                                gkc_base + KCOL[l * NS0 + o] + r,
+                                tl.sum(t * cbs[KBAS[(l * NS0 + o) * RANK + r]], axis=1),
+                                mask=e_mask,
+                            )
+                if l >= 1:
+                    for o in tl.static_range(L):
+                        t = gy[NS0 + o] * xlm + gy[NS0 + L + o] * xlp
+                        for r in tl.static_range(RANK):
+                            if r < KNB[NS0 * NS0 + (l - 1) * L + o]:
+                                tl.store(
+                                    gkc_base + KCOL[NS0 * NS0 + (l - 1) * L + o] + r,
+                                    tl.sum(
+                                        t
+                                        * cbs[
+                                            KBAS[
+                                                (NS0 * NS0 + (l - 1) * L + o) * RANK + r
+                                            ]
+                                        ],
+                                        axis=1,
+                                    ),
+                                    mask=e_mask,
+                                )
 
             # Local-frame gradients of the reduced rows of degree l.
             g0 = tl.zeros((BLOCK_E, CP), dtype=tl.float32)
@@ -1023,7 +1351,7 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                 if l >= 1:
                     gm = gy[NS0 + l - 1] * rad_l
                     gp = gy[NS0 + L + l - 1] * rad_l
-            else:
+            elif FOLD == 1:
                 for o in tl.static_range(NS0):
                     k_val = tl.load(kc_base + l * NS0 + o, mask=e_mask, other=0.0)
                     g0 += k_val[:, None] * gy[o]
@@ -1036,33 +1364,85 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                         )
                         gm += k_val[:, None] * gy[NS0 + o]
                         gp += k_val[:, None] * gy[NS0 + L + o]
+            else:
+                for o in tl.static_range(NS0):
+                    keff = tl.zeros((BLOCK_E, CP), dtype=tl.float32)
+                    for r in tl.static_range(RANK):
+                        if r < KNB[l * NS0 + o]:
+                            keff += (
+                                tl.load(
+                                    kc_base + KCOL[l * NS0 + o] + r,
+                                    mask=e_mask,
+                                    other=0.0,
+                                )[:, None]
+                                * cbs[KBAS[(l * NS0 + o) * RANK + r]]
+                            )
+                    g0 += keff * gy[o]
+                if l >= 1:
+                    for o in tl.static_range(L):
+                        keff = tl.zeros((BLOCK_E, CP), dtype=tl.float32)
+                        for r in tl.static_range(RANK):
+                            if r < KNB[NS0 * NS0 + (l - 1) * L + o]:
+                                keff += (
+                                    tl.load(
+                                        kc_base + KCOL[NS0 * NS0 + (l - 1) * L + o] + r,
+                                        mask=e_mask,
+                                        other=0.0,
+                                    )[:, None]
+                                    * cbs[
+                                        KBAS[(NS0 * NS0 + (l - 1) * L + o) * RANK + r]
+                                    ]
+                                )
+                        gm += keff * gy[NS0 + o]
+                        gp += keff * gy[NS0 + L + o]
 
             # Rotation backward: node gradient rows and Wigner gradients.
             for j in tl.static_range(2 * l + 1):
                 col = base + j
                 xv = xrows[j]
-                w0 = tl.load(d_base + r0 * w_sr + col * w_sk, mask=e_mask, other=0.0)
+                w0 = tl.load(
+                    d_base + _rotation_entry_offset(r0, col, col, w_sr, w_sk, PACKED),
+                    mask=e_mask,
+                    other=0.0,
+                )
                 gx_row = w0[:, None] * g0
                 tl.store(
-                    gd_base + r0 * gw_sr + col * gw_sk,
+                    gd_base
+                    + _rotation_entry_offset(r0, col, col, gw_sr, gw_sk, PACKED),
                     tl.sum(g0 * xv, axis=1),
                     mask=e_mask,
                 )
                 if l >= 1:
                     wm = tl.load(
-                        d_base + (r0 - 1) * w_sr + col * w_sk, mask=e_mask, other=0.0
+                        d_base
+                        + _rotation_entry_offset(
+                            r0 - 1, col, DIM + col - 1, w_sr, w_sk, PACKED
+                        ),
+                        mask=e_mask,
+                        other=0.0,
                     )
                     wp = tl.load(
-                        d_base + (r0 + 1) * w_sr + col * w_sk, mask=e_mask, other=0.0
+                        d_base
+                        + _rotation_entry_offset(
+                            r0 + 1, col, 2 * DIM + col - 2, w_sr, w_sk, PACKED
+                        ),
+                        mask=e_mask,
+                        other=0.0,
                     )
                     gx_row += wm[:, None] * gm + wp[:, None] * gp
                     tl.store(
-                        gd_base + (r0 - 1) * gw_sr + col * gw_sk,
+                        gd_base
+                        + _rotation_entry_offset(
+                            r0 - 1, col, DIM + col - 1, gw_sr, gw_sk, PACKED
+                        ),
                         tl.sum(gm * xv, axis=1),
                         mask=e_mask,
                     )
                     tl.store(
-                        gd_base + (r0 + 1) * gw_sr + col * gw_sk,
+                        gd_base
+                        + _rotation_entry_offset(
+                            r0 + 1, col, 2 * DIM + col - 2, gw_sr, gw_sk, PACKED
+                        ),
                         tl.sum(gp * xv, axis=1),
                         mask=e_mask,
                     )
@@ -1094,6 +1474,17 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
             e = tl.load(order_ptr + i).to(tl.int64)
             acc += tl.load(rows_ptr + e * P + cols, mask=col_mask, other=0.0)
         tl.store(out_ptr + node * P + cols, acc, mask=col_mask)
+
+    @triton.jit
+    def _stack_m0_masks(
+        mm, n_mask, k0, offs_k, M0: tl.constexpr, BLOCK_K: tl.constexpr
+    ):
+        """Keep row and column masks broadcastable on aligned reductions."""
+        if M0 % BLOCK_K == 0:
+            return mm, n_mask[None, :]
+        else:
+            km = (k0 + offs_k) < M0
+            return mm & km[None, :], km[:, None] & n_mask[None, :]
 
     @triton.jit
     def _stack_gemm_m0_kernel(
@@ -1145,9 +1536,10 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
             + offs_k[:, None] * M0
             + offs_n[None, :]
         )
-        for _ in range(0, M0, BLOCK_K):
-            a = tl.load(a_ptrs, mask=mm, other=0.0)
-            w = tl.load(w_ptrs, mask=n_mask[None, :], other=0.0)
+        for k0 in range(0, M0, BLOCK_K):
+            am, wm = _stack_m0_masks(mm, n_mask, k0, offs_k, M0, BLOCK_K)
+            a = tl.load(a_ptrs, mask=am, other=0.0)
+            w = tl.load(w_ptrs, mask=wm, other=0.0)
             acc = tl.dot(a, w, acc, input_precision="ieee")
             a_ptrs += BLOCK_K
             w_ptrs += BLOCK_K * M0
@@ -2131,11 +2523,12 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
                 + offs_k[:, None] * M0
                 + offs_n[None, :]
             )
-            for _ in range(0, M0, BLOCK_K):
-                a = tl.load(a_ptrs, mask=mm, other=0.0)
+            for k0 in range(0, M0, BLOCK_K):
+                am, wm = _stack_m0_masks(mm, n_mask, k0, offs_k, M0, BLOCK_K)
+                a = tl.load(a_ptrs, mask=am, other=0.0)
                 if FOLD_ALPHA:
                     a = a * alpha[:, None]
-                w = tl.load(w_ptrs, mask=n_mask[None, :], other=0.0)
+                w = tl.load(w_ptrs, mask=wm, other=0.0)
                 acc = tl.dot(a, w, acc, input_precision="ieee")
                 a_ptrs += BLOCK_K
                 w_ptrs += BLOCK_K * M0
@@ -2540,11 +2933,81 @@ def _launch_stack_point_backward(
 # ======================================================================
 # Operator implementations (Triton on CUDA fp32, eager reference otherwise)
 # ======================================================================
-def _rotate_mix_impl(
+def _rotate_mix_edge_reference(
+    x: Tensor, src: Tensor, x_dst: Tensor | None, dst: Tensor | None
+) -> tuple[Tensor, Tensor]:
+    """Node operand and gather index of the eager fallback.
+
+    A two-source message is materialized as the per-edge sum
+    ``x[src] + x_dst[dst]`` under the identity gather; a one-sided message
+    keeps the node operand and the source index.
+    """
+    if x_dst is None:
+        return x, src
+    edge = torch.arange(src.shape[0], device=src.device, dtype=src.dtype)
+    return x.index_select(0, src) + x_dst.index_select(0, dst), edge
+
+
+def _destination_launch_args(
+    x: Tensor, src: Tensor, x_dst: Tensor | None, dst: Tensor | None
+) -> tuple:
+    """Trailing destination arguments of the rotate-mix kernels.
+
+    A one-sided launch passes its own operands as inert placeholders: the
+    ``HAS_DST`` specialization never reads them.
+    """
+    if x_dst is None:
+        return x, src, 0, 0
+    return x_dst, dst, x_dst.stride(0), x_dst.stride(1)
+
+
+def _wigner_strides(wigner: Tensor) -> tuple[bool, int, int, int]:
+    """Storage mode and addressing strides of a Wigner operand.
+
+    A dense block-diagonal matrix has rank three and is addressed by its edge,
+    row and column strides. A packed run has rank two and one contiguous slot
+    per structural entry, so its row stride is zero and the kernels reach every
+    entry through the packed index alone.
+
+    Parameters
+    ----------
+    wigner : Tensor
+        Dense blocks with shape ``(E, D, D)`` or packed runs with shape
+        ``(E, 3 D - 2)``.
+
+    Returns
+    -------
+    tuple
+        ``(packed, edge_stride, row_stride, column_stride)``.
+
+    Raises
+    ------
+    ValueError
+        If ``wigner`` carries neither layout.
+    """
+    if wigner.dim() == 2:
+        return True, wigner.stride(0), 0, wigner.stride(1)
+    if wigner.dim() == 3:
+        return False, wigner.stride(0), wigner.stride(1), wigner.stride(2)
+    raise ValueError(
+        f"wigner must have shape (E, D, D) or (E, 3 * D - 2), got rank {wigner.dim()}"
+    )
+
+
+def _kernel_layout_args(
+    lmax: int, rank: int
+) -> tuple[int, int, int, tuple, tuple, tuple]:
+    """Return the row width, basis count, rank-one fold flag and slot tables."""
+    kcol, knb, kbas = _kernel_layout(int(lmax), int(rank))
+    kcw = kcol[-1] + knb[-1] if kcol else 0
+    return kcw, int(rank), int(rank == 1), kcol, knb, kbas
+
+
+def _launch_rotate_mix(
     x: Tensor,
     src: Tensor,
-    src_order: Tensor,
-    src_rowptr: Tensor,
+    x_dst: Tensor | None,
+    dst: Tensor | None,
     wigner: Tensor,
     kc: Tensor,
     cb: Tensor,
@@ -2552,11 +3015,17 @@ def _rotate_mix_impl(
     n_focus: int,
     rank: int,
 ) -> Tensor:
-    # The source CSR view rides through the forward untouched so the autograd
-    # context can hand it to the backward's segment reduction.
-    del src_order, src_rowptr
+    """Rotate and degree-mix every edge message in one launch, (F, E, ROW).
+
+    The message is ``x[src[e]]``, or ``x[src[e]] + x_dst[dst[e]]`` for a
+    two-source block; the kernel adds the two gathered rows in registers
+    before the rotation.
+    """
     if not _use_triton(x):
-        return _rotate_mix_reference(x, src, wigner, kc, cb, lmax, n_focus, rank)
+        operand, index = _rotate_mix_edge_reference(x, src, x_dst, dst)
+        return _rotate_mix_reference(
+            operand, index, wigner, kc, cb, lmax, n_focus, rank
+        )
     n_edge = src.shape[0]
     c_wide = int(x.shape[2])
     focus_dim = c_wide // int(n_focus)
@@ -2564,6 +3033,9 @@ def _rotate_mix_impl(
     u = torch.empty(n_focus, n_edge, row, device=x.device, dtype=x.dtype)
     if _has_no_edges(n_edge):
         return u
+    xd, dd, xd_sn, xd_sd = _destination_launch_args(x, src, x_dst, dst)
+    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(lmax, rank)
+    packed, w_se, w_sr, w_sk = _wigner_strides(wigner)
     warps, stages = rotate_mix_fwd_config(c_wide, int(lmax))
     wrap_triton(_rotate_mix_fwd_kernel)[(n_edge,)](
         x,
@@ -2575,22 +3047,40 @@ def _rotate_mix_impl(
         n_edge,
         x.stride(0),
         x.stride(1),
-        *wigner.stride(),
+        w_se,
+        w_sr,
+        w_sk,
         L=int(lmax),
         CF=focus_dim,
         CW=c_wide,
         BC=triton.next_power_of_2(c_wide),
         RANK=int(rank),
+        KCW=kcw,
+        NBAS=nbas,
+        FOLD=fold,
+        KCOL=kcol,
+        KNB=knb,
+        KBAS=kbas,
+        PACKED=packed,
+        xd_ptr=xd,
+        dst_ptr=dd,
+        xd_sn=xd_sn,
+        xd_sd=xd_sd,
+        src_stride=src.stride(0),
+        dst_stride=dd.stride(0),
+        HAS_DST=x_dst is not None,
         num_warps=warps,
         num_stages=stages,
     )
     return u
 
 
-def _rotate_mix_bwd_impl(
+def _launch_rotate_mix_bwd(
     grad_u: Tensor,
     x: Tensor,
     src: Tensor,
+    x_dst: Tensor | None,
+    dst: Tensor | None,
     wigner: Tensor,
     kc: Tensor,
     cb: Tensor,
@@ -2598,9 +3088,16 @@ def _rotate_mix_bwd_impl(
     n_focus: int,
     rank: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    """One-launch backward: per-edge message gradient, Wigner and kernel grads.
+
+    The per-edge rows are the cotangent of the gathered message; the caller
+    reduces them onto the source nodes and, for a two-source block, onto the
+    destination nodes as well.
+    """
     if not _use_triton(x):
+        operand, index = _rotate_mix_edge_reference(x, src, x_dst, dst)
         return _rotate_mix_backward_reference(
-            grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank
+            grad_u, operand, index, wigner, kc, cb, lmax, n_focus, rank
         )
     n_edge = src.shape[0]
     c_wide = int(x.shape[2])
@@ -2610,13 +3107,18 @@ def _rotate_mix_bwd_impl(
     grad_kc = kc.new_empty(kc.shape)
     if _has_no_edges(n_edge):
         return grad_x_edge, grad_wigner, grad_kc
-    # The edge-block schedule engages on swept-and-winning (C_wide, lmax)
-    # keys (RANK <= 1 -- the block kernel folds a single channel basis);
-    # every other shape keeps the per-edge kernel.  The branch resolves at
-    # trace time, so exactly one kernel reaches the compiled graph.
-    block_cfg = (
-        rotate_mix_bwd_block_config(c_wide, int(lmax)) if int(rank) <= 1 else None
-    )
+    xd, dd, xd_sn, xd_sd = _destination_launch_args(x, src, x_dst, dst)
+    # The edge-block schedule engages on swept-and-winning keys. The shape
+    # key ``(C_wide, lmax)`` covers every mixer rank up to
+    # ``ROTATE_MIX_BWD_BLOCK_MAX_RANK``; a wider mixer is looked up under its
+    # own rank-bearing key and keeps the per-edge kernel without one, because
+    # its reduction count per slot and its register footprint differ from the
+    # narrow mixers the shape key was swept at. The branch resolves at trace
+    # time, so exactly one kernel reaches the compiled graph.
+    block_cfg = rotate_mix_bwd_block_config(c_wide, int(lmax), int(rank))
+    packed, w_se, w_sr, w_sk = _wigner_strides(wigner)
+    _, gw_se, gw_sr, gw_sk = _wigner_strides(grad_wigner)
+    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(lmax, rank)
     if block_cfg is not None:
         block_e, warps, stages = block_cfg
         wrap_triton(_rotate_mix_bwd_block_kernel)[(triton.cdiv(n_edge, block_e),)](
@@ -2632,14 +3134,32 @@ def _rotate_mix_bwd_impl(
             n_edge,
             x.stride(0),
             x.stride(1),
-            *wigner.stride(),
-            *grad_wigner.stride(),
+            w_se,
+            w_sr,
+            w_sk,
+            gw_se,
+            gw_sr,
+            gw_sk,
             L=int(lmax),
             CF=c_wide // int(n_focus),
             CW=c_wide,
             CP=triton.next_power_of_2(c_wide),
             RANK=int(rank),
+            KCW=kcw,
+            NBAS=nbas,
+            FOLD=fold,
+            KCOL=kcol,
+            KNB=knb,
+            KBAS=kbas,
             BLOCK_E=block_e,
+            PACKED=packed,
+            xd_ptr=xd,
+            dst_ptr=dd,
+            xd_sn=xd_sn,
+            xd_sd=xd_sd,
+            src_stride=src.stride(0),
+            dst_stride=dd.stride(0),
+            HAS_DST=x_dst is not None,
             num_warps=warps,
             num_stages=stages,
         )
@@ -2658,17 +3178,114 @@ def _rotate_mix_bwd_impl(
         n_edge,
         x.stride(0),
         x.stride(1),
-        *wigner.stride(),
-        *grad_wigner.stride(),
+        w_se,
+        w_sr,
+        w_sk,
+        gw_se,
+        gw_sr,
+        gw_sk,
         L=int(lmax),
         CF=c_wide // int(n_focus),
         CW=c_wide,
         BC=triton.next_power_of_2(c_wide),
         RANK=int(rank),
+        KCW=kcw,
+        NBAS=nbas,
+        FOLD=fold,
+        KCOL=kcol,
+        KNB=knb,
+        KBAS=kbas,
+        PACKED=packed,
+        xd_ptr=xd,
+        dst_ptr=dd,
+        xd_sn=xd_sn,
+        xd_sd=xd_sd,
+        src_stride=src.stride(0),
+        dst_stride=dd.stride(0),
+        HAS_DST=x_dst is not None,
         num_warps=warps,
         num_stages=stages,
     )
     return grad_x_edge, grad_wigner, grad_kc
+
+
+def _rotate_mix_impl(
+    x: Tensor,
+    src: Tensor,
+    src_order: Tensor,
+    src_rowptr: Tensor,
+    wigner: Tensor,
+    kc: Tensor,
+    cb: Tensor,
+    lmax: int,
+    n_focus: int,
+    rank: int,
+) -> Tensor:
+    # The source CSR view rides through the forward untouched so the autograd
+    # context can hand it to the backward's segment reduction.
+    del src_order, src_rowptr
+    return _launch_rotate_mix(x, src, None, None, wigner, kc, cb, lmax, n_focus, rank)
+
+
+def _rotate_mix_dual_impl(
+    x: Tensor,
+    x_dst: Tensor,
+    src: Tensor,
+    dst: Tensor,
+    src_order: Tensor,
+    src_rowptr: Tensor,
+    dst_order: Tensor,
+    dst_rowptr: Tensor,
+    wigner: Tensor,
+    kc: Tensor,
+    cb: Tensor,
+    lmax: int,
+    n_focus: int,
+    rank: int,
+) -> Tensor:
+    # Both CSR views ride through for the backward's two segment reductions.
+    del src_order, src_rowptr, dst_order, dst_rowptr
+    return _launch_rotate_mix(x, src, x_dst, dst, wigner, kc, cb, lmax, n_focus, rank)
+
+
+def _rotate_mix_bwd_impl(
+    grad_u: Tensor,
+    x: Tensor,
+    src: Tensor,
+    wigner: Tensor,
+    kc: Tensor,
+    cb: Tensor,
+    lmax: int,
+    n_focus: int,
+    rank: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _launch_rotate_mix_bwd(
+        grad_u, x, src, None, None, wigner, kc, cb, lmax, n_focus, rank
+    )
+
+
+def _rotate_mix_dual_bwd_impl(
+    grad_u: Tensor,
+    x: Tensor,
+    x_dst: Tensor,
+    src: Tensor,
+    dst: Tensor,
+    src_order: Tensor,
+    src_rowptr: Tensor,
+    dst_order: Tensor,
+    dst_rowptr: Tensor,
+    wigner: Tensor,
+    kc: Tensor,
+    cb: Tensor,
+    lmax: int,
+    n_focus: int,
+    rank: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    # The CSR views ride through for the second order's segment reductions.
+    del src_order, src_rowptr, dst_order, dst_rowptr
+    return _launch_rotate_mix_bwd(
+        grad_u, x, src, x_dst, dst, wigner, kc, cb, lmax, n_focus, rank
+    )
 
 
 def _segment_sum_impl(rows: Tensor, order: Tensor, row_ptr: Tensor) -> Tensor:
@@ -3703,6 +4320,14 @@ _rotate_mix_op = torch.library.triton_op(
 _rotate_mix_bwd_op = torch.library.triton_op(
     "sezm_triton::so2_rotate_mix_bwd", mutates_args=()
 )(_rotate_mix_bwd_impl)
+# The two-source forms are separate operators, so the one-sided schemas that
+# frozen models record stay unchanged.
+_rotate_mix_dual_op = torch.library.triton_op(
+    "sezm_triton::so2_rotate_mix_dual", mutates_args=()
+)(_rotate_mix_dual_impl)
+_rotate_mix_dual_bwd_op = torch.library.triton_op(
+    "sezm_triton::so2_rotate_mix_dual_bwd", mutates_args=()
+)(_rotate_mix_dual_bwd_impl)
 _segment_sum_op = torch.library.triton_op("sezm_triton::segment_sum", mutates_args=())(
     _segment_sum_impl
 )
@@ -3741,6 +4366,52 @@ def _(x, src, src_order, src_rowptr, wigner, kc, cb, lmax, n_focus, rank):
 def _(grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank):
     # Contiguous outputs regardless of the operand layouts, matching every
     # implementation branch.
+    return (
+        x.new_empty((src.shape[0], (lmax + 1) ** 2, x.shape[2])),
+        wigner.new_empty(wigner.shape),
+        kc.new_empty(kc.shape),
+    )
+
+
+@_rotate_mix_dual_op.register_fake
+def _(
+    x,
+    x_dst,
+    src,
+    dst,
+    src_order,
+    src_rowptr,
+    dst_order,
+    dst_rowptr,
+    wigner,
+    kc,
+    cb,
+    lmax,
+    n_focus,
+    rank,
+):
+    focus_dim = x.shape[2] // n_focus
+    return x.new_empty((n_focus, src.shape[0], (3 * lmax + 1) * focus_dim))
+
+
+@_rotate_mix_dual_bwd_op.register_fake
+def _(
+    grad_u,
+    x,
+    x_dst,
+    src,
+    dst,
+    src_order,
+    src_rowptr,
+    dst_order,
+    dst_rowptr,
+    wigner,
+    kc,
+    cb,
+    lmax,
+    n_focus,
+    rank,
+):
     return (
         x.new_empty((src.shape[0], (lmax + 1) ** 2, x.shape[2])),
         wigner.new_empty(wigner.shape),
@@ -3886,6 +4557,8 @@ def rotate_mix_basis_grad(
     lmax: int,
     n_focus: int,
     rank: int,
+    x_dst: Tensor | None = None,
+    dst: Tensor | None = None,
 ) -> Tensor:
     """Contract the degree kernel and the rotated feature against the cotangent.
 
@@ -3916,13 +4589,22 @@ def rotate_mix_basis_grad(
         Number of focus streams.
     rank : int
         Channel-basis rank; the mixer is basis-free when zero.
+    x_dst : Tensor, optional
+        Destination operand of a two-source message, with shape
+        ``(N, D, C_wide)``; its rotated rows add to the source rows.
+    dst : Tensor, optional
+        Destination node index of each edge, with shape ``(E,)``.
 
     Returns
     -------
     Tensor
         Gradient of the channel basis, shaped like ``cb``.
     """
+    if wigner.dim() == 2:
+        wigner = packed_to_dense(wigner, int(lmax))
     x_local = _block_to_local_op(x, src, wigner, int(lmax))  # (E, reduced, C_wide)
+    if x_dst is not None:
+        x_local = x_local + _block_to_local_op(x_dst, dst, wigner, int(lmax))
     n_edge, reduced, c_wide = x_local.shape
     focus_dim = c_wide // int(n_focus)
     n_deg = int(lmax) + 1
@@ -4089,6 +4771,277 @@ def _rotate_mix_bwd_backward(ctx, grad_grad_x, grad_grad_wigner, grad_grad_kc):
     )
 
 
+def _rotate_mix_dual_setup_context(ctx, inputs, output):
+    (
+        x,
+        x_dst,
+        src,
+        dst,
+        src_order,
+        src_rowptr,
+        dst_order,
+        dst_rowptr,
+        wigner,
+        kc,
+        cb,
+        lmax,
+        n_focus,
+        rank,
+    ) = inputs
+    ctx.save_for_backward(
+        x,
+        x_dst,
+        src,
+        dst,
+        src_order,
+        src_rowptr,
+        dst_order,
+        dst_rowptr,
+        wigner,
+        kc,
+        cb,
+    )
+    ctx.lmax = lmax
+    ctx.n_focus = n_focus
+    ctx.rank = rank
+
+
+def _rotate_mix_dual_backward(ctx, grad_u):
+    """First order of the two-source rotate-mix.
+
+    One launch yields the per-edge cotangent of the gathered message together
+    with the Wigner and kernel gradients; the message is ``x[src] + x_dst[dst]``,
+    so that per-edge cotangent reduces onto the source nodes and onto the
+    destination nodes through their CSR views.
+    """
+    (
+        x,
+        x_dst,
+        src,
+        dst,
+        src_order,
+        src_rowptr,
+        dst_order,
+        dst_rowptr,
+        wigner,
+        kc,
+        cb,
+    ) = ctx.saved_tensors
+    grad_u = grad_u.contiguous()
+    operands = (
+        grad_u,
+        x,
+        x_dst,
+        src,
+        dst,
+        src_order,
+        src_rowptr,
+        dst_order,
+        dst_rowptr,
+        wigner,
+        kc,
+        cb,
+        ctx.lmax,
+        ctx.n_focus,
+        ctx.rank,
+    )
+    needs = ctx.needs_input_grad
+    grad_x_edge, grad_wigner, grad_kc = _rotate_mix_dual_bwd_op(*operands)
+    grad_x = _segment_sum_op(grad_x_edge, src_order, src_rowptr) if needs[0] else None
+    grad_x_dst = (
+        _segment_sum_op(grad_x_edge, dst_order, dst_rowptr) if needs[1] else None
+    )
+    grad_cb = (
+        rotate_mix_basis_grad(
+            grad_u,
+            x,
+            src,
+            wigner,
+            kc,
+            cb,
+            ctx.lmax,
+            ctx.n_focus,
+            ctx.rank,
+            x_dst=x_dst,
+            dst=dst,
+        )
+        if int(ctx.rank) > 0 and needs[10]
+        else None
+    )
+    # inputs: x, x_dst, src, dst, src_order, src_rowptr, dst_order, dst_rowptr,
+    # wigner, kc, cb, lmax, n_focus, rank
+    return (
+        grad_x,
+        grad_x_dst,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        grad_wigner,
+        grad_kc,
+        grad_cb,
+        None,
+        None,
+        None,
+    )
+
+
+def _rotate_mix_dual_bwd_setup_context(ctx, inputs, output):
+    (
+        grad_u,
+        x,
+        x_dst,
+        src,
+        dst,
+        src_order,
+        src_rowptr,
+        dst_order,
+        dst_rowptr,
+        wigner,
+        kc,
+        cb,
+        lmax,
+        n_focus,
+        rank,
+    ) = inputs
+    ctx.save_for_backward(
+        grad_u,
+        x,
+        x_dst,
+        src,
+        dst,
+        src_order,
+        src_rowptr,
+        dst_order,
+        dst_rowptr,
+        wigner,
+        kc,
+        cb,
+    )
+    ctx.lmax = lmax
+    ctx.n_focus = n_focus
+    ctx.rank = rank
+
+
+def _rotate_mix_dual_bwd_backward(ctx, grad_grad_x, grad_grad_wigner, grad_grad_kc):
+    """Second order of the two-source rotate-mix.
+
+    The operator is quadrilinear in the gathered message, the Wigner rows, the
+    degree kernel and the channel basis, exactly as the one-sided form. The
+    per-edge message cotangent re-enters the one-sided operator under the
+    identity gather, since each edge stands in for its own message; the Wigner
+    and kernel cotangents re-enter the two-source operator, which forms the
+    message in its gather. The per-edge message terms reduce onto both
+    endpoints through their CSR views.
+    """
+    (
+        grad_u,
+        x,
+        x_dst,
+        src,
+        dst,
+        src_order,
+        src_rowptr,
+        dst_order,
+        dst_rowptr,
+        wigner,
+        kc,
+        cb,
+    ) = ctx.saved_tensors
+    lmax, n_focus, rank = ctx.lmax, ctx.n_focus, ctx.rank
+    h_x, h_wigner, h_kc = grad_grad_x, grad_grad_wigner, grad_grad_kc
+    if h_x is None and h_wigner is None and h_kc is None:
+        return (None,) * 15
+
+    edge = torch.arange(src.shape[0], device=src.device, dtype=src.dtype)
+    csr = (src_order, src_rowptr, dst_order, dst_rowptr)
+
+    def forward(w_arg: Tensor, k_arg: Tensor) -> Tensor:
+        return _rotate_mix_dual_op(
+            x, x_dst, src, dst, *csr, w_arg, k_arg, cb, lmax, n_focus, rank
+        )
+
+    def backward(w_arg: Tensor, k_arg: Tensor) -> tuple[Tensor, ...]:
+        return _rotate_mix_dual_bwd_op(
+            grad_u, x, x_dst, src, dst, *csr, w_arg, k_arg, cb, lmax, n_focus, rank
+        )
+
+    def basis_grad(w_arg: Tensor, k_arg: Tensor) -> Tensor:
+        return rotate_mix_basis_grad(
+            grad_u, x, src, w_arg, k_arg, cb, lmax, n_focus, rank, x_dst=x_dst, dst=dst
+        )
+
+    grad_grad_u: Tensor | None = None
+    grad_x_edge: Tensor | None = None
+    grad_wigner: Tensor | None = None
+    grad_kc: Tensor | None = None
+    grad_cb: Tensor | None = None
+    wants_basis = int(rank) > 0 and ctx.needs_input_grad[11]
+    needs_grad_u = ctx.needs_input_grad[0]
+
+    if h_x is not None:
+        h_x = h_x.contiguous()
+        if needs_grad_u:
+            grad_grad_u = _rotate_mix_op(
+                h_x, edge, edge, edge, wigner, kc, cb, lmax, n_focus, rank
+            )
+        _, term_wigner, term_kc = _rotate_mix_bwd_op(
+            grad_u, h_x, edge, wigner, kc, cb, lmax, n_focus, rank
+        )
+        grad_wigner = accumulate(grad_wigner, term_wigner)
+        grad_kc = accumulate(grad_kc, term_kc)
+        if wants_basis:
+            grad_cb = accumulate(
+                grad_cb,
+                rotate_mix_basis_grad(
+                    grad_u, h_x, edge, wigner, kc, cb, lmax, n_focus, rank
+                ),
+            )
+    if h_wigner is not None:
+        if needs_grad_u:
+            grad_grad_u = accumulate(grad_grad_u, forward(h_wigner, kc))
+        term_x, _, term_kc = backward(h_wigner, kc)
+        grad_x_edge = accumulate(grad_x_edge, term_x)
+        grad_kc = accumulate(grad_kc, term_kc)
+        if wants_basis:
+            grad_cb = accumulate(grad_cb, basis_grad(h_wigner, kc))
+    if h_kc is not None:
+        if needs_grad_u:
+            grad_grad_u = accumulate(grad_grad_u, forward(wigner, h_kc))
+        term_x, term_wigner, _ = backward(wigner, h_kc)
+        grad_x_edge = accumulate(grad_x_edge, term_x)
+        grad_wigner = accumulate(grad_wigner, term_wigner)
+        if wants_basis:
+            grad_cb = accumulate(grad_cb, basis_grad(wigner, h_kc))
+
+    grad_x = grad_x_dst = None
+    if grad_x_edge is not None:
+        grad_x = _segment_sum_op(grad_x_edge, src_order, src_rowptr)
+        grad_x_dst = _segment_sum_op(grad_x_edge, dst_order, dst_rowptr)
+
+    # inputs: grad_u, x, x_dst, src, dst, src_order, src_rowptr, dst_order,
+    # dst_rowptr, wigner, kc, cb, lmax, n_focus, rank
+    return (
+        grad_grad_u,
+        grad_x,
+        grad_x_dst,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        grad_wigner,
+        grad_kc,
+        grad_cb,
+        None,
+        None,
+        None,
+    )
+
+
 def _segment_sum_setup_context(ctx, inputs, output):
     rows, order, row_ptr = inputs
     ctx.save_for_backward(order, row_ptr)
@@ -4105,6 +5058,12 @@ _rotate_mix_op.register_autograd(
 _rotate_mix_bwd_op.register_autograd(
     _rotate_mix_bwd_backward, setup_context=_rotate_mix_bwd_setup_context
 )
+_rotate_mix_dual_op.register_autograd(
+    _rotate_mix_dual_backward, setup_context=_rotate_mix_dual_setup_context
+)
+_rotate_mix_dual_bwd_op.register_autograd(
+    _rotate_mix_dual_bwd_backward, setup_context=_rotate_mix_dual_bwd_setup_context
+)
 _segment_sum_op.register_autograd(
     _segment_sum_backward, setup_context=_segment_sum_setup_context
 )
@@ -4114,6 +5073,7 @@ _segment_sum_op.register_autograd(
 # every floating-point input to the training dtype exactly as the built-in
 # matmuls do, and are inert outside an autocast region.
 _rotate_mix_op.register_autocast("cuda", torch.bfloat16)
+_rotate_mix_dual_op.register_autocast("cuda", torch.bfloat16)
 _segment_sum_op.register_autocast("cuda", torch.bfloat16)
 _gated_act_op.register_autocast("cuda", torch.bfloat16)
 _gated_act_bwd_op.register_autocast("cuda", torch.bfloat16)
@@ -5083,54 +6043,202 @@ def _mixing_stack_backward(ctx, grad_out, grad_z, grad_u):
     )
 
 
-def _is_supported(conv: SO2Convolution) -> bool:
-    """Return whether ``conv`` matches the fused value-path configuration."""
-    if (
-        conv.mmax != 1
-        or not 1 <= conv.lmax <= _MAX_LMAX
-        or conv.mixing_layers < 2
-        or conv.so2_focus_dim not in _SUPPORTED_FOCUS_DIMS
-        or conv.node_wise_grid_product is not None
-        or conv.use_so2_attn_res
-        or conv.layer_scale
-        # Kernels accumulate in fp32; refuse other precisions rather than
-        # silently down-casting a double-precision model.
-        or conv.so2_linears[0].weight_m0.dtype is not torch.float32
-    ):
-        return False
-    mixer = conv.radial_degree_mixer
-    if mixer is not None and (
-        mixer.mode != "degree_channel" or not 1 <= mixer.rank <= _MAX_MIXER_RANK
-    ):
-        return False
-    if any(type(norm).__name__ != "Identity" for norm in conv.so2_inter_norms):
-        return False
-    if any(linear.bias0 is not None for linear in conv.so2_linears):
-        return False
-    if any(
-        linear.in_channels != conv.so2_focus_dim
-        or linear.out_channels != conv.so2_focus_dim
-        for linear in conv.so2_linears
-    ):
-        return False
-    non_linears = conv.non_linearities
-    if any(
-        type(non_linears[layer]).__name__ != "GatedActivation"
-        or (
-            getattr(non_linears[layer].scalar_act, "activation", None)
-            or getattr(non_linears[layer], "activation_function", None)
-        )
-        != "silu"
-        for layer in range(conv.mixing_layers - 1)
-    ):
-        return False
-    return type(non_linears[conv.mixing_layers - 1]).__name__ == "Identity"
-
-
 _mixing_stack_op.register_autograd(
     _mixing_stack_backward, setup_context=_mixing_stack_setup_context
 )
 _mixing_stack_op.register_autocast("cuda", torch.bfloat16)
+
+
+def split_precomposed_radial(
+    conv: SO2Convolution, radial_feat: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Split block-precomposed radial coefficients into the mixer and attention terms.
+
+    Parameters
+    ----------
+    conv : SO2Convolution
+        The convolution consuming the coefficients.
+    radial_feat : Tensor
+        Compact degree kernel followed by the ``l = 0`` radial features
+        or their precomposed single-head logit.
+
+    Returns
+    -------
+    kc : Tensor
+        Compact degree kernel with shape (E, n_kc), a strided view.
+    rad_l0 : Tensor
+        ``l = 0`` radial features with shape (E, 1, C_wide), a strided view
+        standing in for the per-degree features, of which every consumer of a
+        precomposed block reads only the ``l = 0`` row. The precomposed
+        single-head logit occupies one column with shape (E, 1).
+
+    Raises
+    ------
+    ValueError
+        If the packed width differs from the mixer and attention widths.
+    """
+    n_kc = conv.radial_degree_mixer.proj_out_dim
+    attention_width = 1 if conv._precomposed_radial_logit else conv.hidden_channels
+    if radial_feat.shape[1] != n_kc + attention_width:
+        raise ValueError(
+            f"precomposed radial coefficients must have width {n_kc} + "
+            f"{attention_width}; got {radial_feat.shape[1]}"
+        )
+    if conv._precomposed_radial_logit:
+        return radial_feat[:, :n_kc], radial_feat[:, n_kc:]
+    return radial_feat[:, :n_kc], radial_feat[:, None, n_kc:]
+
+
+def _mixer_basis(mixer) -> Tensor:
+    """Return the contiguous rank rows as a flat channel basis."""
+    return mixer.channel_basis.reshape(-1)
+
+
+def _check_kernel_width(kc: Tensor, mixer, lmax: int, basis: Tensor) -> None:
+    """Reject a projected kernel whose width disagrees with the layout tables.
+
+    Raises
+    ------
+    ValueError
+        If the projection width differs from the compact slot widths of the
+        mixer layout, which would make the fused kernels read the wrong
+        columns.
+    """
+    if basis.numel() != mixer.rank * mixer.channels:
+        raise ValueError("the channel basis must have one row per rank component")
+    kcol, knb, _ = _kernel_layout(int(lmax), int(mixer.rank))
+    width = kcol[-1] + knb[-1] if kcol else 0
+    if int(kc.shape[1]) != width:
+        raise ValueError(
+            "the projected degree kernel must have one column per compact rank "
+            f"slot of the mixer layout; got {kc.shape[1]}, expected {width}"
+        )
+
+
+def _degree_kernel(
+    conv: SO2Convolution, radial_feat: Tensor
+) -> tuple[Tensor, Tensor, Tensor, int]:
+    """Project the radial features and build the compact degree kernel.
+
+    Returns the projected radial features with shape (E, lmax+1, C_wide), the
+    compact kernel ``kc``, the flattened channel basis ``cb`` and the mixer
+    rank (zero for the mixer-free degree-wise multiply, whose ``kc`` is the
+    projected radial feature itself). Precomposed coefficients with shape
+    (E, n_kc + C_wide) are split instead (see :func:`split_precomposed_radial`),
+    and the returned radial features are then the ``l = 0`` row alone, with
+    shape (E, 1, C_wide).
+    """
+    mixer = conv.radial_degree_mixer
+    if radial_feat.ndim == 2:
+        kc, rad_l0 = split_precomposed_radial(conv, radial_feat)
+        basis = _mixer_basis(mixer)
+        _check_kernel_width(kc, mixer, conv.lmax, basis)
+        return rad_l0, kc, basis, mixer.rank
+    if conv.radial_hidden_proj is not None:
+        rad_feat = conv.radial_hidden_proj(radial_feat)  # (E, lmax+1, C_wide)
+    else:
+        rad_feat = radial_feat
+    if mixer is None:
+        return rad_feat, rad_feat, rad_feat.new_zeros(1), 0
+    kc = torch.matmul(rad_feat.flatten(1), mixer.weight)  # (E, kernel * rank)
+    basis = _mixer_basis(mixer)
+    _check_kernel_width(kc, mixer, conv.lmax, basis)
+    return rad_feat, kc, basis, mixer.rank
+
+
+def value_wigner_operand(conv: SO2Convolution, edge_cache: EdgeCache) -> Tensor:
+    """Wigner operand of the value and attention streams.
+
+    The dense block-diagonal blocks are the general interface: the array-API
+    rotation, the dense rotation kernels and the zonal coupling gather all read
+    arbitrary entries of them. A block whose fused inference path reads only the
+    structural non-zeros never needs them, and the operators consume one packed
+    run per edge instead (see :mod:`.wigner_packed`). The transposed rotate-back
+    of the attention span reads the same run: a slot addresses an entry
+    ``(row, column)`` of ``D``, and ``Dt = D^T`` at ``(column, row)`` is that
+    slot.
+
+    Parameters
+    ----------
+    conv : SO2Convolution
+        The convolution block whose value stream is being evaluated.
+    edge_cache : EdgeCache
+        The step's edge feature cache.
+
+    Returns
+    -------
+    Tensor
+        Dense blocks with shape (E, D, D), or packed runs with shape
+        (E, 3 D - 2).
+
+    Raises
+    ------
+    RuntimeError
+        If the dense blocks were skipped and the active mode binds no provider
+        for the packed runs.
+    """
+    if edge_cache.D_full is not None:
+        return edge_cache.D_full
+    provider = (
+        getattr(conv, "_cuda_value_train", None)
+        if getattr(conv, "training", False)
+        else getattr(conv, "_inference_runs", None)
+    )
+    if provider is None:
+        raise RuntimeError(
+            "the value stream has no Wigner operand: the dense blocks were "
+            "skipped and the active mode binds no packed-run provider"
+        )
+    return provider.edge_runs(edge_cache)
+
+
+def _rotate_mix_message(
+    conv: SO2Convolution,
+    x: Tensor,
+    edge_cache: EdgeCache,
+    kc: Tensor,
+    cb: Tensor,
+    rank: int,
+) -> Tensor:
+    """Rotate and degree-mix the message of every edge, (F, E, ROW).
+
+    The message of a two-source block is ``x[src] + destination[dst]``; one
+    launch of ``so2_rotate_mix_dual`` gathers both rows and adds them before
+    the rotation, and its backward reduces the per-edge cotangent onto both
+    endpoints through their CSR views. A one-sided block keeps
+    ``so2_rotate_mix``.
+    """
+    src = edge_cache.src
+    src_order, src_rowptr = cached_edge_csr(edge_cache, "src", x.shape[0])
+    statics = (conv.lmax, conv.n_focus, rank)
+    destination = destination_operand(conv, edge_cache)
+    wigner = value_wigner_operand(conv, edge_cache)
+    if destination is None:
+        return _rotate_mix_op(
+            x.contiguous(),
+            src,
+            src_order,
+            src_rowptr,
+            wigner,
+            kc.contiguous(),
+            cb.contiguous(),
+            *statics,
+        )
+    dst_order, dst_rowptr = cached_edge_csr(edge_cache, "dst", destination.shape[0])
+    return _rotate_mix_dual_op(
+        x.contiguous(),
+        destination.contiguous(),
+        src,
+        edge_cache.dst,
+        src_order,
+        src_rowptr,
+        dst_order,
+        dst_rowptr,
+        wigner,
+        kc.contiguous(),
+        cb.contiguous(),
+        *statics,
+    )
 
 
 class _TritonRotateMix:
@@ -5161,8 +6269,9 @@ class _TritonRotateMix:
         x : Tensor
             Node features with shape (N, D, C_wide).
         edge_cache : EdgeCache
-            Precomputed edge cache (provides ``src``, the Wigner ``D_full``
-            and the source CSR view).
+            Precomputed edge cache (provides the edge endpoints, the Wigner
+            ``D_full``, the endpoint CSR views and, for a two-source block,
+            ``destination_message``).
         radial_feat : Tensor
             Per-edge radial features with shape (E, lmax+1, C).
 
@@ -5174,41 +6283,8 @@ class _TritonRotateMix:
             Projected radial features with shape (E, lmax+1, C_wide).
         """
         conv = self._conv
-        src = edge_cache.src
-        if conv.radial_hidden_proj is not None:
-            rad_feat = conv.radial_hidden_proj(radial_feat)
-        else:
-            rad_feat = radial_feat
-        mixer = conv.radial_degree_mixer
-        if mixer is None:
-            kc = rad_feat
-            cb = rad_feat.new_zeros(1)
-            rank = 0
-        else:
-            kc = torch.matmul(rad_feat.flatten(1), mixer.weight)
-            cb = mixer.channel_basis.reshape(-1)
-            rank = mixer.rank
-        store = getattr(edge_cache, "csr_cache", None)
-        csr = None if store is None else store.get("src")
-        if csr is None:
-            src_order = torch.argsort(src, dim=0, stable=True)
-            counts = src.new_zeros(x.shape[0]).scatter_add(0, src, torch.ones_like(src))
-            src_rowptr = torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
-        else:
-            src_order, src_rowptr = csr
-        u0 = _rotate_mix_op(
-            x.contiguous(),
-            src,
-            src_order,
-            src_rowptr,
-            edge_cache.D_full,
-            kc.contiguous(),
-            cb.contiguous(),
-            conv.lmax,
-            conv.n_focus,
-            rank,
-        )
-        return u0, rad_feat
+        rad_feat, kc, cb, rank = _degree_kernel(conv, radial_feat)
+        return _rotate_mix_message(conv, x, edge_cache, kc, cb, rank), rad_feat
 
 
 def _rotate_mix_supported(conv: SO2Convolution) -> bool:
@@ -5291,14 +6367,23 @@ class _TritonSO2ValuePath:
     At ``DP_TRITON_INFER >= 3`` the mixing stack runs through the fp16x3
     tensor-core operator when the ``(focus_dim, lmax)`` key of the weight
     layout (plain or parity) carries a validated configuration (see
-    :mod:`.so2_stack_fp16x3`); the selection is
-    fixed at construction, so exactly one stack operator reaches the traced
-    graph.
+    :mod:`.so2_stack_fp16x3`). Packing the weights resolves the choice
+    against the tuned target device before tracing.
     """
 
     def __init__(self, conv: SO2Convolution) -> None:
         self._conv = conv
-        self._stack_op = _mixing_stack_op
+        self._bind_stack()
+
+    @property
+    def _stack_op(self) -> Callable[..., tuple[Tensor, ...]]:
+        # The process owns the Torch dispatcher. Descriptor snapshots only
+        # carry the optional Python function selected by the tuned layout.
+        return self._fp16x3 or _mixing_stack_op
+
+    def _bind_stack(self) -> None:
+        conv = self._conv
+        self._fp16x3 = None
         if (
             conv.triton_infer_level >= 3
             and stack_fp16x3_configs(conv.so2_focus_dim, conv.lmax, conv.parity)
@@ -5308,7 +6393,7 @@ class _TritonSO2ValuePath:
                 mixing_stack_fp16x3,
             )
 
-            self._stack_op = mixing_stack_fp16x3
+            self._fp16x3 = mixing_stack_fp16x3
 
     def _assemble_weights(
         self, *, differentiable: bool
@@ -5354,6 +6439,7 @@ class _TritonSO2ValuePath:
         """Cache fixed packed weights after checkpoint loading and evaluation."""
         if self._conv.training:
             raise RuntimeError("SO(2) inference weights require evaluation mode")
+        self._bind_stack()
         with torch.no_grad():
             weights = self._assemble_weights(differentiable=False)
         for name, weight in zip(_PACKED_WEIGHT_BUFFER_NAMES, weights, strict=True):
@@ -5385,7 +6471,8 @@ class _TritonSO2ValuePath:
         x : Tensor
             Node features with shape (N, D, C_wide).
         edge_cache : EdgeCache
-            Precomputed edge cache (provides ``src`` and the Wigner ``D_full``).
+            Precomputed edge cache (provides the edge endpoints, the Wigner
+            ``D_full`` and, for a two-source block, ``destination_message``).
         radial_feat : Tensor
             Per-edge radial features with shape (E, lmax+1, C).
 
@@ -5405,46 +6492,13 @@ class _TritonSO2ValuePath:
         w0_all, w1_all, gw_all = self._pack_weights(differentiable=self._conv.training)
 
         # === Step 1. Radial features and the compact degree kernel ===
-        if conv.radial_hidden_proj is not None:
-            rad_feat = conv.radial_hidden_proj(radial_feat)  # (E, lmax+1, C_wide)
-        else:
-            rad_feat = radial_feat
-        mixer = conv.radial_degree_mixer
-        if mixer is None:
-            kc = rad_feat
-            cb = rad_feat.new_zeros(1)
-            rank = 0
-        else:
-            kc = torch.matmul(
-                rad_feat.flatten(1), mixer.weight
-            )  # (E, degree_kernel_size * rank)
-            cb = mixer.channel_basis.reshape(-1)
-            rank = mixer.rank
+        rad_feat, kc, cb, rank = _degree_kernel(conv, radial_feat)
 
         # === Step 2. Fused rotate-to-local + degree mixing (focus-major) ===
-        # The backward's segment reduction walks the source CSR view. The pt
-        # descriptor builds it once per step and keeps it on the edge cache;
-        # a cache-less caller (the reference backends) pays for its own.
-        store = getattr(edge_cache, "csr_cache", None)
-        csr = None if store is None else store.get("src")
-        if csr is None:
-            src_order = torch.argsort(src, dim=0, stable=True)
-            counts = src.new_zeros(x.shape[0]).scatter_add(0, src, torch.ones_like(src))
-            src_rowptr = torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
-        else:
-            src_order, src_rowptr = csr
-        u0 = _rotate_mix_op(
-            x.contiguous(),
-            src,
-            src_order,
-            src_rowptr,
-            edge_cache.D_full,
-            kc.contiguous(),
-            cb.contiguous(),
-            conv.lmax,
-            conv.n_focus,
-            rank,
-        )
+        # The backward's segment reductions walk the endpoint CSR views,
+        # built once per step and kept on the edge cache; a two-source block
+        # adds its destination launch (see :func:`_rotate_mix_message`).
+        u0 = _rotate_mix_message(conv, x, edge_cache, kc, cb, rank)
 
         # === Step 3. Cross-focus competition weight from the l = 0 scalars ===
         apply_alpha = bool(conv.focus_compete and conv.n_focus > 1)
@@ -5481,11 +6535,21 @@ class _TritonSO2ValuePath:
 
 
 def prepare_triton_value_path_weights(model: torch.nn.Module) -> None:
-    """Prepare fixed SO(2) weight layouts for every bound Triton value path."""
+    """Prepare the fixed inference weight layouts of the fused SO(2) value paths.
+
+    Every bound Triton value path caches its packed SO(2) weights, and every
+    block whose bound fused route reads its radial features only through the
+    degree mixer and the ``l = 0`` attention bias precomposes the two linear
+    maps (see the block's ``prepare_radial_projection``). Blocks on any other
+    route keep the unprepared projection.
+    """
     for module in model.modules():
         value_path = getattr(module, "_triton_value_path", None)
         if isinstance(value_path, _TritonSO2ValuePath):
             value_path.prepare_inference_weights()
+        prepare_radial = getattr(module, "prepare_radial_projection", None)
+        if prepare_radial is not None:
+            prepare_radial()
 
 
 def _is_supported(conv: SO2Convolution) -> bool:
@@ -5552,3 +6616,23 @@ def make_triton_value_path(conv: SO2Convolution) -> _TritonSO2ValuePath | None:
     if not SO2_VALUE_PATH_TRITON_AVAILABLE or not _is_supported(conv):
         return None
     return _TritonSO2ValuePath(conv)
+
+
+def _autotune_sezm_triton(
+    model: torch.nn.Module, level: int, device: torch.device
+) -> None:
+    """Tune uncovered SeZM Triton value-path shapes for ``model`` on ``device``."""
+    from .sweep_tile_configs import (
+        collect_model_sweep_specs,
+        tune_missing_configs,
+    )
+
+    specs = collect_model_sweep_specs(model, active_only=True)
+    if specs:
+        tune_missing_configs(specs, level=level, device=device)
+
+
+if SO2_VALUE_PATH_TRITON_AVAILABLE:
+    register_autotuner(
+        "sezm_triton", _autotune_sezm_triton, lower_kinds=TRITON_LOWER_KINDS
+    )

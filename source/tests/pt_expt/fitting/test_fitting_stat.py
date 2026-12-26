@@ -567,6 +567,16 @@ class TestMultiTaskFittingStat(unittest.TestCase):
         # record base's aparam_avg before share_params
         orig_base_avg = fit_base.aparam_avg.clone()
 
+        # An incompatible descriptor width must fail before the merge.
+        incompatible = EnergyFittingNet(
+            ntypes, dim_out + 1, neuron=[16, 16], numb_aparam=3
+        ).to(env.DEVICE)
+        incompatible.compute_input_stats(data_link, protection=1e-2)
+        with self.assertRaisesRegex(ValueError, "dim_descrpt"):
+            incompatible.share_params(fit_base, shared_level=0)
+        torch.testing.assert_close(fit_base.aparam_avg, orig_base_avg)
+        self.assertIsNot(incompatible.nets, fit_base.nets)
+
         # share_params with model_prob=0.6 — should do weighted merging
         model_prob = 0.6
         fit_link.share_params(

@@ -83,26 +83,24 @@ def exchange_ghost_features(
         When ``comm_dict`` carries ``has_spin`` — spin models do not route
         the DPA4 graph lower.
     """
-    n_nodes, ebed_dim, n_focus, channels = x.shape
+    # Border operators exchange contiguous rows, including zero-row domains.
+    rows = x.flatten(start_dim=1).contiguous()
     if isinstance(comm_dict, BorderPlan):
-        return comm_dict.exchange(x.reshape(n_nodes, -1)).reshape(x.shape)
+        return comm_dict.exchange(rows).reshape(x.shape)
     if "has_spin" in comm_dict:
         raise NotImplementedError("spin models do not route the DPA4 graph lower")
-    # border_op exchanges whole rows by raw pointer arithmetic, so the
-    # buffer must be contiguous; a strided view would corrupt the exchange.
-    g1 = x.reshape(n_nodes, ebed_dim * n_focus * channels).contiguous()
-    g1 = torch.ops.deepmd_export.border_op(
+    exchanged = torch.ops.deepmd_export.border_op(
         comm_dict["send_list"],
         comm_dict["send_proc"],
         comm_dict["recv_proc"],
         comm_dict["send_num"],
         comm_dict["recv_num"],
-        g1,
+        rows,
         comm_dict["communicator"],
         comm_dict["nlocal"],
         comm_dict["nghost"],
     )
-    return g1.reshape(n_nodes, ebed_dim, n_focus, channels)
+    return exchanged.reshape(x.shape)
 
 
 @torch_module
@@ -111,55 +109,59 @@ class SeZMInteractionBlock(SeZMInteractionBlockDP):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Inference env policy, sampled once here (see
-        # ``_use_infer_activation_checkpoint``).
-        self._act_infer = os.environ.get("DP_ACT_INFER", "").strip().lower() in _TRUTHY
-        self._compile_infer = (
-            os.environ.get("DP_COMPILE_INFER", "").strip().lower() in _TRUTHY
+        self._act_infer = (
+            os.environ.get("DP_ACT_INFER", "").strip().lower() in _TRUTHY
+            and os.environ.get("DP_COMPILE_INFER", "").strip().lower() not in _TRUTHY
         )
 
-    def _use_infer_activation_checkpoint(self, *tensors: torch.Tensor) -> bool:
-        """Return whether eval-time activation checkpointing should be used.
+    def set_export_checkpointing(self, enabled: bool) -> None:
+        """Select local activation recomputation on the exporter's private model."""
+        self._act_infer = enabled
 
-        Disabled on the compiled inference path (``DP_COMPILE_INFER``): Inductor
-        already reuses activation buffers, so recomputation only adds latency for
-        a negligible memory gain there.
-        """
+    def _use_infer_activation_checkpoint(self, *tensors: torch.Tensor) -> bool:
         return (
             not self.training
             and self._act_infer
-            and not self._compile_infer
             and torch.is_grad_enabled()
             and any(tensor.requires_grad for tensor in tensors)
         )
 
-    def _run_so2_unit(
+    def _exchange_features(
+        self, x: torch.Tensor, comm_dict: dict[str, torch.Tensor] | BorderPlan
+    ) -> torch.Tensor:
+        return exchange_ghost_features(x, comm_dict)
+
+    def _run_projected_so2(
         self,
-        x: torch.Tensor,
+        source: torch.Tensor,
         edge_cache: EdgeCache,
         radial_feat: torch.Tensor,
-        comm_dict: dict[str, torch.Tensor] | BorderPlan | None = None,
     ) -> torch.Tensor:
-        if comm_dict is not None:
-            x = exchange_ghost_features(x, comm_dict)
-        if self._use_infer_activation_checkpoint(x, radial_feat):
-            edge_cache_no_proj = dataclasses.replace(
+        if self._use_infer_activation_checkpoint(source, radial_feat):
+            # The halo exchange precedes this call, so recomputing the
+            # convolution never issues a second exchange in backward. The
+            # packed Wigner runs are differentiable and shared across blocks
+            # of one degree; populate them outside the checkpoint so the first
+            # pass and its replay see the same cached tensors.
+            provider = self.so2_conv._cuda_conv_fn
+            if provider is None and edge_cache.D_full is None:
+                provider = self.so2_conv._inference_runs
+            if provider is not None and edge_cache.csr_cache is not None:
+                provider.edge_runs(edge_cache)
+            cache = dataclasses.replace(
                 edge_cache,
                 D_to_m_cache=None,
                 Dt_from_m_cache=None,
             )
             return checkpoint(
-                lambda x_, radial_feat_: self._run_so2_unit_impl(
-                    x_,
-                    edge_cache_no_proj,
-                    radial_feat_,
-                ),
-                x,
+                super()._run_projected_so2,
+                source,
+                cache,
                 radial_feat,
                 use_reentrant=False,
                 preserve_rng_state=True,
             )
-        return self._run_so2_unit_impl(x, edge_cache, radial_feat)
+        return super()._run_projected_so2(source, edge_cache, radial_feat)
 
     def _run_ffn_unit(
         self,

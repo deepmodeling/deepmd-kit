@@ -88,6 +88,7 @@
 #include <optional>
 #include <tuple>
 
+#include "cuda_device_profile.h"
 #include "dpa1_graph_common.cuh"
 
 #ifndef DEEPMD_ENABLE_DPA1_HIGH_LMAX
@@ -1129,9 +1130,7 @@ void launch_forward_portable(const LaunchArgs& a,
         a, gr, pre2_saved, g_saved);
     return;
   }
-  const auto* properties = at::cuda::getCurrentDeviceProperties();
-  const size_t device_limit = std::max(properties->sharedMemPerBlock,
-                                       properties->sharedMemPerBlockOptin);
+  const size_t device_limit = deepmd::current_device_caps().max_smem_optin;
   if (kWideSharedMemory <= device_limit) {
     launch_forward<N1, N2, NG, ACT, STRIP, kWideEdgesPerThread, BASIS_DIM>(
         a, gr, pre2_saved, g_saved);
@@ -1210,9 +1209,7 @@ void launch_backward_portable(const LaunchArgs& a,
     constexpr int kPreferredTile = 16 * kPreferredEdgesPerThread;
     constexpr size_t kPreferredSharedMemory =
         sizeof(BwdSmem<N1, N2, NG, kPreferredTile, BASIS_DIM>);
-    const auto* properties = at::cuda::getCurrentDeviceProperties();
-    const size_t device_limit = std::max(properties->sharedMemPerBlock,
-                                         properties->sharedMemPerBlockOptin);
+    const size_t device_limit = deepmd::current_device_caps().max_smem_optin;
     if (kPreferredSharedMemory <= device_limit) {
       launch_backward<N1, N2, NG, ACT, STRIP, kPreferredEdgesPerThread, 0,
                       BASIS_DIM>(a, dgr, pre2_saved, g_saved, d_edge_vec);

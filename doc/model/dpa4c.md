@@ -143,11 +143,13 @@ memory together. Widen it only when validation error is limited by fitting
 capacity rather than by the descriptor.
 
 > [!IMPORTANT]
-> Compression supports `channels` in `{8, 16, 32, 64, 128}`, `lmax` in
-> `{2, 3, 4}`, and `radial_modes` in `{0, 2, 4, 8}` only. Values of `channels`
-> and `lmax` outside these sets are rejected at construction. Other non-negative
-> integer values of `radial_modes` can train and evaluate, but cannot be
-> compressed. Choose these values with deployment in mind.
+> Default CUDA builds compile compressed kernels for the union of all official
+> DPA4C presets (`v20260901`, `v20260911`, and `v20261111`). To
+> deploy compressed custom non-preset shapes (`channels` in `{8, 16, 32, 64, 128}`,
+> `lmax` in `{2, 3, 4}`, `radial_modes` in `{0, 2, 4, 8}`) on CUDA, build with
+> `CMAKE_ARGS="-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON"`. Other non-negative integer
+> values of `radial_modes` can train and evaluate uncompressed. Choose these
+> values with deployment in mind.
 
 ### Presets
 
@@ -397,9 +399,9 @@ export additionally requires:
   [Long-range latent charges](long-range.md#training-and-inference), such as a
   single charge channel.
 
-The compressed export of any other model with several blocks for a GPU reports
-an error. On a CPU host, a model with several blocks runs through the slower
-general path (see [CPU hosts](#cpu-hosts)).
+The compressed GPU export of any such model that violates these conditions
+reports an error; deploy it as an uncompressed archive instead. On a CPU host,
+these models run through the slower general path (see [CPU hosts](#cpu-hosts)).
 
 ## Running in LAMMPS
 

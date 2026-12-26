@@ -38,6 +38,9 @@ from deepmd.dpmodel.train import (
 from deepmd.dpmodel.train.data import (
     add_training_data_requirements,
 )
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
 from deepmd.dpmodel.train.validation import (
     resolve_best_checkpoint_dir,
 )
@@ -80,9 +83,6 @@ from deepmd.pt.optimizer import (
     HybridMuonOptimizer,
     KFOptimizerWrapper,
     LKFOptimizer,
-)
-from deepmd.pt.optimizer.hybrid_muon import (
-    adam_route_patterns,
 )
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
@@ -176,10 +176,12 @@ from torch.distributed.optim import (
 )
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from deepmd.dpmodel.train.trainer import (
+    run_on_chief,
+)
 from deepmd.utils.stat_file import (
     StatFileSpec,
     open_stat_file,
-    run_stat_on_chief,
     stat_file_specs_by_task,
 )
 
@@ -206,6 +208,8 @@ class Trainer:
         Args:
         - config: The Dict-like configuration with training options.
         """
+        training_params = config["training"]
+        validate_training_backend(training_params, "pt")
         if init_model is not None:
             resume_model = init_model
         elif restart_model is not None:
@@ -230,7 +234,6 @@ class Trainer:
             if isinstance(resume_model_params, dict):
                 apply_pt_checkpoint_defaults(model_params, resume_model_params)
             del resume_state
-        training_params = config["training"]
         optimizer_params = config.get("optimizer", {})
 
         validating_params = config.get("validating") or {}
@@ -1089,9 +1092,6 @@ class Trainer:
                     "enable_gram": bool(self.opt_param.get("enable_gram")),
                     "flash_muon": bool(self.opt_param.get("flash_muon")),
                     "magma_muon": bool(self.opt_param.get("magma_muon")),
-                    "adam_patterns": adam_route_patterns(
-                        self._get_inner_module().model.values()
-                    ),
                     # FSDP2 shards parameters as DTensor; several torch._foreach_*
                     # ops lack DTensor sharding propagation on older PyTorch, so
                     # fall back to the per-tensor path under zero_stage >= 2.
@@ -1111,7 +1111,10 @@ class Trainer:
                 target_optimizer = (
                     self.optimizer.optim if self.sharding.stage == 1 else self.optimizer
                 )
-                target_optimizer.set_param_names(runtime_named_parameters)
+                target_optimizer.set_param_names(
+                    runtime_named_parameters,
+                    task_models=self._get_inner_module().model.values(),
+                )
             self._load_optimizer_state(optimizer_state_dict)
             self.scheduler = self._create_lr_scheduler(
                 self.optimizer,
@@ -1163,7 +1166,7 @@ class Trainer:
 
             synchronize_failure = broadcast_failure
 
-        run_stat_on_chief(
+        run_on_chief(
             action,
             is_chief=self.rank == 0,
             synchronize_failure=synchronize_failure,

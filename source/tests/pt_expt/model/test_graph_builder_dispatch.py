@@ -128,7 +128,7 @@ def test_compiled_model_uses_runtime_graph_method():
             side_effect=BuilderCalled,
         ) as builder,
         patch(
-            "deepmd.pt_expt.train.training._trace_and_compile_graph",
+            "deepmd.pt_expt.execution.model.compile_graph",
             side_effect=AssertionError("compiled lower reached before graph builder"),
         ),
         pytest.raises(BuilderCalled),
@@ -146,11 +146,77 @@ def test_auto_graph_method_uses_nv_only_on_cuda():
 def test_auto_graph_method_warns_when_nv_is_unavailable(caplog):
     with (
         patch("deepmd.pt.utils.nv_nlist.is_nv_available", return_value=False),
+        patch(
+            "deepmd.pt.utils.nv_nlist.nv_unavailable_reason",
+            return_value="nvalchemi-toolkit-ops is not installed. Install it with `pip install nvalchemi-toolkit-ops`.",
+        ),
         caplog.at_level("WARNING", logger="deepmd.pt_expt.utils.graph_builder"),
     ):
         assert resolve_neighbor_graph_method("auto", torch.device("cuda")) == "dense"
 
     assert "pip install nvalchemi-toolkit-ops" in caplog.text
+
+
+def test_nv_probe_handles_cuda_driver_mismatch(monkeypatch, caplog):
+    """When PyTorch sees CUDA but Warp initializes CPU-only, auto falls back cleanly."""
+    from deepmd.pt.utils import (
+        nv_nlist,
+    )
+    from deepmd.pt_expt.utils import graph_builder as gb
+
+    fake_warp = ModuleType("warp")
+    fake_warp.__version__ = "1.20.1"
+    fake_warp.is_cpu_available = lambda: True
+    fake_warp.is_cuda_available = lambda: False
+    fake_warp.get_cuda_device_count = lambda: 0
+    fake_warp.get_cuda_toolkit_version = lambda: (13, 4)
+    fake_warp.get_cuda_driver_version = lambda: (12, 2)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "nvalchemiops.torch.neighbors",
+        ModuleType("nvalchemiops.torch.neighbors"),
+    )
+    monkeypatch.setitem(sys.modules, "warp", fake_warp)
+    nv_nlist.clear_nv_probe_cache()
+    gb._warned_auto_no_nv = False
+    try:
+        assert nv_nlist.is_nv_available("cpu") is True
+        assert nv_nlist.is_nv_available("cuda") is False
+        reason = nv_nlist.nv_unavailable_reason("cuda")
+        assert reason is not None
+        assert "13.4" in reason and "12.2" in reason and "warp-lang<1.18" in reason
+
+        with (
+            patch(
+                "deepmd.pt_expt.utils.vesin_neighbor_list.is_vesin_torch_available",
+                return_value=False,
+            ),
+            caplog.at_level("WARNING", logger="deepmd.pt_expt.utils.graph_builder"),
+        ):
+            assert gb.resolve_auto_graph_builder("cuda", nf=4) == "dense"
+        assert "warp-lang<1.18" in caplog.text
+        assert "pip install nvalchemi-toolkit-ops" not in caplog.text
+
+        with pytest.raises(RuntimeError, match=r"warp-lang<1\.18"):
+            resolve_neighbor_graph_method("nv", torch.device("cuda"))
+    finally:
+        nv_nlist.clear_nv_probe_cache()
+
+
+def test_has_op_checks_device_kernels_and_monkeypatches(monkeypatch):
+    from deepmd.pt import (
+        cxx_op,
+    )
+
+    assert cxx_op.has_op("ragged_nv_prep_and_count", "cpu") is False
+    assert cxx_op.has_op("neighbor_search", "mps") is False
+    monkeypatch.setattr(
+        torch.ops.deepmd, "fake_py_fallback", lambda: None, raising=False
+    )
+    assert cxx_op.has_op("fake_py_fallback", "cpu") is False
+    assert cxx_op.has_op("fake_py_fallback", "cuda") is False
 
 
 def test_explicit_nv_rejects_cpu():
@@ -215,7 +281,7 @@ def test_resolve_auto_graph_builder_warns_once(caplog) -> None:
     msgs = [
         r.getMessage()
         for r in caplog.records
-        if "nvalchemi-toolkit-ops" in r.getMessage()
+        if "Falling back from neighbor_graph_method='auto'" in r.getMessage()
     ]
     assert len(msgs) == 1
 

@@ -3,6 +3,9 @@ import math
 from collections.abc import (
     Iterator,
 )
+from contextlib import (
+    nullcontext,
+)
 from typing import (
     Any,
     NoReturn,
@@ -57,6 +60,8 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         Build a descriptor from the concatenation of the list of descriptors.
         The descriptor can be either an object or a dictionary.
     """
+
+    _descriptor_amp_context = staticmethod(nullcontext)
 
     def __init__(
         self,
@@ -153,6 +158,35 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         """Returns whether any sub-descriptor carries a charge/spin condition."""
         return any(descrpt.has_chg_spin_ebd() for descrpt in self.descrpt_list)
 
+    def set_reference_charge_spin(self, conditions: Any) -> None:
+        """Forward the reference condition to every sub-descriptor."""
+        for descrpt in self.descrpt_list:
+            descrpt.set_reference_charge_spin(conditions)
+
+    def has_additive_energy(self) -> bool:
+        """Return whether any sub-descriptor emits an additive site energy."""
+        return any(descrpt.has_additive_energy() for descrpt in self.descrpt_list)
+
+    def has_onsite_spin_energy(self) -> bool:
+        """Return whether any sub-descriptor emits an additive on-site spin energy."""
+        return any(descrpt.has_onsite_spin_energy() for descrpt in self.descrpt_list)
+
+    def onsite_spin_energy(self, spin: Array, atype: Array) -> Array | None:
+        """Aggregate additive on-site spin energies across sub-descriptors."""
+        xp = array_api_compat.array_namespace(spin, atype)
+        total = None
+        for descrpt in self.descrpt_list:
+            if not descrpt.has_onsite_spin_energy():
+                continue
+            child_e = descrpt.onsite_spin_energy(spin, atype)
+            if child_e is not None:
+                total = (
+                    child_e
+                    if total is None
+                    else total + xp.astype(child_e, total.dtype)
+                )
+        return total
+
     def get_default_chg_spin(self) -> list[float] | None:
         """Returns the default charge_spin value, or None.
 
@@ -207,6 +241,14 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             f"descrpt_list.{index}.{pattern}"
             for index, descriptor in enumerate(self.descrpt_list)
             for pattern in descriptor.adam_route_patterns()
+        ]
+
+    def adamw_route_patterns(self) -> list[str]:
+        """Collect child explicit AdamW override patterns under their indexed parameter paths."""
+        return [
+            f"descrpt_list.{index}.{pattern}"
+            for index, descriptor in enumerate(self.descrpt_list)
+            for pattern in descriptor.adamw_route_patterns()
         ]
 
     def get_dim_out(self) -> int:
@@ -399,12 +441,36 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         sw
             The smooth switch function.
         """
+        return self.call_with_energy(
+            coord_ext,
+            atype_ext,
+            nlist,
+            mapping=mapping,
+            fparam=fparam,
+            comm_dict=comm_dict,
+            charge_spin=charge_spin,
+        )[:5]
+
+    def call_with_energy(
+        self,
+        coord_ext: Array,
+        atype_ext: Array,
+        nlist: Array,
+        mapping: Array | None = None,
+        fparam: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+    ) -> tuple[
+        Array, Array | None, Array | None, Array | None, Array | None, Array | None
+    ]:
+        """Evaluate every sub-descriptor and sum any additive site energies."""
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         out_descriptor = []
         out_gr = []
         out_g2 = None
         out_h2 = None
         out_sw = None
+        site_energy = None
         if self.sel_no_mixed_types is not None:
             nl_distinguish_types = nlist_distinguish_types(
                 nlist,
@@ -421,22 +487,32 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
                 # mixed_types is True, but descrpt.mixed_types is False
                 assert nl_distinguish_types is not None
                 nl = nl_distinguish_types[:, :, nci]
-            odescriptor, gr, _g2, _h2, _sw = descrpt(
-                coord_ext,
-                atype_ext,
-                nl,
-                mapping,
-                fparam=fparam,
-                comm_dict=comm_dict,
-                charge_spin=charge_spin,
-            )[:5]
+            kwargs = {"comm_dict": comm_dict, "charge_spin": charge_spin}
+            if fparam is not None:
+                kwargs["fparam"] = fparam
+            child_e = None
+            with self._descriptor_amp_context(descrpt):
+                if descrpt.has_additive_energy():
+                    odescriptor, gr, _g2, _h2, _sw, child_e = descrpt.call_with_energy(
+                        coord_ext, atype_ext, nl, mapping, **kwargs
+                    )
+                else:
+                    odescriptor, gr, _g2, _h2, _sw = descrpt(
+                        coord_ext, atype_ext, nl, mapping, **kwargs
+                    )[:5]
+            if child_e is not None:
+                site_energy = (
+                    child_e
+                    if site_energy is None
+                    else site_energy + xp.astype(child_e, site_energy.dtype)
+                )
             out_descriptor.append(odescriptor)
             if gr is not None:
                 out_gr.append(gr)
 
         out_descriptor = xp.concat(out_descriptor, axis=-1)
         out_gr = xp.concat(out_gr, axis=-2) if out_gr else None
-        return out_descriptor, out_gr, out_g2, out_h2, out_sw
+        return out_descriptor, out_gr, out_g2, out_h2, out_sw, site_energy
 
     @classmethod
     def update_sel(

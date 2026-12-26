@@ -196,6 +196,14 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             for pattern in model.adam_route_patterns()
         ]
 
+    def adamw_route_patterns(self) -> list[str]:
+        """Collect child explicit AdamW override patterns under their indexed parameter paths."""
+        return [
+            f"models.{index}.{pattern}"
+            for index, model in enumerate(self.models)
+            for pattern in model.adamw_route_patterns()
+        ]
+
     def _rebuild_mapping_state(self) -> None:
         """Rebuild ``mapping_list`` and everything derived from it.
 
@@ -492,6 +500,17 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             params.update(model.topology_params())
         return params
 
+    def constant_weights(self) -> list[float] | None:
+        """Return constant per-child weights, or ``None`` when weights vary with geometry."""
+        nmodels = len(self.models)
+        if self.weights == "sum":
+            return [1.0] * nmodels
+        if self.weights == "mean":
+            return [1.0 / nmodels] * nmodels
+        if isinstance(self.weights, list):
+            return [float(w) for w in self.weights]
+        return None
+
     def forward_atomic_graph(
         self,
         graph: Any,
@@ -554,23 +573,14 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         NotImplementedError
             For non-constant weights or children with remapped type maps.
         """
-        import array_api_compat
-
         self._check_graph_mapping()
-        nmodels = len(self.models)
-        if self.weights == "sum":
-            weights = [1.0] * nmodels
-        elif self.weights == "mean":
-            weights = [1.0 / nmodels] * nmodels
-        elif isinstance(self.weights, list):
-            weights = [float(w) for w in self.weights]
-        else:
+        weights = self.constant_weights()
+        if weights is None:
             raise NotImplementedError(
                 "the graph route supports constant weights only "
                 "('sum'/'mean'/list); distance-switched weights are a "
                 "dense-route feature"
             )
-        xp = array_api_compat.array_namespace(graph.edge_vec)
         energy = None
         for model, ww in zip(self.models, weights, strict=True):
             ret = model.forward_common_atomic_graph(
@@ -586,7 +596,22 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             )
             contrib = ret["energy"] * ww
             energy = contrib if energy is None else energy + contrib
-        return {"energy": xp.astype(energy, graph.edge_vec.dtype)}
+        return {"energy": energy}
+
+    def _embedding_child(self) -> DPAtomicModel:
+        """Select the descriptor that supplies this composition's embeddings."""
+        self._check_graph_mapping()
+        for model in self.models:
+            if isinstance(model, DPAtomicModel):
+                return model
+        raise NotImplementedError(
+            "this linear model has no descriptor-fitting child, so it provides "
+            "no embedding."
+        )
+
+    def get_embedding_dim(self) -> int:
+        """Return the descriptor width of the node embeddings."""
+        return self._embedding_child().get_embedding_dim()
 
     def forward_embedding_graph(
         self,
@@ -631,20 +656,13 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             For children with remapped type maps, or when no child is a
             descriptor-fitting model.
         """
-        self._check_graph_mapping()
-        for model in self.models:
-            if isinstance(model, DPAtomicModel):
-                return model.forward_common_embedding_graph(
-                    graph,
-                    atype,
-                    fparam=fparam,
-                    aparam=aparam,
-                    charge_spin=charge_spin,
-                    node_mask=node_mask,
-                )
-        raise NotImplementedError(
-            "this linear model has no descriptor-fitting child, so it provides "
-            "no embedding."
+        return self._embedding_child().forward_common_embedding_graph(
+            graph,
+            atype,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            node_mask=node_mask,
         )
 
     def _check_graph_mapping(self) -> None:
@@ -867,32 +885,19 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
     ) -> list[Array]:
         """This should be a list of user defined weights that matches the number of models to be combined."""
         xp = array_api_compat.array_namespace(extended_coord, extended_atype)
-        nmodels = len(self.models)
         nframes, nloc, _ = nlists_[0].shape
         dev = array_api_compat.device(extended_coord)
-        if isinstance(self.weights, str):
-            if self.weights == "sum":
-                return [
-                    xp.ones((nframes, nloc, 1), dtype=extended_coord.dtype, device=dev)
-                    for _ in range(nmodels)
-                ]
-            elif self.weights == "mean":
-                return [
-                    xp.ones((nframes, nloc, 1), dtype=extended_coord.dtype, device=dev)
-                    / nmodels
-                    for _ in range(nmodels)
-                ]
-            else:
+        weights = self.constant_weights()
+        if weights is None:
+            if isinstance(self.weights, str):
                 raise ValueError(
                     "`weights` must be 'sum' or 'mean' when provided as a string."
                 )
-        elif isinstance(self.weights, list):
-            return [
-                xp.ones((nframes, nloc, 1), dtype=extended_coord.dtype, device=dev) * w
-                for w in self.weights
-            ]
-        else:
             raise NotImplementedError
+        return [
+            xp.ones((nframes, nloc, 1), dtype=extended_coord.dtype, device=dev) * w
+            for w in weights
+        ]
 
     def get_dim_fparam(self) -> int:
         """Get the number (dimension) of frame parameters of this atomic model.
@@ -1094,6 +1099,10 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         """
         # only set case_idx for dpmodel
         self.models[0].set_case_embd(case_idx)
+
+    def constant_weights(self) -> list[float] | None:
+        """Distance-switched ZBL interpolation weights depend on local geometry."""
+        return None
 
     def _compute_weight(
         self,

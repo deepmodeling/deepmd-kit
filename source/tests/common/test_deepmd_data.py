@@ -16,6 +16,7 @@ from deepmd.dpmodel.utils.dist_check import (
     compute_min_pair_margin_single,
     pair_half_thresholds,
 )
+from deepmd.utils import random as dp_random
 from deepmd.utils.data import (
     DeepmdData,
 )
@@ -37,6 +38,77 @@ def test_cached_numpy_set_applies_copy_weights_once(tmp_path: Path) -> None:
     for _ in range(3):
         batch = data.get_batch(8)
         np.testing.assert_array_equal(np.sort(batch["coord"][:, 0]), [0, 0, 1])
+
+
+@pytest.mark.parametrize("hdf5", [False, True])
+def test_shuffled_test_labels_follow_source_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hdf5: bool
+) -> None:
+    """Copy weights, shuffling and truncation apply equally to every label."""
+    arrays = {"type.raw": np.array([1, 0])}
+    matrices = np.arange(4 * 36).reshape(4, 6, 6)
+    for index in range(3):
+        prefix = f"set.{index:03d}/"
+        frames = np.arange(2 * index, 2 * index + 2)
+        arrays[prefix + "coord.npy"] = np.repeat(frames[:, None], 6, axis=1)
+        arrays[prefix + "box.npy"] = np.tile(np.eye(3).reshape(1, 9), (2, 1))
+        if index != 1:
+            arrays[prefix + "force.npy"] = arrays[prefix + "coord.npy"] + 1
+        if index != 2:
+            arrays[prefix + "hessian.npy"] = matrices[frames]
+    arrays["set.000/numb_copy.npy"] = np.array([1, 2])
+    path = tmp_path
+    if hdf5:
+        path = tmp_path / "system.h5"
+        with h5py.File(path, "w") as handle:
+            for name, array in arrays.items():
+                handle[name] = array
+    else:
+        for name, array in arrays.items():
+            target = path / name
+            target.parent.mkdir(exist_ok=True)
+            if name.endswith(".raw"):
+                np.savetxt(target, array, fmt="%d")
+            else:
+                np.save(target, array)
+
+    monkeypatch.setattr(dp_random, "shuffle", np.random.RandomState(1).shuffle)
+    data = DeepmdData(str(path), shuffle_test=True)
+    data.add("force", 3, atomic=True)
+    data.add("hessian", 1, special_shape="hessian")
+    order = np.random.RandomState(1).permutation([0, 1, 1, 2, 3, 4, 5])[:6]
+    axes = [3, 4, 5, 0, 1, 2]
+    for budget in (36, 1_000_000):
+        chunks = list(data.iter_test(chunk_atoms=budget, numb_test=6))
+        np.testing.assert_array_equal(
+            np.concatenate([chunk["coord"][:, 0] for chunk in chunks]), order
+        )
+        for chunk in chunks:
+            ids = chunk["coord"][:, 0].astype(int)
+            np.testing.assert_array_equal(chunk["find_force"], ids // 2 != 1)
+            np.testing.assert_array_equal(chunk["find_hessian"], ids < 4)
+            if chunk["find_hessian"]:
+                assert len(ids) * 36 <= budget
+                np.testing.assert_array_equal(
+                    chunk["hessian"].reshape(-1, 6, 6),
+                    matrices[ids][:, axes][:, :, axes],
+                )
+            else:
+                assert "hessian" not in chunk
+
+
+def test_hessian_frame_count_before_slicing(tmp_path: Path) -> None:
+    """A selected prefix still belongs to a complete set of paired labels."""
+    (tmp_path / "type.raw").write_text("0\n1\n")
+    (tmp_path / "nopbc").touch()
+    folder = tmp_path / "set.000"
+    folder.mkdir()
+    np.save(folder / "coord.npy", np.zeros((2, 6)))
+    np.save(folder / "hessian.npy", np.zeros((3, 6, 6)))
+    data = DeepmdData(str(tmp_path), shuffle_test=False)
+    data.add("hessian", 1, special_shape="hessian")
+    with pytest.raises(ValueError, match="expected 2 frames"):
+        next(data.iter_test(chunk_atoms=36, numb_test=1))
 
 
 @pytest.mark.parametrize("hdf5", [False, True])

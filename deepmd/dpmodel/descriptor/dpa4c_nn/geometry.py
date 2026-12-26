@@ -5,12 +5,14 @@ from __future__ import (
     annotations,
 )
 
+import itertools
 import math
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
-import array_api_compat
+import numpy as np
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -21,9 +23,34 @@ if TYPE_CHECKING:
         Array,
     )
 
-MAX_ANGULAR_DEGREE = 4
+from deepmd.dpmodel.utils.cartesian_harmonics import (
+    MAX_ANGULAR_DEGREE as MAX_ANGULAR_DEGREE,
+)
+from deepmd.dpmodel.utils.cartesian_harmonics import (
+    build_angular_basis as build_angular_basis,
+)
+from deepmd.dpmodel.utils.cartesian_harmonics import (
+    packed_l2_to_stf as packed_l2_to_stf,
+)
+
 SUPPORTED_CHANNELS = (8, 16, 32, 64, 128)
 SUPPORTED_LMAX = (2, 3, 4)
+#: Minimum covalent sum diameter in Å to prevent singular division on H-H pairs.
+MIN_COVALENT_DIAMETER = 1.2
+
+
+def padded_covalent_radii(type_map: Sequence[str], precision: str) -> np.ndarray:
+    """Return covalent radii ``(ntypes + 1,)`` in Å with a safe padding entry."""
+    from deepmd.dpmodel import (
+        PRECISION_DICT,
+    )
+    from deepmd.utils.element_radii import (
+        covalent_radii_from_type_map,
+    )
+
+    radii = np.ones(len(type_map) + 1, dtype=np.float64)
+    radii[: len(type_map)] = covalent_radii_from_type_map(list(type_map))
+    return radii.astype(PRECISION_DICT[precision.lower()])
 
 
 def derive_degree_channels(channels: object, lmax: object) -> list[int]:
@@ -73,149 +100,31 @@ def derive_degree_channels(channels: object, lmax: object) -> list[int]:
     return [channels, degree_one, degree_two] + [1] * (lmax - 2)
 
 
-def build_angular_basis(direction: Array, lmax: int) -> Array:
-    r"""Build normalized real Cartesian harmonics through degree four.
-
-    For vectors :math:`u` and :math:`v`, each degree block obeys
-
-    .. math::
-
-       B_\ell(u)\cdot B_\ell(v)
-       =(\lVert u\rVert\lVert v\rVert)^\ell
-        P_\ell\left(
-        \frac{u\cdot v}{\lVert u\rVert\lVert v\rVert}\right).
-
-    Parameters
-    ----------
-    direction
-        Regularized edge directions with shape ``(E, 3)``.
-    lmax
-        Maximum angular degree. Supported values are zero through four.
-
-    Returns
-    -------
-    Array
-        Concatenated degree blocks with shape ``(E, (lmax + 1) ** 2)``.
-
-    Raises
-    ------
-    ValueError
-        If ``lmax`` is outside the supported range.
-    """
-    if lmax < 0 or lmax > MAX_ANGULAR_DEGREE:
+def validate_degree_channels(degree_channels: Sequence[int]) -> list[int]:
+    """Validate an explicit degree-wise channel profile ``[C_0, C_1, ..., C_lmax]``."""
+    profile = list(degree_channels)
+    if len(profile) < 3 or len(profile) - 1 not in SUPPORTED_LMAX:
         raise ValueError(
-            f"`lmax` must be between 0 and {MAX_ANGULAR_DEGREE}, got {lmax}"
+            f"`degree_channels` length must imply lmax in {SUPPORTED_LMAX}, got {profile}"
         )
-    xp = array_api_compat.array_namespace(direction)
-    x, y, z = direction[:, 0], direction[:, 1], direction[:, 2]
-    squared_norm = x * x + y * y + z * z
-    blocks = [xp.ones_like(x)[:, None]]
-    if lmax >= 1:
-        blocks.append(xp.stack([x, y, z], axis=-1))
-    if lmax >= 2:
-        sqrt_three = math.sqrt(3.0)
-        blocks.append(
-            xp.stack(
-                [
-                    sqrt_three * x * y,
-                    sqrt_three * y * z,
-                    0.5 * (3.0 * z * z - squared_norm),
-                    sqrt_three * x * z,
-                    0.5 * sqrt_three * (x * x - y * y),
-                ],
-                axis=-1,
+    out: list[int] = []
+    for idx, width in enumerate(profile):
+        if not isinstance(width, int) or isinstance(width, bool) or width < 1:
+            raise ValueError(
+                f"`degree_channels[{idx}]` must be a positive integer, got {width!r}"
             )
+        out.append(int(width))
+    if out[0] < 8 or out[0] % 8 != 0:
+        raise ValueError(
+            f"`degree_channels[0]` (C_0) must be >= 8 and divisible by 8, got {out[0]}"
         )
-    if lmax >= 3:
-        blocks.append(
-            xp.stack(
-                [
-                    math.sqrt(5.0 / 8.0) * y * (3.0 * x * x - y * y),
-                    math.sqrt(15.0) * x * y * z,
-                    math.sqrt(3.0 / 8.0) * y * (5.0 * z * z - squared_norm),
-                    0.5 * z * (5.0 * z * z - 3.0 * squared_norm),
-                    math.sqrt(3.0 / 8.0) * x * (5.0 * z * z - squared_norm),
-                    0.5 * math.sqrt(15.0) * z * (x * x - y * y),
-                    math.sqrt(5.0 / 8.0) * x * (x * x - 3.0 * y * y),
-                ],
-                axis=-1,
+    for idx, width in enumerate(out[1:], start=1):
+        if width > out[0]:
+            raise ValueError(
+                f"`degree_channels[{idx}]` ({width}) must not exceed "
+                f"`degree_channels[0]` ({out[0]})"
             )
-        )
-    if lmax >= 4:
-        z_squared = z * z
-        x2_minus_y2 = x * x - y * y
-        blocks.append(
-            xp.stack(
-                [
-                    0.5 * math.sqrt(35.0) * x * y * x2_minus_y2,
-                    0.25 * math.sqrt(70.0) * y * z * (3.0 * x * x - y * y),
-                    0.5 * math.sqrt(5.0) * x * y * (7.0 * z_squared - squared_norm),
-                    0.25
-                    * math.sqrt(10.0)
-                    * y
-                    * z
-                    * (7.0 * z_squared - 3.0 * squared_norm),
-                    0.125
-                    * (
-                        35.0 * z_squared * z_squared
-                        - 30.0 * z_squared * squared_norm
-                        + 3.0 * squared_norm * squared_norm
-                    ),
-                    0.25
-                    * math.sqrt(10.0)
-                    * x
-                    * z
-                    * (7.0 * z_squared - 3.0 * squared_norm),
-                    0.25
-                    * math.sqrt(5.0)
-                    * x2_minus_y2
-                    * (7.0 * z_squared - squared_norm),
-                    0.25 * math.sqrt(70.0) * x * z * (x * x - 3.0 * y * y),
-                    0.125 * math.sqrt(35.0) * (x**4 - 6.0 * x * x * y * y + y**4),
-                ],
-                axis=-1,
-            )
-        )
-    return xp.concat(blocks, axis=-1)
-
-
-def packed_l2_to_stf(packed: Array) -> Array:
-    r"""Convert normalized degree-two coefficients to STF matrices.
-
-    The conversion preserves
-
-    .. math::
-
-       p\cdot q = \operatorname{STF}(p):\operatorname{STF}(q).
-
-    Parameters
-    ----------
-    packed
-        Degree-two coefficients with shape ``(..., 5)``.
-
-    Returns
-    -------
-    Array
-        Symmetric-traceless matrices with shape ``(..., 3, 3)``.
-    """
-    xp = array_api_compat.array_namespace(packed)
-    inv_sqrt_two = 1.0 / math.sqrt(2.0)
-    inv_sqrt_six = 1.0 / math.sqrt(6.0)
-    q0, q1, q2, q3, q4 = (packed[..., index] for index in range(5))
-    qxy = q0 * inv_sqrt_two
-    qyz = q1 * inv_sqrt_two
-    qxz = q3 * inv_sqrt_two
-    qxx = -q2 * inv_sqrt_six + q4 * inv_sqrt_two
-    qyy = -q2 * inv_sqrt_six - q4 * inv_sqrt_two
-    qzz = 2.0 * q2 * inv_sqrt_six
-    return xp.stack(
-        [
-            xp.stack([qxx, qxy, qxz], axis=-1),
-            xp.stack([qxy, qyy, qyz], axis=-1),
-            xp.stack([qxz, qyz, qzz], axis=-1),
-        ],
-        axis=-2,
-    )
+    return out
 
 
 def degree_offsets(degree_channels: Sequence[int]) -> tuple[int, ...]:
@@ -235,3 +144,162 @@ def degree_offsets(degree_channels: Sequence[int]) -> tuple[int, ...]:
     for degree, width in enumerate(degree_channels):
         offsets.append(offsets[-1] + (2 * degree + 1) * int(width))
     return tuple(offsets)
+
+
+def antipodal_cubature_degree7() -> tuple[np.ndarray, np.ndarray]:
+    """Return the exact 11-pair positive antipodal cubature (degree 7, half-weights)."""
+    s105 = math.sqrt(105.0)
+    u = 0.25 - 3.0 * s105 / 140.0
+    v = 0.25 + 3.0 * s105 / 140.0
+    ring_a = 49.0 / 108.0 - s105 / 324.0
+    ring_b = 49.0 / 108.0 + s105 / 324.0
+    pts = [[0.0, 0.0, 1.0]]
+    hw = [0.5 * (5.0 / 54.0)]
+    rho_u, z_u = math.sqrt(1.0 - u), math.sqrt(u)
+    rho_v, z_v = math.sqrt(1.0 - v), math.sqrt(v)
+    for k in range(5):
+        phi = 2.0 * math.pi * k / 5.0
+        pts.append([rho_u * math.cos(phi), rho_u * math.sin(phi), z_u])
+        hw.append(0.5 * (ring_a / 5.0))
+    for k in range(5):
+        phi = 2.0 * math.pi * k / 5.0 + math.pi / 5.0
+        pts.append([rho_v * math.cos(phi), rho_v * math.sin(phi), z_v])
+        hw.append(0.5 * (ring_b / 5.0))
+    return np.asarray(pts, dtype=np.float64), np.asarray(hw, dtype=np.float64)
+
+
+def antipodal_cubature_degree9() -> tuple[np.ndarray, np.ndarray]:
+    """Return the exact 16-pair icosahedron + face-center rule (degree 9, half-weights)."""
+    golden = (1.0 + math.sqrt(5.0)) / 2.0
+    verts = np.array(
+        [
+            pt
+            for a, b in itertools.product((1.0, -1.0), repeat=2)
+            for pt in (
+                (0.0, a, b * golden),
+                (a, b * golden, 0.0),
+                (b * golden, 0.0, a),
+            )
+        ],
+        dtype=np.float64,
+    )
+    verts /= np.linalg.norm(verts, axis=1, keepdims=True)
+    edge = 1.0 / math.sqrt(5.0)
+    faces = np.array(
+        [
+            verts[a] + verts[b] + verts[c]
+            for a, b, c in itertools.combinations(range(len(verts)), 3)
+            if all(
+                abs(verts[i] @ verts[j] - edge) < 1e-9
+                for i, j in ((a, b), (b, c), (a, c))
+            )
+        ],
+        dtype=np.float64,
+    )
+    faces /= np.linalg.norm(faces, axis=1, keepdims=True)
+    pts = np.concatenate([verts, faces], axis=0)
+    wts = np.concatenate(
+        [
+            np.full(12, 5.0 / 168.0, dtype=np.float64),
+            np.full(20, 9.0 / 280.0, dtype=np.float64),
+        ]
+    )
+    # Extract one representative per antipodal pair.
+    used = np.zeros(len(pts), dtype=bool)
+    hp, hw = [], []
+    for i in range(len(pts)):
+        if used[i]:
+            continue
+        j = int(np.argmin(np.linalg.norm(pts + pts[i], axis=1)))
+        used[i] = used[j] = True
+        hp.append(pts[i])
+        hw.append(wts[i])
+    return np.asarray(hp, dtype=np.float64), np.asarray(hw, dtype=np.float64)
+
+
+def build_antipodal_harmonic_tables(
+    points: np.ndarray,
+    half_weights: np.ndarray,
+    lmax: int,
+) -> dict[str, np.ndarray]:
+    """Build parity-split antipodal hemisphere synthesis and analysis tables.
+
+    Uses unit-orthonormal spherical harmonics ``Y_l = sqrt(2l + 1) B_l`` so
+    that ``sum_q (2 * hw_q) * (F_e(q)^2 + F_o(q)^2) == sum_l ||U_l||_F^2``
+    holds by Parseval's theorem whenever the antipodal cubature is exact
+    through degree ``2 * lmax``.
+
+    Parameters
+    ----------
+    points : np.ndarray
+        Positive-hemisphere quadrature directions with shape ``(G, 3)``.
+    half_weights : np.ndarray
+        Single-point quadrature weights with shape ``(G,)`` summing to ``0.5``.
+    lmax : int
+        Maximum angular degree.
+
+    Returns
+    -------
+    dict[str, np.ndarray]
+        Dictionary containing ``n_hemi``, ``weights``, ``s_e``, ``s_o``,
+        ``a_e``, and ``a_o``.
+    """
+    basis = np.asarray(build_angular_basis(points, lmax), dtype=np.float64)
+    # Rescale Racah B_l by sqrt(2l + 1) -> unit-orthonormal on (S^2, dOmega / 4pi).
+    scale = np.array(
+        [math.sqrt(2 * ell + 1) for ell in range(lmax + 1) for _ in range(2 * ell + 1)],
+        dtype=np.float64,
+    )
+    ortho = basis * scale[None, :]
+    even_hi_idx = [
+        m for ell in range(2, lmax + 1, 2) for m in range(ell * ell, (ell + 1) ** 2)
+    ]
+    odd_idx = [
+        m for ell in range(1, lmax + 1, 2) for m in range(ell * ell, (ell + 1) ** 2)
+    ]
+    w_full = 2.0 * half_weights  # sums to 1.0 over the hemisphere
+    s_e = np.ascontiguousarray(ortho[:, even_hi_idx])  # (G, K_e)
+    s_o = np.ascontiguousarray(ortho[:, odd_idx])  # (G, K_o)
+    # Analysis matrices project hemisphere values back to orthonormal coefficients.
+    a_e = np.ascontiguousarray((s_e * w_full[:, None]).T)  # (K_e, G)
+    a_o = np.ascontiguousarray((s_o * w_full[:, None]).T)  # (K_o, G)
+    return {
+        "n_hemi": np.asarray(len(points), dtype=np.int64),
+        "weights": np.ascontiguousarray(w_full),
+        "s_e": s_e,
+        "s_o": s_o,
+        "a_e": a_e,
+        "a_o": a_o,
+    }
+
+
+def hemisphere_synthesize(
+    coeff: Array,
+    mat: Array,
+    n_nodes: int,
+    n_hemi: int,
+    channels: int,
+    xp: Any,
+) -> Array:
+    """Synthesize harmonic coefficients ``(N, K, C)`` onto ``(N, G, C)`` via one GEMM."""
+    flat = xp.reshape(
+        xp.permute_dims(coeff, (1, 0, 2)), (coeff.shape[1], n_nodes * channels)
+    )
+    grid = xp.matmul(mat, flat)
+    return xp.permute_dims(xp.reshape(grid, (n_hemi, n_nodes, channels)), (1, 0, 2))
+
+
+def hemisphere_analyze(
+    grid: Array,
+    mat: Array,
+    n_nodes: int,
+    n_hemi: int,
+    channels: int,
+    xp: Any,
+) -> Array:
+    """Analyze hemisphere grid values ``(N, G, C)`` back to harmonics ``(N, K, C)``."""
+    flat = xp.reshape(xp.permute_dims(grid, (1, 0, 2)), (n_hemi, n_nodes * channels))
+    coeff = xp.matmul(mat, flat)
+    return xp.permute_dims(
+        xp.reshape(coeff, (mat.shape[0], n_nodes, channels)), (1, 0, 2)
+    )

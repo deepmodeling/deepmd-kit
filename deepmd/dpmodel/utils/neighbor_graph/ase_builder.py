@@ -45,6 +45,27 @@ if TYPE_CHECKING:
     )
 
 
+def ase_search_ijs(
+    positions: np.ndarray, cell: np.ndarray | None, rcut: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return directed ASE neighbor pairs and integer lattice shifts."""
+    try:
+        from ase import (
+            Atoms,
+        )
+        from ase.neighborlist import (
+            neighbor_list,
+        )
+    except ImportError as e:
+        raise ImportError(
+            "build_neighbor_graph_ase requires the optional 'ase' package; "
+            "install ase or use neighbor-graph method 'dense'."
+        ) from e
+
+    atoms = Atoms(positions=positions, cell=cell, pbc=cell is not None)
+    return neighbor_list("ijS", atoms, rcut)
+
+
 def build_neighbor_graph_ase(
     coord: Array,
     atype: Array,
@@ -110,24 +131,11 @@ def build_neighbor_graph_ase(
     ImportError
         if the optional ``ase`` package is not installed.
     """
-    try:
-        from ase import (
-            Atoms,
-        )
-        from ase.neighborlist import (
-            neighbor_list,
-        )
-    except ImportError as e:
-        raise ImportError(
-            "build_neighbor_graph_ase requires the optional 'ase' package; "
-            "install ase or use neighbor-graph method 'dense'."
-        ) from e
 
     def search(
         positions: np.ndarray, cell: np.ndarray | None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        atoms = Atoms(positions=positions, cell=cell, pbc=cell is not None)
-        return neighbor_list("ijS", atoms, rcut)
+        return ase_search_ijs(positions, cell, rcut)
 
     i_all, j_all, S_all, nframe_all, counts = search_real_atoms(
         coord, atype, box, n_node, search

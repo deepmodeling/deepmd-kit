@@ -79,6 +79,9 @@ touch "${detail_prefix}.e.out" "${detail_prefix}.e_peratom.out" \
 
 def test_real_detail_writer_keeps_two_system_outputs(tmp_path: Path) -> None:
     pytest.importorskip("deepmd.lib", reason="requires a built DeePMD checkout")
+    from deepmd.infer.model_test.base import (
+        ChunkContext,
+    )
     from deepmd.infer.model_test.ener import (
         _write_energy_test_details,
     )
@@ -86,10 +89,8 @@ def test_real_detail_writer_keeps_two_system_outputs(tmp_path: Path) -> None:
     for index, energy in enumerate((10.0, 11.0)):
         detail_path = tmp_path / f"system_{index:03d}"
         _write_energy_test_details(
-            detail_path=detail_path,
-            system=detail_path.name,
+            context=ChunkContext(detail_path.name, str(detail_path), False, 0),
             atom_counts=np.array([1]),
-            append_detail=False,
             reference_energy=np.array([energy]),
             prediction_energy=np.array([energy + 0.5]),
             reference_force=np.zeros((1, 3)),

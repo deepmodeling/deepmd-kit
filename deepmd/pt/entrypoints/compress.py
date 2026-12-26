@@ -16,8 +16,14 @@ from deepmd.pt.model.model import (
 from deepmd.pt.utils import (
     env,
 )
+from deepmd.pt.utils.serialization import (
+    save_torchscript,
+)
 from deepmd.pt.utils.update_sel import (
     UpdateSel,
+)
+from deepmd.utils.bibliography import (
+    log_citations,
 )
 from deepmd.utils.compat import (
     update_deepmd_input,
@@ -107,4 +113,5 @@ def enable_compression(
     )
 
     model = torch.jit.script(model)
-    torch.jit.save(model, output)
+    keys = save_torchscript(model, output, model_def_script)
+    log_citations(keys)

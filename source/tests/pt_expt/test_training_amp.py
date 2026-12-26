@@ -1,0 +1,234 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Training precision schedules, optimizer clocks and descriptor boundaries."""
+
+from __future__ import (
+    annotations,
+)
+
+from copy import (
+    deepcopy,
+)
+from types import (
+    SimpleNamespace,
+)
+from typing import (
+    TYPE_CHECKING,
+)
+from unittest.mock import (
+    patch,
+)
+
+import pytest
+import torch
+
+from deepmd.pt.train.training import Trainer as PTTrainer
+from deepmd.pt_expt.entrypoints.main import (
+    get_trainer,
+)
+from deepmd.pt_expt.train import (
+    training,
+)
+from deepmd.pt_expt.utils.amp import (
+    TrainingAmpPolicy,
+    resolve_amp_mode,
+)
+from deepmd.utils.argcheck import (
+    normalize,
+)
+from deepmd.utils.compat import (
+    update_deepmd_input,
+)
+
+from .test_multitask import (
+    _PT_DATA,
+)
+from .test_training import (
+    _make_config,
+)
+
+if TYPE_CHECKING:
+    from pathlib import (
+        Path,
+    )
+
+_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA AMP training")
+
+
+def test_trainer_amp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct construction rejects unsupported precision before model statistics."""
+    cfg = {"model": {}, "training": {"enable_amp": "bf16"}}
+    with pytest.raises(ValueError, match=r"training\.enable_amp.*pt backend"):
+        PTTrainer(cfg, training_data=None)
+
+    monkeypatch.setattr(training, "DEVICE", torch.device("cuda"))
+    monkeypatch.setattr(
+        training, "get_model", lambda _: pytest.fail("model construction")
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (7, 5))
+    with pytest.raises(ValueError, match="fp16"):
+        training.Trainer(cfg, training_data=None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (6, 0))
+    with pytest.raises(ValueError, match="Disable") as exc:
+        training.Trainer(cfg, training_data=None)
+    assert "fp16" not in str(exc.value)
+    cfg["training"]["enable_amp"] = "fp16"
+    with pytest.raises(ValueError, match=r"7\.0"):
+        training.Trainer(cfg, training_data=None)
+
+
+def test_precision_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An explicit schedule overrides the model only in the training context."""
+    device = torch.device("cuda")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 0))
+    model = SimpleNamespace(training=True, use_amp=True, use_amp_infer=False)
+    with TrainingAmpPolicy(None, device).applied():
+        assert resolve_amp_mode(model) is torch.bfloat16
+    policy = TrainingAmpPolicy("fp16:0.5", device)
+    policy.bind_steps(2)
+    with policy.applied():
+        assert resolve_amp_mode(model) is torch.float16
+        model.training = False
+        assert resolve_amp_mode(model) is None
+        model.training = True
+    policy.set_step(1)
+    with policy.applied():
+        assert resolve_amp_mode(model) is None
+    assert resolve_amp_mode(model) is torch.bfloat16
+    with pytest.warns(UserWarning, match="requires CUDA") as warnings:
+        cpu = TrainingAmpPolicy("bf16", torch.device("cpu"))
+        cpu.bind_steps(2)
+        for step in range(2):
+            cpu.set_step(step)
+            with cpu.applied():
+                assert resolve_amp_mode(model) is None
+    assert len(warnings) == 1
+
+
+@_CUDA
+def test_fp16_loss_scale_range() -> None:
+    """A finite zero norm cannot authorize an overflowing FP32 multiplier."""
+    if torch.cuda.get_device_capability()[0] < 7:
+        pytest.skip("FP16 requires compute capability 7.0")
+    policy = TrainingAmpPolicy("fp16", torch.device("cuda"))
+    policy.bind_steps(1)
+    policy.set_step(0)
+    scaler = policy.scaler
+    assert scaler is not None
+    tiny = torch.finfo(torch.float32).tiny
+    state = scaler.state_dict()
+    policy.restore({**state, "scale": tiny})
+    with pytest.raises(FloatingPointError, match="loss scale"):
+        policy.restore({**state, "scale": tiny / 2})
+    assert scaler.get_scale() == tiny
+
+    norm = torch.zeros((), device="cuda", dtype=torch.float64)
+    scaler.scale(norm)
+    scaler.update(new_scale=tiny / 4)
+    multiplier = policy.device_scale().double().reciprocal()
+    assert policy.record_norm(norm, multiplier)
+    with pytest.raises(FloatingPointError, match="loss scale"):
+        policy.finish_update()
+
+
+@_CUDA
+@pytest.mark.parametrize("fused", [False, True])
+def test_fp16_scale_saturation(fused: bool) -> None:
+    """A saturated successful step advances the optimizer, and overflow backs off."""
+    if torch.cuda.get_device_capability()[0] < 7:
+        pytest.skip("FP16 requires compute capability 7.0")
+    policy = TrainingAmpPolicy("fp16", torch.device("cuda"))
+    policy.bind_steps(4)
+    policy.set_step(0)
+    scaler = policy.scaler
+    assert scaler is not None
+    state = {**scaler.state_dict(), "scale": 2.0**122, "growth_interval": 1}
+    policy.restore(state)
+    ceiling = scaler.get_scale()
+    assert ceiling == 2.0**20 and state["scale"] == 2.0**122
+    x = torch.zeros((), device="cuda", requires_grad=True)
+    optimizer = torch.optim.SGD([x], lr=1.0)
+    for finite in (False, True, True, False):
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale(x * (1.0 if finite else float("inf"))).backward()
+        if fused:
+            policy.record_norm(x.grad.abs(), policy.device_scale().reciprocal())
+            applied = policy.finish_update()
+        else:
+            scaler.step(optimizer)
+            applied = policy.update_scale()
+        assert applied is finite
+        assert scaler.get_scale() == (ceiling if finite else ceiling / 2)
+
+
+@_CUDA
+def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An overflow consumes a batch while preserving weights, EMA and learning rate."""
+    if torch.cuda.get_device_capability()[0] < 7:
+        pytest.skip("FP16 requires compute capability 7.0")
+    monkeypatch.chdir(tmp_path)
+    cfg = _make_config(str(tmp_path), 4)
+    cfg["training"]["training_data"]["systems"] = [_PT_DATA]
+    cfg["training"].pop("validation_data")
+    for name in ("descriptor", "fitting_net"):
+        cfg["model"][name]["precision"] = "float32"
+    cfg["training"].update(
+        enable_amp="fp16:0.5",
+        enable_tf32=True,
+        enable_ema=True,
+        gradient_max_norm=2.0,
+        disp_avg=True,
+    )
+    cfg["optimizer"] = {"type": "HybridMuon"}
+    for bound in ("start", "limit"):
+        cfg["loss"].update({f"{bound}_pref_e": 0.001, f"{bound}_pref_f": 0.001})
+    cfg = normalize(update_deepmd_input(cfg, warning=False))
+    trainer = get_trainer(deepcopy(cfg))
+    trainer.on_train_begin(trainer.training_tasks)
+    task = next(iter(trainer.training_tasks))
+    model = trainer.models[task.key]
+    events = []
+    for part in (model.atomic_model.descriptor, model.atomic_model.fitting_net):
+        part.register_forward_pre_hook(
+            lambda module, args: events.append(torch.is_autocast_enabled())
+        )
+    p = next(p for p in model.parameters() if p.requires_grad)
+    saved = p.detach().clone()
+    shadow = {k: t.clone() for k, t in trainer.model_ema.shadow_params.items()}
+    hook = p.register_hook(lambda grad: torch.full_like(grad, float("inf")))
+    scale = trainer.training_amp.scaler.get_scale()
+    with (
+        patch.object(trainer, "tensorboard_dir", str(tmp_path)),
+        patch.object(trainer, "_write_train_event") as write,
+    ):
+        skipped = trainer.train_step(task, 0)
+        assert not skipped.step_applied and skipped.train_results is None
+        write.assert_not_called()
+    hook.remove()
+    assert events[0] and not events[-1]
+    assert trainer.scheduler.last_epoch == 0
+    assert trainer.training_amp.scaler.get_scale() < scale
+    torch.testing.assert_close(p, saved, atol=0, rtol=0)
+    torch.testing.assert_close(trainer.model_ema.shadow_params, shadow, atol=0, rtol=0)
+    trainer.save_checkpoint(1)
+    path = tmp_path / "model.ckpt-1.pt"
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    assert state["scheduler_step"] == 0
+    resumed = get_trainer(deepcopy(cfg), restart_model=str(path))
+    assert resumed.training_amp.scaler.state_dict() == state["grad_scaler"]
+    assert resumed.scheduler.get_last_lr() == trainer.scheduler.get_last_lr()
+    for run in (trainer, resumed):
+        run.on_train_begin(run.training_tasks)
+        assert run.train_step(next(iter(run.training_tasks)), 1).step_applied
+        assert run.scheduler.last_epoch == 1
+    for a, b in zip(
+        trainer.wrapper.parameters(), resumed.wrapper.parameters(), strict=True
+    ):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    resumed.train_step(next(iter(resumed.training_tasks)), 2)
+    assert resumed.training_amp.scaler is None
+    assert resumed.scheduler.last_epoch == 2
+    resumed.save_checkpoint(3)
+    tuned = torch.load(
+        tmp_path / "model.ckpt-3.pt", map_location="cpu", weights_only=True
+    )
+    assert "grad_scaler" not in tuned and tuned["scheduler_step"] == 2

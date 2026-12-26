@@ -50,9 +50,6 @@ from deepmd.dpmodel.utils.nlist import (
 from deepmd.dpmodel.utils.region import (
     normalize_coord,
 )
-from deepmd.pt.model.descriptor.sezm_nn.so2 import (
-    SO2Convolution,
-)
 from deepmd.pt.model.model import (
     get_model,
 )
@@ -67,6 +64,11 @@ from deepmd.pt.utils.compile_compat import (
 from deepmd.pt.utils.env import (
     DEVICE,
 )
+from deepmd.pt.utils.pt2 import (
+    PT2_BINARY_PREFIX,
+    PT2_EXTRA_PREFIX,
+    pt2_package_path,
+)
 from deepmd.pt_expt.kernels.utils import (
     set_dpa4_export_device,
     triton_infer_level,
@@ -74,8 +76,14 @@ from deepmd.pt_expt.kernels.utils import (
 from deepmd.pt_expt.utils.edge_schema import (
     edge_schema_from_extended,
 )
+from deepmd.utils.bibliography import (
+    log_citations,
+)
 from deepmd.utils.bridging import (
     is_bridged_sezm_config,
+)
+from deepmd.utils.citation import (
+    model_citation_keys,
 )
 from deepmd.utils.model_branch_dict import (
     get_model_dict,
@@ -322,9 +330,7 @@ def _tune_triton_configs(model: torch.nn.Module, target_device: torch.device) ->
     GPU models -- and registered for the current process before tracing.
     Keys already covered cost nothing.
 
-    The fused value-path entries are then rebound: the mixing-stack operator
-    selection (fp32 versus fp16x3) is fixed at construction time, which
-    predates the registrations made here.
+    Weight preparation selects the mixing stack from the tuned tables.
     """
     if triton_infer_level() < 2:
         return
@@ -332,13 +338,12 @@ def _tune_triton_configs(model: torch.nn.Module, target_device: torch.device) ->
         return
     from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
         SO2_VALUE_PATH_TRITON_AVAILABLE,
-        make_triton_value_path,
     )
 
     if not SO2_VALUE_PATH_TRITON_AVAILABLE:
         return
     from deepmd.pt_expt.kernels.triton.sezm.sweep_tile_configs import (
-        collect_model_shape_keys,
+        collect_model_sweep_specs,
         tune_missing_configs,
     )
 
@@ -348,7 +353,7 @@ def _tune_triton_configs(model: torch.nn.Module, target_device: torch.device) ->
     if target_device.index is not None:
         torch.cuda.set_device(target_device)
 
-    shape_keys = collect_model_shape_keys(model)
+    shape_keys = collect_model_sweep_specs(model, active_only=True)
     registered = tune_missing_configs(
         shape_keys, level=triton_infer_level(), device=target_device
     )
@@ -363,12 +368,6 @@ def _tune_triton_configs(model: torch.nn.Module, target_device: torch.device) ->
             "no tuning needed.",
             torch.cuda.get_device_name(target_device),
         )
-    # Rebind unconditionally: the fp32-versus-fp16x3 stack selection was made
-    # at construction time, possibly against a different current device's
-    # tables, and must reflect the target device and any fresh registrations.
-    for module in model.modules():
-        if isinstance(module, SO2Convolution) and module.triton_infer_level >= 2:
-            module._triton_value_path = make_triton_value_path(module)
 
 
 # The trace-time sendlist for the with-comm artifact embeds the address of a
@@ -761,7 +760,7 @@ def _export_with_comm_artifact(
 
     The artifact mirrors the regular edge graph but exchanges ghost node
     features across ranks via ``border_op``. Returns the compiled package bytes
-    for nesting under ``model/extra/forward_lower_with_comm.pt2``; tracing runs
+    for nesting under ``model/data/deepmd/forward_lower_with_comm.pt2``; tracing runs
     on CPU and the package is moved to ``target_device`` before compilation.
     """
     from torch._inductor import (
@@ -908,9 +907,30 @@ def freeze_sezm_to_pt2(
     are ``DP_TRITON_INFER=2`` and ``DP_CUDA_INFER=1``, which is the fastest
     combination that keeps every operator in exact float32.
     """
+    keys = export_sezm_to_pt2(
+        ckpt_path,
+        out_path,
+        device=device,
+        head=head,
+        atomic_virial=atomic_virial,
+        with_comm=with_comm,
+    )
+    log_citations(keys)
+
+
+def export_sezm_to_pt2(
+    ckpt_path: str,
+    out_path: str,
+    *,
+    device: torch.device | None = None,
+    head: str | None = None,
+    atomic_virial: bool = True,
+    with_comm: bool = True,
+) -> list[str]:
+    """Build the package and return method keys for the publishing caller."""
     target_device = device if device is not None else DEVICE
     with _kernel_level_defaults(target_device):
-        _freeze_sezm_to_pt2(
+        return _freeze_sezm_to_pt2(
             ckpt_path,
             out_path,
             target_device=target_device,
@@ -928,7 +948,7 @@ def _freeze_sezm_to_pt2(
     head: str | None,
     atomic_virial: bool,
     with_comm: bool,
-) -> None:
+) -> list[str]:
     """Build one AOTInductor archive under an established kernel policy."""
     from torch._inductor import (
         aoti_compile_and_package,
@@ -1031,8 +1051,11 @@ def _freeze_sezm_to_pt2(
         "This typically takes several minutes.",
         target_device,
     )
-    with inductor_config.patch({**compile_options, "triton.max_tiles": 1}):
-        aoti_compile_and_package(exported, package_path=out_path_str)
+    with (
+        pt2_package_path(out_path_str) as package,
+        inductor_config.patch({**compile_options, "triton.max_tiles": 1}),
+    ):
+        aoti_compile_and_package(exported, package_path=package)
 
     # Second artifact: the LAMMPS multi-rank with-comm graph. It threads the
     # eight border_op communication tensors so cross-rank ghost features are
@@ -1059,15 +1082,19 @@ def _freeze_sezm_to_pt2(
         do_atomic_virial=atomic_virial,
         has_comm_artifact=has_comm_artifact,
     )
+    keys = model_citation_keys(params)
+    metadata["citation_keys"] = keys
     with zipfile.ZipFile(out_path_str, "a") as zf:
-        zf.writestr("model/extra/metadata.json", json.dumps(metadata))
+        zf.writestr(PT2_EXTRA_PREFIX + "metadata.json", json.dumps(metadata))
         if with_comm_bytes is not None:
-            zf.writestr("model/extra/forward_lower_with_comm.pt2", with_comm_bytes)
+            zf.writestr(
+                PT2_BINARY_PREFIX + "forward_lower_with_comm.pt2", with_comm_bytes
+            )
         # The raw training params are preserved so `dp change-bias` and
         # other downstream tooling can recover the exact training config.
         # ``default=str`` is a safety net for exotic nested values.
         zf.writestr(
-            "model/extra/model_def_script.json",
+            PT2_EXTRA_PREFIX + "model_def_script.json",
             json.dumps(params, default=str),
         )
 
@@ -1075,27 +1102,7 @@ def _freeze_sezm_to_pt2(
     log.debug(
         "Frozen model metadata: device=%s, output_keys=%s", target_device, output_keys
     )
-    log.info(
-        "Thank you for using the DPA4/SeZM model! If it benefits your "
-        "research, please cite the DPA4 paper "
-        "(https://arxiv.org/abs/2606.02419):"
-    )
-    log.info(
-        "\n"
-        "@article{li2026dpa4,\n"
-        "  title = {{DPA4}: Pushing the Accuracy-Cost Frontier of Interatomic "
-        "Potentials with {EMFA} {SO(2)} Convolution},\n"
-        "  author = {Li, Tiancheng and Li, Wentao and Peng, Anyang and "
-        "Xue, Jianming and Zhang, Linfeng and Zhang, Duo and Wang, Han},\n"
-        "  journal = {arXiv preprint arXiv:2606.02419},\n"
-        "  year = {2026},\n"
-        "  eprint = {2606.02419},\n"
-        "  archivePrefix = {arXiv},\n"
-        "  primaryClass = {physics.chem-ph},\n"
-        "  doi = {10.48550/arXiv.2606.02419},\n"
-        "  url = {https://arxiv.org/abs/2606.02419}\n"
-        "}"
-    )
+    return keys
 
 
 __all__ = [

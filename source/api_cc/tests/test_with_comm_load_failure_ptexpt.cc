@@ -3,7 +3,7 @@
 // artifact failed to load at init time. The fixtures are produced by
 // source/tests/infer/gen_corrupt_with_comm.py: copies of the valid
 // multi-rank .pt2 archives whose nested
-// ``model/extra/forward_lower_with_comm.pt2`` entry has been replaced
+// ``model/data/deepmd/forward_lower_with_comm.pt2`` entry has been replaced
 // with garbage bytes. The outer metadata still claims
 // ``has_comm_artifact: true`` so the loader exercises the catch path.
 //

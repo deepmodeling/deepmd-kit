@@ -1,12 +1,31 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include "common.h"
 #include "neighbor_list.h"
 
 namespace deepmd {
+
+/**
+ * @brief Optional archive metadata shared by citation-aware backends.
+ *
+ * The independent base keeps the plugin interface unchanged. A backend
+ * without citation metadata contributes no method keys.
+ */
+class ModelCitations {
+ public:
+  const std::vector<std::string>& get_citation_keys() const {
+    return citation_keys_;
+  }
+
+ protected:
+  ~ModelCitations() = default;
+  std::vector<std::string> citation_keys_;
+};
+
 /**
  * @brief Deep Potential Base Model.
  **/
@@ -80,6 +99,12 @@ class DeepBaseModelBackend {
    * @return true if the model has default frame parameters.
    **/
   virtual bool has_default_fparam() const = 0;
+
+  /** Whether the model's current state needs a whole-system atom count. */
+  virtual bool requires_global_natoms() const { return false; }
+
+  /** Set the global model-atom count for single-frame domain evaluations. */
+  virtual void set_global_natoms(std::int64_t) {}
 };
 
 /**
@@ -140,6 +165,9 @@ class DeepBaseModel {
    **/
   void get_type_map(std::string& type_map);
 
+  /** Method citation keys in archive order, empty when unspecified. */
+  const std::vector<std::string>& get_citation_keys() const;
+
   /**
    * @brief Get whether the atom dimension of aparam is nall instead of fparam.
    * @param[out] aparam_nall whether the atom dimension of aparam is nall
@@ -151,6 +179,13 @@ class DeepBaseModel {
    * @return true if the model has default frame parameters.
    **/
   bool has_default_fparam() const;
+
+  /** Whether the current charge or multiplicity needs global normalization. */
+  bool requires_global_natoms() const;
+
+  /** Set the number of physical model atoms across all domains. A nonpositive
+   * value restores the per-frame fallback. Local ownership is unchanged. */
+  void set_global_natoms(std::int64_t count);
 
  protected:
   bool inited;

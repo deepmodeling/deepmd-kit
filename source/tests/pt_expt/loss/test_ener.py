@@ -142,3 +142,150 @@ class TestEnergyLoss:
             atol=atol,
             err_msg="pt_expt vs dpmodel",
         )
+
+
+def _energy_only_options(loss_func: str) -> dict:
+    """Return the loss options of a pure energy term with unit prefactors."""
+    return {
+        "starter_learning_rate": 1e-3,
+        "start_pref_e": 1.0,
+        "limit_pref_e": 1.0,
+        "start_pref_f": 0.0,
+        "limit_pref_f": 0.0,
+        "start_pref_v": 0.0,
+        "limit_pref_v": 0.0,
+        "start_pref_ae": 0.0,
+        "limit_pref_ae": 0.0,
+        "start_pref_pf": 0.0,
+        "limit_pref_pf": 0.0,
+        "start_pref_gf": 0.0,
+        "limit_pref_gf": 0.0,
+        "loss_func": loss_func,
+    }
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        {"limit_pref_pf": 1.0, "relative_f": 0.2},
+        {"start_pref_gf": 1.0, "numb_generalized_coord": 2},
+    ],
+)
+def test_indirect_force_objectives(terms: dict[str, float]) -> None:
+    """Weighted and generalized forces require no frame-energy prediction."""
+    rng = np.random.default_rng(GLOBAL_SEED)
+    predictions, labels = _make_data(rng, 2, 4, torch.float64, env.DEVICE)
+    labels["drdq"] = torch.tensor(rng.normal(size=(2, 12, 2)), device=env.DEVICE)
+    labels["find_drdq"] = 1.0
+    options = _energy_only_options("mse")
+    options.update(start_pref_e=0.0, limit_pref_e=0.0, **terms)
+    loss = EnergyLoss(**options)
+    assert loss.required_outputs == {"force"}
+    expected = loss(5e-4, 4, predictions, labels)
+    actual = loss(5e-4, 4, {"force": predictions["force"]}, labels)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_projected_hessian_matches_full_mse() -> None:
+    """Orthogonal sign probes recover the full per-frame MSE and its gradient."""
+    from scipy.linalg import (
+        hadamard,
+    )
+
+    options = _energy_only_options("mae")
+    loss = EnergyLoss(
+        **options,
+        f_use_norm=True,
+        start_pref_h=4.0,
+        limit_pref_h=0.0,
+        hvp={"num_probes": 8},
+    )
+    assert {r.key for r in loss.label_requirement} == {"energy", "hvp_probe", "hvp"}
+    assert loss.training_metric_names == ("rmse", "mae_e", "rmse_hvp")
+    loss = EnergyLoss.deserialize(loss.serialize())
+    h = torch.arange(72, dtype=torch.float64).reshape(2, 6, 6).requires_grad_()
+    mask = torch.tensor([[False, True], [True, True]])
+    signs = h.new_tensor(hadamard(8)[:6])
+    probes = signs * mask.repeat_interleave(3, dim=1)[..., None]
+    products = (h @ probes).reshape(2, 2, 3, 8)
+    expected = (h[0, 3:, 3:].square().mean() + h[1].square().mean()) / 2
+    expected_grad = torch.autograd.grad(2 * expected, h)[0]
+    for flat in (False, True):
+        pred = {"energy": h.new_zeros(2), "hvp": products}
+        if flat:
+            pred.update(hvp=products[mask], n_node=mask.sum(1))
+        else:
+            pred["mask"] = mask
+        labels = {
+            "energy": pred["energy"],
+            "find_energy": 1.0,
+            "hvp": torch.zeros_like(pred["hvp"]),
+        }
+        value, metrics = loss(5e-4, 3 if flat else 2, pred, labels)
+        torch.testing.assert_close(metrics["rmse_hvp"], expected.sqrt())
+        torch.testing.assert_close(value, 2 * expected)
+        actual_grad = torch.autograd.grad(value, h, retain_graph=True)[0]
+        torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_huber_intensive_reduces_to_squared_term(masked: bool) -> None:
+    """A Huber energy term equals half the squared term in its quadratic branch."""
+    rng = np.random.default_rng(GLOBAL_SEED)
+    nframes, natoms = 6, 8
+    dtype = PRECISION_DICT["float64"]
+    device = env.DEVICE
+    pred, label = _make_data(rng, nframes, natoms, dtype, device)
+    pred["energy"] = label["energy"] + 1e-3 * torch.tensor(
+        rng.standard_normal(nframes), dtype=dtype, device=device
+    )
+    if masked:
+        pred["mask"] = torch.ones((nframes, natoms), dtype=dtype, device=device)
+        pred["mask"][1, natoms // 2 :] = 0.0
+    options = {**_energy_only_options("mse"), "intensive_ener_virial": True}
+    squared, _ = EnergyLoss(**options)(1e-3, natoms, pred, label)
+    huber, _ = EnergyLoss(**options, use_huber=True, huber_delta=1e3)(
+        1e-3, natoms, pred, label
+    )
+    np.testing.assert_allclose(
+        huber.detach().cpu().numpy(),
+        0.5 * squared.detach().cpu().numpy(),
+        rtol=1e-10,
+        atol=0.0,
+    )
+
+
+@pytest.mark.parametrize("intensive", [False, True])
+@pytest.mark.parametrize("loss_func", ["mse", "mae"])
+def test_masked_statistics_match_unmasked_path(intensive: bool, loss_func: str) -> None:
+    """A uniform mask and its absence report the same loss and energy statistics."""
+    import re
+
+    rng = np.random.default_rng(GLOBAL_SEED)
+    nframes, natoms = 5, 7
+    dtype = PRECISION_DICT["float64"]
+    device = env.DEVICE
+    pred, label = _make_data(rng, nframes, natoms, dtype, device)
+    masked = dict(pred)
+    masked["mask"] = torch.ones((nframes, natoms), dtype=dtype, device=device)
+    options = _energy_only_options(loss_func)
+    options["intensive_ener_virial"] = intensive
+    loss = EnergyLoss(**options)
+    offset = 1e-3 * torch.tensor(
+        rng.standard_normal(nframes), dtype=dtype, device=device
+    )
+    pred["energy"] = label["energy"] + offset
+    masked["energy"] = label["energy"] + offset
+    _, plain_metrics = loss(1e-3, natoms, pred, label)
+    _, masked_metrics = loss(1e-3, natoms, masked, label)
+    reference = plain_metrics if plain_metrics else masked_metrics
+    for name in reference:
+        if not re.fullmatch(r"(rmse|mae)_e(_all)?", name):
+            continue
+        np.testing.assert_allclose(
+            masked_metrics[name].detach().cpu().numpy(),
+            plain_metrics[name].detach().cpu().numpy(),
+            rtol=1e-12,
+            atol=0.0,
+            err_msg=name,
+        )

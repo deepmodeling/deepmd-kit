@@ -217,5 +217,135 @@ class TestHessianModel:
         )
 
 
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "dpa4.5-nano-v20261111",
+        "dpa4c-mini-v20261111",
+    ],
+)
+def test_projected_hessian_training(preset: str) -> None:
+    """The combined energy and its parameter derivatives agree with a full Hessian."""
+    from deepmd.pt_expt.loss import (
+        EnergyLoss,
+    )
+    from deepmd.pt_expt.model import (
+        get_model,
+    )
+    from deepmd.pt_expt.train.wrapper import (
+        ModelWrapper,
+    )
+    from deepmd.pt_expt.utils.graph_builder import (
+        build_neighbor_graph_for_method,
+    )
+    from deepmd.utils.model_preset import (
+        expand_model_preset,
+    )
+
+    params = expand_model_preset(
+        {
+            "preset": preset,
+            "type_map": ["O", "H"],
+            "preset_out_bias": {"energy": [-4.25, 0.0]},
+            "descriptor": {"precision": "float64", "seed": 42},
+            "fitting_net": {"precision": "float64", "seed": 43},
+        }
+    )
+    if params["descriptor"]["type"] == "dpa4":
+        params["descriptor"]["sel"] = [32, 32]
+    model = get_model(params).cpu().eval()
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.82, 0.06, -0.11], [0.2, 1.0, 0.35]]], dtype=dtype
+    )
+    atype = torch.tensor([[0, 1, 1]])
+    probes = (
+        torch.randint(
+            2, (1, 3, 3, 2), generator=torch.Generator().manual_seed(GLOBAL_SEED)
+        ).to(dtype)
+        * 2
+        - 1
+    )
+
+    def energy(positions: torch.Tensor) -> torch.Tensor:
+        # A coordinate-space reference differentiates the entire energy,
+        # including topology construction, independently of force assembly.
+        atomic = model.atomic_model
+        graph = build_neighbor_graph_for_method(
+            "dense", positions, atype, None, model.get_rcut(), atomic.pair_excl
+        )
+        topologies = atomic.build_topologies(
+            positions.reshape(-1, 3),
+            graph.n_node,
+            None,
+            atype=atype.reshape(-1),
+            pair_excl=atomic.pair_excl,
+        )
+        return atomic.forward_common_atomic_graph(
+            graph, atype.reshape(-1), topologies=topologies
+        )["energy"].sum()
+
+    hessian = torch.autograd.functional.hessian(
+        energy, coord, create_graph=True
+    ).reshape(1, 9, 9)
+    target = (hessian @ probes.reshape(1, 9, 2)).reshape_as(probes)
+    weights = tuple(p for p in model.parameters() if p.requires_grad)
+
+    def gradients(value: torch.Tensor, *, retain: bool = False) -> torch.Tensor:
+        grads = torch.autograd.grad(
+            value.square().sum(), weights, allow_unused=True, retain_graph=retain
+        )
+        return torch.cat(
+            [
+                (torch.zeros_like(p) if g is None else g).flatten()
+                for p, g in zip(weights, grads, strict=True)
+            ]
+        )
+
+    full_gradient = gradients(hessian, retain=True)
+    projected_gradient = gradients(target)
+    labels = {
+        "energy": torch.zeros(1, 1, dtype=dtype),
+        "force": torch.zeros_like(coord),
+        "virial": torch.zeros(1, 9, dtype=dtype),
+        "find_energy": 1.0,
+        "find_force": 1.0,
+        "find_virial": 1.0,
+    }
+    for options, expected, expected_gradient, tol in (
+        (None, hessian, full_gradient, 1e-10),
+        ({"num_probes": 2}, target, projected_gradient, 1e-10),
+        (
+            {"num_probes": 2, "method": "finite_difference", "displacement": 1e-5},
+            target,
+            projected_gradient,
+            1e-6,
+        ),
+    ):
+        if options is None:
+            key, metric = "hessian", "rmse_h"
+            data = {"hessian": torch.zeros_like(hessian), "find_hessian": 1.0}
+        else:
+            key, metric = "hvp", "rmse_hvp"
+            data = {"hvp_probe": probes, "hvp": torch.zeros_like(probes)}
+        objective = EnergyLoss(
+            starter_learning_rate=1.0,
+            start_pref_h=1.0,
+            limit_pref_h=1.0,
+            start_pref_v=1.0,
+            limit_pref_v=1.0,
+            hvp=options,
+        )
+        wrapper = ModelWrapper(model, objective).train()
+        output, loss, metrics = wrapper(coord, atype, label=labels | data, cur_lr=1.0)
+        assert loss.isfinite() and metrics[metric] > 0
+        assert {"rmse_e", "rmse_f", "rmse_v"} <= metrics.keys()
+        for actual, reference in (
+            (output[key], expected),
+            (gradients(output[key]), expected_gradient),
+        ):
+            assert actual.shape == reference.shape
+            assert (actual - reference).norm() <= tol * reference.norm()
+
+
 if __name__ == "__main__":
     unittest.main()

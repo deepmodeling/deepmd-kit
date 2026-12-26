@@ -54,6 +54,9 @@ from deepmd.pt_expt.train.validation import (
     build_full_validators,
 )
 from deepmd.pt_expt.train.wrapper import ModelWrapper as PTExptModelWrapper
+from deepmd.pt_expt.utils.amp import (
+    TrainingAmpPolicy,
+)
 
 
 def _make_trainer(backend, directory, *, rank=0, stage=0, distributed=False):
@@ -89,6 +92,11 @@ def _make_trainer(backend, directory, *, rank=0, stage=0, distributed=False):
         if stage == 1
         else torch.optim.Adam(trainer.wrapper.parameters(), lr=1e-3)
     )
+    if backend == "pt_expt":
+        trainer.training_amp = TrainingAmpPolicy(None, torch.device("cpu"))
+        trainer.scheduler = torch.optim.lr_scheduler.LambdaLR(
+            trainer.optimizer, lambda _: 1.0
+        )
     trainer.nonfinite_grad_guard = NonFiniteGradGuard()
     trainer.ckpt_store = CheckpointStore(directory / "model.ckpt")
     trainer.ema_ckpt_store = CheckpointStore(directory / "model_ema.ckpt")

@@ -5,8 +5,8 @@
 // which accumulates the halo rows onto their atoms.
 //
 // The node set of a domain holds its owned rows first, then its halo rows,
-// which images of atoms that other swaps deliver. A plan describes the swaps
-// of a LAMMPS brick decomposition in model-node space:
+// which are images of atoms that other swaps deliver. A plan describes the
+// swaps of a LAMMPS brick decomposition in model-node space:
 //
 //   swaps       int32 CPU tensor of shape (nswap, kBorderSwapColumns). Swap s
 //               sends ``swaps[s, kBorderSendCount]`` rows to rank
@@ -29,17 +29,93 @@
 // after the rows they copy. Messages of zero rows are never posted, so a rank
 // whose swaps carry no rows need not take part.
 //
+// For immutable plans, deepmd::prepare_border_exchange returns a swap tensor
+// whose storage owns the validated schedule and packed buffers. The second
+// result indicates whether the partition can collectively attempt NCCL
+// activation. MPI serves the plan until activate_border_transport succeeds.
+// Activation returns 0 for MPI, 1 for an eager device exchange before
+// capture, or 2 when the entire partition has warmed the current traffic.
+// All ranks of the caller's partition prepare collectively
+// at a border rebuild. The optional device mask marks every ghost the model
+// may read before the next rebuild. Only those ghosts and their forwarding
+// paths are exchanged, without changing the indices of any model row. Each
+// rank supplies the same number of swaps, including empty swaps. Plans remain
+// live until all CUDA graphs that reference them have been destroyed.
+//
 // The operators deepmd::border_exchange and deepmd::border_exchange_backward
 // expose the exchange to autograd: the first returns a copy of its rows with
 // the halo rows refreshed, the second is its vector-Jacobian product.
 
 #pragma once
 
-#include <torch/types.h>
-
 #include <cstdint>
 
+namespace at {
+class Tensor;
+}
+
 namespace deepmd {
+
+/// Contiguous fields of one node set. Each nonempty field stores all nodes,
+/// owned rows first. Peers agree on the widths and order of the fields.
+/// A packet concatenates the fields, each in swap order, preserving the
+/// native row stride of each field without padding the wire format.
+template <typename T>
+struct BorderMatrix {
+  T* data;
+  std::int64_t width;
+};
+
+constexpr int kBorderFieldCount = 3;
+
+template <typename T>
+struct BorderRows {
+  BorderMatrix<T> fields[kBorderFieldCount];
+};
+
+using BorderField = BorderMatrix<float>;
+using BorderFields = BorderRows<float>;
+
+/// The prepared receiver order on the model device. Inner rows read only
+/// owned sources and receive no reverse additions. Each part is ascending.
+/// A known split with null rows has too little independent work to overlap.
+struct RowSplit {
+  const int* rows = nullptr;
+  const int* counts = nullptr;
+  int inner = 0;
+  int border = 0;
+  bool known = false;
+};
+
+/// Borrow the device order and the two counts for the lifetime of the plan.
+RowSplit border_row_split(const at::Tensor& swaps);
+
+/// Whether the forward exchange leaves any input halo rows untouched.
+bool border_has_pruned_rows(const at::Tensor& swaps);
+
+/// Reserve the largest float32 packet of a prepared plan before capture.
+void reserve_border_exchange(const at::Tensor& swaps, std::int64_t width);
+
+/// Whether a host wait is necessary to communicate device rows.
+bool border_waits_on_host(const at::Tensor& swaps,
+                          const at::Tensor& communicator);
+
+/// Number of ranks in this partition sharing the host's memory.
+int border_local_ranks(const at::Tensor& swaps, const at::Tensor& communicator);
+
+/// Exchange the fields in place on the device of the send list. A reverse
+/// exchange accumulates every received contribution into its original row.
+void border_exchange(BorderFields rows,
+                     const at::Tensor& send_nodes,
+                     const at::Tensor& swaps,
+                     const at::Tensor& communicator,
+                     bool reverse);
+
+void border_exchange(BorderRows<double> rows,
+                     const at::Tensor& send_nodes,
+                     const at::Tensor& swaps,
+                     const at::Tensor& communicator,
+                     bool reverse);
 
 /// Columns of a row of the swap table of a border plan.
 enum BorderSwapColumn : int {
@@ -57,32 +133,29 @@ enum BorderSwapColumn : int {
 /// the node set: the first row the first swap receives into, or
 /// ``node_count`` for a plan without swaps. ``op`` names the caller in the
 /// error messages.
-std::int64_t check_border_plan(const torch::Tensor& send_nodes,
-                               const torch::Tensor& swaps,
-                               const torch::Tensor& communicator,
+std::int64_t check_border_plan(const at::Tensor& send_nodes,
+                               const at::Tensor& swaps,
+                               const at::Tensor& communicator,
                                std::int64_t node_count,
                                const char* op);
 
-/// Replace every halo row of ``rows``, a contiguous float32 or float64 matrix
+/// Replace requested halo rows of a contiguous float32 or float64 matrix
 /// of shape (node_count, W) on the host or a CUDA device, by the row of the
-/// atom it images, swap by swap. For device rows the host waits for the
-/// current stream once before every swap that MPI carries, so that MPI reads
-/// complete rows; the received rows reach the device in stream order.
-void border_exchange(const torch::Tensor& rows,
-                     const torch::Tensor& send_nodes,
-                     const torch::Tensor& swaps,
-                     const torch::Tensor& communicator);
+/// atom each images. MPI waits for the pack of each independent group of
+/// swaps. NCCL orders its communication stream with the caller's stream.
+void border_exchange(const at::Tensor& rows,
+                     const at::Tensor& send_nodes,
+                     const at::Tensor& swaps,
+                     const at::Tensor& communicator);
 
 /// The reverse of border_exchange: add every halo row of ``rows`` onto the row
 /// of the atom it images, swap by swap in reverse order, so that a halo row
 /// that a later swap sent on receives the additions of its own images before
 /// it adds onto the row it was copied from. The halo rows keep their values.
-/// A swap of a LAMMPS plan sends every row at most once, so every row receives
-/// at most one addition per swap and the sums do not depend on the order of
-/// the device atomics.
-void border_accumulate(const torch::Tensor& rows,
-                       const torch::Tensor& send_nodes,
-                       const torch::Tensor& swaps,
-                       const torch::Tensor& communicator);
+/// Within one swap, additions onto the same row follow send-list order.
+void border_accumulate(const at::Tensor& rows,
+                       const at::Tensor& send_nodes,
+                       const at::Tensor& swaps,
+                       const at::Tensor& communicator);
 
 }  // namespace deepmd

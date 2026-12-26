@@ -16,8 +16,14 @@ from deepmd.pt_expt.kernels import (
 from deepmd.pt_expt.kernels.cuda.dpa4 import (
     edge_radial,
 )
+from deepmd.pt_expt.kernels.utils import (
+    set_dpa4_export_device,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
+)
+from deepmd.pt_expt.model.make_model import (
+    fused_atom_bias,
 )
 from deepmd.pt_expt.model.model import (
     BaseModel,
@@ -100,6 +106,9 @@ def test_cuda_export_folds_on_cpu_before_restoring_deployment_dispatch(
     )
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     model = BaseModel.deserialize(data["model"]).eval()
+    # Geometry follows the target device during tracing. Eager CPU
+    # execution otherwise selects the native radial implementation.
+    set_dpa4_export_device(model, torch.device("cuda"))
     am = model.atomic_model
     descriptor = am.descriptor
     assert descriptor._cuda_radial_fn is not None
@@ -121,11 +130,17 @@ def test_cuda_export_folds_on_cpu_before_restoring_deployment_dispatch(
 
     def fold_on_cpu():
         events.append("fold")
-        assert env.DEVICE.type == "cpu"
         assert not torch.is_grad_enabled()
-        assert am.descriptor is not descriptor
         assert not am.descriptor.training
-        assert am.descriptor._cuda_radial_fn is None
+        if numb_fparam or numb_aparam:
+            assert env.DEVICE.type == "cpu"
+            assert am.descriptor is not descriptor
+            assert am.descriptor._cuda_radial_fn is None
+        else:
+            # Static references evaluate the portable model without touching
+            # either the deployment descriptor or the target device.
+            assert env.DEVICE.type == "cuda"
+            assert am.descriptor is descriptor
         assert all(t.device.type == "cpu" for t in model.parameters())
         assert all(t.device.type == "cpu" for t in model.buffers())
         fold()
@@ -166,6 +181,36 @@ def test_cuda_export_folds_on_cpu_before_restoring_deployment_dispatch(
             _allow_non_fake_inputs=True,
         )()
     assert any(node.target == cuda_radial._opoverload for node in traced.graph.nodes)
+
+
+def test_eager_reference_tracks_model_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A repeated no-grad call reuses the reference until a model tensor changes."""
+    model = reference_model(monkeypatch)
+    atomic = model.atomic_model
+    fitting = atomic.fitting_net
+
+    def fail() -> None:
+        raise AssertionError("a static reference must not be rebuilt")
+
+    with torch.no_grad():
+        initial = fused_atom_bias(atomic, atomic)
+        with monkeypatch.context() as patch:
+            patch.setattr(atomic.descriptor, "serialize", fail)
+            torch.testing.assert_close(fused_atom_bias(atomic, atomic), initial)
+        traced = make_fx(
+            lambda: fused_atom_bias(atomic, atomic),
+            tracing_mode="fake",
+            _allow_non_fake_inputs=True,
+        )()
+        next(fitting.parameters()).add_(0.25)
+        current = fused_atom_bias(atomic, atomic)
+        assert not torch.equal(current, initial)
+
+    # The reference remains part of the gradient graph after eager evaluation.
+    bias = fused_atom_bias(atomic, atomic)
+    torch.testing.assert_close(traced(), bias, rtol=0, atol=0)
+    gradients = torch.autograd.grad(bias.sum(), tuple(fitting.parameters()))
+    assert any(torch.count_nonzero(gradient) for gradient in gradients)
 
 
 @pytest.mark.parametrize("failure", ["construction", "fold"])  # failing stage

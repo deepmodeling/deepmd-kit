@@ -383,7 +383,7 @@ def _check_metadata(pt2_path: str) -> None:
         f"{md.get('has_comm_artifact')!r}, expected False; the graph lower of "
         f"native spin carries its halo exchange."
     )
-    assert "model/extra/forward_lower_with_comm.pt2" not in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
     assert md["has_message_passing"] is True
     for key in ("atom_energy", "energy", "force", "force_mag", "virial"):
         assert key in md["output_keys"]

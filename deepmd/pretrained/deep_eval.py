@@ -176,6 +176,9 @@ class PretrainedDeepEvalBackend(DeepEvalBackend):
     def get_has_hessian(self) -> bool:
         return self._backend.get_has_hessian()
 
+    def get_supports_hessian(self) -> bool:
+        return self._backend.get_supports_hessian()
+
     def get_var_name(self) -> str:
         return self._backend.get_var_name()
 

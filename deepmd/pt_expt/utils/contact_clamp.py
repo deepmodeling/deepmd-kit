@@ -14,6 +14,9 @@ from typing import (
 import torch
 import torch.distributed as dist
 
+from deepmd.dpmodel.utils.contact_clamp import (
+    CONTACT_RESOLUTION,
+)
 from deepmd.dpmodel.utils.contact_clamp import ContactClamp as ContactClampDP
 from deepmd.pt_expt.common import (
     register_dpmodel_mapping,
@@ -31,6 +34,47 @@ class ContactClamp(ContactClampDP):
     evaluated, and a graph that reads the edges sees each update.
     """
 
+    def _use_cuda_record(self, data: torch.Tensor) -> bool:
+        return (
+            data.is_cuda
+            and data.dtype in (torch.float32, torch.float64)
+            and self.contacts.dtype == self.start.dtype == torch.float64
+            and hasattr(torch.ops.deepmd, "contact_record")
+            and torch._C._dispatch_has_kernel_for_dispatch_key(
+                "deepmd::contact_record", "CUDA"
+            )
+        )
+
+    @torch.no_grad()
+    def observe_edges(
+        self,
+        edge_vec: torch.Tensor,
+        edge_index: torch.Tensor,
+        atype: torch.Tensor,
+        edge_mask: torch.Tensor,
+        node_frame: torch.Tensor,
+    ) -> None:
+        """Read both types, the frame and the distance in the minima pass."""
+        if (
+            not edge_vec.is_contiguous()
+            or not self._use_cuda_record(edge_vec)
+            or not hasattr(torch.ops.deepmd.contact_record, "graph")
+        ):
+            super().observe_edges(edge_vec, edge_index, atype, edge_mask, node_frame)
+            return
+        self.adopt(
+            torch.ops.deepmd.contact_record.graph(
+                edge_vec,
+                edge_index.long().contiguous(),
+                atype.long().contiguous(),
+                edge_mask.bool().contiguous(),
+                node_frame.long().contiguous(),
+                self.start,
+                self.contacts,
+                1.0 / CONTACT_RESOLUTION,
+            )
+        )
+
     @torch.no_grad()
     def observe(
         self,
@@ -40,9 +84,21 @@ class ContactClamp(ContactClampDP):
         mask: torch.Tensor,
         frame: torch.Tensor,
     ) -> None:
-        contacts = self.observed(
-            distance.detach(), center_type, neighbor_type, mask, frame
-        )
+        if self._use_cuda_record(distance):
+            contacts = torch.ops.deepmd.contact_record(
+                distance.contiguous(),
+                center_type.long().contiguous(),
+                neighbor_type.long().contiguous(),
+                mask.bool().contiguous(),
+                frame.long().contiguous(),
+                self.start,
+                self.contacts,
+                1.0 / CONTACT_RESOLUTION,
+            )
+        else:
+            contacts = self.observed(
+                distance.detach(), center_type, neighbor_type, mask, frame
+            )
         self.adopt(contacts)
 
     @torch.no_grad()

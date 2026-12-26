@@ -9,6 +9,7 @@
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <string>
 
 #if defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM)
 #include "device.h"
@@ -638,6 +639,7 @@ DEEPMD_MAYBE_UNUSED torch::Tensor allreduce_min_int_export(
 #endif
   return value_cpu.clone();
 }
+
 }  // namespace
 #undef DEEPMD_MAYBE_UNUSED
 

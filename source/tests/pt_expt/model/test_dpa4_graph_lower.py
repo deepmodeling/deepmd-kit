@@ -223,10 +223,8 @@ def test_dpa4_exchange_border_op_self_communication() -> None:
 
 
 def test_dpa4_exchange_schedule_counts() -> None:
-    """Pin the per-block border-exchange schedule on OUR graph route
-    (mirrors the pt-native ``TestSeZMExchangeSchedule``,
-    ``source/tests/pt/model/test_sezm_parallel.py:467-529``): block 0 skips
-    the exchange unless ``use_env_seed``.
+    """Pin the per-block border-exchange schedule on the graph route: block 0
+    skips the exchange unless ``use_env_seed`` is enabled.
 
     COUNT DERIVATION: ``DescrptDPA4._block_comm``
     (``deepmd/dpmodel/descriptor/dpa4.py:2215``) forwards ``comm_dict`` to
@@ -408,11 +406,7 @@ class TestDpa4GraphLower:
         )
 
     def test_graph_route_actually_taken(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Anti-vacuity: the default route genuinely calls
-        ``DescrptDPA4.call_graph``, and the disabled route does not (a
-        silent fallback to dense on both branches would make the routing
-        tests above vacuous).
-        """
+        """The graph route evaluates the descriptor once and the dense route bypasses it."""
         model = _make_model(self.device)
         model.eval()
         box = self.cell.reshape(1, 9)
@@ -420,14 +414,14 @@ class TestDpa4GraphLower:
         calls = {"n": 0}
         original = DescrptDPA4.call_graph
 
-        def _spy(self_, *args: object, **kwargs: object) -> object:
+        def _spy(self_: DescrptDPA4, *args: object, **kwargs: object) -> object:
             calls["n"] += 1
             return original(self_, *args, **kwargs)
 
         monkeypatch.setattr(DescrptDPA4, "call_graph", _spy)
 
         model.forward_common(self.coord.clone().requires_grad_(True), self.atype, box)
-        assert calls["n"] > 0, "default route must call DescrptDPA4.call_graph"
+        assert calls["n"] == 1, "default route must call DescrptDPA4.call_graph"
 
         calls["n"] = 0
         model.atomic_model.descriptor.disable_graph_lower()

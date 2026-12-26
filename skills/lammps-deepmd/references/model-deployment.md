@@ -53,7 +53,7 @@ Two DPA4 `.pt2` export contracts exist. `dp --pt freeze` uses the DPA4-specific
 ABI. They share a suffix but are not interchangeable contracts, and a `.pt2`
 suffix alone does not prove multi-rank support. A multi-rank archive must report
 `has_comm_artifact=true` and contain
-`model/extra/forward_lower_with_comm.pt2`.
+`model/data/deepmd/forward_lower_with_comm.pt2`.
 
 ## DPA4C deployment
 
