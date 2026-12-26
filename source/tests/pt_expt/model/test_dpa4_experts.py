@@ -73,8 +73,6 @@ from ..compile_utils import (
 )
 
 EXPERTS = {"n_experts": 3}
-# Every training frame uses the weights of its elements.
-EVERY_FRAME = {**EXPERTS, "mat_prob": 0.0}
 EXPERT_NAMES = (
     "task_weight",
     "task_bias",
@@ -271,11 +269,11 @@ def test_parity_with_dpmodel_and_forces() -> None:
 @pytest.mark.parametrize(
     ("descriptor", "fitting", "vacuum_ref"),
     [
-        (EVERY_FRAME, EVERY_FRAME, True),
-        (EVERY_FRAME, EVERY_FRAME, False),
-        (EVERY_FRAME, None, True),
-        (None, EVERY_FRAME, True),
-        ({**EVERY_FRAME, "element": ["O", "C"]}, EVERY_FRAME, True),
+        (EXPERTS, EXPERTS, True),
+        (EXPERTS, EXPERTS, False),
+        (EXPERTS, None, True),
+        (None, EXPERTS, True),
+        ({**EXPERTS, "element": ["O", "C"]}, EXPERTS, True),
     ],
 )
 def test_absent_elements_train_no_row(descriptor, fitting, vacuum_ref) -> None:
@@ -301,34 +299,17 @@ def test_absent_elements_train_no_row(descriptor, fitting, vacuum_ref) -> None:
     assert trained
 
 
-def test_merge_aware_training_acts_in_training_only() -> None:
-    """MAT drops the element weights of both components in the same frames."""
-    moe = {"n_experts": 2, "mat_prob": 0.5}
-    model = trained_like(get_model(model_params(moe, moe)).to(DEVICE))
-
-    def energies(count):
-        return torch.stack(
-            [model(COORD, ATYPE, BOX)["energy"].detach() for _ in range(count)]
-        )
-
-    model.eval()
-    settled = energies(4)
-    # Evaluation uses the weights of every element, so repeated forwards
-    # agree to the reduction order of the device.
-    assert (settled - settled[0]).abs().max().item() < 1e-12
-    torch.manual_seed(0)
+def test_training_keeps_all_element_weights() -> None:
+    model = trained_like(get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE))
+    expected = model.eval()(COORD, ATYPE, BOX)
     model.train()
-    drawn = energies(16)[:, 0, 0]
-    # A frame is evaluated either with or without its element weights.
-    levels = torch.unique(torch.round(drawn, decimals=8))
-    assert levels.numel() == 2
-    assert (levels - settled[0, 0, 0]).abs().min().item() < 1e-8
+    for _ in range(3):
+        assert_same_output(model(COORD, ATYPE, BOX), expected)
 
 
 def test_output_statistics_evaluate_the_model() -> None:
     """A model in training mode fits its bias to the energies it evaluates."""
-    moe = {"n_experts": 2, "mat_prob": 0.9}
-    params = model_params(moe, moe)
+    params = model_params(EXPERTS, EXPERTS)
     # Without a preset, the bias follows the statistics of the model.
     params.pop("preset_out_bias")
     model = trained_like(get_model(params).to(DEVICE)).eval()
@@ -355,6 +336,9 @@ def test_merge_entry_point(tmp_path) -> None:
     params = model_params(EXPERTS, EXPERTS)
     model = trained_like(get_model(copy.deepcopy(params)).to(DEVICE).eval())
     checkpoint = tmp_path / "moe.pt"
+    # Older checkpoints may include obsolete training options.
+    for key in ("descriptor", "fitting_net"):
+        params[key]["moe"] = {**params[key]["moe"], "mat_prob": 0.37}
     save_checkpoint(checkpoint, model, params)
     state_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
     expected = model(COORD, ATYPE, BOX, charge_spin=state_cs)
@@ -363,6 +347,7 @@ def test_merge_entry_point(tmp_path) -> None:
     moe_merge(str(checkpoint), str(tmp_path / "all.pt"), ["all"], charge_spin=[1, 2])
     merged, merged_params = load_checkpoint(tmp_path / "all.pt")
     for key in ("descriptor", "fitting_net"):
+        assert "mat_prob" not in merged_params[key]["moe"]
         assert merged_params[key]["moe"]["n_experts"] == 0
         assert merged_params[key]["moe"]["element"] == ["H", "C", "O"]
     assert merged_params["descriptor"]["default_chg_spin"] == [1.0, 2.0]
@@ -378,13 +363,20 @@ def test_merge_entry_point(tmp_path) -> None:
         merged(COORD, atype, BOX), model(COORD, atype, BOX, charge_spin=state_cs)
     )
 
-    # Without elements the merged model has no MoE; the
-    # command line reaches the same merge.
+    with pytest.raises(ValueError, match="--elements all"):
+        main(["moe-merge", str(checkpoint), "-o", str(tmp_path / "plain.pt")])
+
+    # Task-only increments fold into the ordinary model.
+    task = {"n_experts": 0, "element": False}
+    params = model_params(task, task)
+    model = trained_like(get_model(copy.deepcopy(params)).to(DEVICE).eval())
+    save_checkpoint(checkpoint, model, params)
     main(["moe-merge", str(checkpoint), "-o", str(tmp_path / "plain.pt")])
     merged, merged_params = load_checkpoint(tmp_path / "plain.pt")
     assert "moe" not in merged_params["descriptor"]
     assert "moe" not in merged_params["fitting_net"]
     assert not expert_parameters(merged)
+    assert_same_output(merged(COORD, ATYPE, BOX), model(COORD, ATYPE, BOX))
     plain = model_params()
     assert {
         name: tuple(value.shape) for name, value in merged.state_dict().items()
@@ -429,12 +421,12 @@ def test_merge_at_another_state_keeps_the_reference(tmp_path) -> None:
 
 
 def test_merged_models_freeze(tmp_path) -> None:
-    """The ordinary freeze exports a merged model, with and without kept elements."""
+    """Freeze exports models with all or a subset of the element weights."""
     params = model_params(EXPERTS, EXPERTS)
     model = trained_like(get_model(copy.deepcopy(params)).to(DEVICE).eval())
     checkpoint = tmp_path / "moe.pt"
     save_checkpoint(checkpoint, model, params)
-    for name, elements in (("plain", None), ("elements", ["H", "O"])):
+    for name, elements in (("all", ["all"]), ("elements", ["H", "O"])):
         merged_file = tmp_path / f"{name}.pt"
         moe_merge(str(checkpoint), str(merged_file), elements)
         merged, _ = load_checkpoint(merged_file)

@@ -82,6 +82,11 @@ def _promote_trainable_tree(module: torch.nn.Module) -> torch.nn.Module:
         if not getattr(submodule, "trainable", True):
             for parameter in submodule.parameters(recurse=True):
                 parameter.requires_grad_(False)
+    # DPA4C already supplies the shared path. Each extra projection is a
+    # residual, so only its expert terms train. Its base can hold a folded
+    # slot-zero matrix after merge.
+    for unit in module.expert_projections:
+        unit.layers[0].w.requires_grad_(False)
     return module
 
 
@@ -258,8 +263,6 @@ class DescrptDPA4C(DescrptDPA4CDP):
                     None if self.spin is None else self.require_spin(spin),
                     portable=not fused,
                 ), None
-        if type_embedding is None:
-            type_embedding = self.type_embedding.call()
         return super().call_graph(
             graph,
             atype,
@@ -739,6 +742,14 @@ class DescrptDPA4C(DescrptDPA4CDP):
             specialization.
         """
         del min_nbor_dist, table_extrapolate, table_stride_2, check_frequency
+        if set(self.projection_index) - {
+            "type",
+            "pair",
+            "pair_neighbor",
+        }:
+            raise ValueError(
+                "DPA4C compression does not support radial, moment or invariant experts"
+            )
         if self.compress:
             raise ValueError("Compression is already enabled.")
         from deepmd.pt_expt.kernels.dpa4c.graph_compress import (

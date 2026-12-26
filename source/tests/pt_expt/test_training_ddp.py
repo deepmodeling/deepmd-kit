@@ -1926,9 +1926,9 @@ _EXPERTS_DESCRIPTOR = {
     "default_chg_spin": [0.0, 1.0],
     # Every frame uses the weights of its elements, so the few steps of a
     # test train them.
-    "moe": {"n_experts": 3, "mat_prob": 0.0},
+    "moe": {"n_experts": 3},
 }
-_EXPERTS_FITTING = {"seed": 1, "moe": {"n_experts": 2, "mat_prob": 0.0}}
+_EXPERTS_FITTING = {"seed": 1, "moe": {"n_experts": 2}}
 
 
 def _make_experts_config(

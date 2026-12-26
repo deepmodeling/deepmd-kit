@@ -987,10 +987,10 @@ def main_parser() -> argparse.ArgumentParser:
         epilog=textwrap.dedent(
             """\
         examples:
-            dp --pt-expt moe-merge model.ckpt.pt -o plain.pt
+            dp --pt-expt moe-merge model.ckpt.pt --elements all -o merged.pt
             dp --pt-expt moe-merge model.ckpt.pt --elements H C N O -o merged.pt
             dp --pt-expt moe-merge model.ckpt.pt --elements all --charge-spin 0 1 -o merged.pt
-            dp --pt-expt moe-merge model.ckpt.pt --task water -o plain.pt
+            dp --pt-expt moe-merge model.ckpt.pt --task water --elements all -o merged.pt
         """
         ),
     )
@@ -1001,10 +1001,8 @@ def main_parser() -> argparse.ArgumentParser:
         "--elements",
         nargs="+",
         default=None,
-        help="Elements that keep weights of their own in the merged model, or "
-        "`all` alone for every element that has them. The other elements use "
-        "the weights shared by all elements. Default: no element, which gives "
-        "a model without MoE.",
+        help="Keep `all` element weights or list the elements in the target systems. "
+        "Required for element-specific weights unless they fold into the type table.",
     )
     parser_moe_merge.add_argument(
         "--charge-spin",

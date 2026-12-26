@@ -476,6 +476,10 @@ def descrpt_se_a_args() -> list[Argument]:
 def descrpt_dpa4c_args() -> list[Argument]:
     """Return the DPA4C descriptor arguments."""
     return [
+        moe_argument(
+            "Element-routed linear experts in the DPA4C descriptor.",
+            selection="modules",
+        ),
         Argument(
             "rcut",
             [float, list[float]],
@@ -653,7 +657,7 @@ def descrpt_dpa4c_args() -> list[Argument]:
     ]
 
 
-def moe_argument(doc: str) -> Argument:
+def moe_argument(doc: str, *, selection: str | None = None) -> Argument:
     """
     The ``moe`` section of a descriptor or of a fitting network.
 
@@ -661,30 +665,37 @@ def moe_argument(doc: str) -> Argument:
     ----------
     doc : str
         Description of the section in the component that takes it.
+    selection : str or None
+        Optional module or layer selection supported by the component.
 
     Returns
     -------
     Argument
         The section with its options, which both components share.
     """
-    doc_n_experts = (
-        "Number of experts that a router mixes for every atom. The router reads "
-        "the task of the model and, when `element` gives elements weights of "
-        "their own, the element of the atom. `0` uses no router."
-    )
+    extra = []
+    if selection == "modules":
+        extra.append(
+            Argument(
+                "modules",
+                list[str],
+                optional=True,
+                doc="DPA4C projections: type, pair, radial, moment, invariant. Defaults to all.",
+            )
+        )
+    elif selection == "layers":
+        extra.append(
+            Argument(
+                "layers",
+                list[int],
+                optional=True,
+                doc="One-based hidden layers. Without this option all layers including the output are routed.",
+            )
+        )
+    doc_n_experts = "Number of routed experts per head. `0` uses no router."
     doc_element = (
-        "Elements with weights of their own. `true` gives them to every element "
-        "of the type map and `false` to none; a list of element symbols gives "
-        "them to the listed elements, and the other elements use the weights "
-        "shared by all elements."
-    )
-    doc_mat_prob = (
-        "Probability of merge-aware training (MAT): the fraction of the "
-        "training frames that are computed as the model merged without "
-        "`--elements` computes them, with the weights shared by all elements. "
-        "MAT makes that merged model accurate for every element. With `0`, "
-        "`dp --pt-expt moe-merge` cannot merge the model without the weights of "
-        "its elements."
+        "Give every element a routing slot with `true`, none with `false`, "
+        "or select elements by symbol. Other elements use the shared slot."
     )
     doc_router = "Shape of the router."
     doc_router_dim = "Width of the router."
@@ -693,7 +704,26 @@ def moe_argument(doc: str) -> Argument:
         "moe",
         dict,
         [
+            *extra,
             Argument("n_experts", int, optional=True, default=8, doc=doc_n_experts),
+            Argument(
+                "rank",
+                int,
+                optional=True,
+                doc="Factor each routed matrix at this rank. Defaults to full matrices.",
+            ),
+            Argument(
+                "top_k",
+                int,
+                optional=True,
+                doc="Mix the highest-scoring experts. Defaults to all.",
+            ),
+            Argument(
+                "task",
+                bool,
+                optional=True,
+                doc="Train task increments and a task embedding. Disabled for DPA4C descriptors, enabled otherwise.",
+            ),
             Argument(
                 "element",
                 [bool, list[str]],
@@ -702,11 +732,10 @@ def moe_argument(doc: str) -> Argument:
                 doc=doc_element,
             ),
             Argument(
-                "mat_prob",
-                float,
+                "element_delta",
+                bool,
                 optional=True,
-                default=0.37,
-                doc=doc_mat_prob,
+                doc="Learn per-element weight and bias increments (default true). Set false to condition only the router on element identity.",
             ),
             Argument(
                 "router",
@@ -734,14 +763,13 @@ def moe_argument(doc: str) -> Argument:
 
 doc_fitting_moe = (
     "Mixture of experts (MoE) of the fitting network: every atom is fitted "
-    "with weights that depend on the task of the model and on its element. "
+    "with weights that can depend on its element and the model task. "
     "Every branch of a multi-task model is a task, and a single-task model is "
-    "one task. A router mixes experts by the task and the element of the atom, "
+    "one task. Set `task` to false for element-only routing. The fitting router reads the atom type, "
     "so a positive `n_experts` requires `element`. Requires a mixed-type "
     "descriptor, with which all elements share one fitting network, and "
     "excludes `dim_case_embd`. Before freezing, `dp --pt-expt moe-merge` merges "
-    "the experts into a fitting network without MoE, or into one that keeps "
-    "the weights of chosen elements."
+    "the experts into fixed weights. Use `--elements all` to keep element weights."
 )
 
 
@@ -1094,8 +1122,8 @@ def descrpt_se_zm_args() -> list[Argument]:
         "(with `add_chg_spin_ebd`). Every branch of a multi-task model is a "
         "task, and a single-task model is one task. An empty section `{}` uses "
         "all of them with the defaults. Before freezing, `dp --pt-expt "
-        "moe-merge` merges the experts into a model without MoE, or into one "
-        "that keeps the weights of chosen elements."
+        "moe-merge` folds the experts into fixed weights. Use `--elements all` "
+        "to keep element weights."
     )
 
     doc_exclude_types = (
@@ -3293,7 +3321,7 @@ def fitting_ener() -> list[Argument]:
             default=False,
             doc=doc_use_aparam_as_mask,
         ),
-        moe_argument(doc_fitting_moe),
+        moe_argument(doc_fitting_moe, selection="layers"),
     ]
 
 
@@ -7715,12 +7743,21 @@ def validate_moe_configuration(data: dict[str, Any]) -> None:
             component = branch.get(name)
             if not isinstance(component, dict) or component.get("moe") is None:
                 continue
-            # The router of a descriptor reads the charge/spin of a frame.
-            charge_spin = name == "descriptor" and bool(
-                component.get("add_chg_spin_ebd")
+            compact = (
+                name == "descriptor" and component.get("type", "").lower() == "dpa4c"
+            )
+            charge_spin = (
+                name == "descriptor"
+                and not compact
+                and bool(component.get("add_chg_spin_ebd"))
+            )
+            selection = (
+                "modules" if compact else "layers" if name == "fitting_net" else None
             )
             try:
-                moe = normalize_moe(component["moe"], charge_spin=charge_spin)
+                moe = normalize_moe(
+                    component["moe"], charge_spin=charge_spin, selection=selection
+                )
             except ValueError as err:
                 raise ValueError(f"`moe` of the {name}{where}: {err}") from err
             if isinstance(moe["element"], list) and isinstance(type_map, list):

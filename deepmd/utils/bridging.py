@@ -198,9 +198,7 @@ def _learned_key_schema_defaults() -> dict:
     Raises
     ------
     RuntimeError
-        If a key is declared with two different defaults anywhere in the
-        model schema: the recovery above then has no single reference
-        value and must not guess.
+        If model variants declare conflicting defaults for a model key.
     """
     global _SCHEMA_DEFAULTS
     if _SCHEMA_DEFAULTS is None:
@@ -210,6 +208,8 @@ def _learned_key_schema_defaults() -> dict:
 
         defaults: dict = {}
 
+        # Only model-level fields are routed. Nested options such as
+        # descriptor.moe.task have their own types and defaults.
         def _walk(arg: object) -> None:
             for field in getattr(arg, "sub_fields", {}).values():
                 if field.name in _LEARNED_CHILD_KEYS and field.optional:
@@ -222,7 +222,6 @@ def _learned_key_schema_defaults() -> dict:
                             "resolution relies on a single one."
                         )
                     defaults[field.name] = field.default
-                _walk(field)
             for variant in getattr(arg, "sub_variants", {}).values():
                 for choice in variant.choice_dict.values():
                     _walk(choice)

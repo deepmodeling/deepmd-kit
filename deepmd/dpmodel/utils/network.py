@@ -1201,14 +1201,13 @@ class FittingNet(EmbeddingNet):
         data.pop("@class", None)
         layers = data.pop("layers")
         obj = cls(**data)
-        # Use type(obj.layers[0]) to respect subclass layer types
-        if obj.layers:
-            layer_type = type(obj.layers[0])
-            obj.layers = type(obj.layers)(
-                [layer_type.deserialize(layer) for layer in layers]
-            )
-        else:
-            obj.layers = type(obj.layers)([])
+        # A fitting can mix ordinary and routed layers.
+        obj.layers = type(obj.layers)(
+            [
+                type(layer).deserialize(record)
+                for layer, record in zip(obj.layers, layers, strict=True)
+            ]
+        )
         return obj
 
 
@@ -1317,18 +1316,33 @@ class ExpertFittingNet(ExpertContainer, FittingNet):
         Arguments of :class:`FittingNet`.
     experts
         Number of experts and of element increments ``(n_experts, n_elements)``
-        of every layer.
+        of every routed layer.
+    expert_layers
+        One-based hidden layers to route. None includes every layer and the output.
     """
 
-    def __init__(self, *args: Any, experts: Sequence[int], **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        experts: Sequence[int],
+        expert_layers: list[int] | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self.experts = [int(n) for n in experts]
-        # Every layer becomes the expert variant of its own class, in the
-        # container the plain network keeps its layers in.
+        self.expert_layers = expert_layers
+        if expert_layers is not None and (
+            not expert_layers
+            or len(set(expert_layers)) != len(expert_layers)
+            or not set(expert_layers) <= set(range(1, len(self.layers)))
+        ):
+            raise ValueError("moe.layers must select distinct one-based hidden layers")
         self.layers = type(self.layers)(
             [
                 EXPERT_VARIANTS[type(layer)].from_plain(layer, *self.experts)
-                for layer in self.layers
+                if expert_layers is None or index in expert_layers
+                else layer
+                for index, layer in enumerate(self.layers, 1)
             ]
         )
 
@@ -1369,8 +1383,14 @@ class ExpertFittingNet(ExpertContainer, FittingNet):
         Array
             The output before the last layer.
         """
-        for index in range(len(self.layers) - 1):
-            x = self.layers[index](x, route.map(index))
+        index = 0
+        for position in range(len(self.layers) - 1):
+            layer = self.layers[position]
+            if isinstance(layer, ExpertWeights):
+                x = layer(x, route.map(index))
+                index += 1
+            else:
+                x = layer(x)
         return x
 
     def call_last(self, x: Array, route: Any) -> Array:
@@ -1390,7 +1410,9 @@ class ExpertFittingNet(ExpertContainer, FittingNet):
         Array
             The output of the network.
         """
-        return self.layers[-1](x, route.map(len(self.layers) - 1))
+        if self.expert_layers is not None:
+            return self.layers[-1](x)
+        return self.layers[-1](x, route.map(-1))
 
     def serialize(self) -> dict:
         """Serialize the network to a dict.
@@ -1401,6 +1423,8 @@ class ExpertFittingNet(ExpertContainer, FittingNet):
         data = super().serialize()
         if self.experts is not None:
             data.update({"@class": "ExpertFittingNetwork", "experts": self.experts})
+            if self.expert_layers is not None:
+                data["expert_layers"] = self.expert_layers
         return data
 
 

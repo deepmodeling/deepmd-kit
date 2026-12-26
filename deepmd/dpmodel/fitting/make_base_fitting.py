@@ -61,12 +61,8 @@ def make_base_fitting(
 
             MoE makes the weights of a linear map depend on the
             task of the model and on the element of the atom (see
-            :mod:`deepmd.dpmodel.utils.expert_linear`). Declaring ``True``
-            obliges the forward to accept a ``condition`` keyword carrying
-            the :class:`~deepmd.dpmodel.utils.expert_route.ExpertCondition`
-            of the atoms, and obliges the fitting to implement
-            :meth:`merge_experts` and :meth:`expert_options`. Concrete default
-            ``False``.
+            :mod:`deepmd.dpmodel.utils.expert_linear`). A fitting with
+            experts implements :meth:`merge_experts` and :meth:`expert_options`.
             """
             return False
 

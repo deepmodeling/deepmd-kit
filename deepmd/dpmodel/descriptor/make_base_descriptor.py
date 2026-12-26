@@ -217,15 +217,13 @@ def make_base_descriptor(
             MoE makes the weights of a linear map depend on the
             task of the model, on the element of the atom and on the
             conditions of the frame (see
-            :mod:`deepmd.dpmodel.utils.expert_linear`). Declaring ``True``
-            obliges ``call_graph`` to accept a ``condition`` keyword carrying
-            the :class:`~deepmd.dpmodel.utils.expert_route.ExpertCondition`
-            of the nodes, which the atomic model builds, and obliges the
-            descriptor to implement :meth:`merge_experts` and
-            :meth:`expert_options`. The reference of an isolated atom then
-            follows its frame, so the descriptor also declares
-            ``supports_graph_vacuum``. Concrete default ``False``.
+            :mod:`deepmd.dpmodel.utils.expert_linear`). A descriptor with
+            experts implements :meth:`merge_experts` and :meth:`expert_options`.
             """
+            return False
+
+        def expert_router_reads_state(self) -> bool:
+            """Whether the router needs frame charge and spin, including for reference atoms."""
             return False
 
         def has_expert_router(self) -> bool:

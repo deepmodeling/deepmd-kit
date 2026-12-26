@@ -55,7 +55,11 @@ from deepmd.dpmodel.utils import (
 from deepmd.dpmodel.utils.contact_clamp import (
     ContactClamp,
 )
+from deepmd.dpmodel.utils.expert_route import (
+    ExpertComponent,
+)
 from deepmd.dpmodel.utils.network import (
+    ExpertFittingNet,
     NativeLayer,
 )
 from deepmd.dpmodel.utils.seed import (
@@ -110,6 +114,10 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
     )
+    from deepmd.dpmodel.utils.expert_route import (
+        ExpertRoute,
+        ExpertScenario,
+    )
     from deepmd.utils.data_system import (
         DeepmdDataSystem,
     )
@@ -119,7 +127,7 @@ if TYPE_CHECKING:
 
 
 @BaseDescriptor.register("dpa4c")
-class DescrptDPA4C(NativeOP, BaseDescriptor):
+class DescrptDPA4C(ExpertComponent, NativeOP, BaseDescriptor):
     r"""Construct the Compact and Compressible degree-wise DPA4 descriptor.
 
     Let :math:`\chi(r)` denote the fixed DPA4 C³ envelope and
@@ -229,6 +237,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
     spin
         Reserved for descriptor API compatibility; only ``None`` is supported.
         Native spin is configured through ``use_spin``.
+    moe
+        Element-only linear experts. Select projections with ``moe.modules``.
     contact_clamp
         Fraction of each pair's data edge at and below which the separation the
         descriptor reads is frozen; ``None`` reads every separation unchanged.
@@ -322,6 +332,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         contact_clamp: float | None = None,
         contact_support: int = DEFAULT_SUPPORT,
         density_floor: float = 0.0,
+        moe: dict[str, Any] | None = None,
     ) -> None:
         # === Step 1. Validate the public architecture contract ===
         if spin is not None:
@@ -487,10 +498,9 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             if self.add_chg_spin_ebd
             else None
         )
-        # Every further block owns its attention and the C³ envelope of its
-        # cutoff. The encoders read the complete calibrated descriptor of the
-        # previous block, spin invariants included.
         descriptor_dim = self.get_dim_out()
+        self._init_projections(moe, descriptor_dim)
+        # Every further block reads the calibrated descriptor of the previous block.
         attention_seed = child_seed(seed, 7)
         self.attentions = [
             BlockAttention(
@@ -549,6 +559,149 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         if self.density_floor == 0.0:
             return self._DEGREE_NORM_FLOOR
         return self.density_floor * self.envelope_mass[0]
+
+    def _init_projections(
+        self, moe: dict[str, Any] | None, descriptor_dim: int
+    ) -> None:
+        """Build one shared-framework linear unit per site and endpoint."""
+        self._init_moe(moe, charge_spin=False, selection="modules")
+        self.projection_index = {}
+        projections = []
+        if self.moe is not None:
+            if self.moe.get("task", False) or not self.n_elements:
+                raise ValueError("DPA4C MoE requires element slots and no task")
+            self.moe["task"] = False
+            # A padding node has no element increment.
+            assert self.element_slot is not None
+            self.element_slot.append(0)
+            pair_width = self.pair_film.pair_hidden_width
+            widths = {
+                "type": (self.channels, self.channels),
+                "pair": (pair_width, pair_width),
+                "radial": (self.n_radial, self.channels),
+                "moment": (self.channels, sum(self.degree_channels)),
+                "invariant": (descriptor_dim, descriptor_dim),
+            }
+            sites = self.moe.get("modules", list(widths))
+            if (
+                not sites
+                or len(set(sites)) != len(sites)
+                or not set(sites) <= widths.keys()
+            ):
+                raise ValueError(
+                    f"moe.modules must select distinct entries of {list(widths)}"
+                )
+            for site, dims in widths.items():
+                if site not in sites:
+                    continue
+                # Independent heads for the two ends of an ordered edge.
+                names = (
+                    (site, site + "_neighbor")
+                    if site in ("pair", "radial")
+                    else (site,)
+                )
+                for name in names:
+                    # One bias-free linear map. The original descriptor is
+                    # the shared path, so the residual has a fixed zero base.
+                    unit = ExpertFittingNet(
+                        *dims,
+                        neuron=[],
+                        bias_out=False,
+                        experts=self._expert_counts(),
+                        precision=self.precision,
+                        trainable=self.trainable,
+                        seed=self.seed,
+                    )
+                    unit.layers[0].w.fill(0)
+                    self.projection_index[name] = len(projections)
+                    projections.append(unit)
+        self.expert_projections = projections
+        self._init_task_and_router(
+            chg_spin_dim=0,
+            precision=self.precision,
+            seed=child_seed(self.seed, 8),
+            trainable=self.trainable,
+        )
+
+    def _expert_units(self) -> list[ExpertFittingNet]:
+        return self.expert_projections
+
+    def _project(self, name: str, x: Array, route: ExpertRoute) -> Array:
+        """Apply a single routed linear projection in the shared row layout."""
+        i = self.projection_index[name]
+        unit = self.expert_projections[i]
+        rows = route.unit(i, unit.expert_maps(), i)
+        return rows.leave(unit.call_last(rows.enter(x), rows))
+
+    def _edge_projection(
+        self, name: str, x: Array, center: Array, neighbor: Array
+    ) -> Array:
+        """Ordered, additive endpoint maps use linear storage in the type count."""
+        left = self._project(name, x, self._expert_route(center))
+        right = self._project(name + "_neighbor", x, self._expert_route(neighbor))
+        return left + right
+
+    def effective_type_embedding(self) -> Array:
+        """Fold the type projection into the real rows, preserving the padding row."""
+        table = self.type_embedding.call()
+        if "type" not in self.projection_index:
+            return table
+        xp = array_api_compat.array_namespace(table)
+        types = xp.arange(
+            self.ntypes, device=array_api_compat.device(table), dtype=xp.int64
+        )
+        delta = self._project("type", table[:-1], self._expert_route(types))
+        return xp.concat((table[:-1] + delta, table[-1:]), axis=0)
+
+    def effective_pair_latent(self, table: Array) -> tuple[Array, Array]:
+        """Apply both endpoint maps to the ordered pair table."""
+        pre, shift = self.pair_film.pair_latent(table)
+        if "pair" not in self.projection_index:
+            return pre, shift
+        xp = array_api_compat.array_namespace(pre)
+        pair = xp.arange(
+            pre.shape[0], device=array_api_compat.device(pre), dtype=xp.int64
+        )
+        size = self.ntypes + 1
+        updated = pre + self._edge_projection("pair", pre, pair // size, pair % size)
+        return updated, shift
+
+    def merge_experts(self, scenario: ExpertScenario) -> DescrptDPA4C:
+        """Keep the common element merge. A plain model can also bake the type table."""
+        if scenario.charge_spin is not None and self.moe is not None:
+            raise ValueError("DPA4C routing does not read charge or spin")
+        if scenario.elements or self.projection_index.keys() != {"type"}:
+            return super().merge_experts(scenario)
+        # The ordinary type table already has one row per element.
+        data = self.serialize()
+        data.pop("moe")
+        data.pop("expert_projections")
+        data["@version"] = 5
+        merged = type(self).deserialize(data)
+        merged.type_embedding.adam_type_embedding = to_numpy_array(
+            self.effective_type_embedding()
+        ).copy()
+        return merged
+
+    def _update_moments(self, moments: Array, route: ExpertRoute) -> Array:
+        """Use invariant scalars to gate all directions of a channel equally."""
+        xp = array_api_compat.array_namespace(moments)
+        scalar = moments[:, : self.channels]
+        delta = self._project("moment", scalar, route)
+        parts = [scalar + delta[:, : self.channels]]
+        offset = self.channels
+        for degree, width in enumerate(self.degree_channels[1:], start=1):
+            start, stop = self.degree_offsets[degree : degree + 2]
+            scale = 1 + delta[:, offset : offset + width]
+            block = xp.reshape(
+                moments[:, start:stop], (moments.shape[0], 2 * degree + 1, width)
+            )
+            parts.append(
+                xp.reshape(block * scale[:, None, :], (moments.shape[0], stop - start))
+            )
+            offset += width
+        parts.append(moments[:, self.degree_offsets[-1] :])
+        return xp.concat(parts, axis=1)
 
     # === Descriptor evaluation ===
 
@@ -609,7 +762,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         """
         # === Step 1. Resolve type features and compute precision ===
         if type_embedding is None:
-            type_embedding = self.type_embedding.call()
+            type_embedding = self.effective_type_embedding()
         xp = array_api_compat.array_namespace(graph.edge_vec)
         in_dtype = graph.edge_vec.dtype
         compute_dtype = get_xp_precision(xp, self.precision)
@@ -783,7 +936,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         descriptor, envelope = self.evaluate_graph(
             graph,
             atype_local,
-            self.type_embedding.call(),
+            self.effective_type_embedding(),
             None,
             self.require_charge_spin(charge_spin, nf, graph.edge_vec),
         )
@@ -884,7 +1037,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             atype,
             type_shift,
         )
-        pair_latent = self.pair_film.pair_latent(type_embedding)
+        pair_latent = self.effective_pair_latent(type_embedding)
 
         # === Step 3. Condition the per-node spin ===
         # The mask and the reference magnitude are applied once, so every
@@ -933,14 +1086,18 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             )
 
         # === Step 7. Build calibrated invariant features ===
-        return (
-            self.build_invariant_descriptor(
-                moments,
-                center_type_embedding,
-                divisors,
-            ),
-            envelope[:, None],
+        route = None
+        if "moment" in self.projection_index:
+            route = self._expert_route(atype)
+            moments = self._update_moments(moments, route)
+        descriptor = self.build_invariant_descriptor(
+            moments, center_type_embedding, divisors
         )
+        if "invariant" in self.projection_index:
+            if route is None:
+                route = self._expert_route(atype)
+            descriptor = descriptor + self._project("invariant", descriptor, route)
+        return descriptor, envelope[:, None]
 
     def run_further_blocks(
         self,
@@ -1209,6 +1366,18 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         radial_hidden = self.radial_embedding.call_hidden(radial_basis)
         radial = self.radial_embedding.call_output(radial_hidden)
         pair_index = center_type * (self.ntypes + 1) + neighbor_type
+        if "radial" in self.projection_index:
+            # Keep the layout nonempty for an isolated atom with no edges.
+            device = array_api_compat.device(radial_basis)
+            pad = xp.zeros((1,), dtype=center_type.dtype, device=device)
+            zero = xp.zeros((1, self.n_radial), dtype=radial_basis.dtype, device=device)
+            delta = self._edge_projection(
+                "radial",
+                xp.concat((radial_basis, zero), axis=0),
+                xp.concat((center_type, pad), axis=0),
+                xp.concat((neighbor_type, pad), axis=0),
+            )[:-1]
+            radial = radial + delta
         scale, shift, mixing, spin_scale, spin_shift = self.build_pair_conditioning(
             pair_latent,
             pair_index,
@@ -1654,6 +1823,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 merge_envelope_mass(base_class, self, model_prob)
         for name in (
             "type_embedding",
+            "expert_projections",
+            "expert_router",
             "radial_basis",
             "radial_embedding",
             "radial_mode_head",
@@ -1726,6 +1897,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
             self.spin_mode,
             self.add_chg_spin_ebd,
             self.density_floor,
+            self.moe,
             np.dtype(PRECISION_DICT[self.precision]).name,
         )
 
@@ -1955,7 +2127,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 "invalid output indices "
                 f"{np.array2string(np.flatnonzero(invalid), threshold=16)}"
             )
-        type_table = to_numpy_array(self.type_embedding.call())[: self.ntypes]
+        type_table = to_numpy_array(self.effective_type_embedding())[: self.ntypes]
         target_rms = float(np.sqrt(np.mean(np.square(type_table, dtype=np.float64))))
         if not math.isfinite(target_rms) or target_rms <= 0.0:
             raise ValueError(
@@ -2219,6 +2391,13 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
                 ),
             },
         }
+        if self.moe is not None:
+            data["@version"] = 6
+            data["moe"] = self.moe.copy()
+            data["expert_projections"] = [
+                unit.serialize() for unit in self.expert_projections
+            ]
+            data["@variables"].update(self._task_and_router_variables())
         if self.compress:
             data["compress"] = {
                 "@variables": {
@@ -2244,7 +2423,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         """
         data = data.copy()
         version = data.pop("@version")
-        check_version_compatibility(version, 5, 1)
+        check_version_compatibility(version, 6, 1)
         data.pop("@class")
         data.pop("type")
         # Records of format 2 and earlier hold one block.
@@ -2254,6 +2433,7 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         compression = data.pop("compress", None)
         variables = data.pop("@variables")
         type_embedding = data.pop("type_embedding")
+        projections = data.pop("expert_projections", [])
         radial_basis = data.pop("radial_basis")
         radial_embedding = data.pop("radial_embedding")
         radial_mode_head = data.pop("radial_mode_head")
@@ -2274,6 +2454,13 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         if contact_clamp is not None:
             obj.contact_clamp = ContactClamp.deserialize(contact_clamp)
         obj.type_embedding = SeZMTypeEmbedding.deserialize(type_embedding)
+        if obj.moe is not None:
+            if len(projections) != len(obj.expert_projections):
+                raise ValueError("DPA4C projection count does not match moe.modules")
+            obj.expert_projections = [
+                ExpertFittingNet.deserialize(record) for record in projections
+            ]
+            obj._load_task_and_router(variables)
         obj.radial_basis = RadialBasis.deserialize(radial_basis)
         obj.radial_embedding = SwiGLUMLP.deserialize(radial_embedding)
         obj.radial_mode_head = (

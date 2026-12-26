@@ -12,9 +12,9 @@ with the shared weight :math:`W` of the plain map, the increment
 of the element slot :math:`z` of the row and experts :math:`A_k` mixed by the
 coefficients :math:`c` of a router (see
 :mod:`deepmd.dpmodel.utils.expert_route`). A bias carries the same terms.
-Every term has the layout of the weight of the plain map, so the map keeps
-the symmetry of the plain map for any conditions, and all terms start at
-zero, so a fresh expert map computes the plain map.
+Each increment has the layout of the plain weight, including when stored
+as two low-rank factors. This preserves the symmetry of the plain map.
+All increments start at zero, so a fresh expert map computes the plain map.
 
 The task increment belongs to the model rather than to the map: maps shared
 by the branches of a multi-task model receive the increment of the branch
@@ -66,6 +66,7 @@ MAP_EXPERT_ATTRS: tuple[str, ...] = (
     "element_weight",
     "element_bias",
     "expert_weight",
+    "expert_down",
     "expert_bias",
 )
 
@@ -79,15 +80,16 @@ EXPERT_PARAMETER_NAMES: tuple[str, ...] = (
     *MAP_EXPERT_ATTRS,
     "adam_task_embedding",
     "expert_router",
+    "expert_projections",
 )
 
 
 def is_expert_parameter(name: str) -> bool:
     """Whether a parameter name carries a term that only MoE holds.
 
-    The name of a term is the leaf of its parameter, except for the router,
-    whose own parameters carry names of their own under the segment
-    ``expert_router``.
+    The name of a term is the leaf of its parameter, except for the router
+    and the optional projections, whose parameters live under
+    ``expert_router`` and ``expert_projections``.
 
     Parameters
     ----------
@@ -159,8 +161,9 @@ def chunk_weights(
     list[ChunkWeights]
         The weights of every map.
     """
-    xp = array_api_compat.array_namespace(task[0][0])
-    device = array_api_compat.device(task[0][0])
+    ref = task[0][0] if task[0][0] is not None else chunk_slot
+    xp = array_api_compat.array_namespace(ref)
+    device = array_api_compat.device(ref)
 
     def parameter(value: Any) -> Any:
         return xp_asarray_nodetach(xp, value[...], device=device)
@@ -179,7 +182,7 @@ def chunk_weights(
                 parameter(layer._plain_weight()),
                 task_weight,
                 layer.element_weight,
-                layer.expert_weight,
+                layer.expert_matrix(),
             )
         )
         if layer.has_bias():
@@ -193,9 +196,10 @@ def chunk_weights(
             )
 
     # === Step 2. Shared, task and element terms of every element slot ===
-    table = (joined([t[0] for t in terms], 0) + joined([t[1] for t in terms], 0))[
-        None, :
-    ]
+    table = joined([t[0] for t in terms], 0)
+    if terms[0][1] is not None:
+        table = table + joined([t[1] for t in terms], 0)
+    table = table[None, :]
     by_slot = chunk_slot is not None and terms[0][2] is not None
     if by_slot:
         # Slot 0 adds no increment; the other slots take their own.
@@ -232,8 +236,9 @@ class ExpertWeights:
     MoE weights of a linear map; mixed into the class of the plain map.
 
     The map holds the element increments ``element_weight`` with shape
-    (n_elements, *weight shape) and the experts ``expert_weight`` with shape
+    (n_elements, *weight shape) and the routed matrices with shape
     (n_experts, *weight shape), and their biases when the plain map has one.
+    A factored bank stores ``expert_down @ expert_weight`` per matrix.
     The route of a forward supplies the task increment and, for every chunk
     of rows that share their weights, the element slot and the coefficients
     of the experts. Slot 0 takes no element increment; slot ``z > 0`` takes
@@ -295,8 +300,25 @@ class ExpertWeights:
 
         self.element_weight = zeros(self.n_elements, weight_shape)
         self.element_bias = zeros(self.n_elements, bias_shape)
+        self.expert_down = None
         self.expert_weight = zeros(self.n_experts, weight_shape)
         self.expert_bias = zeros(self.n_experts, bias_shape)
+
+    def init_low_rank(self, rank: int, rng: np.random.Generator) -> None:
+        """Factor the expert bank only. A zero output factor preserves the plain map."""
+        # SO(3) maps keep a separate matrix per degree.
+        *batch, width, out = self.task_shapes()[0]
+        dtype = PRECISION_DICT[self.precision.lower()]
+        self.expert_down = rng.normal(
+            scale=width**-0.5, size=(self.n_experts, *batch, width, rank)
+        ).astype(dtype)
+        self.expert_weight = np.zeros((self.n_experts, *batch, rank, out), dtype=dtype)
+
+    def expert_matrix(self) -> Any:
+        """Reconstruct the routed matrices identically in forward and merge."""
+        if self.expert_down is None:
+            return self.expert_weight
+        return xp_matmul(self.expert_down, self.expert_weight)
 
     # === Plain map ===
 
@@ -442,7 +464,9 @@ class ExpertWeights:
         ) -> tuple[np.ndarray, np.ndarray]:
             """Shared term and kept element increments of a weight or a bias."""
             plain = np.asarray(plain)
-            shared = plain.astype(np.float64) + to_numpy_array(increment)
+            shared = plain.astype(np.float64)
+            if increment is not None:
+                shared = shared + to_numpy_array(increment)
             kept = np.zeros((slots.size, *plain.shape), dtype=np.float64)
             if element is not None:
                 kept = kept + to_numpy_array(element)[slots - 1]
@@ -457,7 +481,7 @@ class ExpertWeights:
             variables[names["weight"]],
             task_weight,
             self.element_weight,
-            self.expert_weight,
+            self.expert_matrix(),
         )
         element_bias = None
         if self.has_bias():
@@ -500,12 +524,7 @@ class ExpertWeights:
         """The expert arrays that the map holds."""
         return {
             name: to_numpy_array(getattr(self, name))
-            for name in (
-                "element_weight",
-                "element_bias",
-                "expert_weight",
-                "expert_bias",
-            )
+            for name in MAP_EXPERT_ATTRS
             if getattr(self, name) is not None
         }
 
@@ -530,7 +549,7 @@ class ExpertWeights:
         obj = super().deserialize({**data, "@class": cls.PLAIN.__name__})
         obj._init_experts(config["n_experts"], config["n_elements"])
         prec = PRECISION_DICT[obj.precision.lower()]
-        for name in obj._expert_variables():
+        for name in MAP_EXPERT_ATTRS:
             if name in variables:
                 setattr(obj, name, np.asarray(variables[name], dtype=prec))
         return obj
@@ -566,7 +585,9 @@ class ExpertContainer:
             elif isinstance(member, NativeOP):
                 maps.append(member)
             else:
-                maps.extend(member)
+                maps.extend(
+                    layer for layer in member if isinstance(layer, ExpertWeights)
+                )
         return maps
 
     def merge_experts(
@@ -601,9 +622,11 @@ class ExpertContainer:
                 count = 1
                 setattr(self, name, member.merge(task[offset], coeff, keep))
             else:
-                count = len(member)
-                for index, increment in enumerate(task[offset : offset + count]):
-                    member[index] = member[index].merge(increment, coeff, keep)
+                count = 0
+                for index, layer in enumerate(member):
+                    if isinstance(layer, ExpertWeights):
+                        member[index] = layer.merge(task[offset + count], coeff, keep)
+                        count += 1
             offset += count
         self.experts = [0, len(keep)] if len(keep) else None
 
@@ -710,6 +733,8 @@ def pair_task_increments(
     list[tuple]
         The increment of every map; the bias is None for a map without one.
     """
+    if not len(weights):
+        return [(None, None)] * len(maps)
     remaining = iter(biases)
     return [
         (weight, next(remaining) if layer.has_bias() else None)

@@ -18,7 +18,6 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
-    xp_uniform,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
@@ -860,24 +859,18 @@ class DPAtomicModel(BaseAtomicModel):
         # === Step 2. Vacuum reference nodes and expert conditions ===
         # Opted-in descriptors evaluate the reference in the same graph call.
         # Legacy descriptors must retain the dense reference used by folding.
-        # The weights of an MoE descriptor follow the frame under a router and
-        # under the merge-aware training (MAT) of a training forward; every
-        # atom is then referenced to an isolated atom of its type in its own
-        # frame.
+        # Only a state-dependent router needs a reference per (frame, type).
         vacuum_ref = self.fitting_net.needs_vacuum_descriptor()
         graph_vacuum = vacuum_ref and self.descriptor.supports_graph_vacuum()
         descriptor_kwargs = {}
-        fitting_kwargs = {}
         reference_index = None
-        training = getattr(self, "training", False)
-        frame_weights = self.descriptor.has_expert_router() or (
-            training and self.descriptor.has_experts()
-        )
-        if frame_weights or (training and self.fitting_net.has_experts()):
-            condition = self.expert_condition(graph, atype, charge_spin, training)
-            if self.fitting_net.has_experts():
-                fitting_kwargs["condition"] = condition
-        if frame_weights:
+        if self.descriptor.expert_router_reads_state():
+            condition = ExpertCondition(
+                node_frame=frame_id_from_n_node(n_node, n_total=n_real),
+                charge_spin=self._frame_charge_spin(
+                    charge_spin, n_node.shape[0], graph.edge_vec
+                ),
+            )
             if vacuum_ref:
                 graph, atype, charge_spin, spin, condition, reference_index = (
                     self.append_frame_vacuum_frames(
@@ -939,7 +932,6 @@ class DPAtomicModel(BaseAtomicModel):
             aparam=aparam_node,
             **vacuum_kwargs,
             **middle_kwargs,
-            **fitting_kwargs,
         )
         # The embeddings are the descriptor and the last hidden activation of
         # the fitting network, which the long-range module does not change.
@@ -966,48 +958,6 @@ class DPAtomicModel(BaseAtomicModel):
                 charge_spin=charge_spin_frame,
             )
         return ret
-
-    def expert_condition(
-        self,
-        graph: "NeighborGraph",
-        atype: Array,
-        charge_spin: Array | None,
-        training: bool,
-    ) -> ExpertCondition:
-        """
-        Conditions of the frames of the real nodes, which the MoE reads.
-
-        A training forward draws one sample per frame, by which the
-        descriptor and the fitting train the same frames merge-aware (MAT),
-        without their element-specific weights.
-
-        Parameters
-        ----------
-        graph
-            Neighbor graph of the real frames.
-        atype
-            Flat node types with shape (N,).
-        charge_spin
-            Charge/spin condition with shape (nf, 2) or (1, 2), or None for
-            the default.
-        training
-            Whether the forward is a training forward.
-
-        Returns
-        -------
-        ExpertCondition
-            The conditions of the real nodes.
-        """
-        from deepmd.dpmodel.utils.neighbor_graph import (
-            frame_id_from_n_node,
-        )
-
-        nf = graph.n_node.shape[0]
-        return ExpertCondition(
-            node_frame=frame_id_from_n_node(graph.n_node, n_total=atype.shape[0]),
-            charge_spin=self._frame_charge_spin(charge_spin, nf, graph.edge_vec),
-            mat_draw=xp_uniform(graph.edge_vec, nf) if training else None,
-        )
 
     def append_frame_vacuum_frames(
         self,
