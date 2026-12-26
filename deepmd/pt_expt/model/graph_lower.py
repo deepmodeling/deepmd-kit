@@ -399,7 +399,7 @@ def resolve_canonical_lower(
         if callable(select):
             engine = select()
             check = engine.check_canonical(
-                model, device=target, as_compressed=as_compressed
+                model, descriptor=descriptor, device=target, as_compressed=as_compressed
             )
             if check.status is CanonicalStatus.REJECTED:
                 return CanonicalRoute(CanonicalStatus.REJECTED, reason=check.reason)

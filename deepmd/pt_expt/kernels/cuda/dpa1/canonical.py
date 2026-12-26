@@ -91,11 +91,12 @@ def op_available() -> bool:
 def check_canonical(
     model: Any,
     *,
+    descriptor: Any,
     device: torch.device | None = None,
     as_compressed: bool = False,
 ) -> CanonicalCheck:
     """Return whether compressed DPA1 uses the compact canonical operators."""
-    del as_compressed
+    del descriptor, as_compressed
     from deepmd.pt_expt.model.graph_lower import (
         CanonicalCheck,
         CanonicalStatus,

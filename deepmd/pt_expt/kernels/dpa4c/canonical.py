@@ -81,7 +81,10 @@ def _canonical_ineligibility(
     # evaluates the analytical pair potential in the same edge scan.
     parts = None if atomic_model is None else atomic_model.fused_decomposition()
     if parts is None or parts[0] is None:
-        return "the model is not one DPA4C energy model"
+        return (
+            "the composition cannot be fused into one DPA4C energy model "
+            "and an optional pair potential"
+        )
     descriptor = parts[0].descriptor
     fitting = parts[0].fitting_net
     from deepmd.pt_expt.descriptor.dpa4c import (
@@ -90,7 +93,7 @@ def _canonical_ineligibility(
 
     if not isinstance(descriptor, DescrptDPA4C):
         return "the descriptor is not DPA4C"
-    if not (as_compressed or bool(getattr(descriptor, "compress", False))):
+    if not (as_compressed or descriptor.compress):
         return "the descriptor is not compressed"
     if getattr(descriptor, "exclude_types", None):
         return "the descriptor excludes type pairs"
@@ -192,6 +195,7 @@ def requires_canonical_compression(
 def check_canonical(
     model: Any,
     *,
+    descriptor: Any,
     device: torch.device | None = None,
     as_compressed: bool = False,
 ) -> CanonicalCheck:
@@ -205,6 +209,8 @@ def check_canonical(
     ----------
     model
         Model to deploy.
+    descriptor
+        Candidate DPA4C term, including a child of a non-fusible composition.
     device
         Explicit target device. ``None`` reads the configured backend device.
     as_compressed
@@ -217,21 +223,10 @@ def check_canonical(
         ``REJECTED`` with a diagnostic when compressed CUDA deployment cannot
         safely fall back, or ``FALLBACK`` otherwise.
     """
-    from deepmd.pt_expt.descriptor.dpa4c import (
-        DescrptDPA4C,
-    )
     from deepmd.pt_expt.model.graph_lower import (
         CanonicalCheck,
         CanonicalStatus,
     )
-
-    atomic_model = getattr(model, "atomic_model", None)
-    parts = None if atomic_model is None else atomic_model.fused_decomposition()
-    if parts is None or parts[0] is None:
-        return CanonicalCheck(CanonicalStatus.FALLBACK)
-    descriptor = parts[0].descriptor
-    if not isinstance(descriptor, DescrptDPA4C):
-        return CanonicalCheck(CanonicalStatus.FALLBACK)
 
     condition = _canonical_ineligibility(
         model, device=device, as_compressed=as_compressed
@@ -241,8 +236,9 @@ def check_canonical(
     if condition is None:
         return CanonicalCheck(CanonicalStatus.SELECTED)
 
-    is_compressed = as_compressed or bool(getattr(descriptor, "compress", False))
-    if is_compressed and requires_canonical_compression(descriptor, device=device):
+    if (as_compressed or descriptor.compress) and requires_canonical_compression(
+        descriptor, device=device
+    ):
         return CanonicalCheck(
             CanonicalStatus.REJECTED,
             (
@@ -993,6 +989,9 @@ def dpa4c_canonical_compress_energy_force(
         owned nodes are the leading ``n_local`` nodes of its single frame, or
         ``None`` for a node set without halo nodes. A descriptor of one block
         takes none.
+    charge_spin
+        Optional per-frame electronic state from the canonical interface.
+        Compressed DPA4C reads the state folded into its tables instead.
 
     Returns
     -------

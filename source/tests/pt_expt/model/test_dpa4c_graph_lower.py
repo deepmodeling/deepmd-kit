@@ -27,6 +27,7 @@ from deepmd.pt_expt.utils.canonical_graph import (
 )
 from deepmd.pt_expt.utils.serialization import (
     _resolve_lower_kind,
+    _select_graph_lower_kind,
     _trace_and_export,
     build_synthetic_graph_inputs,
     compressed_export_unsupported_reason,
@@ -948,6 +949,31 @@ def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     with pytest.raises(ValueError, match=pattern):
         _resolve_lower_kind("model.pt2", {"model": model.serialize()}, "auto")
+
+
+def test_compression_checks_each_term_of_a_linear_model() -> None:
+    """A multi-block term needs a canonical evaluator for the entire composition."""
+    first = _compressed_config(32)
+    second = _compressed_config(32)
+    second["descriptor"]["n_blocks"] = 2
+    config = {
+        "type": "linear_ener",
+        "type_map": first["type_map"],
+        "models": [first, second],
+        "weights": "mean",
+    }
+    model = get_model(config).to("cpu").eval()
+    cuda = torch.device("cuda")
+    reason = compressed_export_unsupported_reason(model, device=cuda)
+    assert reason is not None and "composition cannot be fused" in reason
+    model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
+    data = {"model": model.serialize()}
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        _select_graph_lower_kind(data, allow_canonical=True, device=cuda)
+    assert (
+        _select_graph_lower_kind(data, allow_canonical=True, device=torch.device("cpu"))
+        == "graph"
+    )
 
 
 def test_compression_preflight_checks_canonical_operator_availability(
