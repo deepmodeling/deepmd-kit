@@ -43,6 +43,9 @@ target_link_libraries(deepmd_op_musa PRIVATE "${MUSA_RUNTIME}")
 target_include_directories(deepmd_op_musa PUBLIC "${headers}")
 target_compile_definitions(deepmd_op_musa INTERFACE DP_USE_MUSA=1)
 
+add_executable(test_musa_link EXCLUDE_FROM_ALL test_musa_link.cc)
+target_link_libraries(test_musa_link PRIVATE deepmd_op_musa)
+
 musa_object(test_musa "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/test_musa.mu"
             --cuda-device-only)
 add_custom_target(
@@ -53,6 +56,6 @@ add_custom_target(
     -outputs=test_musa.elf
   COMMAND "${CMAKE_COMMAND}" "-DREADELF=${CMAKE_READELF}" -P
           "${CMAKE_CURRENT_SOURCE_DIR}/check_symbols.cmake"
-  DEPENDS deepmd_op_musa "${CMAKE_CURRENT_BINARY_DIR}/test_musa.o"
+  DEPENDS test_musa_link "${CMAKE_CURRENT_BINARY_DIR}/test_musa.o"
   BYPRODUCTS test_musa.elf
   VERBATIM)
