@@ -331,7 +331,7 @@ def _cpu_tabulate_fusion(
     zeros = torch.zeros(xx.shape, dtype=torch.int64, device=xx.device)
     nspline = tbl.shape[0]
     last_idx = torch.full(xx.shape, nspline - 1, dtype=torch.int64, device=xx.device)
-    first_stride = int((upper - lower) / stride0)
+    first_stride = round((float(upper) - float(lower)) / float(stride0))
     first_stride_value = float(first_stride)
 
     first_idx = torch.floor((xx - lower) / stride0).to(torch.int64)
@@ -348,10 +348,13 @@ def _cpu_tabulate_fusion(
     table_idx = torch.clamp(table_idx, min=0, max=nspline - 1)
 
     table_idx_value = table_idx.to(reference.dtype)
+    last_idx_value = last_idx.to(reference.dtype)
     dx_first = xx - (table_idx_value * stride0 + lower)
     dx_second = xx - ((table_idx_value - first_stride_value) * stride1 + upper)
-    dx_high = table_max - (
-        (last_idx.to(reference.dtype) - first_stride_value) * stride1 + upper
+    dx_high = torch.where(
+        last_idx < first_stride,
+        table_max - (last_idx_value * stride0 + lower),
+        table_max - ((last_idx_value - first_stride_value) * stride1 + upper),
     )
     dx = torch.where(
         xx < lower,
