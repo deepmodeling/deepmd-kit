@@ -259,6 +259,8 @@ def set_dpa4_export_device(model: torch.nn.Module, device: torch.device) -> None
             module._force_block_diag_matmul = device.type != "cpu"
         if hasattr(module, "_force_fused_scatter"):
             module._force_fused_scatter = device.type == "cuda"
+        if hasattr(module, "_force_radial_packed"):
+            module._force_radial_packed = device.type == "cuda"
         if (grid_pair := getattr(module, "_grid_pair_fn", None)) is not None:
             module._grid_pair_fn = partial(grid_pair, target_device=device)
 
