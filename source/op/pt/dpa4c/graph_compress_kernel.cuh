@@ -3024,7 +3024,12 @@ __global__ __launch_bounds__(
     Warps * Split * kWarpSize,
     (slots_types(Fold)
          ? slot_resident_warps<HasModes, windowed<Warps>() ? Warps : 0>()
-         : edge_resident_blocks<Channels, Lmax, HasModes, SpinMode, true>()) /
+         : edge_resident_blocks<Channels,
+                                Lmax,
+                                HasModes,
+                                SpinMode,
+                                true,
+                                Split>()) /
         (Warps * Split)) void edge_backward_kernel(Arguments args) {
   using P = Profile<Channels, Lmax, SpinMode>;
   enter_edge_scan<Channels, Lmax, HasModes, SpinMode, Canonical, true, Fold>(
@@ -3441,7 +3446,21 @@ __global__ __launch_bounds__(
   // With a two-lane group each lane owns up to five virial products. On
   // split rows, selecting both operands of each product costs more than
   // the displacement reload. Keep those products statically indexed.
-  constexpr bool ReuseDisplacement = Split == 1 || EdgeWidth >= 3;
+  // The 128-channel slotted scans also run faster with the reload:
+  // they already keep the gradients of several types live per lane.
+  // On SM 120 with CUDA 13.3, reuse raised the unsplit 8-channel scan
+  // from 80 to 85 registers. That also changed row_split for small
+  // systems. Forcing 80 registers instead spilled on the unsplit path.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && \
+    defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
+  constexpr bool KeepReload =
+      Channels == 8 && Lmax == 2 && !HasModes && SpinMode == 0;
+#else
+  constexpr bool KeepReload = false;
+#endif
+  constexpr bool ReuseDisplacement = !KeepReload &&
+                                     (Split == 1 || EdgeWidth >= 3) &&
+                                     !(SlotScan && Channels == 128);
   const bool assemble = args.force != nullptr;
   float destination_force[ForceSlots] = {};
   float node_virial[VirialSlots] = {};

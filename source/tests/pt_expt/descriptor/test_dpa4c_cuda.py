@@ -2550,8 +2550,8 @@ def test_unsplit_two_lane_virial_matches_the_reference(
     """Check all nine virial components when two lanes share each edge.
 
     At eight channels the lanes accumulate five and four products. Use more
-    than half a wave of resident warps so each row takes one warp and
-    the scan reuses the displacement. Keep the density of the 40-atom case.
+    than half a wave of resident warps so each row takes one warp. Keep the
+    density of the 40-atom case.
     """
     node_count = _unsplit_two_lane_node_count()
     descriptor = _build_descriptor(8)
