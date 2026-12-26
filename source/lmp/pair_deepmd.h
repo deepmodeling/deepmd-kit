@@ -32,7 +32,6 @@ namespace deepmd_compat = deepmd::hpp;
 #include <iostream>
 #include <map>
 
-#include "global_atom_count.h"
 #include "pair_base.h"
 #define FLOAT_PREC double
 
@@ -51,7 +50,6 @@ class PairDeepMD : public PairDeepBaseModel {
 
  protected:
   virtual int model_device() { return get_node_rank(); }
-  GlobalAtomCount global_atoms;
   // The first model of the ensemble, which drives the dynamics, and the
   // others, evaluated at the steps that write the model deviation.
   deepmd_compat::DeepPot deep_pot;

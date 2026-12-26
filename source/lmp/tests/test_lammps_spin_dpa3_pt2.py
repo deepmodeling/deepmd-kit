@@ -211,7 +211,10 @@ def test_pair_deepmd_mpi_dpa3_spin() -> None:
 @pytest.mark.skipif(
     importlib.util.find_spec("mpi4py") is None, reason="mpi4py is not installed"
 )
-def test_pair_deepmd_mpi_dpa3_spin_empty_subdomain() -> None:
+@pytest.mark.parametrize("null_owner", [False, True])
+def test_pair_deepmd_mpi_dpa3_spin_empty_subdomain(
+    tmp_path: Path, null_owner: bool
+) -> None:
     """Spin DPA3 multi-rank with one empty rank.
 
     Elongated x box (30 A) + ``processors 2 1 1`` puts all 4 atoms on
@@ -224,8 +227,24 @@ def test_pair_deepmd_mpi_dpa3_spin_empty_subdomain() -> None:
     uniform aparam, so the empty rank also exercises the phantom-atom aparam
     padding in ``DeepSpinPTExpt`` (PR #5485 review).
     """
-    out_mpi = _run_mpi_subprocess(nprocs=2, data_path=data_file_empty_subdomain)
-    out_ref = _run_mpi_subprocess(nprocs=1, data_path=data_file_empty_subdomain)
+    data = data_file_empty_subdomain
+    args = []
+    if null_owner:
+        # Rank 1 owns a single excluded atom but still forwards real ghosts.
+        # Its communication map excludes that atom before adding phantom rows.
+        data = tmp_path / "excluded.lmp"
+        cell = box.copy()
+        cell[1] = 30
+        write_lmp_data_spin(
+            cell,
+            np.vstack((coord, [16.0, 6.0, 6.0])),
+            np.vstack((spin, np.zeros(3))),
+            np.append(type_NiO, 3),
+            data,
+        )
+        args = ["--pair-coeff", "* * Ni O NULL", "--mass3", "1.0"]
+    out_mpi = _run_mpi_subprocess(nprocs=2, data_path=data, runner_args=args)
+    out_ref = _run_mpi_subprocess(nprocs=1, data_path=data, runner_args=args)
 
     assert out_mpi["pe"] == pytest.approx(out_ref["pe"], rel=1e-10, abs=1e-12)
     np.testing.assert_allclose(out_mpi["forces"], out_ref["forces"], atol=1e-8, rtol=0)

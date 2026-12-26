@@ -355,10 +355,11 @@ class CanonicalStatus(Enum):
 
 
 class CanonicalCheck(NamedTuple):
-    """Selection outcome reported by a descriptor's canonical engine."""
+    """An engine can require its selected route to preserve frozen model state."""
 
     status: CanonicalStatus
     reason: str | None = None
+    required: bool = False
 
 
 @dataclass(frozen=True)
@@ -373,6 +374,7 @@ class CanonicalRoute:
     requires_reciprocal: bool = False
     uses_fitting_routes: bool = False
     runtime_constant_folding: bool = False
+    required: bool = False
 
 
 def resolve_canonical_lower(
@@ -404,40 +406,52 @@ def resolve_canonical_lower(
         Selection status, evaluator name, optional engine module, rejection
         reason, and deployment flags.
     """
-    if not model_exports_graph_lower(model):
+    target = None if device is None else torch.device(device)
+    exportable = model_exports_graph_lower(model)
+    atomic = getattr(model, "atomic_model", None)
+    if atomic is None:
         return CanonicalRoute(CanonicalStatus.FALLBACK)
 
-    target = None if device is None else torch.device(device)
-    parts = model.atomic_model.fused_decomposition()
+    parts = atomic.fused_decomposition() if exportable else None
     if parts is not None and parts[0] is not None:
         descriptors = (parts[0].descriptor,)
     else:
-        # A compressed term can require a specific evaluator even when
-        # the composition itself has no fused decomposition.
+        # A dense-only sibling can prevent graph export without removing
+        # another term's requirement for a canonical evaluator.
         descriptors = (
             term
-            for term in model.atomic_model.modules()
+            for term in atomic.modules()
             if as_compressed or getattr(term, "compress", False)
         )
     for descriptor in descriptors:
         select = getattr(descriptor, "canonical_engine", None)
-        if callable(select):
-            engine = select()
-            check = engine.check_canonical(
-                model, descriptor=descriptor, device=target, as_compressed=as_compressed
-            )
-            if check.status is CanonicalStatus.REJECTED:
-                return CanonicalRoute(CanonicalStatus.REJECTED, reason=check.reason)
-            if check.status is CanonicalStatus.SELECTED:
+        if not callable(select):
+            continue
+        engine = select()
+        check = engine.check_canonical(
+            model, descriptor=descriptor, device=target, as_compressed=as_compressed
+        )
+        if check.status is CanonicalStatus.REJECTED:
+            return CanonicalRoute(CanonicalStatus.REJECTED, reason=check.reason)
+        if check.status is not CanonicalStatus.SELECTED:
+            continue
+        if not exportable:
+            if check.required:
                 return CanonicalRoute(
-                    status=CanonicalStatus.SELECTED,
-                    evaluator=engine.NAME,
-                    engine=engine,
-                    requires_source_csr=bool(engine.requires_source_csr(model)),
-                    requires_reciprocal=bool(engine.requires_reciprocal(model)),
-                    uses_fitting_routes=bool(engine.USES_FITTING_ROUTES),
-                    runtime_constant_folding=bool(engine.RUNTIME_CONSTANT_FOLDING),
+                    CanonicalStatus.REJECTED,
+                    reason=f"Compressed {engine.NAME} requires a graph export interface.",
                 )
+            continue
+        return CanonicalRoute(
+            status=CanonicalStatus.SELECTED,
+            evaluator=engine.NAME,
+            engine=engine,
+            required=check.required,
+            requires_source_csr=bool(engine.requires_source_csr(model)),
+            requires_reciprocal=bool(engine.requires_reciprocal(model)),
+            uses_fitting_routes=bool(engine.USES_FITTING_ROUTES),
+            runtime_constant_folding=bool(engine.RUNTIME_CONSTANT_FOLDING),
+        )
 
     from deepmd.pt_expt.kernels.utils import (
         backend_device_type,
@@ -445,11 +459,12 @@ def resolve_canonical_lower(
 
     target_type = backend_device_type() if target is None else target.type
     if (
-        target_type == "cuda"
-        and bool(model.atomic_model.supports_canonical_graph())
+        exportable
+        and target_type == "cuda"
+        and bool(atomic.supports_canonical_graph())
         and model.get_dim_fparam() == 0
         and model.get_dim_aparam() == 0
-        and not model.atomic_model.required_topologies()
+        and not atomic.required_topologies()
     ):
         return CanonicalRoute(
             status=CanonicalStatus.SELECTED,

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 import re
+from pathlib import (
+    Path,
+)
 from types import (
     SimpleNamespace,
 )
@@ -27,10 +30,13 @@ from deepmd.pt_expt.utils.canonical_graph import (
 )
 from deepmd.pt_expt.utils.serialization import (
     _resolve_lower_kind,
+    _resolve_target_lower_kind,
     _select_graph_lower_kind,
     _trace_and_export,
+    _trace_and_export_impl,
     build_synthetic_graph_inputs,
     compressed_export_unsupported_reason,
+    deserialize_to_file,
 )
 
 #: The compact canonical ABI and the fused spin backward are CUDA-only routes,
@@ -951,9 +957,16 @@ def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
         _resolve_lower_kind("model.pt2", {"model": model.serialize()}, "auto")
 
 
-def test_compression_checks_each_term_of_a_linear_model() -> None:
+@pytest.mark.parametrize("dense", [False, True])
+def test_compression_checks_each_term_of_a_linear_model(dense: bool) -> None:
     """A multi-block term needs a canonical evaluator for the entire composition."""
     first = _compressed_config(32)
+    if dense:
+        from .test_export_with_comm import (
+            _DPA3_CONFIG,
+        )
+
+        first["descriptor"] = _DPA3_CONFIG["descriptor"].copy()
     second = _compressed_config(32)
     second["descriptor"]["n_blocks"] = 2
     config = {
@@ -966,17 +979,22 @@ def test_compression_checks_each_term_of_a_linear_model() -> None:
     cuda = torch.device("cuda")
     reason = compressed_export_unsupported_reason(model, device=cuda)
     assert reason is not None and "composition cannot be fused" in reason
-    model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
+    if dense:
+        model.atomic_model.models[1].descriptor.enable_compression(0.5)
+    else:
+        model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
     data = {"model": model.serialize()}
-    with pytest.raises(ValueError, match=re.escape(reason)):
-        _select_graph_lower_kind(data, allow_canonical=True, device=cuda)
-    assert (
-        _select_graph_lower_kind(data, allow_canonical=True, device=torch.device("cpu"))
-        == "graph"
+    for allow in (True, False):
+        with pytest.raises(ValueError, match=re.escape(reason)):
+            _select_graph_lower_kind(data, allow_canonical=allow, device=cuda)
+    cpu = _select_graph_lower_kind(
+        data, allow_canonical=True, device=torch.device("cpu")
     )
+    assert cpu == (None if dense else "graph")
 
 
 def test_compression_preflight_checks_canonical_operator_availability(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(dpa4c_canonical, "backend_device_type", lambda: "cuda")
@@ -994,8 +1012,27 @@ def test_compression_preflight_checks_canonical_operator_availability(
         "lacks the compact canonical operators"
         in compressed_export_unsupported_reason(model)
     )
+    plain = {"model": model.serialize()}
     model.get_descriptor().enable_compression(0.5)
     assert dpa4c_canonical.canonical_model_eligible(model)
+
+    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
+    data = {"model": model.serialize()}
+    assert _resolve_lower_kind("model.pt2", data, "auto") == "dpa_canonical"
+    with pytest.raises(ValueError, match="requires the compact canonical"):
+        _resolve_target_lower_kind("model.pt2", data, "edge_vec")
+    with pytest.raises(ValueError, match="requires the compact canonical"):
+        deserialize_to_file(
+            str(tmp_path / "model.pt2"),
+            plain,
+            model_json_override=data,
+            lower_kind="graph",
+        )
+    for kind in ("graph", "nlist"):
+        with pytest.raises(ValueError, match="requires the compact canonical"):
+            _trace_and_export_impl(
+                data, lower_kind=kind, target_device=torch.device("cuda")
+            )
 
 
 def test_a_freeze_judges_a_case_embedding_as_the_export_folds_it(

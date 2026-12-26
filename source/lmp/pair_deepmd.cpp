@@ -107,15 +107,6 @@ double PairDeepMD::eval_energy_with_fparam(
     }
   }
 
-  // Owner mapping for message-passing .pt2 models that gather ghost features
-  // through the LAMMPS atom map; unused by other models.
-  std::vector<int> mapping_vec(nall, -1);
-  if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-    for (size_t ii = 0; ii < nall; ++ii) {
-      mapping_vec[ii] = atom->map(atom->tag[ii]);
-    }
-  }
-
   if (do_compute_aparam || do_compute_fparam) {
     prepare_parameter_computes(lmp);
   }
@@ -130,9 +121,8 @@ double PairDeepMD::eval_energy_with_fparam(
     }
 #endif
   }
-  const int ago =
-      global_atoms.update_host(deep_pot, ensemble, atom->natoms, dtype, nlocal,
-                               neighbor->ago, world, comm->nprocs > 1);
+  std::vector<int> mapping;
+  const int ago = host_neighbor_age(ensemble, dtype, mapping);
 
   if (do_ghost) {
     if (!list) {
@@ -142,8 +132,8 @@ double PairDeepMD::eval_energy_with_fparam(
     auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
         comm, error, &world, list);
     lmp_list.set_mask(NEIGHMASK);
-    if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-      lmp_list.set_mapping(mapping_vec.data());
+    if (!mapping.empty()) {
+      lmp_list.set_mapping(mapping.data());
     }
 
     try {
@@ -225,15 +215,6 @@ void PairDeepMD::compute(int eflag, int vflag) {
     }
   }
 
-  // Owner mapping for message-passing .pt2 models that gather ghost features
-  // through the LAMMPS atom map; unused by other models.
-  std::vector<int> mapping_vec(nall, -1);
-  if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-    for (size_t ii = 0; ii < nall; ++ii) {
-      mapping_vec[ii] = atom->map(atom->tag[ii]);
-    }
-  }
-
   if (do_compute_aparam || do_compute_fparam) {
     prepare_parameter_computes(lmp);
   }
@@ -258,18 +239,14 @@ void PairDeepMD::compute(int eflag, int vflag) {
     make_fparam_from_fix(fparam);
   }
 
-  const int ago =
-      global_atoms.update_host(deep_pot, ensemble, atom->natoms, dtype, nlocal,
-                               neighbor->ago, world, comm->nprocs > 1);
-  if (ago == 0) {
-    model_deviation.invalidate_neighbors();
-  }
+  std::vector<int> mapping;
+  const int ago = host_neighbor_age(ensemble, dtype, mapping);
   if (do_ghost) {
     auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
         comm, error, &world, list);
     lmp_list.set_mask(NEIGHMASK);
-    if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-      lmp_list.set_mapping(mapping_vec.data());
+    if (!mapping.empty()) {
+      lmp_list.set_mapping(mapping.data());
     }
     // cvflag_atom is the right flag for the cvatom matrix
     if (!(eflag_atom || cvflag_atom)) {

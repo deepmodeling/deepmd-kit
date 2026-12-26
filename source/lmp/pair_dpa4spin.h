@@ -73,6 +73,7 @@ class PairDPA4Spin : public Pair {
   // serve. The Kokkos variant chains through this method and then adds the
   // requirements of device residency.
   void init_style() override;
+  double memory_usage() override;
   double init_one(int, int) override;
   void compute(int, int) override;
   void* extract(const char*, int&) override;

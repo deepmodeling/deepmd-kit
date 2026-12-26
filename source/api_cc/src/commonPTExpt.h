@@ -56,6 +56,76 @@
 namespace deepmd {
 namespace ptexpt {
 
+// A single external neighbor list selects atoms in input order. Forces and
+// atomic virials include ghost rows for reverse communication, while atomic
+// energy can stop at the owner boundary. Phantom rows precede both layouts.
+struct NlistOutputs {
+  const std::map<std::string, at::Tensor>& values;
+  const std::vector<int>& original;
+  std::size_t nall;
+  std::int64_t phantoms = 0;
+
+  template <typename T>
+  void copy(std::vector<ENERGYTYPE>& energy,
+            std::vector<T>& force,
+            std::vector<T>& virial,
+            std::vector<T>& atom_energy,
+            std::vector<T>& atom_virial,
+            bool atomic,
+            std::vector<T>* magnetic = nullptr) const {
+    // Phantom sites have no interactions but can carry a constant energy bias.
+    if (phantoms) {
+      energy.assign(1, 0);
+    } else {
+      const auto total = values.at("energy_redu").to(at::kCPU, at::kDouble);
+      energy.assign(total.data_ptr<ENERGYTYPE>(),
+                    total.data_ptr<ENERGYTYPE>() + total.numel());
+    }
+    const auto cell = values.at("energy_derv_c_redu")
+                          .to(at::kCPU, c10::CppTypeToScalarType<T>::value)
+                          .contiguous();
+    const T* data = cell.template data_ptr<T>();
+    virial.assign(data, data + cell.numel());
+    copy_rows<3>(force, values.at("energy_derv_r"));
+    if (magnetic) {
+      copy_rows<3>(*magnetic, values.at("energy_derv_r_mag"));
+    }
+    if (atomic) {
+      copy_rows<1>(atom_energy, values.at("energy"));
+      copy_rows<9>(atom_virial, values.at("energy_derv_c"));
+    }
+  }
+
+ private:
+  template <int Width, typename T>
+  void copy_rows(std::vector<T>& out, const at::Tensor& field) const {
+    const auto count = field.numel() / Width - phantoms;
+    if (field.numel() % Width || count < 0 ||
+        static_cast<std::size_t>(count) > original.size()) {
+      throw deepmd_exception(
+          "Invalid atomic output shape for the neighbor list");
+    }
+    if (count == 0) {
+      out.assign(nall * Width, T{});
+      return;
+    }
+    const auto rows = (phantoms ? field.slice(1, phantoms) : field)
+                          .to(at::kCPU, c10::CppTypeToScalarType<T>::value)
+                          .contiguous();
+    const T* src = rows.template data_ptr<T>();
+    if (original.size() == nall) {
+      out.assign(src, src + rows.numel());
+      out.resize(nall * Width, T{});
+      return;
+    }
+    out.assign(nall * Width, T{});
+    for (std::int64_t i = 0; i < count; ++i) {
+      const auto dest = static_cast<std::size_t>(original[i]) * Width;
+      std::copy_n(src + i * Width, Width, out.data() + dest);
+    }
+  }
+};
+
 /// The ``lower_input_kind`` of an archive whose program reads the compact
 /// canonical graph. Its ``canonical_evaluator`` names what evaluates the
 /// model: a fused evaluator identifies its descriptor family, while the

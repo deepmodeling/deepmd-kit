@@ -506,8 +506,16 @@ TYPED_TEST(TestInferDeepPotAPtExpt, cpu_lmp_nlist_atomic) {
   double ener;
   std::vector<VALUETYPE> force_, atom_ener_, atom_vir_, virial;
   std::vector<VALUETYPE> force, atom_ener, atom_vir;
+  ASSERT_GT(nall, nloc);
+  atom_ener_.assign(nall, 1);
   dp.compute(ener, force_, virial, atom_ener_, atom_vir_, coord_cpy, atype_cpy,
              box, nall - nloc, inlist, 0);
+  ASSERT_EQ(atom_ener_.size(), nall);
+  for (int i = nloc; i < nall; ++i) {
+    EXPECT_EQ(atom_ener_[i], 0);
+  }
+  ASSERT_EQ(force_.size(), nall * 3);
+  ASSERT_EQ(atom_vir_.size(), nall * 9);
   _fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
   _fold_back<VALUETYPE>(atom_ener, atom_ener_, mapping, nloc, nall, 1);
   _fold_back<VALUETYPE>(atom_vir, atom_vir_, mapping, nloc, nall, 9);
@@ -530,6 +538,27 @@ TYPED_TEST(TestInferDeepPotAPtExpt, cpu_lmp_nlist_atomic) {
   for (int ii = 0; ii < natoms * 9; ++ii) {
     EXPECT_LT(fabs(atom_vir[ii] - expected_v[ii]), EPSILON);
   }
+
+  // Remove one owner and its images without changing the external list size.
+  for (int i = 0; i < nall; ++i) {
+    if (mapping[i] == 0) {
+      atype_cpy[i] = -1;
+    }
+  }
+  dp.compute(ener, force_, virial, atom_ener_, atom_vir_, coord_cpy, atype_cpy,
+             box, nall - nloc, inlist, 0);
+  ASSERT_EQ(force_.size(), nall * 3);
+  ASSERT_EQ(atom_ener_.size(), nall);
+  ASSERT_EQ(atom_vir_.size(), nall * 9);
+  _fold_back(force, force_, mapping, nloc, nall, 3);
+  _fold_back(atom_ener, atom_ener_, mapping, nloc, nall, 1);
+  _fold_back(atom_vir, atom_vir_, mapping, nloc, nall, 9);
+  dp.compute(ener, force_, virial, atom_ener_, atom_vir_,
+             std::vector<VALUETYPE>(coord.begin() + 3, coord.end()),
+             std::vector<int>(atype.begin() + 1, atype.end()), box);
+  check_removed_atom(force, force_, 3);
+  check_removed_atom(atom_ener, atom_ener_, 1);
+  check_removed_atom(atom_vir, atom_vir_, 9);
 }
 
 TYPED_TEST(TestInferDeepPotAPtExpt, cpu_lmp_nlist_2rc) {

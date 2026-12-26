@@ -554,6 +554,11 @@ void PairDeepBaseModel::write_restart(FILE*) {
   // path.
 }
 
+double PairDeepBaseModel::memory_usage() {
+  return Pair::memory_usage() + global_atoms.memory_usage() +
+         model_deviation.memory_usage();
+}
+
 void PairDeepBaseModel::init_style() {
   model_deviation.invalidate_neighbors();
 #if LAMMPS_VERSION_NUMBER >= 20220324

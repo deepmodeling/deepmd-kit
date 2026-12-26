@@ -10,6 +10,7 @@ import torch
 
 from deepmd.pt_expt.utils.serialization import (
     compressed_export_unsupported_reason,
+    deserialize_export_model,
     deserialize_to_file,
     serialize_from_file,
 )
@@ -143,12 +144,8 @@ def enable_compression(
         warning, for a model that tabulates over an analytically bounded
         domain.
     """
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-
     model_dict = serialize_from_file(input_file)
-    model = BaseModel.deserialize(model_dict["model"])
+    model = deserialize_export_model(model_dict["model"])
     saved_min_nbor_dist, source = _read_saved_min_nbor_dist(model, model_dict)
     if saved_min_nbor_dist is not None and not recompute_min_nbor_dist:
         log.info(

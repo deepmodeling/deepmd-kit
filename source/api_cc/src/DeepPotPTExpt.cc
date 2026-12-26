@@ -973,15 +973,11 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
   // float64 and AOTInductor does not auto-cast.  We only cast outputs back
   // to VALUETYPE at the end.
   auto options = torch::TensorOptions().dtype(torch::kFloat64);
-  torch::ScalarType floatType = torch::kFloat64;
-  if (std::is_same<VALUETYPE, float>::value) {
-    floatType = torch::kFloat32;
-  }
   auto int_option =
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64);
 
   // Select real atoms (filter NULL-type atoms)
-  std::vector<VALUETYPE> dcoord, dforce, aparam_, datom_energy, datom_virial;
+  std::vector<VALUETYPE> dcoord, aparam_;
   std::vector<int> datype, fwd_map, bkw_map;
   int nghost_real, nall_real, nloc_real;
   int nall = natoms;
@@ -1600,78 +1596,9 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
     }
   }
 
-  if (phantom_n > 0) {
-    // Strip the phantom local prefix and zero the empty rank's energy.  The
-    // phantom atoms carry no edges, so their force / per-atom virial are
-    // already zero and the global virial reduces to zero; only the per-type
-    // bias in energy_redu must be cleared so it does not enter the MPI-reduced
-    // total. After stripping, the extended force / atom virial regain their
-    // original (nf, nall_real, ...) extent and the local atom energy becomes
-    // empty, matching the real rank's nloc == 0.
-    output_map["energy_redu"] = torch::zeros_like(output_map["energy_redu"]);
-    output_map["energy_derv_r"] =
-        output_map["energy_derv_r"].slice(1, phantom_n).contiguous();
-    if (atomic) {
-      output_map["energy"] =
-          output_map["energy"].slice(1, phantom_n).contiguous();
-      output_map["energy_derv_c"] =
-          output_map["energy_derv_c"].slice(1, phantom_n).contiguous();
-    }
-  }
-
-  // Extract energy: energy_redu (nf, 1)
-  torch::Tensor flat_energy_ =
-      output_map["energy_redu"].view({-1}).to(torch::kCPU);
-  ener.assign(flat_energy_.data_ptr<ENERGYTYPE>(),
-              flat_energy_.data_ptr<ENERGYTYPE>() + flat_energy_.numel());
-
-  // Extract force: energy_derv_r (nf, nall, 1, 3) -> squeeze dim -2 -> (nf,
-  // nall, 3)
-  torch::Tensor force_tensor =
-      output_map["energy_derv_r"].squeeze(-2).view({-1}).to(floatType);
-  torch::Tensor cpu_force_ = force_tensor.to(torch::kCPU);
-  dforce.assign(cpu_force_.data_ptr<VALUETYPE>(),
-                cpu_force_.data_ptr<VALUETYPE>() + cpu_force_.numel());
-
-  // Extract virial: energy_derv_c_redu (nf, 1, 9) -> squeeze dim -2 -> (nf, 9)
-  torch::Tensor virial_tensor =
-      output_map["energy_derv_c_redu"].squeeze(-2).view({-1}).to(floatType);
-  torch::Tensor cpu_virial_ = virial_tensor.to(torch::kCPU);
-  virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
-                cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
-
-  // bkw map: map force from real atoms back to full atom list (including
-  // NULL-type)
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
-                        nall_real);
-
-  if (atomic) {
-    // Extract atom_energy: energy (nf, nloc, 1)
-    torch::Tensor atom_energy_tensor =
-        output_map["energy"].view({-1}).to(floatType);
-    torch::Tensor cpu_atom_energy_ = atom_energy_tensor.to(torch::kCPU);
-    datom_energy.resize(nall_real, 0.0);
-    datom_energy.assign(
-        cpu_atom_energy_.data_ptr<VALUETYPE>(),
-        cpu_atom_energy_.data_ptr<VALUETYPE>() + cpu_atom_energy_.numel());
-
-    // Extract atom_virial: energy_derv_c (nf, nall, 1, 9) -> squeeze dim -2 ->
-    // (nf, nall, 9)
-    torch::Tensor atom_virial_tensor =
-        output_map["energy_derv_c"].squeeze(-2).view({-1}).to(floatType);
-    torch::Tensor cpu_atom_virial_ = atom_virial_tensor.to(torch::kCPU);
-    datom_virial.assign(
-        cpu_atom_virial_.data_ptr<VALUETYPE>(),
-        cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
-
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
-    atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
-    select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
-                          fwd_map.size(), nall_real);
-    select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,
-                          fwd_map.size(), nall_real);
-  }
+  const ptexpt::NlistOutputs outputs{output_map, bkw_map, fwd_map.size(),
+                                     phantom_n};
+  outputs.copy(ener, force, virial, atom_energy, atom_virial, atomic);
 }
 
 template void DeepPotPTExpt::compute<double, std::vector<ENERGYTYPE>>(

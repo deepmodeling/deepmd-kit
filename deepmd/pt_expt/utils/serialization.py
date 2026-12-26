@@ -1980,6 +1980,42 @@ def _fold_case_embeddings(model: torch.nn.Module) -> None:
             )
 
 
+def deserialize_export_model(record: dict) -> torch.nn.Module:
+    """Restore the PyTorch model used for deployment checks and tracing."""
+    if _spin_scheme(record.get("type")) == "deepspin":
+        from deepmd.pt_expt.model.spin_model import (
+            SpinModel,
+        )
+
+        return SpinModel.deserialize(record)
+
+    from deepmd.pt_expt.model.model import (
+        BaseModel,
+    )
+
+    return BaseModel.deserialize(record)
+
+
+def _canonical_export_route(
+    model: torch.nn.Module,
+    *,
+    allow_canonical: bool,
+    device: torch.device | None = None,
+) -> CanonicalRoute | None:
+    """Check the same deployment constraints for automatic and explicit lowers."""
+    route = resolve_canonical_lower(model, device=device)
+    if route.status is CanonicalStatus.REJECTED:
+        raise ValueError(route.reason)
+    if route.required and not allow_canonical:
+        raise ValueError(
+            f"This compressed {route.evaluator} model requires the compact canonical "
+            "lower. Use automatic selection with .pt2 or freeze without compression."
+        )
+    if allow_canonical and route.status is CanonicalStatus.SELECTED:
+        return route
+    return None
+
+
 def _select_graph_lower_kind(
     data: dict,
     *,
@@ -2008,25 +2044,20 @@ def _select_graph_lower_kind(
         lower.
     """
     import deepmd.pt_expt.utils.env as _env
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
 
     target = _env.DEVICE if device is None else torch.device(device)
     levels = _export_kernel_levels(data["model"], aoti=True, graph=True)
     with _kernel_levels(levels), _dpa4_kernel_levels_for_target(data["model"], target):
-        model = BaseModel.deserialize(data["model"])
+        model = deserialize_export_model(data["model"])
         _fold_case_embeddings(model)
         model.eval()
-        if not (model_exports_graph_lower(model) and _supports_graph_export(model)):
-            return None
-        if allow_canonical:
-            route = resolve_canonical_lower(model, device=device)
-            if route.status is CanonicalStatus.REJECTED:
-                raise ValueError(route.reason)
-            if route.status is CanonicalStatus.SELECTED:
-                return CANONICAL_LOWER_KIND
-        return "graph"
+        graph = model_exports_graph_lower(model) and _supports_graph_export(model)
+        route = _canonical_export_route(
+            model, allow_canonical=allow_canonical and graph, device=device
+        )
+        if route is not None:
+            return CANONICAL_LOWER_KIND
+        return "graph" if graph else None
 
 
 def compressed_export_unsupported_reason(
@@ -2053,11 +2084,7 @@ def compressed_export_unsupported_reason(
         Diagnostic of the refusal, or ``None`` when the compressed archive
         deploys on the target.
     """
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-
-    copy = BaseModel.deserialize(model.serialize())
+    copy = deserialize_export_model(model.serialize())
     _fold_case_embeddings(copy)
     copy.eval()
     route = resolve_canonical_lower(copy, device=device, as_compressed=True)
@@ -2180,6 +2207,15 @@ def deserialize_to_file(
         Ordered method citation keys embedded in the exported artifact.
     """
     lower_kind = _resolve_target_lower_kind(model_file, data, lower_kind)
+    # A portable snapshot may carry compressed tables absent from the
+    # traced model. Its required evaluator applies to the archive as well.
+    if model_json_override is not None and any(
+        component.get("@class") == "Descriptor" and "compress" in component
+        for component in _serialized_components(model_json_override["model"])
+    ):
+        _select_graph_lower_kind(
+            model_json_override, allow_canonical=lower_kind == CANONICAL_LOWER_KIND
+        )
     descriptors = dict.fromkeys(
         component["type"]
         for component in _serialized_components(data["model"])
@@ -2402,6 +2438,9 @@ def _validate_graph_export(
         Resolved compact canonical route for ``CANONICAL_LOWER_KIND``, or
         ``None`` for ``"graph"`` and ``"nlist"``.
     """
+    route = _canonical_export_route(
+        model, allow_canonical=lower_kind == CANONICAL_LOWER_KIND, device=target_device
+    )
     if lower_kind not in ("graph", CANONICAL_LOWER_KIND):
         return None
     if is_spin and not is_native_spin:
@@ -2438,10 +2477,7 @@ def _validate_graph_export(
         raise NotImplementedError(
             f"{type(model).__name__} has no compact canonical export interface"
         )
-    route = resolve_canonical_lower(model, device=target_device)
-    if route.status is CanonicalStatus.REJECTED:
-        raise ValueError(route.reason)
-    if route.status is not CanonicalStatus.SELECTED:
+    if route is None:
         raise NotImplementedError(
             "compact canonical export requires an eligible compressed DPA1 "
             "or DPA4C energy model, or a graph-lower energy model whose "
@@ -2498,38 +2534,14 @@ def _trace_and_export_impl(
         The traced program, its deployment metadata and optional CUDA compiler policy.
     """
     import deepmd.pt_expt.utils.env as _env
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
 
-    # Detect spin model. Two schemes share the ``is_spin`` gate below (both
-    # need the spin-only metadata fields — ``ntypes_spin``/``use_spin`` —
-    # and the nlist-lower spin ABI probes), but only the NATIVE scheme
-    # (``native_spin``, ``NativeSpinEnergyModel``)
-    # rides the graph lower: the virtual-atom scheme (``spin_ener``,
-    # ``SpinModel``) doubles the atom count and has no graph-lower
-    # implementation. ``is_native_spin`` distinguishes them at every seam
-    # below (model rebuild, graph rejection, graph sample-input/dynamic-shape
-    # ABI, trace call site).
     spin_scheme = _spin_scheme(data["model"].get("type"))
     is_native_spin = spin_scheme == "native"
     is_spin = spin_scheme is not None
 
-    # 1. Deserialize model on CPU for make_fx tracing.
-    # make_fx with _allow_non_fake_inputs=True keeps real model parameters;
-    # on CUDA the autograd engine requires CUDA streams for those real
-    # tensors during torch.autograd.grad, but proxy-tensor dispatch doesn't
-    # set streams up → assertion failure.  Tracing on CPU avoids this.
-    if is_spin and not is_native_spin:
-        from deepmd.pt_expt.model.spin_model import (
-            SpinModel,
-        )
-
-        model = SpinModel.deserialize(data["model"])
-    else:
-        # Registry-dispatched (incl. native spin, type "native_spin"): the
-        # pt_expt BaseModel registry returns this backend's torch class.
-        model = BaseModel.deserialize(data["model"])
+    # Geometry derivatives are traced with real parameters and fake inputs
+    # on the CPU to keep accelerator streams out of the symbolic graph.
+    model = deserialize_export_model(data["model"])
     if (
         lower_kind == "nlist"
         and model_uses_graph_lower(model)
@@ -3235,11 +3247,7 @@ def _charge_state_descriptor(data: dict, metadata: dict) -> Any | None:
     if not metadata["has_chg_spin_ebd"] or metadata["dim_chg_spin"] != 0:
         return None
 
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-
-    model = BaseModel.deserialize(data["model"])
+    model = deserialize_export_model(data["model"])
     # A bridged composition carries its charge state in its learned part.
     parts = model.atomic_model.fused_decomposition()
     descriptor = None if parts is None else parts[0].descriptor
@@ -3280,11 +3288,7 @@ def _charge_state_long_range(data: dict, metadata: dict) -> Any | None:
     if not metadata.get("topologies"):
         return None
 
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-
-    model = BaseModel.deserialize(data["model"])
+    model = deserialize_export_model(data["model"])
     parts = model.atomic_model.fused_decomposition()
     long_range = None if parts is None else parts[0].long_range
     if long_range is None or not long_range.charge_state_constants():

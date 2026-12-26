@@ -395,6 +395,9 @@ TYPED_TEST(TestInferDeepSpinDpaPtExptNopbc, cpu_lmp_nlist_atomic) {
   for (int ii = 0; ii < natoms * 9; ++ii) {
     EXPECT_LT(fabs(atom_vir[ii] - expected_atom_v[ii]), EPSILON);
   }
+
+  check_filtered_spin_rows(dp, coord, spin, atype, inlist, force, force_mag,
+                           atom_ener, atom_vir);
 }
 
 TYPED_TEST(TestInferDeepSpinDpaPtExptNopbc, cpu_lmp_nlist_oversized) {

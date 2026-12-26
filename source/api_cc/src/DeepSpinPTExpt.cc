@@ -493,16 +493,11 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
   }
   int natoms = atype.size();
   auto options = torch::TensorOptions().dtype(torch::kFloat64);
-  torch::ScalarType floatType = torch::kFloat64;
-  if (std::is_same<VALUETYPE, float>::value) {
-    floatType = torch::kFloat32;
-  }
   auto int_option =
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64);
 
   // Select real atoms (filter NULL-type atoms)
-  std::vector<VALUETYPE> dcoord, dforce, dforce_mag, aparam_, datom_energy,
-      datom_virial;
+  std::vector<VALUETYPE> dcoord, aparam_;
   std::vector<int> datype, fwd_map, bkw_map;
   int nghost_real, nall_real, nloc_real;
   int nall = natoms;
@@ -510,27 +505,10 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
   int nloc = nall_real - nghost_real;
-  int nframes = 1;
 
-  // Phantom-atom padding for the empty-subdomain corner case
-  // (``nloc_real == 0``).  Multi-rank spin MD can land a rank with zero
-  // real local atoms when atoms migrate to other subdomains.  The
-  // with-comm AOTI artifact, traced with ``nloc_min=1`` and lowered by
-  // inductor with an even stricter ``nloc >= 2`` runtime-check
-  // (silently bypassed because ``AOTI_RUNTIME_CHECK_INPUTS`` is unset by
-  // default), then SIGFPEs at runtime with an "integer divide by zero"
-  // inside inductor-generated shape arithmetic that uses ``nloc`` as a
-  // divisor.  The failure is intermittent because inductor re-codegens
-  // across runs and only some compiles emit the offending divide.
-  //
-  // Fix: prepend two phantom atoms with no neighbours so the AOTI graph
-  // runs with ``nloc == 2``.  The phantoms have an empty nlist row and
-  // therefore contribute zero atomic energy / force / virial, preserving
-  // the physically-correct "this rank has no real atoms" semantics.
-  // ``nlocal`` in the comm tensors is set to ``2`` so border_op writes
-  // received ghost features past the phantom slots; outputs are stripped
-  // of the phantom prefix before being scattered back to LAMMPS atoms
-  // via ``select_map``.
+  // Two isolated local slots keep the exported graph valid on a ghost-only
+  // rank. Communication addresses include the prefix, the physical map does
+  // not.
   const int phantom_n = (nloc_real == 0 && nall_real > 0) ? 2 : 0;
   if (phantom_n > 0) {
     dcoord.insert(dcoord.begin(), static_cast<size_t>(phantom_n) * 3,
@@ -782,7 +760,7 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
   std::vector<int*> remapped_sendlist_ptrs;
   std::vector<int> remapped_sendnum, remapped_recvnum;
   if (use_with_comm) {
-    bool has_null_atoms = (nall_real < nall);
+    const bool has_null_atoms = bkw_map.size() != fwd_map.size();
     std::vector<at::Tensor> comm_tensors;
     if (phantom_n > 0) {
       // Empty subdomain: the phantom prefix shifts every node index by
@@ -907,103 +885,10 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
   std::map<std::string, torch::Tensor> output_map;
   extract_outputs(output_map, flat_outputs);
 
-  // Extract energy
-  torch::Tensor flat_energy_ =
-      output_map["energy_redu"].view({-1}).to(torch::kCPU);
-  ener.assign(flat_energy_.data_ptr<ENERGYTYPE>(),
-              flat_energy_.data_ptr<ENERGYTYPE>() + flat_energy_.numel());
-
-  // Zero the reduced energy on an empty rank.  Phantoms have constant
-  // atomic outputs (per-type bias + zero-neighbour MLP) that flow into
-  // ``energy_redu`` -- and on the spin path the SpinModel doubles atoms
-  // so the bias contribution appears for both real and spin phantom
-  // halves; subtracting only the real-half exposed by
-  // ``output_map["energy"]`` after the ``[:, :nloc]`` slice leaves the
-  // spin-half leaking into the MPI-reduced LAMMPS total.  The physical
-  // contribution of a rank with no real local atoms is zero by
-  // definition, so just clear ``ener`` directly.
-  //
-  // Forces, force_mag, and virial are unaffected because phantom atomic
-  // outputs are coord-independent (no neighbours) so their derivatives
-  // are zero -- no analogous correction is needed.
-  if (phantom_n > 0) {
-    std::fill(ener.begin(), ener.end(), static_cast<ENERGYTYPE>(0));
-  }
-
-  // Extract force: energy_derv_r (nf, nall, 1, 3) -> (nf, nall, 3)
-  torch::Tensor force_tensor =
-      output_map["energy_derv_r"].squeeze(-2).view({-1}).to(floatType);
-  torch::Tensor cpu_force_ = force_tensor.to(torch::kCPU);
-  dforce.assign(cpu_force_.data_ptr<VALUETYPE>(),
-                cpu_force_.data_ptr<VALUETYPE>() + cpu_force_.numel());
-
-  // Extract force_mag: energy_derv_r_mag (nf, nall, 1, 3) -> (nf, nall, 3)
-  torch::Tensor force_mag_tensor =
-      output_map["energy_derv_r_mag"].squeeze(-2).view({-1}).to(floatType);
-  torch::Tensor cpu_force_mag_ = force_mag_tensor.to(torch::kCPU);
-  dforce_mag.assign(
-      cpu_force_mag_.data_ptr<VALUETYPE>(),
-      cpu_force_mag_.data_ptr<VALUETYPE>() + cpu_force_mag_.numel());
-
-  // Extract virial
-  torch::Tensor virial_tensor =
-      output_map["energy_derv_c_redu"].squeeze(-2).view({-1}).to(floatType);
-  torch::Tensor cpu_virial_ = virial_tensor.to(torch::kCPU);
-  virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
-                cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
-
-  // Strip the phantom prefix (see phantom-atom padding comment near
-  // ``select_real_atoms_coord``) so the ``bkw_map`` lookup below sees
-  // only the real / ghost atoms it was built for.  The phantom slots
-  // carry zero forces because their nlist rows were all -1 — they
-  // produce no neighbour contributions, so dropping them is exact.
-  if (phantom_n > 0) {
-    dforce.erase(dforce.begin(), dforce.begin() + phantom_n * 3);
-    dforce_mag.erase(dforce_mag.begin(), dforce_mag.begin() + phantom_n * 3);
-    nall_real -= phantom_n;
-  }
-
-  // bkw map: map force from real atoms back to full atom list
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  force_mag.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
-                        nall_real);
-  select_map<VALUETYPE>(force_mag, dforce_mag, bkw_map, 3, nframes,
-                        fwd_map.size(), nall_real);
-
-  if (atomic) {
-    torch::Tensor atom_energy_tensor =
-        output_map["energy"].view({-1}).to(floatType);
-    torch::Tensor cpu_atom_energy_ = atom_energy_tensor.to(torch::kCPU);
-    datom_energy.resize(nall_real, 0.0);
-    datom_energy.assign(
-        cpu_atom_energy_.data_ptr<VALUETYPE>(),
-        cpu_atom_energy_.data_ptr<VALUETYPE>() + cpu_atom_energy_.numel());
-
-    torch::Tensor atom_virial_tensor =
-        output_map["energy_derv_c"].squeeze(-2).view({-1}).to(floatType);
-    torch::Tensor cpu_atom_virial_ = atom_virial_tensor.to(torch::kCPU);
-    datom_virial.assign(
-        cpu_atom_virial_.data_ptr<VALUETYPE>(),
-        cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
-
-    // Strip the phantom prefix from atomic outputs as well (see force
-    // block above).  Phantom slots carry zero atomic energy / virial
-    // because their nlist rows were all -1.
-    if (phantom_n > 0) {
-      datom_energy.erase(datom_energy.begin(),
-                         datom_energy.begin() + phantom_n);
-      datom_virial.erase(datom_virial.begin(),
-                         datom_virial.begin() + phantom_n * 9);
-    }
-
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
-    atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
-    select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
-                          fwd_map.size(), nall_real);
-    select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,
-                          fwd_map.size(), nall_real);
-  }
+  const ptexpt::NlistOutputs outputs{output_map, bkw_map, fwd_map.size(),
+                                     phantom_n};
+  outputs.copy(ener, force, virial, atom_energy, atom_virial, atomic,
+               &force_mag);
 }
 
 template void DeepSpinPTExpt::compute<double, std::vector<ENERGYTYPE>>(

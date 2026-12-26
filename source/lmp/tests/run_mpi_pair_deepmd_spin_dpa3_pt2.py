@@ -1,14 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Multi-rank LAMMPS driver for the DPA3 spin GNN .pt2 fixture.
 
-Mirrors ``run_mpi_pair_deepmd_dpa3_pt2.py`` but for spin models:
-``atom_style spin`` / ``pair_style deepspin`` and gathers the
-per-atom magnetic force ``fm`` in addition to the normal force and
-per-atom virial. The DPA3 spin .pt2 with ``use_loc_mapping=False``
-carries a with-comm AOTI artifact (Phase 3 dual-artifact layout); the
-C++ ``DeepSpinPTExpt`` (Phase 4c) routes to it when LAMMPS reports
-nswap > 0 (multi-rank), driving MPI ghost-atom exchange via
-``deepmd_export::border_op``.
+The DPA3 spin model with ``use_loc_mapping=False`` exchanges ghost features
+through the with-comm program on multiple ranks. The single-rank calculation
+uses local owner indices.
 
 Rank 0 writes potential energy + per-atom forces (3 cols) +
 per-atom force_mag (3 cols) + per-atom virial (9 cols, from
@@ -25,7 +20,7 @@ import argparse
 
 import numpy as np
 from lammps import (
-    PyLammps,
+    lammps,
 )
 from mpi4py import (
     MPI,
@@ -86,54 +81,49 @@ parser.add_argument(
 )
 args = parser.parse_args()
 
-lammps = PyLammps()
-lammps.processors(args.processors)
-lammps.units("metal")
-lammps.boundary("p p p")
-lammps.atom_style("spin")
+lmp = lammps(comm=comm)
+commands = lmp.cmd
+commands.processors(args.processors)
+commands.units("metal")
+commands.boundary("p p p")
+commands.atom_style("spin")
 if not args.no_atom_map:
-    lammps.atom_modify("map yes")
-lammps.neighbor("2.0 bin")
-lammps.neigh_modify("every 10 delay 0 check no")
-lammps.read_data(args.DATAFILE)
-lammps.mass("1 58")
-lammps.mass("2 16")
+    commands.atom_modify("map yes")
+commands.neighbor("2.0 bin")
+commands.neigh_modify("every 10 delay 0 check no")
+commands.read_data(args.DATAFILE)
+commands.mass("1 58")
+commands.mass("2 16")
 if args.mass3 is not None:
     # NULL-type fixture: third LAMMPS type maps to deepmd atype=-1
     # via pair_coeff and is filtered before model evaluation. Mass
     # is physically irrelevant.
-    lammps.mass(f"3 {args.mass3}")
-lammps.timestep(0.0005)
-lammps.fix("1 all nve")
+    commands.mass(f"3 {args.mass3}")
+commands.timestep(0.0005)
+commands.fix("1 all nve")
 
-# The DPA3 spin fixture is built with numb_aparam=1, so supply a uniform
-# atom parameter. This exercises the aparam path in DeepSpinPTExpt, including
-# the empty-subdomain phantom-atom aparam padding; a uniform value keeps the
-# per-rank results self-consistent (real atoms get the same aparam regardless
-# of the processor grid).
-lammps.pair_style(f"deepspin {args.PB_FILE} aparam 1.0")
-lammps.pair_coeff(args.pair_coeff)
-lammps.compute("virial all centroid/stress/atom NULL pair")
-# Per-atom magnetic force components. LAMMPS does not expose ``fm``
-# through the legacy ``extract``/``gather_atoms`` registry, so we go
-# via ``compute property/atom fmx fmy fmz`` + ``gather`` to obtain a
-# global, id-ordered (nlocal+nghost reduced) array on every rank.
-lammps.compute("fmprop all property/atom fmx fmy fmz")
-lammps.run(0)
+# A uniform atomic parameter also exercises padding on an empty domain.
+commands.pair_style(f"deepspin {args.PB_FILE} aparam 1.0")
+commands.pair_coeff(args.pair_coeff)
+commands.compute("virial all centroid/stress/atom NULL pair")
+# The magnetic field is exposed through a per-atom compute.
+commands.compute("fmprop all property/atom fmx fmy fmz")
+commands.run(0)
 
 if args.nsteps > 0:
-    lammps.run(args.nsteps)
+    commands.run(args.nsteps)
 
 # All per-atom data goes through the LAMMPS global gather API.
 # ``c_fmprop`` is the compute defined above (fmx/fmy/fmz columns).
-forces_global = lammps.lmp.gather_atoms("f", 1, 3)
-ids_global = lammps.lmp.gather_atoms("id", 0, 1)
-virial_global = lammps.lmp.gather("c_virial", 1, 9)
-fm_global = lammps.lmp.gather("c_fmprop", 1, 3)
+forces_global = lmp.gather_atoms("f", 1, 3)
+ids_global = lmp.gather_atoms("id", 0, 1)
+virial_global = lmp.gather("c_virial", 1, 9)
+fm_global = lmp.gather("c_fmprop", 1, 3)
 
+pe_global = lmp.get_thermo("pe")
+natoms = lmp.get_natoms()
+lmp.close()
 if rank == 0:
-    pe_global = lammps.eval("pe")
-    natoms = lammps.atoms.natoms
     forces = np.array(forces_global, dtype=np.float64).reshape(natoms, 3)
     fm = np.array(fm_global, dtype=np.float64).reshape(natoms, 3)
     virials = np.array(virial_global, dtype=np.float64).reshape(natoms, 9)
@@ -148,14 +138,3 @@ if rank == 0:
         for fi, fmi, vi in zip(forces, fm, virials, strict=True):
             row = np.concatenate([fi, fmi, vi])
             f.write(" ".join(f"{v:.16e}" for v in row) + "\n")
-
-# Tear down the LAMMPS instance *before* ``MPI.Finalize()`` so its
-# destructor's MPI calls (fix/compute cleanup, timing reductions inside
-# ``Finish::end``, the deep-spin pair-style destructor chain, etc.) run
-# while the communicator is still valid.  Without this, Python keeps
-# ``lammps`` alive past ``MPI.Finalize()`` and only releases it during
-# interpreter shutdown — and the empty-subdomain rank then hits an
-# MPI-after-Finalize call which crashes with SIGFPE on some CUDA CI
-# runners (intermittent; not reproducible on V100).
-del lammps
-MPI.Finalize()

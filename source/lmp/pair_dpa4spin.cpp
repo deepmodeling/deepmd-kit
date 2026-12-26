@@ -123,6 +123,11 @@ int PairDPA4Spin::get_node_rank() const {
 #endif
 }
 
+double PairDPA4Spin::memory_usage() {
+  return Pair::memory_usage() + global_atoms.memory_usage() +
+         model_deviation.memory_usage() + sizeof(int) * type_idx_map.capacity();
+}
+
 void PairDPA4Spin::allocate() {
   allocated = 1;
   const int ntypes = atom->ntypes;
@@ -495,9 +500,14 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   for (int ii = 0; ii < nall; ++ii) {
     dtype[ii] = type_idx_map[type[ii] - 1];
   }
+  std::vector<int> mapping;
+  BrickNeighborList::map_owners(atom, comm, mapping);
+  if (!mapping.empty()) {
+    lmp_list.set_mapping(mapping.data());
+  }
   const int ago =
       global_atoms.update_host(deep_spin, ensemble, atom->natoms, dtype, nlocal,
-                               neighbor->ago, world, comm->nprocs > 1);
+                               neighbor->ago, world, comm->nprocs > 1, mapping);
   if (ago == 0) {
     model_deviation.invalidate_neighbors();
   }
@@ -541,17 +551,6 @@ void PairDPA4Spin::compute(int eflag, int vflag) {
   dbox[3] = domain->h[5] / dist_unit_cvt_factor;  // yx
 
   lmp_list.set_mask(NEIGHMASK);
-  // A single rank folds every ghost onto the local atom that owns it, an
-  // ownership the atom map resolves. Domain decomposition gives each ghost a
-  // node of its own and needs no such map.
-  std::vector<int> mapping;
-  if (comm->nprocs == 1) {
-    mapping.resize(nall);
-    for (int ii = 0; ii < nall; ++ii) {
-      mapping[ii] = atom->map(atom->tag[ii]);
-    }
-    lmp_list.set_mapping(mapping.data());
-  }
 
   // === Step 2. Evaluate the model ===
   // LAMMPS resets ago to zero on every neighbor-list rebuild, which is when

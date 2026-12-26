@@ -733,17 +733,14 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
   const auto f64_options = torch::TensorOptions().dtype(torch::kFloat64);
   const auto int_option =
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64);
-  const torch::ScalarType float_type =
-      std::is_same<VALUETYPE, float>::value ? torch::kFloat32 : torch::kFloat64;
   const int nall = static_cast<int>(atype.size());
   const int nframes = 1;
   validate_cartesian_input(coord, atype.size(), "coord");
   validate_cartesian_input(spin, atype.size(), "spin");
 
   // Drop the atoms whose LAMMPS type maps to NULL: the model never sees them,
-  // and select_map scatters the results back onto the full atom list.
-  std::vector<VALUETYPE> dcoord, dforce, dforce_mag, aparam_real, datom_energy,
-      datom_virial;
+  // the output mapping restores their zero rows in the full atom list.
+  std::vector<VALUETYPE> dcoord, aparam_real;
   std::vector<int> datype, fwd_map, bkw_map;
   int nghost_real, nall_real, nloc_real;
   select_real_atoms_coord(dcoord, datype, aparam_real, nghost_real, fwd_map,
@@ -877,63 +874,9 @@ void NativeSpinPTExpt::compute(ENERGYVTYPE& ener,
                                                    atomic);
   }
 
-  const torch::Tensor cpu_energy =
-      output_map["energy_redu"].view({-1}).to(torch::kCPU, torch::kFloat64);
-  ener.assign(cpu_energy.data_ptr<ENERGYTYPE>(),
-              cpu_energy.data_ptr<ENERGYTYPE>() + cpu_energy.numel());
-
-  const torch::Tensor cpu_force = output_map["energy_derv_r"]
-                                      .squeeze(-2)
-                                      .view({-1})
-                                      .to(float_type)
-                                      .to(torch::kCPU);
-  dforce.assign(cpu_force.data_ptr<VALUETYPE>(),
-                cpu_force.data_ptr<VALUETYPE>() + cpu_force.numel());
-  const torch::Tensor cpu_force_mag = output_map["energy_derv_r_mag"]
-                                          .squeeze(-2)
-                                          .view({-1})
-                                          .to(float_type)
-                                          .to(torch::kCPU);
-  dforce_mag.assign(
-      cpu_force_mag.data_ptr<VALUETYPE>(),
-      cpu_force_mag.data_ptr<VALUETYPE>() + cpu_force_mag.numel());
-  const torch::Tensor cpu_virial = output_map["energy_derv_c_redu"]
-                                       .squeeze(-2)
-                                       .view({-1})
-                                       .to(float_type)
-                                       .to(torch::kCPU);
-  virial.assign(cpu_virial.data_ptr<VALUETYPE>(),
-                cpu_virial.data_ptr<VALUETYPE>() + cpu_virial.numel());
-
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  force_mag.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
-                        nall_real);
-  select_map<VALUETYPE>(force_mag, dforce_mag, bkw_map, 3, nframes,
-                        fwd_map.size(), nall_real);
-
-  if (atomic) {
-    const torch::Tensor cpu_atom_energy =
-        output_map["energy"].view({-1}).to(float_type).to(torch::kCPU);
-    datom_energy.assign(
-        cpu_atom_energy.data_ptr<VALUETYPE>(),
-        cpu_atom_energy.data_ptr<VALUETYPE>() + cpu_atom_energy.numel());
-    const torch::Tensor cpu_atom_virial = output_map["energy_derv_c"]
-                                              .squeeze(-2)
-                                              .view({-1})
-                                              .to(float_type)
-                                              .to(torch::kCPU);
-    datom_virial.assign(
-        cpu_atom_virial.data_ptr<VALUETYPE>(),
-        cpu_atom_virial.data_ptr<VALUETYPE>() + cpu_atom_virial.numel());
-
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
-    atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
-    select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
-                          fwd_map.size(), nall_real);
-    select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,
-                          fwd_map.size(), nall_real);
-  }
+  const ptexpt::NlistOutputs outputs{output_map, bkw_map, fwd_map.size()};
+  outputs.copy(ener, force, virial, atom_energy, atom_virial, atomic,
+               &force_mag);
 }
 
 template void NativeSpinPTExpt::compute<double, std::vector<ENERGYTYPE>>(

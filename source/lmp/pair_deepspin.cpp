@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <string.h>
 
+#include <algorithm>
 #include <cassert>
 #include <iomanip>
 #include <iostream>
@@ -42,6 +43,11 @@ PairDeepSpin::PairDeepSpin(LAMMPS* lmp) : PairDeepBaseModel(lmp, deep_spin) {
 
 PairDeepSpin::~PairDeepSpin() {
   // Ensure base class destructor is called
+}
+
+void PairDeepSpin::init_style() {
+  PairDeepBaseModel::init_style();
+  global_atoms.setup(type_idx_map, deep_spin, ensemble);
 }
 
 void PairDeepSpin::compute(int eflag, int vflag) {
@@ -113,15 +119,6 @@ void PairDeepSpin::compute(int eflag, int vflag) {
     }
   }
 
-  // Owner mapping for message-passing .pt2 models that gather ghost features
-  // through the LAMMPS atom map; unused by other models.
-  std::vector<int> mapping_vec(nall, -1);
-  if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-    for (size_t ii = 0; ii < nall; ++ii) {
-      mapping_vec[ii] = atom->map(atom->tag[ii]);
-    }
-  }
-
   if (do_compute_aparam || do_compute_fparam) {
     prepare_parameter_computes(lmp);
   }
@@ -144,13 +141,14 @@ void PairDeepSpin::compute(int eflag, int vflag) {
     make_fparam_from_compute(fparam);
   }
 
-  int ago = neighbor->ago;
+  std::vector<int> mapping;
+  const int ago = host_neighbor_age(ensemble, dtype, mapping);
   if (do_ghost) {
     auto lmp_list = BrickNeighborList::make<deepmd_compat::InputNlist>(
         comm, error, &world, list);
     lmp_list.set_mask(NEIGHMASK);
-    if (comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE) {
-      lmp_list.set_mapping(mapping_vec.data());
+    if (!mapping.empty()) {
+      lmp_list.set_mapping(mapping.data());
     }
     // cvflag_atom is the right flag for the cvatom matrix
     if (!(eflag_atom || cvflag_atom)) {
@@ -537,6 +535,7 @@ void PairDeepSpin::coeff(int narg, char** arg) {
     // warn and recommend naming the elements explicitly.
     std::string type_map_str;
     deep_spin.get_type_map(type_map_str);
+    numb_types = deep_spin.numb_types();
     std::istringstream iss(type_map_str);
     std::string type_name;
     int model_ntypes = 0;
@@ -595,14 +594,12 @@ void PairDeepSpin::coeff(int narg, char** arg) {
       iarg += 1;
     }
     numb_types = type_idx_map.size();
-    if (numb_types < n) {
-      type_idx_map.resize(n);
-      for (int ii = numb_types; ii < n; ++ii) {
-        type_idx_map[ii] = -1;
-      }
-    }
   }
   check_ensemble_types(type_idx_map, deep_spin, ensemble, error);
+  if (numb_types < n) {
+    type_idx_map.resize(n);
+    std::fill(type_idx_map.begin() + numb_types, type_idx_map.end(), -1);
+  }
   for (int i = ilo; i <= ihi; i++) {
     for (int j = MAX(jlo, i); j <= jhi; j++) {
       setflag[i][j] = 1;

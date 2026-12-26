@@ -83,6 +83,9 @@ class ModelDeviation : protected Pointers {
              const std::vector<double>& force,
              const std::vector<double>& virial,
              const std::vector<double>& force_mag = {});
+  std::size_t memory_usage() const {
+    return (rows_.capacity() + virials.capacity()) * sizeof(double);
+  }
   // The stored rows, (nall * width()) in atom order.
   std::vector<double>& rows() { return rows_; }
 

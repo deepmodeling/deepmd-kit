@@ -22,10 +22,14 @@ namespace deepmd_compat = deepmd;
 #endif
 namespace deepmd_compat = deepmd::hpp;
 #endif
+#include <deque>
 #include <iostream>
 #include <map>
 
+#include "brick_neighbor_list.h"
+#include "global_atom_count.h"
 #include "model_deviation.h"
+#include "neighbor.h"
 #define FLOAT_PREC double
 
 namespace LAMMPS_NS {
@@ -55,6 +59,7 @@ class PairDeepBaseModel : public Pair {
   virtual ~PairDeepBaseModel() override;
   void* extract(const char*, int&) override;
   void init_style() override;
+  double memory_usage() override;
   void write_restart(FILE*) override;
   void read_restart(FILE*) override;
   double init_one(int i, int j) override;
@@ -81,6 +86,21 @@ class PairDeepBaseModel : public Pair {
   double cutoff;
   int numb_types;
   int numb_types_spin;
+  GlobalAtomCount global_atoms;
+  template <class Model>
+  int host_neighbor_age(std::deque<Model>& others,
+                        const std::vector<int>& types,
+                        std::vector<int>& mapping) {
+    BrickNeighborList::map_owners(atom, comm, mapping);
+    const int ago = global_atoms.update_host(deep_base, others, atom->natoms,
+                                             types, atom->nlocal, neighbor->ago,
+                                             world, comm->nprocs > 1, mapping);
+    if (ago == 0) {
+      model_deviation.invalidate_neighbors();
+    }
+    return ago;
+  }
+
   // Options, outputs and file of the deviation of the ensemble of models.
   ModelDeviation model_deviation;
   int dim_fparam;

@@ -228,17 +228,18 @@ def check_canonical(
         CanonicalStatus,
     )
 
+    if not (as_compressed or descriptor.compress):
+        return CanonicalCheck(CanonicalStatus.FALLBACK)
+
+    required = requires_canonical_compression(descriptor, device=device)
     condition = _canonical_ineligibility(
         model, device=device, as_compressed=as_compressed
     )
     if condition is None and not op_available():
         condition = "the loaded library lacks the compact canonical operators"
     if condition is None:
-        return CanonicalCheck(CanonicalStatus.SELECTED)
-
-    if (as_compressed or descriptor.compress) and requires_canonical_compression(
-        descriptor, device=device
-    ):
+        return CanonicalCheck(CanonicalStatus.SELECTED, required=required)
+    if required:
         return CanonicalCheck(
             CanonicalStatus.REJECTED,
             (

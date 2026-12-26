@@ -25,14 +25,19 @@ class GlobalAtomCount {
     filtered_ = std::find(mapping.begin(), mapping.end(), -1) != mapping.end();
     total_ = -1;
     nlocal_ = -1;
+    nall_ = 0;
     membership_.clear();
+    mapping_.clear();
   }
 
   bool needs_membership() const { return active_ && filtered_; }
 
-  // A type edit can change compact indices without a neighbor-list rebuild.
-  // Both owners and ghosts affect the indices, but only owners contribute
-  // to the global count. Empty ranks participate in the same rebuild vote.
+  std::size_t memory_usage() const {
+    return membership_.capacity() + sizeof(int) * mapping_.capacity();
+  }
+
+  // The owner boundary, retained atoms and single-rank ghost mapping define
+  // the compact topology even when no model uses a global denominator.
   template <class Model, class Ensemble>
   int update_host(Model& first,
                   Ensemble& others,
@@ -41,25 +46,35 @@ class GlobalAtomCount {
                   int nlocal,
                   int ago,
                   MPI_Comm world,
-                  bool distributed) {
+                  bool distributed,
+                  const std::vector<int>& mapping) {
+    int changed = nlocal_ != nlocal || nall_ != types.size();
+    nlocal_ = nlocal;
+    nall_ = types.size();
+    if (!distributed && (ago == 0 || changed || mapping_ != mapping)) {
+      mapping_ = mapping;
+      changed = 1;
+    }
     int owned = nlocal;
-    if (needs_membership()) {
-      int changed = nlocal_ != nlocal || membership_.size() != types.size();
-      nlocal_ = nlocal;
+    if (filtered_) {
       membership_.resize(types.size());
       owned = 0;
       for (std::size_t i = 0; i < types.size(); ++i) {
         const bool member = types[i] >= 0;
         changed |= member != membership_[i];
         membership_[i] = member;
-        owned += member && i < static_cast<std::size_t>(nlocal);
+        if (active_) {
+          owned += member && i < static_cast<std::size_t>(nlocal);
+        }
       }
+      // A graph rebuild can include collective preflight even when the
+      // model has no global denominator. Empty ranks join the same vote.
       if (distributed && ago != 0) {
         MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_MAX, world);
       }
-      if (changed) {
-        ago = 0;
-      }
+    }
+    if (changed) {
+      ago = 0;
     }
     update(first, others, total, owned, world, distributed, ago == 0);
     return ago;
@@ -94,7 +109,9 @@ class GlobalAtomCount {
  private:
   bigint total_ = -1;
   int nlocal_ = -1;
+  std::size_t nall_ = 0;
   std::vector<unsigned char> membership_;
+  std::vector<int> mapping_;
   bool active_ = false;
   bool filtered_ = false;
 };
