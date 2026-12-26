@@ -514,6 +514,7 @@ class DPTrainer:
             )
             tb_valid_writer = tf.summary.FileWriter(self.tensorboard_log_dir + "/test")
         else:
+            summary_merged_op = None
             tb_train_writer = None
             tb_valid_writer = None
         if self.enable_profiler:
