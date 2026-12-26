@@ -2090,16 +2090,16 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
   }
 
   if (thread < P::Bis222) {
-    constexpr int entries[4][3] = {{0, 0, 0}, {0, 0, 1}, {0, 1, 1}, {1, 1, 1}};
     constexpr float scales[4] = {1.0f, kSqrtThree, kSqrtThree, 1.0f};
     Matrix3 matrices[3];
 #pragma unroll
     for (int axis = 0; axis < 3; ++axis) {
+      // The sorted triple has exactly `thread` trailing ones.
+      const int probe = thread + axis >= 3;
       float packed[5];
 #pragma unroll
       for (int component = 0; component < 5; ++component) {
-        packed[component] =
-            probes[3 * P::K1 + component * P::K2 + entries[thread][axis]];
+        packed[component] = probes[3 * P::K1 + component * P::K2 + probe];
       }
       matrices[axis] = packed_to_stf(packed);
     }
