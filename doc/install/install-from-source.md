@@ -193,6 +193,8 @@ esac
 ```{literalinclude} ../../source/install/build_pytorch_cuda.sh
 :language: sh
 :start-at: export CUDA_PATH
+:prepend: ( set -eu
+:append: )
 ```
 
 If a job compiles CUDA code at runtime, set `CUDA_HOME` in the job and check it with `python -c 'from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)'`.
