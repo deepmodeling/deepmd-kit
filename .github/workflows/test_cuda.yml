@@ -146,11 +146,37 @@ jobs:
       - name: Install the host compiler for the editable build and Inductor
         run: sudo apt-get update && sudo apt-get install -y build-essential
       - name: Install a PyTorch wheel compatible with the runner GPU
+        env:
+          # Bound parallel downloads so large CUDA wheels do not saturate the
+          # self-hosted GPU runner's network link.
+          UV_CONCURRENT_DOWNLOADS: "4"
         run: |
           capability=$(nvidia-smi --id=0 --query-gpu=compute_cap --format=csv,noheader)
           wheel=cu128
           if (( ${capability%%.*} < 8 )); then wheel=cu126; fi
-          source/install/uv_with_retry.sh pip install --system torch==2.11.0 --index-url "https://download.pytorch.org/whl/$wheel"
+          # Pin torch alone to the explicit PyTorch index so every transitive
+          # dependency (including nvidia-*-cu12 wheels) must resolve from PyPI
+          # instead of falling back to download.pytorch.org or pypi.nvidia.com.
+          manifest_dir=$(mktemp -d) && [ -n "$manifest_dir" ] || exit 1
+          trap 'rm -rf "$manifest_dir"' EXIT
+          cat >"$manifest_dir/pyproject.toml" <<EOF
+          [project]
+          name = "torch-cuda-ci"
+          version = "0.0.0"
+          dependencies = ["torch==2.11.0+$wheel"]
+
+          [[tool.uv.index]]
+          name = "pytorch"
+          url = "https://download.pytorch.org/whl/$wheel"
+          explicit = true
+
+          [tool.uv.sources]
+          torch = { index = "pytorch" }
+          EOF
+          source/install/uv_with_retry.sh pip install --system \
+            --no-config \
+            --default-index https://pypi.org/simple \
+            -r "$manifest_dir/pyproject.toml"
       - run: |
           torch_version=$(python -c 'from importlib.metadata import version; print(version("torch"))')
           source/install/uv_with_retry.sh pip install --system -e '.[torch,test]' "torch==$torch_version"
