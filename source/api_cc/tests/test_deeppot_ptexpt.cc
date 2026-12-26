@@ -18,8 +18,7 @@
 #include "test_utils.h"
 
 #if defined(BUILD_PYTORCH) && BUILD_PT_EXPT && defined(DEEPMD_TORCH_HAS_CUDA)
-#include <ATen/record_function.h>
-#include <c10/util/ScopeExit.h>
+#include "record_function_test_utils.h"
 
 TEST(PTExptCopyResults, capture_replay_and_recapture) {
   if (!torch::cuda::is_available()) {
@@ -29,20 +28,17 @@ TEST(PTExptCopyResults, capture_replay_and_recapture) {
       torch::TensorOptions().device(torch::kCUDA).dtype(torch::kDouble);
   deepmd::ptexpt::GraphReplay replay;
   static thread_local std::vector<std::int64_t> copy_sizes;
-  const auto handle = at::addThreadLocalCallback(
-      at::RecordFunctionCallback([](const at::RecordFunction& event)
-                                     -> std::unique_ptr<at::ObserverContext> {
+  const auto cleanup = deepmd_test::observe_inputs(
+      at::RecordScope::FUNCTION,
+      [](const at::RecordFunction& event)
+          -> std::unique_ptr<at::ObserverContext> {
         if (std::string(event.name()) == "aten::_foreach_copy_") {
           for (const auto& tensor : event.inputs()[0].toTensorVector()) {
             copy_sizes.push_back(tensor.numel());
           }
         }
         return nullptr;
-      })
-          .needsInputs(true)
-          .scopes({at::RecordScope::FUNCTION}));
-  const auto cleanup =
-      c10::make_scope_exit([&]() { at::removeCallback(handle); });
+      });
   for (bool strided : {false, true}) {
     for (int nodes : {1024, 1025, 1029, 8192, 8193}) {
       SCOPED_TRACE(::testing::Message()
