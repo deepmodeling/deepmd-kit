@@ -660,3 +660,24 @@ def test_restart_into_prefix_directory(tmp_path, monkeypatch, copied):
         assert torch.load(store.latest, weights_only=True)["step"] == 2
     for store in (first.regular, first.ema):
         assert torch.load(store.latest, weights_only=True)["step"] == 1
+
+
+def test_relocated_checkpoint_pointer(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    first = TorchCheckpointManager({"save_dir": "models"}, 3, 0)
+    first.save({"step": 1}, 1, ema=False)
+    Path("models").rename("restored")
+    source = Path("restored/model.ckpt.pt")
+    resumed = TorchCheckpointManager(
+        {"save_dir": "restored"}, 3, 0, restart_model=source
+    )
+    pointer = Path("restored/checkpoint")
+    pointer.write_text("models/other-1.pt")
+    with pytest.raises(ValueError, match="Checkpoint pointer"):
+        resumed.save({}, 2, ema=False)
+    pointer.write_text("models/model.ckpt-1.pt")
+    with patch.object(resumed.regular, "prune", side_effect=PermissionError):
+        resumed.save({"step": 2}, 2, ema=False)
+    assert "could not prune" in caplog.text
+    assert Path(pointer.read_text()) == resumed.regular.path_for(2)
+    assert torch.load(source, weights_only=True)["step"] == 2

@@ -213,6 +213,18 @@ class CheckpointStore:
                     return path
         return None
 
+    def _owns_pointer(self, pointer: Path, restart_model: Path | None) -> bool:
+        """Recognize a local pointer or the explicitly resumed step after relocation."""
+        if pointer.is_symlink() or not pointer.is_file():
+            return False
+        target = Path(pointer.read_text().strip())
+        return self.holds(target) or (
+            restart_model is not None
+            and self.holds(restart_model)
+            and target.name == restart_model.name
+            and restart_model.is_file()
+        )
+
     def validate_family(self) -> None:
         """Reserve numbered names for steps, including copied aliases on Windows."""
         stem, separator, step = self.prefix.name.rpartition("-")
@@ -229,11 +241,7 @@ class CheckpointStore:
         self.validate_family()
         pointer = self.pointer_file
         if pointer is not None and (pointer.exists() or pointer.is_symlink()):
-            if (
-                pointer.is_symlink()
-                or not pointer.is_file()
-                or not self.holds(Path(pointer.read_text().strip()))
-            ):
+            if not self._owns_pointer(pointer, restart_model):
                 raise ValueError(
                     f"Checkpoint pointer {pointer} belongs to another checkpoint family"
                 )
@@ -299,7 +307,12 @@ class CheckpointStore:
                     staged.write_text(str(path))
                     protect(self.pointer_file, "pointer")
             rollback.pop_all()
-        self.prune(path)
+        try:
+            self.prune(path)
+        except OSError:
+            log.warning(
+                "Saved %s but could not prune older checkpoints", path, exc_info=True
+            )
 
     def publish(self, path: Path) -> None:
         """Point the prefix-named files and the pointer file at a checkpoint.
