@@ -10,7 +10,7 @@ namespace deepmd {
 /**
  * @brief PyTorch implementation for Deep Potential.
  **/
-class DeepPotPT : public DeepPotBackend {
+class DeepPotPT : public DeepPotBackend, public ModelCitations {
  public:
   /**
    * @brief DP constructor without initialization.

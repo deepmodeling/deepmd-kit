@@ -1084,6 +1084,7 @@ def test_lower_kind_override_warns_only_when_requested(
     def _stub(model_file, data, *args, **kwargs):
         seen["model_file"] = model_file
         seen["lower_kind"] = kwargs.get("lower_kind")
+        return []
 
     with (
         # ``freeze`` imports it inside the function, so patch it at source

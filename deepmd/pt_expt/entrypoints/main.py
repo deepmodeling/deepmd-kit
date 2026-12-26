@@ -11,6 +11,7 @@ from pathlib import (
     Path,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -28,13 +29,13 @@ from deepmd.dpmodel.train.task_sampling import (
 from deepmd.loggers import (
     is_node_main_process,
 )
-from deepmd.pt_expt.train import (
-    training,
-)
 from deepmd.pt_expt.utils.lmdb_dataset import (
     LmdbDataSystem,
 )
 from deepmd.utils import random as dp_random
+from deepmd.utils.bibliography import (
+    log_citations,
+)
 from deepmd.utils.data_config import (
     DataConfig,
 )
@@ -54,6 +55,12 @@ from deepmd.utils.stat_file import (
     StatFileSpec,
 )
 from deepmd.utils.summary import SummaryPrinter as BaseSummaryPrinter
+
+if TYPE_CHECKING:
+    from deepmd.pt_expt.train.training import (
+        Trainer,
+    )
+
 
 log = logging.getLogger(__name__)
 
@@ -187,9 +194,13 @@ def get_trainer(
     finetune_model: str | None = None,
     finetune_links: dict | None = None,
     shared_links: dict | None = None,
-) -> training.Trainer:
-    """Build a :class:`training.Trainer` from a normalised config."""
+) -> "Trainer":
+    """Build a trainer from a normalized configuration."""
     import torch.distributed as dist
+
+    from deepmd.pt_expt.train.training import (
+        Trainer,
+    )
 
     training_params = config["training"]
     multi_task = "model_dict" in config["model"]
@@ -242,7 +253,7 @@ def get_trainer(
         validation_data = validation_data_map[task_key]
         stat_file_spec = stat_file_spec_map[task_key]
 
-    trainer = training.Trainer(
+    trainer = Trainer(
         config,
         train_data,
         stat_file_spec=stat_file_spec,
@@ -632,6 +643,27 @@ def freeze(
         schema for eligible ``.pt2`` models without compiling an intermediate
         artifact.
     """
+    keys = export_checkpoint(
+        model,
+        output,
+        head=head,
+        lower_kind=lower_kind,
+        with_comm=with_comm,
+        compress=compress,
+    )
+    log_citations(keys)
+
+
+def export_checkpoint(
+    model: str,
+    output: str,
+    *,
+    head: str | None,
+    lower_kind: str,
+    with_comm: bool,
+    compress: bool,
+) -> list[str]:
+    """Export the selected head and return the artifact's method citation keys."""
     import torch
 
     from deepmd.pt_expt.utils.env import (
@@ -705,18 +737,17 @@ def freeze(
             compress_model,
         )
 
-        compress_model(
+        return compress_model(
             m,
             output,
             model_def_script=single_model_params,
             with_comm=with_comm,
         )
-        return
 
     model_dict_serialized = m.serialize()
     # A .pt2 archive of the graph lower takes the compact canonical schema
     # where that serves the model on the target, as compression selects it.
-    deserialize_to_file(
+    keys = deserialize_to_file(
         output,
         {"model": model_dict_serialized, "model_def_script": single_model_params},
         do_atomic_virial=do_atomic_virial,
@@ -726,6 +757,7 @@ def freeze(
         with_comm=with_comm,
     )
     log.info("Saved frozen model to %s", output)
+    return keys
 
 
 def change_bias(

@@ -8,6 +8,12 @@ from deepmd.jax.utils.serialization import (
     deserialize_to_file,
     serialize_from_file,
 )
+from deepmd.utils.bibliography import (
+    log_citations,
+)
+from deepmd.utils.citation import (
+    model_citation_keys,
+)
 
 
 def freeze(
@@ -62,3 +68,4 @@ def freeze(
     elif head is not None:
         raise ValueError("A single-task checkpoint does not accept --task.")
     deserialize_to_file(output, data, hessian=hessian)
+    log_citations(model_citation_keys(data["model"]))

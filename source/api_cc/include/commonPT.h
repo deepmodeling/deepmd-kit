@@ -22,6 +22,20 @@
 
 namespace deepmd {
 
+/** TorchScript stores method citation keys one per line in an extra file. */
+inline std::vector<std::string> torchscript_citation_keys(
+    const std::string& text) {
+  std::istringstream input(text);
+  std::vector<std::string> keys;
+  std::string key;
+  while (std::getline(input, key)) {
+    if (!key.empty()) {
+      keys.push_back(key);
+    }
+  }
+  return keys;
+}
+
 /**
  * @brief Build comm_dict tensors from sendlist/sendnum/recvnum buffers.
  *

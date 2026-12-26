@@ -171,8 +171,9 @@ def test_freeze_compression_changes_snapshot_before_export(
     )
     captured = {}
 
-    def capture(model_file: str, data: dict, **kwargs: object) -> None:
+    def capture(model_file: str, data: dict, **kwargs: object) -> list[str]:
         captured.update(data=data, options=kwargs)
+        return []
 
     monkeypatch.setattr(serialization, "deserialize_to_file", capture)
     monkeypatch.setattr(compression, "deserialize_to_file", capture)
@@ -231,12 +232,15 @@ def test_ase_falls_back_but_explicit_compression_reports_ineligibility(
     checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4c", config=config)
     loaded = DeepPot(str(checkpoint))
 
-    def write_artifact(source: str, output: str, **kwargs: object) -> None:
+    def write_artifact(source: str, output: str, **kwargs: object) -> list[str]:
         Path(output).write_bytes(b"export")
+        return []
 
     with (
         mock.patch("deepmd.calculator.DeepPot", return_value=loaded),
-        mock.patch.object(entrypoints, "freeze", side_effect=write_artifact) as freeze,
+        mock.patch.object(
+            entrypoints, "export_checkpoint", side_effect=write_artifact
+        ) as freeze,
         caplog.at_level(logging.WARNING, logger="deepmd.calculator"),
     ):
         DP(checkpoint, freeze=True)
@@ -249,7 +253,9 @@ def test_ase_falls_back_but_explicit_compression_reports_ineligibility(
     assert not output.exists()
 
 
-def test_compressed_freeze_compiles_one_cpu_artifact(tmp_path: Path) -> None:
+def test_compressed_freeze_compiles_one_cpu_artifact(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa4c")
     output = tmp_path / "model.pt2"
 
@@ -259,6 +265,7 @@ def test_compressed_freeze_compiles_one_cpu_artifact(tmp_path: Path) -> None:
         with zipfile.ZipFile(package_path, "w") as archive:
             archive.writestr("model/data.pkl", b"")
 
+    caplog.set_level(logging.INFO, logger="deepmd.utils.bibliography")
     with mock.patch(
         "torch._inductor.aoti_compile_and_package", side_effect=compile_package
     ) as compile_mock:
@@ -268,6 +275,8 @@ def test_compressed_freeze_compiles_one_cpu_artifact(tmp_path: Path) -> None:
         metadata = json.loads(archive.read("model/extra/metadata.json"))
         assert metadata["has_comm_artifact"] is False
         assert metadata["lower_input_kind"] == "graph"
+        assert metadata["citation_keys"] == ["Li_2026_DPA4C"]
+        assert caplog.text.count("{Li_2026_DPA4C,") == 1
         assert "model/data/deepmd/forward_lower_with_comm.pt2" not in archive.namelist()
     snapshot = serialization.serialize_from_file(str(output))
     assert "compress" in snapshot["model"]["descriptor"]

@@ -290,6 +290,18 @@ def test_projected_labels_follow_the_consumed_draw(tmp_path):
         assert (batch["atype"] >= 0).all() and "hessian" not in batch
         assert ordinary.get_stat_batch(0)["find_atom_energy"]
 
+    with closing(_system(path, batch_size="mix:120", num_workers=2)) as data:
+        full = EnergyLoss(starter_learning_rate=1.0, start_pref_h=1.0)
+        data.add_data_requirements(full.label_requirement)
+        batch = data.get_batch()
+        width = 3 * batch["atype"].shape[1]
+        for types, flat in zip(batch["atype"], batch["hessian"], strict=True):
+            keep = np.repeat(types >= 0, 3)
+            d = int(keep.sum())
+            expected = np.zeros((width, width))
+            expected[np.ix_(keep, keep)] = np.arange(d * d).reshape(d, d)
+            np.testing.assert_array_equal(flat.reshape(width, width), expected)
+
     loss = EnergyLoss(
         starter_learning_rate=1.0,
         start_pref_h=1.0,

@@ -65,6 +65,9 @@ from deepmd.pt_expt.utils.canonical_graph import (
 from deepmd.utils.charge_state import (
     CHARGE_STATE_TABLE_RANGES,
 )
+from deepmd.utils.citation import (
+    model_citation_keys,
+)
 
 # Backend conversion supplies the source artifact's lower ABI. Concrete target
 # schemas pass through unchanged. PT SeZM's ``edge_vec`` identifies an edge-list
@@ -289,7 +292,7 @@ def check_graph_trace_torch_version(model: torch.nn.Module) -> None:
     ``make_fx``/AOTI with an obscure ``GuardOnDataDependentSymNode`` (or an
     ``AttributeError`` on ``_check_is_size``), so both graph trace sites (the
     ``.pt2`` export below and the training compile in
-    ``training._trace_and_compile_graph``) call this guard first. Factorizable
+    ``execution.tracing.compile_graph``) call this guard first. Factorizable
     models (``attn_layer == 0``) trace with backed symbols only and are not
     restricted.
 
@@ -606,7 +609,7 @@ def build_synthetic_graph_inputs(
 
     Single source of the trace-time graph inputs, shared by ``.pt2`` export
     (:func:`_trace_and_export`) and compiled training
-    (:func:`deepmd.pt_expt.train.training._trace_and_compile_graph`). Builds a
+    (:func:`deepmd.pt_expt.execution.tracing.compile_graph`). Builds a
     small deterministic system and runs the carry-all
     :func:`~deepmd.dpmodel.utils.neighbor_graph.build_neighbor_graph` with a
     padded ``GraphLayout(edge_capacity=e_max)`` trace sample. Export uses the
@@ -2125,7 +2128,7 @@ def deserialize_to_file(
     lower_kind: str = "nlist",
     *,
     with_comm: bool = True,
-) -> None:
+) -> list[str]:
     """Deserialize a dictionary to a .pte or .pt2 model file.
 
     Builds a pt_expt model from the dict, traces it via make_fx,
@@ -2170,9 +2173,24 @@ def deserialize_to_file(
         Include a communication artifact in ``.pt2`` exports for models with
         cross-rank message passing, by default True. Disable for
         single-process inference.
+
+    Returns
+    -------
+    list[str]
+        Ordered method citation keys embedded in the exported artifact.
     """
     lower_kind = _resolve_target_lower_kind(model_file, data, lower_kind)
-    log.info("Preparing model export to %s...", model_file)
+    descriptors = dict.fromkeys(
+        component["type"]
+        for component in _serialized_components(data["model"])
+        if component.get("@class") == "Descriptor"
+    )
+    log.info(
+        "Preparing model export to %s (descriptor=%s, lower=%s)...",
+        model_file,
+        ", ".join(descriptors) or "none",
+        lower_kind,
+    )
     log.debug("Exporting %s with the %s lower", model_file, lower_kind)
     aoti = model_file.endswith(".pt2")
     graph = lower_kind in ("graph", CANONICAL_LOWER_KIND)
@@ -2181,7 +2199,7 @@ def deserialize_to_file(
     levels = _export_kernel_levels(data["model"], aoti=aoti, graph=graph)
     with _kernel_levels(levels):
         if aoti:
-            _deserialize_to_file_pt2(
+            return _deserialize_to_file_pt2(
                 model_file,
                 data,
                 model_json_override,
@@ -2189,14 +2207,13 @@ def deserialize_to_file(
                 lower_kind,
                 with_comm=with_comm,
             )
-        else:
-            _deserialize_to_file_pte(
-                model_file,
-                data,
-                model_json_override,
-                do_atomic_virial,
-                lower_kind,
-            )
+        return _deserialize_to_file_pte(
+            model_file,
+            data,
+            model_json_override,
+            do_atomic_virial,
+            lower_kind,
+        )
 
 
 @contextlib.contextmanager
@@ -3152,10 +3169,20 @@ def _trace_and_export_impl(
     return _TracedLower(exported, metadata, cuda_profile)
 
 
-def _archive_model_json(data: dict, override: dict | None) -> str:
-    """Encode the portable model embedded alongside the traced program."""
-    model = model_to_array_records(data if override is None else override)
-    return json.dumps(model, separators=(",", ":"))
+def _archive_extra_files(
+    data: dict, override: dict | None, metadata: dict
+) -> tuple[dict[str, str], list[str]]:
+    """Encode the portable snapshot and return the method keys stored alongside it."""
+    snapshot = data if override is None else override
+    keys = model_citation_keys(snapshot["model"])
+    files = {
+        "metadata.json": json.dumps({**metadata, "citation_keys": keys}),
+        "model_def_script.json": json.dumps(data.get("model_def_script") or {}),
+        "model.json": json.dumps(
+            model_to_array_records(snapshot), separators=(",", ":")
+        ),
+    }
+    return files, keys
 
 
 def _deserialize_to_file_pte(
@@ -3164,7 +3191,7 @@ def _deserialize_to_file_pte(
     model_json_override: dict | None = None,
     do_atomic_virial: bool = False,
     lower_kind: str = "nlist",
-) -> None:
+) -> list[str]:
     """Deserialize a dictionary to a .pte model file."""
     lower = _trace_and_export(
         data,
@@ -3172,14 +3199,9 @@ def _deserialize_to_file_pte(
         lower_kind=lower_kind,
     )
 
-    model_def_script = data.get("model_def_script") or {}
-    extra_files = {
-        "metadata.json": json.dumps(lower.metadata),
-        "model_def_script.json": json.dumps(model_def_script),
-        "model.json": _archive_model_json(data, model_json_override),
-    }
-
+    extra_files, keys = _archive_extra_files(data, model_json_override, lower.metadata)
     torch.export.save(lower.program, model_file, extra_files=extra_files)
+    return keys
 
 
 def _charge_state_descriptor(data: dict, metadata: dict) -> Any | None:
@@ -3529,7 +3551,7 @@ def _deserialize_to_file_pt2(
     lower_kind: str = "nlist",
     *,
     with_comm: bool = True,
-) -> None:
+) -> list[str]:
     """Compile the primary AOTInductor program and embed its deployment metadata.
 
     A model with message passing between ranks can carry a second program
@@ -3741,17 +3763,10 @@ def _deserialize_to_file_pt2(
             with open(wc_path, "rb") as f:
                 with_comm_bytes = f.read()
 
-    model_def_script = data.get("model_def_script") or {}
+    extra_files, keys = _archive_extra_files(data, model_json_override, metadata)
     with zipfile.ZipFile(model_file, "a") as zf:
-        zf.writestr(PT2_EXTRA_PREFIX + "metadata.json", json.dumps(metadata))
-        zf.writestr(
-            PT2_EXTRA_PREFIX + "model_def_script.json",
-            json.dumps(model_def_script),
-        )
-        zf.writestr(
-            PT2_EXTRA_PREFIX + "model.json",
-            _archive_model_json(data, model_json_override),
-        )
+        for name, content in extra_files.items():
+            zf.writestr(PT2_EXTRA_PREFIX + name, content)
         if with_comm_bytes is not None:
             zf.writestr(
                 PT2_BINARY_PREFIX + "forward_lower_with_comm.pt2", with_comm_bytes
@@ -3762,3 +3777,4 @@ def _deserialize_to_file_pt2(
             )
         if charge_state_bytes is not None:
             zf.writestr(PT2_BINARY_PREFIX + "charge_state.pt2", charge_state_bytes)
+    return keys

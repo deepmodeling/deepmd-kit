@@ -108,6 +108,16 @@ probes until a complete evaluation succeeds, so a known OOM cannot cause an
 endless restart of that input.
 :::
 
+:::{envvar} DP_TEST_CHUNK_ATOMS
+
+**Default**: `1000000`
+
+Set the host-side work budget per `dp test` chunk. Each frame counts by its
+largest field extent in atoms, grid points or Hessian entries. A Cartesian
+Hessian for `N` atoms counts as `(3N)²` entries. Each chunk holds at least
+one frame.
+:::
+
 :::{envvar} DP_NEIGHBOR_STAT_BATCH_SIZE
 
 **Type**: positive integer; **Default**: `8`

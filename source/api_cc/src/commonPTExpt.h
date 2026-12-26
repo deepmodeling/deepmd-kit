@@ -1381,6 +1381,14 @@ struct JsonValue {
   int as_int() const { return static_cast<int>(num_val); }
   bool as_bool() const { return bool_val; }
   const JsonArray& as_array() const { return arr_val; }
+  std::vector<std::string> as_strings() const {
+    std::vector<std::string> values;
+    values.reserve(arr_val.size());
+    for (const auto& item : arr_val) {
+      values.push_back(item.as_string());
+    }
+    return values;
+  }
   const JsonObject& as_object() const { return obj_val; }
   const JsonValue& operator[](const std::string& key) const {
     return obj_val.at(key);
@@ -1588,6 +1596,14 @@ class JsonParser {
 inline JsonValue parse_json(const std::string& s) {
   JsonParser parser(s);
   return parser.parse();
+}
+
+/** Archives without method metadata carry no model-specific keys. */
+inline std::vector<std::string> read_citation_keys(const JsonValue& metadata) {
+  if (!metadata.has("citation_keys")) {
+    return {};
+  }
+  return metadata["citation_keys"].as_strings();
 }
 
 struct CanonicalMetadata {
@@ -2383,7 +2399,7 @@ class ChargeStateFold {
           "would keep serving the condition it was frozen against");
     }
     std::unique_ptr<ChargeStateFold> fold(new ChargeStateFold());
-    fold->constants_ = read_names(metadata, "charge_state_constants");
+    fold->constants_ = metadata["charge_state_constants"].as_strings();
     fold->tempfile_ = std::make_unique<TempFile>(
         TempFile::from_zip_entry(model_path, "data/deepmd/charge_state.pt2"));
     fold->loader_ = std::make_unique<torch::inductor::AOTIModelPackageLoader>(
@@ -2438,15 +2454,6 @@ class ChargeStateFold {
 
  private:
   ChargeStateFold() = default;
-
-  static std::vector<std::string> read_names(const JsonValue& metadata,
-                                             const std::string& key) {
-    std::vector<std::string> names;
-    for (const auto& v : metadata[key].as_array()) {
-      names.push_back(v.as_string());
-    }
-    return names;
-  }
 
   std::vector<std::string> constants_;
   std::unique_ptr<TempFile> tempfile_;

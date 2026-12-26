@@ -40,6 +40,7 @@ from functools import (
     cached_property,
 )
 from itertools import (
+    groupby,
     islice,
 )
 from pathlib import (
@@ -73,6 +74,8 @@ from deepmd.utils import random as dp_random
 from deepmd.utils.data import (
     DataRequirementItem,
     DataRequirementSourcePolicy,
+    frame_major_extent,
+    frames_per_test_chunk,
 )
 from deepmd.utils.data_path import is_lmdb as is_lmdb
 
@@ -1150,6 +1153,44 @@ def _resolve_derived_requirement(
     frame[f"find_{key}"] = np.float32(1.0)
 
 
+def compact_hessian(
+    hessian: np.ndarray,
+    present: np.ndarray,
+    frame_index: int,
+    dataset: str,
+) -> np.ndarray:
+    """Read a Cartesian Hessian in real-atom order, removing stored padding."""
+    h = np.asarray(hessian)
+    d = 3 * int(present.sum())
+    if h.size == d * d:
+        return h.reshape(d, d)
+    width = 3 * len(present)
+    if h.size != width * width:
+        raise ValueError(
+            f"Invalid Hessian in frame {frame_index} of {dataset}: "
+            f"expected a {d} by {d} matrix for the real atoms, got {h.shape}"
+        )
+    keep = np.repeat(present, 3)
+    return h.reshape(width, width)[np.ix_(keep, keep)]
+
+
+def padded_hessian(
+    hessian: np.ndarray,
+    present: np.ndarray,
+    width: int,
+    frame_index: int,
+    dataset: str,
+) -> np.ndarray:
+    """Embed a frame's real Hessian into both Cartesian axes of its batch."""
+    matrix = compact_hessian(hessian, present, frame_index, dataset)
+    if matrix.shape[0] == 3 * width:
+        return matrix
+    padded = np.zeros((3 * width, 3 * width), dtype=matrix.dtype)
+    indices = np.flatnonzero(np.repeat(present, 3))
+    padded[np.ix_(indices, indices)] = matrix
+    return padded
+
+
 def _normalize_box(box: np.ndarray, config: LmdbDecodeConfig) -> np.ndarray:
     """Return a flat cell in the requested precision."""
     return box.reshape(9).astype(_resolve_frame_dtype(config, "box"), copy=False)
@@ -1635,6 +1676,7 @@ def decode_lmdb_batch(
     # to the generic collation path.
     field_counts: dict[str, int] = {}
     find_flags: dict[str, bool] = {}
+    hessian = config.data_requirements.get("hessian")
     for row, original_key in enumerate(original_keys):
         key = format(int(original_key), frame_format).encode()
         raw = transaction.get(key)
@@ -1661,6 +1703,22 @@ def decode_lmdb_batch(
             raise ValueError(
                 f"the batch layout gives frame {original_key} "
                 f"{int(layout.n_node[row])} atoms, but it holds {frame_nloc}"
+            )
+        if hessian is not None:
+            if layout.ragged:
+                raise ValueError("A full Hessian requires a rectangular atom axis")
+            frame["hessian"] = (
+                padded_hessian(
+                    frame["hessian"],
+                    frame["atype"] >= 0,
+                    layout.width,
+                    int(original_key),
+                    config.dataset,
+                ).reshape(-1)
+                if frame["find_hessian"]
+                else np.zeros(
+                    (3 * layout.width) ** 2, dtype=_requirement_dtype(hessian)
+                )
             )
         for field in frame:
             field_counts[field] = field_counts.get(field, 0) + 1
@@ -4662,34 +4720,22 @@ class LmdbTestData:
             groups[nloc] = indices if keep is None else indices[:keep]
         return groups
 
-    def _read_frames(self, frame_indices: Sequence[int]) -> list[dict[str, Any]]:
-        """Decode the given LMDB frames, applying the type remapping.
-
-        Parameters
-        ----------
-        frame_indices : Sequence[int]
-            Indices of the frames to read, as keyed in the LMDB.
-
-        Returns
-        -------
-        list[dict[str, Any]]
-            One decoded frame per index that the LMDB holds.
-        """
-        frames: list[dict[str, Any]] = []
-        with self._env.begin() as transaction:
-            for index in np.asarray(frame_indices).tolist():
+    def _iter_frames(
+        self, frame_indices: Sequence[int], *, include_hessian: bool = True
+    ) -> Iterator[dict[str, Any]]:
+        """Decode selected frames without holding a read transaction across yields."""
+        for index in frame_indices:
+            with self._env.begin() as transaction:
                 raw = transaction.get(format(index, self._frame_fmt).encode())
-                if raw is None:
-                    continue
-                frames.append(
-                    decode_lmdb_frame(
-                        raw,
-                        int(index),
-                        self._decode_config,
-                        copy_arrays=True,
-                    )
+            if raw is not None:
+                # The decoded arrays can borrow the unpacked bytes until stacking.
+                frame = decode_lmdb_frame(
+                    raw, int(index), self._decode_config, copy_arrays=False
                 )
-        return frames
+                del raw
+                if not include_hessian:
+                    frame.pop("hessian", None)
+                yield frame
 
     def __del__(self) -> None:
         """Release the LMDB environment ref-count on garbage collection.
@@ -4794,7 +4840,7 @@ class LmdbTestData:
         """Stack one homogeneous validation group selected by frame index."""
         if not len(frame_indices):
             raise ValueError("frame_indices must contain at least one frame")
-        frames = self._read_frames(frame_indices)
+        frames = list(self._iter_frames(frame_indices))
         nlocs = {
             len(frame["atype"])
             for frame in frames
@@ -4830,6 +4876,7 @@ class LmdbTestData:
             repeat=repeat,
             default=default,
             dtype=dtype,
+            special_shape=kwargs.get("special_shape"),
             source_policy=source_policy,
         )
         self._requirements[key] = requirement.dict
@@ -4856,6 +4903,7 @@ class LmdbTestData:
                 repeat=item["repeat"],
                 default=item["default"],
                 dtype=item["dtype"],
+                special_shape=_requirement_value(item, "special_shape", None),
                 source_policy=item["source_policy"],
             )
 
@@ -4874,29 +4922,32 @@ class LmdbTestData:
         Returns dict matching DeepmdData.get_test() format:
         """
         frame_indices, natoms = self._resolve_group(nloc)
-        return self._stack_frames(self._read_frames(frame_indices), natoms)
+        return self._stack_frames(list(self._iter_frames(frame_indices)), natoms)
 
     def iter_test(
         self,
         *,
         chunk_atoms: int,
         numb_test: float = float("inf"),
+        hessian_output: bool = False,
         nloc: int | None = None,
         frame_indices: Sequence[int] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield the test frames in chunks, reading each chunk on demand.
 
-        Only the frames of the chunk being yielded are held, which is what
-        makes a dataset larger than memory testable.
+        A scalar find flag describes a contiguous run of selected frames.
+        Decoding stops at the chunk limit or the first frame of the next run.
 
         Parameters
         ----------
         chunk_atoms : int
-            Upper bound on the number of atoms per chunk. A chunk always
-            carries at least one frame, however many atoms it has.
+            Work budget in atoms, frame-major points or Cartesian Hessian
+            entries, whichever is largest. Each chunk holds at least one frame.
         numb_test : float, optional
             Upper bound on the number of frames served. A non-finite bound
             serves every frame of the group.
+        hessian_output : bool
+            The model emits a full Hessian even on frames without a label.
         nloc : int or None, optional
             Atom count selecting the group, resolved as in :meth:`get_test`.
         frame_indices : Sequence[int] or None, optional
@@ -4913,10 +4964,36 @@ class LmdbTestData:
         frame_indices = group_indices if frame_indices is None else frame_indices
         if np.isfinite(numb_test):
             frame_indices = frame_indices[: int(numb_test)]
-        step = max(1, int(chunk_atoms) // max(1, natoms))
-        for begin in range(0, len(frame_indices), step):
-            chunk = frame_indices[begin : begin + step]
-            yield self._stack_frames(self._read_frames(chunk), natoms)
+        tracked = tuple(
+            (key, f"find_{key}")
+            for key in _availability_requirement_keys(self._requirements)
+        )
+        grids = {
+            key: requirement
+            for key, requirement in self._requirements.items()
+            if requirement.get("special_shape") == "frame_major"
+        }
+        frames = self._iter_frames(
+            frame_indices, include_hessian="hessian" in self._requirements
+        )
+
+        def signature(frame: dict[str, Any]) -> tuple[tuple[str, ...], int]:
+            # The decoder resolves every registered field's find flag.
+            present = tuple(key for key, flag in tracked if frame[flag])
+            extent = frame_major_extent(frame, grids, self.lmdb_path) if grids else 0
+            return present, extent
+
+        mandatory_hessian = self._requirements.get("hessian", {}).get("must", False)
+        for (present, extent), run in groupby(frames, signature):
+            step = frames_per_test_chunk(
+                chunk_atoms,
+                natoms,
+                has_hessian=hessian_output or mandatory_hessian or "hessian" in present,
+                frame_extent=extent,
+            )
+            while batch := list(islice(run, step)):
+                yield self._stack_frames(batch, natoms)
+                del batch
 
     def _resolve_group(self, nloc: int | None) -> tuple[np.ndarray, int]:
         """Return the retained frame indices and atom count of one group.
@@ -5020,20 +5097,29 @@ class LmdbTestData:
         all_keys.update(self._requirements)
 
         for key in all_keys:
-            has_key = all(_frame_source_available(frame, key) for frame in frames)
-            requirement = self._requirements.get(key)
-            if requirement is None and not has_key:
+            flag = f"find_{key}"
+            if key in self._requirements:
+                has_key = all(frame[flag] for frame in frames)
+            else:
                 # An unregistered field that only part of the group carries
                 # has no complete column and remains outside the result.
-                continue
-            result[f"find_{key}"] = float(has_key)
-            if key == "box":
+                has_key = all(_frame_source_available(frame, key) for frame in frames)
+                if not has_key:
+                    continue
+            result[flag] = float(has_key)
+            if key == "box" or (key == "hessian" and not has_key):
                 continue
             arrays: list[np.ndarray] = []
             for frame in frames:
                 value = frame.get(key)
+                if key == "hessian" and np.size(value) != (3 * natoms) ** 2:
+                    value = padded_hessian(
+                        value, frame["atype"] >= 0, natoms, frame["fid"], self.lmdb_path
+                    )
                 if isinstance(value, np.ndarray):
-                    arrays.append(value.astype(self._resolve_dtype(key)).ravel())
+                    arrays.append(
+                        value.astype(self._resolve_dtype(key), copy=False).ravel()
+                    )
                 elif value is not None:
                     arrays.append(
                         np.array([float(value)], dtype=self._resolve_dtype(key))
@@ -5082,11 +5168,13 @@ class LmdbTestDataNlocView:
         *,
         chunk_atoms: int,
         numb_test: float = float("inf"),
+        hessian_output: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Yield this group's frames in chunks, as :meth:`get_test` selects them."""
         return self._inner.iter_test(
             chunk_atoms=chunk_atoms,
             numb_test=numb_test,
+            hessian_output=hessian_output,
             nloc=self._nloc,
             frame_indices=self._frame_indices,
         )

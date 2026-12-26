@@ -51,7 +51,7 @@ void make_aparam_from_fix(LAMMPS* lmp,
 
 class PairDeepBaseModel : public Pair {
  public:
-  PairDeepBaseModel(class LAMMPS*, const char*, deepmd_compat::DeepBaseModel&);
+  PairDeepBaseModel(class LAMMPS*, deepmd_compat::DeepBaseModel&);
   virtual ~PairDeepBaseModel() override;
   void* extract(const char*, int&) override;
   void init_style() override;

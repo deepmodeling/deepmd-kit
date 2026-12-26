@@ -5653,7 +5653,7 @@ def loss_ener() -> list[Argument]:
     doc_limit_pref_f = limit_pref("force")
     doc_start_pref_v = start_pref("virial", abbr="v")
     doc_limit_pref_v = limit_pref("virial")
-    doc_start_pref_h = "Initial Hessian loss weight. Supply a full Cartesian Hessian per frame when either Hessian weight is nonzero. PyTorch Exportable uses the hvp option for projected supervision."
+    doc_start_pref_h = "Initial Hessian loss weight. Supply a full Cartesian Hessian per frame when either Hessian weight is nonzero. Omit hvp for full-matrix supervision. PyTorch Exportable also accepts hvp for projected supervision."
     doc_limit_pref_h = limit_pref("hessian")
     doc_start_pref_ae = start_pref("atomic energy", label="atom_ener", abbr="ae")
     doc_limit_pref_ae = limit_pref("atomic energy")

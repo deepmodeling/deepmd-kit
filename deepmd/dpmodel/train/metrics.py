@@ -73,15 +73,14 @@ class ValidationMetricAccumulator:
     """Combine validation batches on the sampling axis of each metric.
 
     Ordinary display values carry the weight of their physical atoms. The
-    projected Hessian error is a mean of per-frame squared errors, so its
+    full or projected Hessian error is a mean of per-frame squared errors, so its
     square root is taken once after pooling the valid frames.
     """
 
     def __init__(self) -> None:
         self._totals: dict[str, Any] = {}
         self._atoms: Any = 0
-        self._frames: Any = 0
-        self._hvp_squared: Any = 0.0
+        self._frame_totals: dict[str, tuple[Any, Any]] = {}
 
     def add(
         self,
@@ -89,31 +88,36 @@ class ValidationMetricAccumulator:
         inputs: Mapping[str, Any],
         *,
         frame_mask: Any = None,
+        atom_mask: Any = None,
     ) -> None:
         """Accumulate detached scalars without reading device counts on the host."""
         physical = inputs["atype"] >= 0
         atoms = physical.sum()
         self._atoms = self._atoms + atoms
         for name, value in metrics.items():
-            if name == "rmse_hvp":
+            if name in ("rmse_hvp", "rmse_h", "mae_h"):
                 counts = inputs.get("n_node")
-                valid = physical.any(axis=-1) if counts is None else counts > 0
+                included = physical if atom_mask is None else atom_mask != 0
+                valid = included.any(axis=-1) if counts is None else counts > 0
                 if frame_mask is not None:
                     valid = valid & (frame_mask.reshape(-1) != 0)
                 frames = valid.sum()
-                self._frames = self._frames + frames
-                self._hvp_squared = self._hvp_squared + frames * value**2
+                total, count = self._frame_totals.get(name, (0.0, 0))
+                error = value**2 if name.startswith("rmse") else value
+                self._frame_totals[name] = (total + frames * error, count + frames)
             else:
                 self._totals[name] = self._totals.get(name, 0.0) + atoms * value
 
     def average(self) -> dict[str, float]:
         """Return the weighted validation metrics at the display boundary."""
-        atoms, frames = int(self._atoms), int(self._frames)
+        atoms = int(self._atoms)
         values = (
             {name: float(total) / atoms for name, total in self._totals.items()}
             if atoms
             else {}
         )
-        if frames:
-            values["rmse_hvp"] = (float(self._hvp_squared) / frames) ** 0.5
+        for name, (total, count) in self._frame_totals.items():
+            if frames := int(count):
+                mean = float(total) / frames
+                values[name] = mean**0.5 if name.startswith("rmse") else mean
         return values

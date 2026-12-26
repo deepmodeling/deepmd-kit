@@ -42,6 +42,9 @@ from deepmd.dpmodel.train.data_progress import (
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
+from deepmd.pt_expt.execution.graph import (
+    forward_graph,
+)
 from deepmd.pt_expt.train import training as training_module
 from deepmd.pt_expt.train.ema import (
     EMA_CHECKPOINT_KEY,
@@ -68,6 +71,9 @@ from deepmd.utils.data import (
 
 from ..common.dpmodel.test_lmdb_data import (
     _create_lmdb,
+)
+from .compile_utils import (
+    REQUIRES_SUPPORTED_COMPILE,
 )
 
 
@@ -124,6 +130,7 @@ def _write_lmdb(path: Path, *, mixed: bool) -> None:
                     "forces": encode(rng.normal(size=(nloc, 3)) * 0.01),
                 }
                 if mixed:
+                    frame["virials"] = encode(np.eye(3) * 0.05)
                     frame["hessian"] = encode(
                         np.eye(nloc * 3, dtype=np.float32).ravel()
                     )
@@ -319,6 +326,7 @@ def test_setup_statistics_preserve_training_progress(
         ("directory", 19),
         ("lmdb", 19),
         ("ragged", 19),
+        ("hessian", 19),
         ("grouped", 19),
         ("grouped", None),
     ],
@@ -333,13 +341,19 @@ def test_restart_matches_uninterrupted_training(
     if mode in {"directory", "grouped"}:
         _write_directory(path)
     else:
-        _write_lmdb(path, mixed=mode == "ragged")
-    config = _config(path, mode="directory" if mode == "grouped" else mode)
+        _write_lmdb(path, mixed=mode in {"ragged", "hessian"})
+    source_mode = {"grouped": "directory", "hessian": "ragged"}.get(mode, mode)
+    config = _config(path, mode=source_mode)
     config["training"]["seed"] = seed
-    if mode == "ragged":
-        config["loss_dict"]["first"].update(
-            start_pref_h=0.01, limit_pref_h=0.01, hvp={"num_probes": 2}
-        )
+    if mode in {"ragged", "hessian"}:
+        first = config["loss_dict"]["first"]
+        first.update(start_pref_h=0.01, limit_pref_h=0.01)
+        if mode == "ragged":
+            first["hvp"] = {"num_probes": 2}
+        else:
+            first.update(
+                start_pref_e=0.0, limit_pref_e=0.0, start_pref_f=0.0, limit_pref_f=0.0
+            )
     if mode == "grouped":
         lmdb_paths = [tmp_path / f"part_{index}.lmdb" for index in range(2)]
         for lmdb_path in lmdb_paths:
@@ -356,11 +370,10 @@ def test_restart_matches_uninterrupted_training(
             ]
     dp_random.seed(19)
     uninterrupted = get_trainer(deepcopy(config))
-    if mode == "ragged":
-        assert all(
-            source._reader.ragged_batches
-            for source in uninterrupted.training_data_by_task.values()
-        )
+    if mode in {"ragged", "hessian"}:
+        sources = uninterrupted.training_data_by_task
+        assert sources["first"]._reader.ragged_batches == (mode == "ragged")
+        assert sources["second"]._reader.ragged_batches
     expected = _record_training(uninterrupted)
     checkpoint = tmp_path / "model.ckpt-10.pt"
     state = torch.load(checkpoint, weights_only=True)
@@ -377,6 +390,82 @@ def test_restart_matches_uninterrupted_training(
             torch.testing.assert_close(
                 value, restarted._unwrapped.state_dict()[key], rtol=1e-12, atol=1e-12
             )
+
+
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="CUDA training precision")
+def test_hessian_precision_on_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only tasks overriding the starting precision appear in the startup notice."""
+    if torch.cuda.get_device_capability()[0] < 7:
+        pytest.skip("FP16 requires compute capability 7.0")
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data.lmdb"
+    _write_lmdb(path, mixed=True)
+    config = _config(path, mode="ragged")
+    config["loss_dict"]["first"].update(start_pref_h=1.0, limit_pref_h=1.0)
+    config["training"].update(
+        enable_amp="fp16:0.5", enable_tf32=True, numb_steps=2, save_freq=1
+    )
+    caplog.set_level("INFO", logger=training_module.__name__)
+    get_trainer(deepcopy(config)).run()
+    (notice,) = [m for m in caplog.messages if "Hessian supervision" in m]
+    assert "AMP autocast" in notice and "TF32" in notice
+    assert "first" in notice and "second" not in notice
+
+    caplog.clear()
+    resumed = get_trainer(config, restart_model=str(tmp_path / "model.ckpt-1.pt"))
+    try:
+        assert resumed.start_step == resumed.training_amp.cutoff_step
+        assert "Hessian supervision" not in caplog.text
+    finally:
+        resumed._close_data_systems()
+
+
+@REQUIRES_SUPPORTED_COMPILE
+def test_compiled_mixed_hessian_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A compiled mixed-size batch preserves the full matrix and its parameter gradients."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
+    path = tmp_path / "data.lmdb"
+    _write_lmdb(path, mixed=True)
+    config = _config(path, mode="ragged", multitask=False)
+    config["training"].update(numb_steps=1, enable_compile=True)
+    config["training"]["training_data"]["batch_size"] = "mix:24"
+    config["loss"].update(
+        start_pref_e=0.0,
+        limit_pref_e=0.0,
+        start_pref_f=0.0,
+        limit_pref_f=0.0,
+        start_pref_h=1.0,
+        limit_pref_h=1.0,
+    )
+    trainer = get_trainer(config)
+    try:
+        inputs, labels = trainer.get_data()
+        assert (inputs["atype"] < 0).any()
+        model = trainer.model
+        parameters = tuple(p for p in model.parameters() if p.requires_grad)
+        with trainer._training_context("Default"):
+            expected = forward_graph(model, **inputs, compute_hessian=True)["hessian"]
+            result, loss, _ = trainer.wrapper(**inputs, cur_lr=1e-3, label=labels)
+        assert trainer.wrapper.model["Default"]._compiled_lower_by_mode
+        torch.testing.assert_close(result["hessian"], expected)
+        actual = torch.autograd.grad(loss, parameters, allow_unused=True)
+        residual = expected - labels["hessian"].reshape_as(expected)
+        dof = 3 * (inputs["atype"] >= 0).sum(dim=1)
+        ref_loss = (residual.square().sum(dim=(1, 2)) / dof.square()).mean()
+        torch.testing.assert_close(loss, ref_loss)
+        reference = torch.autograd.grad(ref_loss, parameters, allow_unused=True)
+        for p, grad, ref in zip(parameters, actual, reference, strict=True):
+            torch.testing.assert_close(
+                grad if grad is not None else torch.zeros_like(p),
+                ref if ref is not None else torch.zeros_like(p),
+            )
+    finally:
+        trainer._close_data_systems()
 
 
 @pytest.mark.parametrize("explicit_best_dir", [False, True])
@@ -1330,7 +1419,7 @@ def test_restart_validates_padded_frames(tmp_path, monkeypatch):
         "find_energy": 1.0,
         "find_force": 1.0,
     }
-    system = SimpleNamespace(pbc=False, get_test=lambda: frame)
+    system = SimpleNamespace(pbc=False, iter_test=lambda *, chunk_atoms: (frame,))
     validator = resumed.full_validator
     monkeypatch.setattr(validator, "_iter_validation_data_systems", lambda: [system])
     predictions = iter(

@@ -91,6 +91,8 @@ if(DEFINED LAMMPS_SOURCE_ROOT OR DEFINED LAMMPS_VERSION)
       PARENT_SCOPE)
   message(STATUS "LAMMPS version is ${LAMMPS_VERSION_NUMBER}")
 
+  include(../citations.cmake)
+  deepmd_citation_header("${CMAKE_CURRENT_BINARY_DIR}/deepmd_citations.h")
   configure_file("../deepmd_version.h.in"
                  "${CMAKE_CURRENT_BINARY_DIR}/deepmd_version.h" @ONLY)
 

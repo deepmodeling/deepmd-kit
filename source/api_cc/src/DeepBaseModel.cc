@@ -40,6 +40,12 @@ void DeepBaseModel::get_type_map(std::string& type_map) {
   dpbase->get_type_map(type_map);
 }
 
+const std::vector<std::string>& DeepBaseModel::get_citation_keys() const {
+  static const std::vector<std::string> empty;
+  const auto* metadata = dynamic_cast<const ModelCitations*>(dpbase.get());
+  return metadata ? metadata->get_citation_keys() : empty;
+}
+
 bool DeepBaseModel::is_aparam_nall() const { return dpbase->is_aparam_nall(); }
 
 bool DeepBaseModel::has_default_fparam() const {

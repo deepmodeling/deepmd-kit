@@ -19,6 +19,12 @@ from deepmd.tf2.utils.serialization import (
     deserialize_to_file,
     serialize_from_file,
 )
+from deepmd.utils.bibliography import (
+    log_citations,
+)
+from deepmd.utils.citation import (
+    model_citation_keys,
+)
 from deepmd.utils.model_branch_dict import (
     get_model_dict,
 )
@@ -41,6 +47,7 @@ def freeze(
     data = serialize_from_file(checkpoint_folder)
     data = select_model_branch(data, head=head)
     deserialize_to_file(output, data)
+    log_citations(model_citation_keys(data["model"]))
 
 
 def select_model_branch(

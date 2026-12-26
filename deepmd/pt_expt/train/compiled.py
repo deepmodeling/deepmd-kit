@@ -18,18 +18,11 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
-    PME_MESH,
-    flatten_topologies,
-)
 from deepmd.pt.utils.compile_compat import (
-    apply_global_compile_patches,
-    build_inductor_compile_options,
     build_make_fx_decompositions,
-    rebuild_graph_module,
-    relax_views_to_reshapes,
-    replace_sym_numel_with_method,
-    strip_saved_tensor_detach,
+)
+from deepmd.pt_expt.execution.compiler import (
+    compile_lower,
 )
 
 if TYPE_CHECKING:
@@ -42,69 +35,8 @@ if TYPE_CHECKING:
         Self,
     )
 
-    from deepmd.dpmodel.utils.neighbor_graph.topology import (
-        Topology,
-    )
 
 _active: ContextVar[CompiledRegion | None] = ContextVar("compiled_region", default=None)
-
-
-def topology_inputs(topologies: dict[str, Topology]) -> tuple[torch.Tensor, ...]:
-    """Trace geometry derivatives inside the lower without training its inputs."""
-    return tuple(
-        x.detach() if x.requires_grad else x for x in flatten_topologies(topologies)
-    )
-
-
-def pme_mesh_regime(topologies: dict[str, Topology]) -> str | None:
-    """Return the PME operator regime for tracing, or ``None`` without a mesh."""
-    mesh = topologies.get(PME_MESH)
-    return None if mesh is None else mesh.regime()
-
-
-def compile_lower(
-    traced_lower: torch.fx.GraphModule,
-    compile_opts: dict[str, Any] | None,
-    extra_options: dict[str, Any] | None = None,
-) -> torch.nn.Module:
-    """Compile a traced lower with differentiable geometry and dynamic strides."""
-    # make_fx inserts aten.detach.default for saved tensors used in the
-    # decomposed autograd.grad backward ops.  These detach nodes break
-    # second-order gradient flow (d(force)/d(params) for force training).
-    # The tracer differentiates with respect to geometry leaves. Removing
-    # the detach nodes restores the path to every trainable parameter.
-    strip_saved_tensor_detach(traced_lower, remove_all=True)
-    # Fake strides can make make_fx specialize a reshape to an aten.view that
-    # is invalid for a runtime transpose. Keep view-compatible cases free and
-    # permit a materializing reshape only when the runtime layout requires it.
-    relax_views_to_reshapes(traced_lower)
-    # Dynamo breaks the graph at an aten.sym_numel of a tensor whose shape it
-    # has specialized, which happens in a batch of one frame. Tensor.numel is
-    # traced within the frame for every shape.
-    replace_sym_numel_with_method(traced_lower)
-    # Rebuild into a fresh graph to eliminate stale C-level node pointers
-    # left by erase_node(), which can cause segfaults during dynamo re-trace.
-    traced_lower = rebuild_graph_module(traced_lower)
-
-    # This is the common boundary immediately before every pt_expt
-    # ``torch.compile`` call. Applying the idempotent process-global patches
-    # here leaves eager-only imports untouched while still preceding all
-    # Dynamo and Inductor configuration reads.
-    apply_global_compile_patches()
-
-    # Keep pt_expt training on the same compiler contract as the PT SeZM path.
-    inductor_options = build_inductor_compile_options(inference=False)
-    if extra_options:
-        inductor_options.update(extra_options)
-    if compile_opts:
-        inductor_options.update(compile_opts)
-
-    return torch.compile(
-        traced_lower,
-        backend="inductor",
-        dynamic=True,
-        options=inductor_options,
-    )
 
 
 def region_grad(

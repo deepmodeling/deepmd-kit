@@ -52,6 +52,8 @@ endfunction()
 
 _get_lammps_version(${LAMMPS_SOURCE_DIR}/version.h LAMMPS_VERSION_NUMBER)
 
+include("${CMAKE_CURRENT_LIST_DIR}/citations.cmake")
+deepmd_citation_header("${CMAKE_CURRENT_BINARY_DIR}/deepmd_citations.h")
 configure_file("${CMAKE_CURRENT_LIST_DIR}/deepmd_version.h.in"
                "${CMAKE_CURRENT_BINARY_DIR}/deepmd_version.h" @ONLY)
 

@@ -20,9 +20,9 @@ from deepmd.pt_expt.model.graph_lower import (
     select_outputs,
 )
 from deepmd.pt_expt.train.graph import (
-    forward_hvp,
+    forward_hessian_objective,
 )
-from deepmd.pt_expt.train.utils import (
+from deepmd.pt_expt.utils.amp import (
     MatmulPrecisionPolicy,
 )
 from deepmd.pt_expt.utils.contact_clamp import (
@@ -226,10 +226,10 @@ class ModelWrapper(torch.nn.Module):
         objective = (
             self.loss[task_key] if self.loss is not None and label is not None else None
         )
-        hvp = getattr(objective, "hvp", None)
+        method = getattr(objective, "hessian_method", None)
         precision = (
-            self.matmul_precision.projected(hvp.method)
-            if hvp is not None
+            self.matmul_precision.projected(method)
+            if method is not None
             else self.matmul_precision.applied(training=self.training)
         )
         with precision:
@@ -238,13 +238,12 @@ class ModelWrapper(torch.nn.Module):
                     model_pred = self._forward_without_loss(task_key, input_dict)
                 return model_pred, None, None
 
-            if hvp is None:
+            if method is None:
                 model_pred = self._forward_without_loss(task_key, input_dict)
             else:
-                with torch.enable_grad():
-                    model_pred = forward_hvp(
-                        self.model[task_key], input_dict, label["hvp_probe"], hvp
-                    )
+                model_pred = forward_hessian_objective(
+                    self.model[task_key], input_dict, label, objective.hvp
+                )
             if label is None:
                 return model_pred, None, None
 

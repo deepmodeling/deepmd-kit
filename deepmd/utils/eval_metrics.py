@@ -28,13 +28,6 @@ FULL_VALIDATION_WEIGHTED_METRIC_KEYS = {
     "virial_per_atom": ("mae_v_per_atom", "rmse_v_per_atom"),
     "stress": ("mae_s", "rmse_s"),
 }
-# Spin full validation splits the force term into real and magnetic parts, so
-# it projects every shared metric except the plain force.
-SPIN_FULL_VALIDATION_WEIGHTED_METRIC_KEYS = {
-    "energy_per_atom": ("mae_e_per_atom", "rmse_e_per_atom"),
-    "virial_per_atom": ("mae_v_per_atom", "rmse_v_per_atom"),
-    "stress": ("mae_s", "rmse_s"),
-}
 DP_TEST_WEIGHTED_METRIC_KEYS = {
     "energy": ("mae_e", "rmse_e"),
     "energy_per_atom": ("mae_ea", "rmse_ea"),
@@ -45,6 +38,10 @@ DP_TEST_WEIGHTED_METRIC_KEYS = {
 DP_TEST_SPIN_WEIGHTED_METRIC_KEYS = {
     "force_real": ("mae_fr", "rmse_fr"),
     "force_magnetic": ("mae_fm", "rmse_fm"),
+}
+SPIN_FULL_VALIDATION_WEIGHTED_METRIC_KEYS = {
+    **FULL_VALIDATION_WEIGHTED_METRIC_KEYS,
+    "force": DP_TEST_SPIN_WEIGHTED_METRIC_KEYS["force_real"],
 }
 DP_TEST_WEIGHTED_FORCE_METRIC_KEYS = ("mae_fw", "rmse_fw")
 DP_TEST_HESSIAN_METRIC_KEYS = ("mae_h", "rmse_h")
@@ -234,6 +231,7 @@ def compute_energy_type_metrics(
     ``symm_virial`` projects both virials before any second-rank metric,
     including stress. The nine-component normalization is retained.
     """
+    real_atoms = None
     if np.ndim(natoms) == 0 and "type" in test_data:
         types = np.asarray(test_data["type"])
         if np.any(types < 0):
@@ -242,7 +240,8 @@ def compute_energy_type_metrics(
                 if "coord" in test_data
                 else len(prediction["energy"])
             )
-            natoms = real_atom_mask(types, nframes, int(natoms)).sum(axis=1)
+            real_atoms = real_atom_mask(types, nframes, int(natoms))
+            natoms = real_atoms.sum(axis=1)
     energy = None
     energy_per_atom = None
     force = None
@@ -262,10 +261,7 @@ def compute_energy_type_metrics(
         )
 
     if bool(test_data.get("find_force", 0.0)):
-        force = compute_error_stat(
-            prediction["force"].reshape(-1),
-            test_data["force"].reshape(-1),
-        )
+        force = _force_error_stat(prediction["force"], test_data["force"], real_atoms)
 
     if has_pbc and bool(test_data.get("find_virial", 0.0)):
         virial_prediction = prediction["virial"].reshape(-1, 9)
@@ -289,74 +285,37 @@ def compute_energy_type_metrics(
     )
 
 
+def _force_error_stat(
+    prediction: np.ndarray | None,
+    reference: np.ndarray | None,
+    mask: np.ndarray | None = None,
+) -> ErrorStat | None:
+    """Select valid vectors before subtraction and omit empty selections."""
+    if prediction is None and reference is None:
+        return None
+    if prediction is None or reference is None:
+        raise ValueError("Force metrics require both prediction and reference.")
+    pred = prediction.reshape(-1, 3)
+    ref = reference.reshape(-1, 3)
+    if mask is not None:
+        valid = mask.reshape(-1)
+        pred, ref = pred[valid], ref[valid]
+    return compute_error_stat(pred, ref) if pred.size else None
+
+
 def compute_spin_force_metrics(
-    force_real_prediction: np.ndarray,
-    force_real_reference: np.ndarray,
+    force_real_prediction: np.ndarray | None,
+    force_real_reference: np.ndarray | None,
     *,
     force_magnetic_prediction: np.ndarray | None = None,
     force_magnetic_reference: np.ndarray | None = None,
 ) -> SpinForceEvalMetrics:
-    """Compute spin-aware force metrics from aligned real and magnetic forces."""
-    force_real = compute_error_stat(force_real_prediction, force_real_reference)
-    force_magnetic = None
-    if force_magnetic_prediction is not None or force_magnetic_reference is not None:
-        if force_magnetic_prediction is None or force_magnetic_reference is None:
-            raise ValueError(
-                "Spin magnetic force metrics require both prediction and reference."
-            )
-        force_magnetic = compute_error_stat(
-            force_magnetic_prediction,
-            force_magnetic_reference,
-        )
+    """Compute independent metrics from aligned real and magnetic forces."""
     return SpinForceEvalMetrics(
-        force_real=force_real,
-        force_magnetic=force_magnetic,
-    )
-
-
-def _spin_force_metrics_from_prediction(
-    prediction: dict[str, np.ndarray],
-    test_data: dict[str, np.ndarray],
-) -> SpinForceEvalMetrics:
-    """Align predicted and reference forces into real and magnetic subsets.
-
-    Real forces cover all atoms, while magnetic forces are restricted to the
-    magnetic atoms selected by the boolean ``mask_mag`` of shape
-    ``(nframes, natoms)``. The magnetic term is produced only when
-    ``find_force_mag`` is set and both prediction and reference magnetic
-    forces are present, matching the ``dp test`` spin convention.
-
-    Parameters
-    ----------
-    prediction : dict[str, np.ndarray]
-        Model predictions containing ``force`` and, for the magnetic term,
-        ``force_mag`` and ``mask_mag``.
-    test_data : dict[str, np.ndarray]
-        Reference labels and ``find_*`` availability flags for one system.
-
-    Returns
-    -------
-    SpinForceEvalMetrics
-        The real-atom and (optionally) magnetic-atom force errors.
-    """
-    force_real_prediction = prediction["force"].reshape(-1, 3)
-    force_real_reference = test_data["force"].reshape(-1, 3)
-    has_force_mag = (
-        bool(test_data.get("find_force_mag", 0.0))
-        and "force_mag" in prediction
-        and "force_mag" in test_data
-    )
-    if not has_force_mag:
-        return compute_spin_force_metrics(
-            force_real_prediction=force_real_prediction,
-            force_real_reference=force_real_reference,
-        )
-    magnetic_mask = prediction["mask_mag"].reshape(-1).astype(bool)
-    return compute_spin_force_metrics(
-        force_real_prediction=force_real_prediction,
-        force_real_reference=force_real_reference,
-        force_magnetic_prediction=prediction["force_mag"].reshape(-1, 3)[magnetic_mask],
-        force_magnetic_reference=test_data["force_mag"].reshape(-1, 3)[magnetic_mask],
+        force_real=_force_error_stat(force_real_prediction, force_real_reference),
+        force_magnetic=_force_error_stat(
+            force_magnetic_prediction, force_magnetic_reference
+        ),
     )
 
 
@@ -434,11 +393,23 @@ def compute_full_validation_spin_metrics(
     errors = metrics.as_weighted_average_errors(
         SPIN_FULL_VALIDATION_WEIGHTED_METRIC_KEYS
     )
-    if bool(test_data.get("find_force", 0.0)):
-        spin_metrics = _spin_force_metrics_from_prediction(prediction, test_data)
-        errors.update(
-            spin_metrics.as_weighted_average_errors(DP_TEST_SPIN_WEIGHTED_METRIC_KEYS)
+    if test_data.get("find_force_mag"):
+        mask = (
+            prediction["mask_mag"]
+            .reshape(len(prediction["force_mag"]), -1)
+            .astype(bool)
         )
+        if "type" in test_data:
+            mask &= real_atom_mask(test_data["type"], *mask.shape)
+        magnetic = _force_error_stat(
+            prediction["force_mag"], test_data["force_mag"], mask
+        )
+        if magnetic is not None:
+            errors.update(
+                magnetic.as_weighted_average_errors(
+                    *DP_TEST_SPIN_WEIGHTED_METRIC_KEYS["force_magnetic"]
+                )
+            )
     return errors
 
 

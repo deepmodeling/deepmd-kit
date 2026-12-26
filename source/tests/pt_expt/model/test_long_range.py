@@ -30,6 +30,9 @@ from deepmd.infer import (
 from deepmd.pt_expt.descriptor.dpa4 import (
     DescrptDPA4,
 )
+from deepmd.pt_expt.execution.tracing import (
+    compile_graph,
+)
 from deepmd.pt_expt.kernels import long_range as long_range_kernels
 from deepmd.pt_expt.kernels.dpa4c import canonical as dpa4c_canonical
 from deepmd.pt_expt.model.get_model import (
@@ -42,7 +45,6 @@ from deepmd.pt_expt.model.graph_lower import (
 from deepmd.pt_expt.train.training import (
     _CompiledModel,
     _get_model_structure_key,
-    _trace_and_compile_graph,
     model_change_out_bias,
 )
 from deepmd.pt_expt.train.wrapper import (
@@ -3473,6 +3475,37 @@ def test_periodic_pme_compiled_matches_eager(kernel: str, module: str) -> None:
     assert not runner._compiled_by_structure
 
 
+@REQUIRES_SUPPORTED_COMPILE
+def test_compiled_pme_hessian() -> None:
+    """Full Cartesian directions retain the reciprocal charge response and its gradients."""
+    from deepmd.pt_expt.execution.graph import (
+        forward_hessian,
+    )
+    from deepmd.pt_expt.utils.amp import (
+        MatmulPrecisionPolicy,
+    )
+
+    if not mesh_compile_supported(env.DEVICE):
+        pytest.skip(f"torch {torch.__version__} does not support compiled PME here")
+    model = _periodic_pme_model("les", pme_spacing=4.5).train()
+    runner = _CompiledModel(model, _get_model_structure_key(model)).train()
+    coord, atype, box = _periodic_case()
+    inputs = (
+        _tensor(coord[:, :3]),
+        _tensor(atype[:, :3], torch.long),
+        _tensor(box * 1.5),
+    )
+    parameters = tuple(model.atomic_model.long_range.parameters())
+    with MatmulPrecisionPolicy(False).projected("exact"):
+        reference = forward_hessian(model, *inputs)["hessian"]
+        actual = forward_hessian(runner, *inputs)["hessian"]
+    torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.square().sum(), parameters),
+        torch.autograd.grad(reference.square().sum(), parameters),
+    )
+
+
 @pytest.mark.parametrize(
     ("version", "lower", "topologies", "accepted"),
     [
@@ -3539,4 +3572,4 @@ def test_periodic_pme_compile_checks_the_torch_version(monkeypatch) -> None:
     model = _periodic_pme_model("les")
     monkeypatch.setattr(serialization, "mesh_compile_supported", lambda device: False)
     with pytest.raises(RuntimeError, match=r"torch >= 2\.13"):
-        _trace_and_compile_graph(model, None, None, None, None)
+        compile_graph(model, None, None, None, None)

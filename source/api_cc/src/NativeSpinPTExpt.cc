@@ -390,15 +390,9 @@ void NativeSpinPTExpt::init(const std::string& model,
     }
   }
 
-  type_map.clear();
-  for (const auto& v : metadata["type_map"].as_array()) {
-    type_map.push_back(v.as_string());
-  }
-
-  output_keys.clear();
-  for (const auto& v : metadata["output_keys"].as_array()) {
-    output_keys.push_back(v.as_string());
-  }
+  type_map = metadata["type_map"].as_strings();
+  output_keys = metadata["output_keys"].as_strings();
+  citation_keys_ = ptexpt::read_citation_keys(metadata);
 
   // An instance runs its model one call at a time (evaluation_mutex_), so the
   // model runs on the single-threaded runner, which records no completion

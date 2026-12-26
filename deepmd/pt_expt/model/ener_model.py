@@ -126,7 +126,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             do_atomic_virial=do_atomic_virial,
             local=True,
         )
-        if self.atomic_output_def()["energy"].r_hessian:
+        if "energy_derv_r_derv_r" in model_ret:
             model_predict["hessian"] = model_ret["energy_derv_r_derv_r"].squeeze(-3)
         return model_predict
 

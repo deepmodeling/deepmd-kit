@@ -15,6 +15,10 @@ from deepmd.env import (
     get_default_nthreads,
     global_float_prec,
 )
+from deepmd.utils.bibliography import (
+    SOFTWARE_KEY,
+    bibliography,
+)
 from deepmd.utils.hostlist import (
     get_host_names,
 )
@@ -36,14 +40,6 @@ class SummaryPrinter(ABC):
         r"| |  | | / _ \ / _ \|  ___/ | |\/| || |  | ||______|| |/ /| || __|",
         r"| |__| ||  __/|  __/| |     | |  | || |__| |        |   < | || |_ ",
         r"|_____/  \___| \___||_|     |_|  |_||_____/         |_|\_\|_| \__|",
-    )
-
-    CITATION = (
-        "Please read and cite:",
-        "Wang, Zhang, Han and E, Comput.Phys.Comm. 228, 178-184 (2018)",
-        "Zeng et al, J. Chem. Phys., 159, 054801 (2023)",
-        "Zeng et al, J. Chem. Theory Comput., 21, 4375-4385 (2025)",
-        "See https://deepmd.rtfd.io/credits/ for details.",
     )
 
     BUILD: ClassVar = {
@@ -107,8 +103,9 @@ class SummaryPrinter(ABC):
             len(x) for v in build_info.values() for x in str(v).split("\n")
         )
         # print the summary
-        for line in self.WELCOME + self.CITATION:
+        for line in self.WELCOME:
             log.info(line)
+        log.info("Please cite %s.", bibliography()[SOFTWARE_KEY].split("\n", 1)[0])
         log.info("-" * (max_key_len + max_val_len))
         for kk, vv in build_info.items():
             for iline, vline in enumerate(str(vv).split("\n")):

@@ -23,6 +23,7 @@ from types import (
     ModuleType,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     NamedTuple,
 )
@@ -42,6 +43,12 @@ from deepmd.pt_expt.kernels.utils import (
 from deepmd.pt_expt.utils.canonical_graph import (
     CANONICAL_LOWER_KIND,
 )
+
+if TYPE_CHECKING:
+    from deepmd.pt_expt.train.compiled import (
+        CompiledRegion,
+    )
+
 
 _outputs: ContextVar[frozenset[str] | None] = ContextVar(
     "training_outputs", default=None
@@ -154,6 +161,24 @@ class TrainingEngine(NamedTuple):
     head: int
     scope: CompileScope
 
+    def compile_region(
+        self, model: torch.nn.Module, options: dict[str, Any] | None
+    ) -> "CompiledRegion | None":
+        """Bind the task-local region evaluated alongside the CUDA training kernel."""
+        if self.scope is CompileScope.LONG_RANGE:
+            from deepmd.pt_expt.train.long_range import (
+                CompiledLongRange,
+            )
+
+            return CompiledLongRange(model, options)
+        if self.scope is CompileScope.PROPERTY:
+            from deepmd.pt_expt.train.property import (
+                CompiledProperty,
+            )
+
+            return CompiledProperty(model, options)
+        return None
+
     def evaluate(
         self,
         model: torch.nn.Module,
@@ -196,7 +221,7 @@ def resolve_training_engine(
     do_atomic_virial: bool = False,
     spin: torch.Tensor | EllipsisType | None = ...,
     comm_dict: dict | None = None,
-    hvp_probes: torch.Tensor | None = None,
+    second_derivatives: bool = False,
     fparam: torch.Tensor | None = None,
     aparam: torch.Tensor | None = None,
     topologies: dict[str, Any] | None = None,
@@ -213,7 +238,7 @@ def resolve_training_engine(
         or device.type != "cuda"
         or do_atomic_virial
         or comm_dict is not None
-        or hvp_probes is not None
+        or second_derivatives
         or hvp_method() == "exact"
         or cuda_train_level() != 2
         or torch.compiler.is_compiling()

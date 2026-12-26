@@ -67,6 +67,12 @@ from deepmd.pd.utils.utils import (
 from deepmd.utils.argcheck import (
     normalize,
 )
+from deepmd.utils.bibliography import (
+    log_citations,
+)
+from deepmd.utils.citation import (
+    model_citation_keys,
+)
 from deepmd.utils.compat import (
     update_deepmd_input,
 )
@@ -374,7 +380,8 @@ def freeze(
             "FLAGS_enable_pir_api": 1,
         }
     )
-    model = inference.Tester(model, head=head).model
+    tester = inference.Tester(model, head=head)
+    model = tester.model
     model.eval()
     from paddle.static import (
         InputSpec,
@@ -463,6 +470,7 @@ def freeze(
     log.info(
         f"Paddle inference model has been exported to: {output}.json and {output}.pdiparams"
     )
+    log_citations(model_citation_keys(tester.model_params))
 
 
 def change_bias(

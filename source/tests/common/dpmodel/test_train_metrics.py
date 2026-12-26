@@ -61,16 +61,18 @@ def test_unknown_metric_does_not_partially_update_the_window() -> None:
     assert accumulator.count("task") == 0
 
 
-def test_validation_weights_physical_atoms_and_valid_frames() -> None:
+@pytest.mark.parametrize("metric", ["rmse_h", "rmse_hvp"])
+def test_validation_weights_physical_atoms_and_valid_frames(metric: str) -> None:
     """Unequal batches distinguish frame-pooled RMSE from per-atom averages."""
     metrics = ValidationMetricAccumulator()
     metrics.add(
-        {"mae_e": 10.0, "rmse_hvp": 2.0},
-        {"atype": np.array([[0, 1, -1], [-1, -1, -1]])},
+        {"mae_e": 10.0, metric: 2.0},
+        {"atype": np.array([[0, 1, -1], [2, 2, -1]])},
+        atom_mask=np.array([[1, 1, 0], [0, 0, 0]]),
     )
     metrics.add(
-        {"mae_e": 20.0, "rmse_hvp": 4.0},
+        {"mae_e": 20.0, metric: 4.0},
         {"atype": np.zeros(6, dtype=int), "n_node": np.array([2, 3, 1])},
         frame_mask=np.array([True, True, False]),
     )
-    assert metrics.average() == {"mae_e": 17.5, "rmse_hvp": math.sqrt(12.0)}
+    assert metrics.average() == {"mae_e": 16.0, metric: math.sqrt(12.0)}

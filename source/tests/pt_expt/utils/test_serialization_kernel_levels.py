@@ -67,6 +67,7 @@ _INFER_LEVELS = (
 )
 def test_export_kernel_levels(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     suffix: str,
     lower_kind: str,
     descriptor: dict,
@@ -86,6 +87,8 @@ def test_export_kernel_levels(
         assert tuple(os.environ.get(name) for name in _INFER_LEVELS) == expected
 
     entry = f"_deserialize_to_file_{suffix}"
+    descriptor = {"@class": "Descriptor", **descriptor}
+    caplog.set_level("INFO", logger=serialization.__name__)
     with mock.patch.object(serialization, entry, side_effect=capture) as export:
         serialization.deserialize_to_file(
             f"model.{suffix}",
@@ -93,6 +96,12 @@ def test_export_kernel_levels(
             lower_kind=lower_kind,
         )
     export.assert_called_once()
+    assert any(
+        f"model.{suffix}" in message
+        and f"descriptor={descriptor['type']}" in message
+        and f"lower={lower_kind}" in message
+        for message in caplog.messages
+    )
     assert tuple(os.environ.get(name) for name in _INFER_LEVELS) == (
         None,
         explicit,

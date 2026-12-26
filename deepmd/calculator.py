@@ -65,7 +65,7 @@ log = logging.getLogger(__name__)
 
 def _checkpoint_freezer(
     evaluator: "DeepEvalBackend", head: str | None, *, freeze_requested: bool
-) -> "Callable[..., None] | None":
+) -> "Callable[..., list[str]] | None":
     """Select an exporter for the loaded checkpoint's model and head."""
     from deepmd.pt.infer.deep_eval import DeepEval as PTDeepEval
     from deepmd.pt.model.model.sezm_model import (
@@ -77,11 +77,11 @@ def _checkpoint_freezer(
         evaluator.get_model(), SeZMModel
     ):
         from deepmd.pt.entrypoints.freeze_pt2 import (
-            freeze_sezm_to_pt2,
+            export_sezm_to_pt2,
         )
 
         return partial(
-            freeze_sezm_to_pt2,
+            export_sezm_to_pt2,
             head=head if evaluator.multi_task else None,
             with_comm=False,
         )

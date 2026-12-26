@@ -67,6 +67,8 @@ class LinearEnergyModel(DPModelCommon, DPLinearModel_):
     forward_ragged = EnergyModel.forward_ragged
     _translate_eager_call = EnergyModel._translate_eager_call
     _to_public_keys = EnergyModel._to_public_keys
+    enable_hessian = EnergyModel.enable_hessian
+    translated_output_def = EnergyModel.translated_output_def
 
     def __init__(
         self,
@@ -75,6 +77,7 @@ class LinearEnergyModel(DPModelCommon, DPLinearModel_):
     ) -> None:
         DPModelCommon.__init__(self)
         DPLinearModel_.__init__(self, *args, **kwargs)
+        self._hessian_enabled = False
 
     def compute_fitting_input_stats(
         self, sampled_func: Callable[[], list[dict]]
@@ -138,24 +141,6 @@ class LinearEnergyModel(DPModelCommon, DPLinearModel_):
         if "mask" in model_ret:
             model_predict["mask"] = model_ret["mask"]
         return model_predict
-
-    def translated_output_def(self) -> dict[str, Any]:
-        out_def_data = self.model_output_def().get_data()
-        output_def = {
-            "atom_energy": out_def_data["energy"],
-            "energy": out_def_data["energy_redu"],
-        }
-        if self.do_grad_r("energy"):
-            output_def["force"] = out_def_data["energy_derv_r"]
-            output_def["force"].squeeze(-2)
-        if self.do_grad_c("energy"):
-            output_def["virial"] = out_def_data["energy_derv_c_redu"]
-            output_def["virial"].squeeze(-2)
-            output_def["atom_virial"] = out_def_data["energy_derv_c"]
-            output_def["atom_virial"].squeeze(-2)
-        if "mask" in out_def_data:
-            output_def["mask"] = out_def_data["mask"]
-        return output_def
 
     def forward_lower_exportable(
         self,

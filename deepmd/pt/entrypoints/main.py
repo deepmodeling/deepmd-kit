@@ -78,6 +78,9 @@ from deepmd.pt.utils.lmdb_dataset import (
 from deepmd.pt.utils.multi_task import (
     preprocess_shared_params,
 )
+from deepmd.pt.utils.serialization import (
+    save_torchscript,
+)
 from deepmd.pt.utils.stat import (
     make_stat_input,
 )
@@ -86,6 +89,9 @@ from deepmd.pt.utils.utils import (
 )
 from deepmd.utils.argcheck import (
     normalize,
+)
+from deepmd.utils.bibliography import (
+    log_citations,
 )
 from deepmd.utils.compat import (
     update_deepmd_input,
@@ -483,12 +489,9 @@ def freeze(
             buffer,
         )
         extra_files = {dm_output: buffer.getvalue()}
-    torch.jit.save(
-        model,
-        output,
-        extra_files,
-    )
+    keys = save_torchscript(model, output, tester.model_params, extra_files=extra_files)
     log.info(f"Saved frozen model to {output}")
+    log_citations(keys)
 
 
 def change_bias(
@@ -510,7 +513,10 @@ def change_bias(
             model_state_dict["_extra_state"]["model_params"]
         )
     elif input_file.endswith(".pth"):
-        old_model = torch.jit.load(input_file, map_location=env.DEVICE)
+        extra_files = {"citation_keys": ""}
+        old_model = torch.jit.load(
+            input_file, map_location=env.DEVICE, _extra_files=extra_files
+        )
         model_params_string = old_model.get_model_def_script()
         model_params = json.loads(model_params_string)
         old_state_dict = old_model.state_dict()
@@ -619,11 +625,7 @@ def change_bias(
             output if output is not None else input_file.replace(".pth", "_updated.pth")
         )
         model = torch.jit.script(model)
-        torch.jit.save(
-            model,
-            output_path,
-            {},
-        )
+        torch.jit.save(model, output_path, extra_files)
     log.info(f"Saved model to {output_path}")
 
 

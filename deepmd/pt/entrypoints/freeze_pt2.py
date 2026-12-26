@@ -76,8 +76,14 @@ from deepmd.pt_expt.kernels.utils import (
 from deepmd.pt_expt.utils.edge_schema import (
     edge_schema_from_extended,
 )
+from deepmd.utils.bibliography import (
+    log_citations,
+)
 from deepmd.utils.bridging import (
     is_bridged_sezm_config,
+)
+from deepmd.utils.citation import (
+    model_citation_keys,
 )
 from deepmd.utils.model_branch_dict import (
     get_model_dict,
@@ -901,9 +907,30 @@ def freeze_sezm_to_pt2(
     are ``DP_TRITON_INFER=2`` and ``DP_CUDA_INFER=1``, which is the fastest
     combination that keeps every operator in exact float32.
     """
+    keys = export_sezm_to_pt2(
+        ckpt_path,
+        out_path,
+        device=device,
+        head=head,
+        atomic_virial=atomic_virial,
+        with_comm=with_comm,
+    )
+    log_citations(keys)
+
+
+def export_sezm_to_pt2(
+    ckpt_path: str,
+    out_path: str,
+    *,
+    device: torch.device | None = None,
+    head: str | None = None,
+    atomic_virial: bool = True,
+    with_comm: bool = True,
+) -> list[str]:
+    """Build the package and return method keys for the publishing caller."""
     target_device = device if device is not None else DEVICE
     with _kernel_level_defaults(target_device):
-        _freeze_sezm_to_pt2(
+        return _freeze_sezm_to_pt2(
             ckpt_path,
             out_path,
             target_device=target_device,
@@ -921,7 +948,7 @@ def _freeze_sezm_to_pt2(
     head: str | None,
     atomic_virial: bool,
     with_comm: bool,
-) -> None:
+) -> list[str]:
     """Build one AOTInductor archive under an established kernel policy."""
     from torch._inductor import (
         aoti_compile_and_package,
@@ -1055,6 +1082,8 @@ def _freeze_sezm_to_pt2(
         do_atomic_virial=atomic_virial,
         has_comm_artifact=has_comm_artifact,
     )
+    keys = model_citation_keys(params)
+    metadata["citation_keys"] = keys
     with zipfile.ZipFile(out_path_str, "a") as zf:
         zf.writestr(PT2_EXTRA_PREFIX + "metadata.json", json.dumps(metadata))
         if with_comm_bytes is not None:
@@ -1073,27 +1102,7 @@ def _freeze_sezm_to_pt2(
     log.debug(
         "Frozen model metadata: device=%s, output_keys=%s", target_device, output_keys
     )
-    log.info(
-        "Thank you for using the DPA4/SeZM model! If it benefits your "
-        "research, please cite the DPA4 paper "
-        "(https://arxiv.org/abs/2606.02419):"
-    )
-    log.info(
-        "\n"
-        "@article{li2026dpa4,\n"
-        "  title = {{DPA4}: Pushing the Accuracy-Cost Frontier of Interatomic "
-        "Potentials with {EMFA} {SO(2)} Convolution},\n"
-        "  author = {Li, Tiancheng and Li, Wentao and Peng, Anyang and "
-        "Xue, Jianming and Zhang, Linfeng and Zhang, Duo and Wang, Han},\n"
-        "  journal = {arXiv preprint arXiv:2606.02419},\n"
-        "  year = {2026},\n"
-        "  eprint = {2606.02419},\n"
-        "  archivePrefix = {arXiv},\n"
-        "  primaryClass = {physics.chem-ph},\n"
-        "  doi = {10.48550/arXiv.2606.02419},\n"
-        "  url = {https://arxiv.org/abs/2606.02419}\n"
-        "}"
-    )
+    return keys
 
 
 __all__ = [

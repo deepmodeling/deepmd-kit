@@ -160,13 +160,13 @@ class PyTorchExportableBackend(Backend):
         return serialize_from_file
 
     @property
-    def deserialize_hook(self) -> Callable[[str, dict], None]:
+    def deserialize_hook(self) -> Callable[[str, dict], list[str]]:
         """The deserialize hook to convert the dictionary to a model file.
 
         Returns
         -------
-        Callable[[str, dict], None]
-            The deserialize hook of the backend.
+        Callable[[str, dict], list[str]]
+            The hook returns the ordered method citation keys stored in the artifact.
         """
         from deepmd.pt_expt.utils.serialization import (
             deserialize_to_file,

@@ -128,7 +128,7 @@ def test_compiled_model_uses_runtime_graph_method():
             side_effect=BuilderCalled,
         ) as builder,
         patch(
-            "deepmd.pt_expt.train.training._trace_and_compile_graph",
+            "deepmd.pt_expt.execution.model.compile_graph",
             side_effect=AssertionError("compiled lower reached before graph builder"),
         ),
         pytest.raises(BuilderCalled),

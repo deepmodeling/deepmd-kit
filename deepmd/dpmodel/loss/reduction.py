@@ -161,7 +161,9 @@ def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
     return xp.where(has_dof, total / safe_dof, xp.zeros_like(total))
 
 
-def masked_pair_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
+def masked_pair_mean(
+    elem: Array, maskf: Array, ncomp: int, frame_mask: Array | None = None
+) -> Array:
     """Return a per-frame mean over valid atom-pair components.
 
     Parameters
@@ -175,6 +177,8 @@ def masked_pair_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
     ncomp : int
         Number of components per atom on each pair axis. A Cartesian Hessian
         uses three components on both axes.
+    frame_mask : Array, optional
+        Frames included in the average, with shape (nf,).
 
     Returns
     -------
@@ -197,7 +201,7 @@ def masked_pair_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
     per_frame = xp.where(
         has_dof, per_frame_sum / safe_dof, xp.zeros_like(per_frame_sum)
     )
-    return xp.mean(per_frame)
+    return masked_frame_mean(per_frame, frame_mask)
 
 
 def per_frame_component_mean(err: Array) -> Array:

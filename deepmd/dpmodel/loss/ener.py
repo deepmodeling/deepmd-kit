@@ -294,6 +294,13 @@ class EnergyLoss(Loss):
         return frozenset(outputs)
 
     @property
+    def hessian_method(self) -> str | None:
+        """Return the derivative method required by the objective."""
+        if not self.has_h:
+            return None
+        return "exact" if self.hvp is None else self.hvp.method
+
+    @property
     def supports_ragged_batches(self) -> bool:
         """Whether the configured terms accept a flat per-node batch axis."""
         return not (self.has_gf or (self.has_h and self.hvp is None))
@@ -821,6 +828,11 @@ class EnergyLoss(Loss):
                 xp.sqrt(l2_gen_force_loss), effective_find_gf
             )
         hessian = model_dict.get("hessian", model_dict.get("energy_derv_r_derv_r"))
+        if self.has_h:
+            valid = has_included_node if inv is not None else None
+            if frame_mask is not None:
+                active = xp.astype(xp.reshape(frame_mask, (-1,)), xp.bool)
+                valid = active if valid is None else active & valid
         if self.hvp is not None:
             predicted, target = model_dict["hvp"], label_dict["hvp"]
             k = self.hvp.num_probes
@@ -844,10 +856,6 @@ class EnergyLoss(Loss):
                 per_frame = segment_sum(per_node, frame_id, _nf)
             else:
                 per_frame = xp.sum(per_node, axis=-1)
-            valid = has_included_node if inv is not None else None
-            if frame_mask is not None:
-                active = xp.astype(xp.reshape(frame_mask, (-1,)), xp.bool)
-                valid = active if valid is None else active & valid
             inv_d = (inv if inv is not None else atom_norm) / 3
             hvp_loss = masked_frame_mean(per_frame * inv_d**2 / k, valid)
             loss += pref_h * hvp_loss
@@ -865,19 +873,23 @@ class EnergyLoss(Loss):
                 )
                 # A Hessian element couples two Cartesian atom components, so
                 # it is valid only when both corresponding atoms are real.
-                l2_hessian_loss = masked_pair_mean(xp.square(diff_h), maskf, ncomp=3)
+                l2_hessian_loss = masked_pair_mean(
+                    xp.square(diff_h), maskf, ncomp=3, frame_mask=valid
+                )
             else:
                 diff_h = xp.reshape(label_dict["hessian"], (-1,)) - xp.reshape(
                     hessian,
                     (-1,),
                 )
-                l2_hessian_loss = xp.mean(xp.square(diff_h))
+                l2_hessian_loss = masked_frame_mean(xp.square(diff_h), valid)
             mae_h = None
             if self.loss_func == "mae" or mae:
                 if maskf is not None:
-                    mae_h = masked_pair_mean(absolute_error(diff_h), maskf, ncomp=3)
+                    mae_h = masked_pair_mean(
+                        absolute_error(diff_h), maskf, ncomp=3, frame_mask=valid
+                    )
                 else:
-                    mae_h = xp.mean(absolute_error(diff_h))
+                    mae_h = masked_frame_mean(absolute_error(diff_h), valid)
             if self.loss_func == "mse":
                 loss += pref_h * find_hessian * l2_hessian_loss
             elif self.loss_func == "mae":

@@ -33,6 +33,7 @@ from deepmd.dpmodel.train import (
     ShardingPolicy,
 )
 from deepmd.dpmodel.train.validation import (
+    FullValidationEvaluator,
     record_virial_convention,
     validation_checkpoint_prefix,
 )
@@ -50,7 +51,7 @@ from deepmd.pt.utils.utils import (
 from deepmd.pt_expt.train.ema import (
     get_ema_validation_log_path,
 )
-from deepmd.pt_expt.train.utils import (
+from deepmd.pt_expt.utils.amp import (
     MatmulPrecisionPolicy,
 )
 from deepmd.pt_expt.utils.env import (
@@ -62,17 +63,11 @@ from deepmd.utils.argcheck import (
     normalize_full_validation_metric,
     resolve_full_validation_start_step,
 )
-from deepmd.utils.data_group import (
-    iter_data_sources,
-)
 from deepmd.utils.eval_metrics import (
     ENERGY_FULL_VALIDATION_PROFILE,
     SPIN_FULL_VALIDATION_PROFILE,
     FullValidationMetricProfile,
     metric_family_label,
-)
-from deepmd.utils.weight_avg import (
-    weighted_average,
 )
 
 log = logging.getLogger(__name__)
@@ -83,9 +78,6 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from deepmd.utils.data import (
-        DeepmdData,
-    )
 
 TOPK_RECORDS_INFO_KEY = "full_validation_topk_records"
 BEST_METRIC_NAME_INFO_KEY = "full_validation_metric"
@@ -211,7 +203,7 @@ def format_metric_number_for_log(metric_value: float) -> str:
     return f"{rounded_value:.0f}"
 
 
-class FullValidator:
+class FullValidator(FullValidationEvaluator):
     """Run independent full validation during training."""
 
     def __init__(
@@ -471,57 +463,17 @@ class FullValidator:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        system_metrics = [
-            self._evaluate_system(data_system)
-            for data_system in self._iter_validation_data_systems()
-        ]
+        return super().evaluate_all_systems()
 
-        aggregated = weighted_average([metric for metric in system_metrics if metric])
-        return {
-            metric_key: float(aggregated[metric_key])
-            for metric_key, _, _ in self.table_column_specs
-            if metric_key in aggregated
-        }
-
-    def _iter_validation_data_systems(self) -> Iterator[Any]:
-        """Yield ``DeepmdData``-like systems to evaluate in this run.
-
-        The validation data of each backend is recognized by the surface it
-        exposes rather than by its type, so one validator serves them all:
-
-        - An LMDB-backed dataset owns an ``_reader``. Its frames are lazily
-          materialized into a :class:`LmdbTestData` snapshot (cached across
-          calls) and yielded as one :class:`LmdbTestDataNlocView` per
-          atom-count and label-availability group. Grouping by atom count
-          lets mixed-nloc frames be stacked, and grouping by availability
-          keeps the scalar ``find_*`` flags valid so default-filled labels
-          stay out of the metrics.
-        - A ``DeepmdDataSystem`` owns ``data_systems``, which are already
-          ``DeepmdData`` instances.
-        - A loader set owns ``systems``, each wrapping a ``DeepmdData`` in
-          ``data_system``.
-        """
-        for source in iter_data_sources(self.validation_data):
-            if hasattr(source, "_reader"):
-                snapshot = self._get_lmdb_test_data_snapshot(source)
-                yield from (
-                    LmdbTestDataNlocView(snapshot, nloc, indices)
-                    for nloc in sorted(snapshot.nloc_groups)
-                    for indices in snapshot.availability_groups(
-                        snapshot.nloc_groups[nloc]
-                    )
-                )
-            elif hasattr(source, "data_systems"):
-                yield from source.data_systems
-            else:
-                for dataset in source.systems:
-                    data_system = getattr(dataset, "data_system", None)
-                    if data_system is None:
-                        raise TypeError(
-                            "Full validation expects each dataset in validation_data.systems "
-                            f"to expose a `data_system`, got {type(dataset)!r}."
-                        )
-                    yield data_system
+    def _iter_source_systems(self, data: Any) -> Iterator[Any]:
+        """Group LMDB frames by shape and label availability for batching."""
+        if not hasattr(data, "_reader"):
+            yield from super()._iter_source_systems(data)
+            return
+        snapshot = self._get_lmdb_test_data_snapshot(data)
+        for nloc in sorted(snapshot.nloc_groups):
+            for indices in snapshot.availability_groups(snapshot.nloc_groups[nloc]):
+                yield LmdbTestDataNlocView(snapshot, nloc, indices)
 
     def _get_lmdb_test_data_snapshot(self, lmdb_dataset: Any) -> LmdbTestData:
         """Build (once) and return the cached LMDB test snapshot.
@@ -570,43 +522,6 @@ class FullValidator:
         self._lmdb_snapshots[key] = snapshot
         return snapshot
 
-    def _evaluate_system(
-        self, data_system: DeepmdData
-    ) -> dict[str, tuple[float, float]]:
-        """Evaluate one validation system."""
-        test_data = data_system.get_test()
-        natoms = int(test_data["type"].shape[1])
-        nframes = int(test_data["coord"].shape[0])
-        include_virial = data_system.pbc and bool(test_data.get("find_virial", 0.0))
-        spin = (
-            test_data["spin"].reshape(nframes, -1) if self.profile.needs_spin else None
-        )
-        prediction = self._predict_outputs(
-            coord=test_data["coord"].reshape(nframes, -1),
-            atom_types=test_data["type"],
-            box=test_data["box"] if data_system.pbc else None,
-            fparam=test_data["fparam"]
-            if self.model.get_dim_fparam() > 0
-            and bool(test_data.get("find_fparam", 0.0))
-            else None,
-            aparam=test_data["aparam"] if self.model.get_dim_aparam() > 0 else None,
-            charge_spin=test_data["charge_spin"].reshape(nframes, -1)
-            if self.model.has_chg_spin_ebd()
-            and bool(test_data.get("find_charge_spin", 0.0))
-            else None,
-            spin=spin,
-            include_virial=include_virial,
-            natoms=natoms,
-            nframes=nframes,
-        )
-        return self.profile.compute_system_metrics(
-            prediction,
-            test_data,
-            natoms,
-            data_system.pbc,
-            symm_virial=self.symm_virial,
-        )
-
     def _predict_outputs(
         self,
         *,
@@ -616,7 +531,7 @@ class FullValidator:
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
         charge_spin: np.ndarray | None,
-        spin: np.ndarray | None,
+        spin: np.ndarray | None = None,
         include_virial: bool,
         natoms: int,
         nframes: int,

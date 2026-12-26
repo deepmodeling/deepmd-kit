@@ -5,6 +5,9 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
 from types import (
     SimpleNamespace,
 )
@@ -351,7 +354,7 @@ class TestEmbeddingDeepEvalAPI(unittest.TestCase):
 
 
 class TestEmbeddingEntrypoint(unittest.TestCase):
-    """Validate the HDF5 entrypoint without requiring on-disk systems."""
+    """Validate frame order and conditioning in HDF5 embedding output."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.mkdtemp()
@@ -363,58 +366,77 @@ class TestEmbeddingEntrypoint(unittest.TestCase):
         import importlib
 
         embedding_module = importlib.import_module("deepmd.entrypoints.embedding")
-        datafile = os.path.join(self._tmp, "systems.txt")
-        output = os.path.join(self._tmp, "embedding.hdf5")
-        with open(datafile, "w") as fp:
-            fp.write("/tmp/a/sys\n\n/tmp/b/sys\n")
+        root = Path(self._tmp)
+        systems = [root / name / "sys" for name in ("a", "b")]
+        datafile = root / "systems.txt"
+        datafile.write_text(f"{systems[0]}\n\n{systems[1]}\n")
+        output = root / "embedding.hdf5"
+        for system in systems:
+            system.mkdir(parents=True)
+            (system / "type.raw").write_text("1 0\n")
+            (system / "nopbc").touch()
+            for i in range(3):
+                part = system / f"set.{i:03d}"
+                part.mkdir()
+                np.save(part / "coord.npy", np.full((1, 6), i, dtype=np.float64))
+                if i != 1:
+                    np.save(part / "fparam.npy", [[i + 1]])
+                    np.save(part / "charge_spin.npy", [[i + 2, 1]])
 
-        class FakeData:
-            mixed_type = False
-            pbc = False
+        def features(
+            coord: np.ndarray,
+            box: np.ndarray | None,
+            atype: np.ndarray,
+            *,
+            fparam: np.ndarray | None,
+            charge_spin: np.ndarray | None,
+            **kwargs: object,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            self.assertIsNone(box)
+            np.testing.assert_array_equal(atype, [1, 0])
+            self.assertEqual(kwargs["dtype"], "fp64")
+            desc = coord.reshape(-1, 2, 3).astype(np.float64)
+            feature = np.full((len(coord), 2, 2), -1.0)
+            if fparam is not None:
+                feature[:, :, 0] = fparam
+            if charge_spin is not None:
+                feature[:, :, 1] = charge_spin[:, :1]
+            return desc, feature, feature.sum(axis=1)
 
-            def __init__(self, *args, **kwargs) -> None:
-                pass
-
-            def get_test(self) -> dict[str, np.ndarray]:
-                return {
-                    "coord": np.zeros((1, 2, 3), dtype=np.float64),
-                    "box": np.zeros((1, 9), dtype=np.float64),
-                    "type": np.array([[0, 1]], dtype=np.int32),
-                }
-
-        descriptor = np.zeros((1, 2, 3), dtype=np.float64)
-        atomic_feature = np.ones((1, 2, 4), dtype=np.float64)
-        structural_feature = atomic_feature.sum(axis=1)
         dp = unittest.mock.Mock()
         dp.get_type_map.return_value = ["A", "B"]
-        dp.get_dim_fparam.return_value = 0
+        dp.get_dim_fparam.return_value = 1
         dp.get_dim_aparam.return_value = 0
-        dp.has_chg_spin_ebd.return_value = False
-        dp.eval_embedding.return_value = (
-            descriptor,
-            atomic_feature,
-            structural_feature,
-        )
+        dp.has_chg_spin_ebd.return_value = True
+        dp.has_default_fparam.return_value = True
+        dp.has_default_chg_spin.return_value = True
+        dp.eval_embedding.side_effect = features
 
-        with (
-            unittest.mock.patch.object(embedding_module, "DeepEval", return_value=dp),
-            unittest.mock.patch.object(embedding_module, "DeepmdData", FakeData),
-        ):
+        with unittest.mock.patch.object(embedding_module, "DeepEval", return_value=dp):
             embedding_module.embedding(
                 model="model.pt",
                 system=".",
-                datafile=datafile,
-                output=output,
+                datafile=str(datafile),
+                output=str(output),
                 dtype="fp64",
             )
 
-        self.assertEqual(dp.eval_embedding.call_count, 2)
-        self.assertIsNone(dp.eval_embedding.call_args.args[1])
-        self.assertEqual(dp.eval_embedding.call_args.kwargs["dtype"], "fp64")
+        self.assertEqual(dp.eval_embedding.call_count, 6)
         with h5py.File(output, "r") as h5file:
             self.assertEqual(set(h5file.keys()), {"sys", "sys_1"})
-            self.assertEqual(h5file["sys"]["descriptor"].dtype, np.float64)
-            self.assertEqual(h5file["sys_1"].attrs["system"], "/tmp/b/sys")
+            for key, system in zip(("sys", "sys_1"), systems, strict=True):
+                group = h5file[key]
+                self.assertEqual(group.attrs["system"], str(system))
+                self.assertEqual(group.attrs["nframes"], 3)
+                self.assertEqual(group["descriptor"].dtype, np.float64)
+                np.testing.assert_array_equal(group["descriptor"][:, 0, 0], [0, 1, 2])
+                np.testing.assert_array_equal(group["atom_types"][:], [[1, 0]] * 3)
+                np.testing.assert_array_equal(
+                    group["atomic_feature"][:, 0], [[1, 2], [-1, -1], [3, 4]]
+                )
+                np.testing.assert_array_equal(
+                    group["structural_feature"][:], [[2, 4], [-2, -2], [6, 8]]
+                )
 
 
 if __name__ == "__main__":

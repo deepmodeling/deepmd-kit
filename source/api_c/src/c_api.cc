@@ -2883,6 +2883,12 @@ const char* DP_DeepBaseModelGetTypeMap(DP_DeepBaseModel* dpbase) {
   return string_to_char(type_map);
 }
 
+const char* DP_DeepBaseModelGetCitationKey(const DP_DeepBaseModel* dpbase,
+                                           size_t index) {
+  const auto& keys = dpbase->dpbase.get_citation_keys();
+  return index < keys.size() ? keys[index].c_str() : nullptr;
+}
+
 double DP_DeepBaseModelGetCutoff(DP_DeepBaseModel* dpbase) {
   return dpbase->dpbase.cutoff();
 }

@@ -7,7 +7,9 @@
 #include <limits>
 
 #include "atom.h"
+#include "citeme.h"
 #include "comm.h"
+#include "deepmd_citations.h"
 #include "neighbor.h"
 #include "update.h"
 #include "utils.h"
@@ -15,6 +17,16 @@
 using namespace LAMMPS_NS;
 
 namespace {
+// Unknown keys from a newer archive do not affect model compatibility.
+void cite(CiteMe* citeme, const std::string& key) {
+  for (const auto& entry : citations) {
+    if (key == entry.key) {
+      citeme->add(entry.text);
+      return;
+    }
+  }
+}
+
 // Width of a column of the output file.
 constexpr int kColumn = 18;
 
@@ -38,6 +50,14 @@ void reduce_deviation(const std::vector<double>& deviation,
   reduced[2] /= static_cast<double>(natoms);
 }
 }  // namespace
+
+void LAMMPS_NS::cite_model(CiteMe* citeme,
+                           const std::vector<std::string>& keys) {
+  cite(citeme, software_key);
+  for (const auto& key : keys) {
+    cite(citeme, key);
+  }
+}
 
 ModelDeviation::ModelDeviation(LAMMPS* lmp)
     : Pointers(lmp),
@@ -118,6 +138,12 @@ void ModelDeviation::setup(int nmodels_,
   }
   if (comm->me != 0 || nmodels < 2 || out_freq == 0) {
     return;
+  }
+  if (lmp->citeme) {
+    cite(lmp->citeme, "Zhang_PhysRevMater_2019_v3_p23804");
+    if (out_each || out_rel || out_rel_v) {
+      cite(lmp->citeme, "Zeng_EnergyFuels_2021_v35_p762");
+    }
   }
   if (append) {
     fp.open(out_file, std::ofstream::out | std::ofstream::app);

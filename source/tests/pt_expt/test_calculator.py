@@ -212,14 +212,15 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
             get_ntypes=mock.Mock(return_value=2),
         )
 
-    def export(source: str, output: str, *, head: str | None) -> None:
+    def export(source: str, output: str, *, head: str | None) -> list[str]:
         Path(output).write_text(head or "Default")
+        return []
 
     freezer = mock.Mock(side_effect=export)
 
     def select(
         evaluator: object, head: str | None, **kwargs: object
-    ) -> Callable[..., None]:
+    ) -> Callable[..., list[str]]:
         return partial(freezer, head=head)
 
     monkeypatch.setattr(calculator_module, "DeepPot", load)
@@ -254,9 +255,10 @@ def test_concurrent_automatic_freeze_loads_each_head(
 ) -> None:
     barrier = Barrier(2)
 
-    def export(source: str, output: str, *, head: str) -> None:
+    def export(source: str, output: str, *, head: str) -> list[str]:
         Path(output).write_text(head)
         barrier.wait(timeout=10)
+        return []
 
     file_freezer.side_effect = export
 
@@ -275,6 +277,7 @@ def test_failed_automatic_freeze_preserves_published_artifact(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     file_freezer: mock.Mock,
+    caplog: pytest.LogCaptureFixture,
     stage: str,
 ) -> None:
     output = tmp_path / "model-ase_single.pt2"
@@ -299,8 +302,10 @@ def test_failed_automatic_freeze_preserves_published_artifact(
         monkeypatch.setattr(
             Path, "replace", mock.Mock(side_effect=RuntimeError("publish failed"))
         )
+    caplog.set_level(logging.INFO, logger="deepmd.utils.bibliography")
     with pytest.raises(RuntimeError, match=f"{stage} failed"):
         DP(tmp_path / "model.pt", freeze=True)
+    assert "Please cite" not in caplog.text
     assert output.read_text() == "original"
     assert list(tmp_path.iterdir()) == [output]
 
@@ -491,10 +496,11 @@ def test_automatic_freeze_reuses_kernel_policy(
             monkeypatch.setenv(name, value)
     captured = {}
 
-    def capture(*args: object, **kwargs: object) -> None:
+    def capture(*args: object, **kwargs: object) -> list[str]:
         captured["levels"] = tuple(os.environ.get(name) for name in _LEVELS[:2])
         captured["with_comm"] = kwargs["with_comm"]
         Path(args[1] if kind == "pt" else args[0]).write_bytes(b"export")
+        return []
 
     if kind == "pt":
         monkeypatch.setattr(freeze_pt2, "_freeze_sezm_to_pt2", capture)
@@ -546,11 +552,12 @@ def _assert_pt_expt_freeze_handoff(
     expected: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def write_artifact(source: str, output: str, **kwargs: object) -> None:
+    def write_artifact(source: str, output: str, **kwargs: object) -> list[str]:
         Path(output).write_bytes(b"export")
+        return []
 
     exporter = mock.Mock(side_effect=write_artifact)
-    monkeypatch.setattr("deepmd.pt_expt.entrypoints.main.freeze", exporter)
+    monkeypatch.setattr("deepmd.pt_expt.entrypoints.main.export_checkpoint", exporter)
 
     def load(model_file: str, **kwargs: object) -> object:
         if model_file.endswith(".pt"):
@@ -646,11 +653,12 @@ def test_single_task_pt_freeze_ignores_head(
     checkpoint = _write_checkpoint(tmp_path / "model.pt", "pt")
     loaded = DeepPot(str(checkpoint), head="Default")
 
-    def write_artifact(source: str, output: str, **kwargs: object) -> None:
+    def write_artifact(source: str, output: str, **kwargs: object) -> list[str]:
         Path(output).write_bytes(b"export")
+        return []
 
     export = mock.Mock(side_effect=write_artifact)
-    monkeypatch.setattr(freeze_pt2, "freeze_sezm_to_pt2", export)
+    monkeypatch.setattr(freeze_pt2, "export_sezm_to_pt2", export)
     with mock.patch("deepmd.calculator.DeepPot", return_value=loaded):
         DP(checkpoint, head="Default", freeze=True)
     export.assert_called_once_with(
@@ -713,6 +721,7 @@ def test_automatic_freeze_single_artifact_matches_eager(
             auto_neighbor_list, "is_vesin_torch_available", lambda: False
         )
     caplog.clear()
+    caplog.set_level(logging.INFO, logger="deepmd.utils.bibliography")
     with mock.patch(
         "torch._inductor.aoti_compile_and_package",
         wraps=torch._inductor.aoti_compile_and_package,
@@ -748,3 +757,6 @@ def test_automatic_freeze_single_artifact_matches_eager(
         atoms.get_forces(), actual[1], rtol=reload_tol, atol=reload_tol
     )
     assert not (tmp_path / "model-ase_single-ase_single.pt2").exists()
+    assert caplog.text.count("Please cite DeePMD-kit") == 1
+    for key in metadata["citation_keys"]:
+        assert caplog.text.count("{" + key + ",") == 1

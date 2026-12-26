@@ -1424,6 +1424,80 @@ class TestLmdbDataReader(unittest.TestCase):
             np.concatenate([c["coord"] for c in chunked]), whole["coord"]
         )
 
+    def test_optional_hessian_runs_follow_selected_frames(self) -> None:
+        """Budget and label availability bound runs in sampled order."""
+        path = _create_lmdb(f"{self._tmpdir.name}/hessian", nframes=7, natoms=2)
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            meta = msgpack.unpackb(txn.get(b"__metadata__"), raw=False)
+            meta["frame_nlocs"] = [2] * 7
+            txn.put(b"__metadata__", msgpack.packb(meta))
+            for index in range(6):
+                frame = _make_frame(natoms=2, seed=index)
+                frame["hessian"] = {
+                    "type": "<f8",
+                    "shape": (6, 6),
+                    "data": np.full((6, 6), float(index)).tobytes(),
+                }
+                frame["find_hessian"] = float(index != 1)
+                if index == 3:
+                    frame["find_force"] = 0.0
+                if index == 4:
+                    frame["fparam"] = frame["energies"]
+                txn.put(format(index, "012d").encode(), msgpack.packb(frame))
+        data = LmdbTestData(path, self._type_map, shuffle_test=False)
+        data.add("hessian", 1, must=False, special_shape="hessian")
+        data.add("force", 3, atomic=True, must=False)
+        data.add("fparam", 1, must=False)
+        view = LmdbTestDataNlocView(data, 2, [5, 5, 4, 3, 2, 1, 6, 0])
+        with mock.patch.object(
+            lmdb_data_module, "decode_lmdb_frame", wraps=decode_lmdb_frame
+        ) as decode:
+            chunks = view.iter_test(chunk_atoms=20, numb_test=7)
+            first = next(chunks)
+            self.assertEqual(decode.call_count, 1)
+            runs = [first, *chunks]
+            self.assertEqual(decode.call_count, 7)
+        self.assertEqual([len(run["type"]) for run in runs], [1, 1, 1, 1, 1, 2])
+        self.assertNotIn("hessian", runs[-1])
+        # A model with a mandatory matrix output pays its cost without a label.
+        sizes = [
+            len(chunk["type"])
+            for chunk in view.iter_test(
+                chunk_atoms=20, numb_test=7, hessian_output=True
+            )
+        ]
+        self.assertEqual(sizes, [1] * 7)
+
+        runs = list(view.iter_test(chunk_atoms=1_000_000, numb_test=7))
+        self.assertEqual([run["find_hessian"] for run in runs], [1, 1, 1, 1, 0])
+        self.assertEqual([run["find_force"] for run in runs], [1, 1, 0, 1, 1])
+        self.assertEqual([run["find_fparam"] for run in runs], [0, 1, 0, 0, 0])
+        np.testing.assert_allclose(runs[1]["fparam"], runs[1]["energy"])
+        np.testing.assert_array_equal(
+            np.concatenate([run["hessian"][:, 0] for run in runs[:-1]]),
+            [5, 5, 4, 3, 2],
+        )
+
+    def test_frame_major_runs_use_the_selected_grid_extent(self) -> None:
+        """Grid size bounds each chunk and distinguishes incompatible frames."""
+        path = _create_lmdb(f"{self._tmpdir.name}/grid", nframes=5, natoms=2)
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            for index, points in enumerate((5, 5, 5, 6, 6)):
+                frame = _make_frame(natoms=2, seed=index)
+                frame["grid"] = {
+                    "type": "<f8",
+                    "shape": (points, 3),
+                    "data": np.full((points, 3), float(index)).tobytes(),
+                }
+                txn.put(format(index, "012d").encode(), msgpack.packb(frame))
+        data = LmdbTestData(path, self._type_map, shuffle_test=False)
+        data.add("grid", 3, must=True, special_shape="frame_major")
+        grids = [chunk["grid"] for chunk in data.iter_test(chunk_atoms=10)]
+        self.assertEqual([g.shape for g in grids], [(2, 15), (1, 15), (1, 18), (1, 18)])
+        np.testing.assert_array_equal(
+            np.concatenate([g[:, 0] for g in grids]), range(5)
+        )
+
     def test_is_lmdb(self):
         self.assertTrue(is_lmdb(self._lmdb_path))
         self.assertTrue(is_lmdb("something.lmdb"))

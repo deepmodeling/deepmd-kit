@@ -236,12 +236,12 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
 
     @property
     @abstractmethod
-    def deserialize_hook(self) -> Callable[[str, dict], None]:
+    def deserialize_hook(self) -> Callable[[str, dict], list[str] | None]:
         """The deserialize hook to convert the dictionary to a model file.
 
         Returns
         -------
-        Callable[[str, dict], None]
-            The deserialize hook of the backend.
+        Callable[[str, dict], list[str] | None]
+            The hook may return the ordered method citation keys stored in the artifact.
         """
         pass

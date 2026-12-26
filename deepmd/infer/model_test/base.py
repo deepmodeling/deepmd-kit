@@ -2,16 +2,17 @@
 """Skeleton shared by every model class a ``dp test`` run can evaluate."""
 
 import logging
-import os
 from abc import (
     ABC,
     abstractmethod,
 )
 from collections.abc import (
+    Iterator,
     Mapping,
 )
 from dataclasses import (
     dataclass,
+    field,
 )
 from pathlib import (
     Path,
@@ -25,6 +26,7 @@ import numpy as np
 
 from deepmd.utils.data import (
     DeepmdData,
+    test_chunk_atoms,
 )
 from deepmd.utils.weight_avg import (
     merge_weighted_errors,
@@ -38,26 +40,6 @@ __all__ = [
     "save_txt_file",
     "test_chunk_atoms",
 ]
-
-DEFAULT_TEST_CHUNK_ATOMS = 1_000_000
-
-
-def test_chunk_atoms() -> int:
-    """Return the number of atoms a test evaluates at once.
-
-    Testing bounds the number of atoms sent to the evaluator at once. Lazy
-    data sources such as LMDB also decode only this many atoms, while ordinary
-    ``DeepmdData`` systems materialize the full test system before iteration.
-    The bound is expressed in atoms, as the evaluation batch size is, so that
-    it means the same amount of work whatever the size of a frame.
-    ``DP_TEST_CHUNK_ATOMS`` overrides it.
-
-    Returns
-    -------
-    int
-        The maximum number of atoms per chunk, at least one.
-    """
-    return max(1, int(os.environ.get("DP_TEST_CHUNK_ATOMS", DEFAULT_TEST_CHUNK_ATOMS)))
 
 
 def save_txt_file(
@@ -104,6 +86,8 @@ class ChunkContext:
         Zero-based test-group index. The first group keeps the historical
         detail filenames; later groups include this index to avoid mixing
         data from different systems or LMDB subgroups.
+    written_paths : set of Path or None
+        Paths already written during this run, shared across chunks and systems.
     """
 
     system: str
@@ -111,6 +95,18 @@ class ChunkContext:
     append_detail: bool
     frame_offset: int
     detail_group: int = 0
+    written_paths: set[Path] | None = field(default=None, compare=False)
+
+    def write_detail(self, path: Path, data: np.ndarray, header: str) -> None:
+        """Start each detail file at its first available frame."""
+        append = (
+            self.append_detail
+            if self.written_paths is None
+            else path in self.written_paths
+        )
+        save_txt_file(path, data, header=header, append=append)
+        if self.written_paths is not None:
+            self.written_paths.add(path)
 
     @property
     def detail_path(self) -> Path | None:
@@ -121,12 +117,9 @@ class ChunkContext:
 class ModelTester(ABC):
     """Evaluate one system of one model class, one chunk at a time.
 
-    A system is walked in evaluation chunks. Lazy data sources such as LMDB
-    decode only the current chunk; ordinary ``DeepmdData`` systems materialize
-    the complete test system first. The errors of the chunks combine into the
-    errors of the system exactly, because an MAE and an RMSE are both recovered
-    from partial results weighted by the number of elements each was taken
-    over; see :func:`~deepmd.utils.weight_avg.merge_weighted_errors`.
+    The reader groups consecutive frames with the same available labels.
+    The tester merges partial errors by their individual sample counts,
+    retaining only the running totals across chunks.
 
     A subclass supplies only what distinguishes its model class: the labels a
     chunk must carry, how a chunk is evaluated, and how the resulting
@@ -152,6 +145,7 @@ class ModelTester(ABC):
     def __init__(self, dp: Any, *, atomic: bool) -> None:
         self.dp = dp
         self.atomic = atomic
+        self._written_paths: set[Path] | None = None
 
     @abstractmethod
     def add_data_requirements(self, data: DeepmdData) -> None:
@@ -228,28 +222,33 @@ class ModelTester(ABC):
             If the system holds no test frame.
         """
         self.add_data_requirements(data)
-
-        chunk_errors: list[dict[str, tuple[float, float]]] = []
+        if not append_detail:
+            self._written_paths = set()
         frames_tested = 0
-        append = append_detail
-        for chunk in data.iter_test(
-            chunk_atoms=test_chunk_atoms(), numb_test=numb_test
-        ):
-            context = ChunkContext(
-                system=system,
-                detail_file=detail_file,
-                append_detail=append,
-                frame_offset=frames_tested,
-                detail_group=detail_group,
-            )
-            chunk_errors.append(self.evaluate_chunk(data, chunk, context))
-            frames_tested += chunk["box"].shape[0]
-            append = True
 
-        if not chunk_errors:
+        def evaluate_chunks() -> Iterator[dict[str, tuple[float, float]]]:
+            nonlocal frames_tested
+            for chunk in data.iter_test(
+                chunk_atoms=test_chunk_atoms(),
+                numb_test=numb_test,
+                hessian_output=getattr(self.dp, "has_hessian", False),
+            ):
+                context = ChunkContext(
+                    system=system,
+                    detail_file=detail_file,
+                    append_detail=append_detail or frames_tested > 0,
+                    frame_offset=frames_tested,
+                    detail_group=detail_group,
+                    written_paths=self._written_paths,
+                )
+                yield self.evaluate_chunk(data, chunk, context)
+                frames_tested += chunk["box"].shape[0]
+                del chunk
+
+        errors = merge_weighted_errors(evaluate_chunks())
+        if not frames_tested:
             raise RuntimeError(f"No test frames found in system {system}.")
 
-        errors = merge_weighted_errors(chunk_errors)
         log.info(f"# number of test data : {frames_tested:d} ")
         self.log_errors(errors)
         return {

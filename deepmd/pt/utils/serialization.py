@@ -18,6 +18,9 @@ from deepmd.pt.train.wrapper import (
 from deepmd.pt.utils import (
     env,
 )
+from deepmd.utils.citation import (
+    model_citation_keys,
+)
 from deepmd.utils.dpa4_serialization import (
     is_dpa4_model,
     to_pt_dpa4_model,
@@ -139,6 +142,21 @@ def serialize_from_file(model_file: str) -> dict:
     return data
 
 
+def save_torchscript(
+    model: torch.jit.ScriptModule,
+    path: str,
+    model_data: dict,
+    *,
+    extra_files: dict[str, str | bytes] | None = None,
+) -> list[str]:
+    """Save a scripted model with the method keys of its selected head."""
+    keys = model_citation_keys(model_data)
+    files = dict(extra_files or {})
+    files["citation_keys"] = "\n".join(keys)
+    torch.jit.save(model, path, files)
+    return keys
+
+
 def deserialize_to_file(
     model_file: str, data: dict, *, lower_kind: str = "auto"
 ) -> None:
@@ -208,7 +226,7 @@ def deserialize_to_file(
             device=env.DEVICE,
         )
     model = torch.jit.script(model)
-    torch.jit.save(model, model_file)
+    save_torchscript(model, model_file, data["model"])
 
 
 def _validate_lower_kind(model: BaseModel, lower_kind: str) -> None:

@@ -15,6 +15,7 @@ from torch.fx.experimental.proxy_tensor import (
 )
 
 from deepmd.dpmodel import (
+    get_deriv_name,
     get_hessian_name,
 )
 from deepmd.dpmodel.atomic_model.base_atomic_model import (
@@ -25,7 +26,7 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
 )
 from deepmd.dpmodel.model.make_model import make_model as make_model_dp
 from deepmd.dpmodel.output_def import (
-    OutputVariableDef,
+    OutputVariableCategory,
     get_deriv_name_mag,
 )
 from deepmd.dpmodel.utils.neighbor_graph import (
@@ -40,10 +41,12 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.kernels.utils import (
     fused_energy_force_enabled,
     fused_operators_enabled,
-    hvp_scope,
+    hvp_method,
+)
+from deepmd.pt_expt.utils.amp import (
+    MatmulPrecisionPolicy,
 )
 from deepmd.pt_expt.utils.graph_builder import (
-    build_neighbor_graph_for_method,
     resolve_neighbor_graph_method,
 )
 from deepmd.pt_expt.utils.graph_csr import (
@@ -54,7 +57,7 @@ from .batch_graph import (
     forward_batch_graph,
 )
 from .edge_transform_output import (
-    edge_energy_deriv,
+    cartesian_hessian,
     fit_output_to_model_output_graph,
     releaf_topologies,
 )
@@ -306,302 +309,6 @@ def _pad_nlist_for_export(nlist: torch.Tensor) -> torch.Tensor:
     return torch.cat([nlist, pad], dim=-1)
 
 
-def _cal_hessian_ext(
-    model: Any,
-    kk: str,
-    vdef: OutputVariableDef,
-    extended_coord: torch.Tensor,
-    extended_atype: torch.Tensor,
-    nlist: torch.Tensor,
-    mapping: torch.Tensor | None,
-    fparam: torch.Tensor | None,
-    aparam: torch.Tensor | None,
-    create_graph: bool = False,
-    charge_spin: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Compute hessian of reduced output w.r.t. extended coordinates.
-
-    Mirrors the JAX approach: compute hessian on extended coordinates,
-    then let communicate_extended_output map nall->nloc.
-
-    Parameters
-    ----------
-    model
-        The model (CM instance). Must have ``atomic_model.forward_common_atomic``.
-    kk
-        The output key (e.g. "energy").
-    vdef
-        The output variable definition.
-    extended_coord
-        Extended coordinates. Shape: [nf, nall, 3].
-    extended_atype
-        Extended atom types. Shape: [nf, nall].
-    nlist
-        Neighbor list. Shape: [nf, nloc, nsel].
-    mapping
-        Mapping from extended to local. Shape: [nf, nall] or None.
-    fparam
-        Frame parameters. Shape: [nf, nfp] or None.
-    aparam
-        Atomic parameters. Shape: [nf, nloc, nap] or None.
-    create_graph
-        Whether to create graph for higher-order derivatives.
-    charge_spin
-        Frame-level charge and spin conditioning. Shape: [nf, ncs] or None.
-
-    Returns
-    -------
-    torch.Tensor
-        Hessian on extended coordinates. Shape: [nf, *def, nall, 3, nall, 3].
-    """
-    nf, nall, _ = extended_coord.shape
-    vsize = math.prod(vdef.shape)
-    coord_flat = extended_coord.reshape(nf, nall * 3)
-    hessians = []
-    for ii in range(nf):
-        for ci in range(vsize):
-            wrapper = _WrapperForwardEnergy(
-                model,
-                kk,
-                ci,
-                nall,
-                extended_atype[ii],
-                nlist[ii],
-                mapping[ii] if mapping is not None else None,
-                fparam[ii] if fparam is not None else None,
-                aparam[ii] if aparam is not None else None,
-                charge_spin[ii] if charge_spin is not None else None,
-            )
-            hess = torch.autograd.functional.hessian(
-                wrapper,
-                coord_flat[ii],
-                create_graph=create_graph,
-            )
-            hessians.append(hess)
-    # [nf * vsize, nall*3, nall*3] -> [nf, *vshape, nall, 3, nall, 3]
-    result = torch.stack(hessians).reshape(nf, *vdef.shape, nall, 3, nall, 3)
-    return result
-
-
-class _WrapperForwardEnergy:
-    """Callable wrapper for torch.autograd.functional.hessian.
-
-    Given flattened extended coordinates, recomputes the reduced energy
-    for one frame and one output component.
-    """
-
-    def __init__(
-        self,
-        model: Any,
-        kk: str,
-        ci: int,
-        nall: int,
-        atype: torch.Tensor,
-        nlist: torch.Tensor,
-        mapping: torch.Tensor | None,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None = None,
-    ) -> None:
-        self.model = model
-        self.kk = kk
-        self.ci = ci
-        self.nall = nall
-        self.atype = atype
-        self.nlist = nlist
-        self.mapping = mapping
-        self.fparam = fparam
-        self.aparam = aparam
-        self.charge_spin = charge_spin
-
-    def __call__(self, coord_flat: torch.Tensor) -> torch.Tensor:
-        """Compute scalar reduced energy for one frame, one component.
-
-        Parameters
-        ----------
-        coord_flat
-            Flattened extended coordinates for one frame. Shape: [nall * 3].
-
-        Returns
-        -------
-        torch.Tensor
-            Scalar energy component.
-        """
-        cc_3d = coord_flat.reshape(1, self.nall, 3)
-        atomic_ret = self.model.atomic_model.forward_common_atomic(
-            cc_3d,
-            self.atype.unsqueeze(0),
-            self.nlist.unsqueeze(0),
-            mapping=self.mapping.unsqueeze(0) if self.mapping is not None else None,
-            fparam=self.fparam.unsqueeze(0) if self.fparam is not None else None,
-            aparam=self.aparam.unsqueeze(0) if self.aparam is not None else None,
-            charge_spin=self.charge_spin.unsqueeze(0)
-            if self.charge_spin is not None
-            else None,
-        )
-        # atomic_ret[kk]: [1, nloc, *def]
-        atom_energy = atomic_ret[self.kk][0]  # [nloc, *def]
-        energy_redu = atom_energy.sum(dim=0).reshape(-1)[self.ci]
-        return energy_redu
-
-
-class _WrapperForwardEnergyGraph:
-    """Graph twin of :class:`_WrapperForwardEnergy` for the Hessian.
-
-    Given flattened LOCAL coordinates for one frame, rebuilds the carry-all
-    ``NeighborGraph`` and the topologies the atomic model declares (so
-    ``edge_vec`` and the pair vectors track the coordinates through
-    ``autograd.functional.hessian``'s double-backward) and returns the scalar
-    reduced-output component. Unlike the dense wrapper this differentiates
-    w.r.t. the ``(nloc, 3)`` LOCAL coordinates directly -- the carry-all graph
-    has no ghost nodes (PBC images enter only as edges, rebuilt from the same
-    coords each call), so there is no extended-region ``nall -> nloc`` fold.
-    """
-
-    def __init__(
-        self,
-        model: Any,
-        kk: str,
-        ci: int,
-        nloc: int,
-        atype: torch.Tensor,  # (1, nloc)
-        box: torch.Tensor | None,  # (1, ...) or None
-        method: str,
-        pair_excl: Any,
-        rcut: float,
-        fparam: torch.Tensor | None,  # (1, ndf) or None
-        aparam: torch.Tensor | None,  # (nloc, nda) or None
-        spin: torch.Tensor | None,  # (nloc, 3) or None
-        charge_spin: torch.Tensor | None,  # (1, 2) or None
-    ) -> None:
-        self.model = model
-        self.kk = kk
-        self.ci = ci
-        self.nloc = nloc
-        self.atype = atype
-        self.box = box
-        self.method = method
-        self.pair_excl = pair_excl
-        self.rcut = rcut
-        self.fparam = fparam
-        self.aparam = aparam
-        self.spin = spin
-        self.charge_spin = charge_spin
-
-    def __call__(self, coord_flat: torch.Tensor) -> torch.Tensor:
-        cc = coord_flat.reshape(1, self.nloc, 3)
-        ng = build_neighbor_graph_for_method(
-            self.method, cc, self.atype, self.box, self.rcut, self.pair_excl
-        )
-        # The topologies follow the same coordinates, so the Hessian holds
-        # every geometry path of the energy and the blocks coupling them.
-        topologies = self.model.atomic_model.build_topologies(
-            coord_flat.reshape(self.nloc, 3),
-            ng.n_node,
-            self.box,
-            atype=self.atype.reshape(-1),
-            pair_excl=self.pair_excl,
-        )
-        atomic_ret = self.model.atomic_model.forward_common_atomic_graph(
-            ng,
-            self.atype.reshape(-1),
-            fparam=self.fparam,
-            aparam=self.aparam,
-            spin=self.spin,
-            charge_spin=self.charge_spin,
-            topologies=topologies,
-        )
-        # atomic_ret[kk]: flat (N, *def), N == nloc for a single-frame carry-all
-        # graph (all nodes owned); reduced output = sum over the node axis.
-        atom_out = atomic_ret[self.kk]
-        return atom_out.sum(dim=0).reshape(-1)[self.ci]
-
-
-def _cal_hessian_ext_graph(
-    model: Any,
-    kk: str,
-    vdef: OutputVariableDef,
-    coord: torch.Tensor,
-    atype: torch.Tensor,
-    box: torch.Tensor | None,
-    fparam: torch.Tensor | None,
-    aparam: torch.Tensor | None,
-    spin: torch.Tensor | None,
-    charge_spin: torch.Tensor | None,
-    method: str,
-    pair_excl: Any,
-    rcut: float,
-    create_graph: bool = False,
-) -> torch.Tensor:
-    """Graph twin of :func:`_cal_hessian_ext`.
-
-    Computes the Hessian of the reduced output w.r.t. the LOCAL coordinates on
-    the carry-all graph route. Each frame is differentiated only over its real
-    nodes; phantom rows are restored as zero rows and columns at the public
-    rectangular boundary. Returns shape ``[nf, *vdef.shape, nloc*3, nloc*3]``
-    -- the local-only counterpart of the dense extended Hessian, already in
-    the same final layout the dense route reaches after
-    ``communicate_extended_output`` folds ``nall -> nloc`` (the graph route
-    reduces over owned nodes, so no fold is needed). Node axis is
-    atom-major/xyz-minor, matching the dense final reshape.
-    """
-    nf, nloc, _ = coord.shape
-    vsize = math.prod(vdef.shape)
-    aparam_by_node = aparam.reshape(nf, nloc, -1) if aparam is not None else None
-    spin_by_node = spin.reshape(nf, nloc, 3) if spin is not None else None
-    charge_spin_by_frame = (
-        charge_spin.reshape(1, -1)
-        if charge_spin is not None and charge_spin.ndim == 1
-        else charge_spin
-    )
-    hessians = []
-    for ii in range(nf):
-        node_index = torch.nonzero(atype[ii] >= 0, as_tuple=False).reshape(-1)
-        n_real = node_index.shape[0]
-        coord_flat = coord[ii, node_index].reshape(n_real * 3)
-        atype_frame = atype[ii : ii + 1, node_index]
-        aparam_frame = (
-            aparam_by_node[ii, node_index] if aparam_by_node is not None else None
-        )
-        spin_frame = spin_by_node[ii, node_index] if spin_by_node is not None else None
-        charge_spin_frame = None
-        if charge_spin_by_frame is not None:
-            frame_index = 0 if charge_spin_by_frame.shape[0] == 1 else ii
-            charge_spin_frame = charge_spin_by_frame[frame_index : frame_index + 1]
-        for ci in range(vsize):
-            wrapper = _WrapperForwardEnergyGraph(
-                model=model,
-                kk=kk,
-                ci=ci,
-                nloc=n_real,
-                atype=atype_frame,
-                box=box[ii : ii + 1] if box is not None else None,
-                method=method,
-                pair_excl=pair_excl,
-                rcut=rcut,
-                fparam=fparam[ii : ii + 1] if fparam is not None else None,
-                aparam=aparam_frame,
-                spin=spin_frame,
-                charge_spin=charge_spin_frame,
-            )
-            hess = torch.autograd.functional.hessian(
-                wrapper,
-                coord_flat,
-                create_graph=create_graph,
-            )  # (n_real*3, n_real*3)
-            if n_real != nloc:
-                component_index = (
-                    node_index[:, None] * 3
-                    + torch.arange(3, dtype=node_index.dtype, device=node_index.device)
-                ).reshape(-1)
-                hess = expand_node_values(hess, component_index, nloc * 3)
-                hess = expand_node_values(
-                    hess.transpose(0, 1), component_index, nloc * 3
-                ).transpose(0, 1)
-            hessians.append(hess)
-    return torch.stack(hessians).reshape(nf, *vdef.shape, nloc * 3, nloc * 3)
-
-
 def make_model(
     T_AtomicModel: type[BaseAtomicModel],
     T_Bases: tuple[type, ...] = (),
@@ -756,6 +463,7 @@ def make_model(
             n_global: torch.Tensor | None = None,
             hvp_probes: torch.Tensor | None = None,
             compute_virial: bool = True,
+            hessian_layout: tuple[torch.Tensor, int] | None = None,
         ) -> dict[str, torch.Tensor]:
             """Graph-native lower with autograd force/virial (dpa1/se_atten concat-tebd, attention included).
 
@@ -863,6 +571,10 @@ def make_model(
             compute_virial
                 Whether to assemble virials from coordinate derivatives.
                 Fused energy-force operators may produce them unconditionally.
+            hessian_layout
+                Compact-to-rectangular node indices and the padded number of
+                atoms per frame. Requests the full Cartesian Hessian in the
+                original rectangular layout.
 
             Returns
             -------
@@ -887,6 +599,7 @@ def make_model(
                     n_node, n_local, periodic_marks=_reciprocal_masks(topologies)
                 )
             request = requested_outputs() if self.training else None
+            second_derivatives = hvp_probes is not None or hessian_layout is not None
             graph = NeighborGraph(
                 n_node=n_node,
                 edge_index=edge_index,
@@ -907,7 +620,7 @@ def make_model(
                     do_atomic_virial=do_atomic_virial,
                     spin=spin,
                     comm_dict=comm_dict,
-                    hvp_probes=hvp_probes,
+                    second_derivatives=second_derivatives,
                     fparam=fparam,
                     aparam=aparam,
                     topologies=topologies or {},
@@ -929,7 +642,7 @@ def make_model(
                 not self.training
                 and "energy" in definition.keys()
                 and definition["energy"].r_differentiable
-                and hvp_probes is None
+                and not second_derivatives
                 and fused_energy_force_enabled()
             ):
                 fused = _fused_energy_force_graph(
@@ -939,7 +652,7 @@ def make_model(
                     return fused
             compute_force = any(
                 v.r_differentiable for v in definition.get_data().values()
-            ) and (hvp_probes is not None or request is None or "force" in request)
+            ) and (second_derivatives or request is None or "force" in request)
             compute_virial = (
                 compute_virial
                 and any(v.c_differentiable for v in definition.get_data().values())
@@ -953,9 +666,11 @@ def make_model(
             graph.edge_vec = edge_vec.detach().requires_grad_(
                 compute_force or compute_virial
             )
-            # Explicit directions also request a differentiable force field
-            # when the lower is called outside a training wrapper.
-            with hvp_scope("exact") if hvp_probes is not None else nullcontext():
+            with (
+                MatmulPrecisionPolicy(enable_tf32=False).projected("exact")
+                if second_derivatives
+                else nullcontext()
+            ):
                 atomic_ret = self.atomic_model.forward_common_atomic_graph(
                     graph,
                     atype,
@@ -966,51 +681,32 @@ def make_model(
                     comm_dict=comm_dict,
                     topologies=topologies,
                 )
-            # ``forward_common_atomic_graph`` returns flat ``(N, *)`` output.
-            # Pass directly to the flat-N transform; no rectangular reshape needed.
-            result = fit_output_to_model_output_graph(
-                atomic_ret,
-                definition,
-                graph,
-                do_atomic_virial=do_atomic_virial,
-                create_graph=self.training or hvp_probes is not None,
-                compute_virial=compute_virial,
-                mask=atomic_ret["mask"] if "mask" in atomic_ret else None,
-                spin_leaf=spin if magnetic else None,
-                compute_force=compute_force,
-                # Assemble force / virial in the INPUT (edge leaf) precision,
-                # consistent with the dpmodel backend's graph path and free
-                # of any assumption about the atomic model's internals.
-                force_precision=edge_vec.dtype,
-                # Bound the per-node scatter by the INPUT node axis (the symbol
-                # ``edge_index`` indexes into), not the re-derived fitting-output
-                # shape -- avoids a CUDA out-of-bounds device-assert under
-                # dynamic-edge torch.export. See fit_output_to_model_output_graph.
-                node_capacity=atype.shape[0],
-                n_local=n_local,
-                topologies=topologies,
-            )
-            if hvp_probes is not None:
-                # F = -dE/dR. Pulling F.Z back through the same geometry
-                # leaves gives -d(F.Z)/dR = H.Z, including all pair terms.
-                force = result["energy_derv_r"].squeeze(-2)
-                products = []
-                for direction in hvp_probes.unbind(-1):
-                    hv, _, _, _ = edge_energy_deriv(
-                        (force * direction).sum(),
-                        graph.edge_vec,
-                        edge_index,
-                        edge_mask,
-                        n_node,
-                        node_capacity=atype.shape[0],
-                        create_graph=self.training,
-                        compute_virial=False,
-                        topologies=tuple(topologies.values()) if topologies else (),
-                        n_local=n_local,
-                    )
-                    products.append(hv)
-                result["hvp"] = torch.stack(products, dim=-1)
-            return result
+                # ``forward_common_atomic_graph`` returns flat ``(N, *)`` output.
+                # Pass directly to the flat-N transform; no rectangular reshape needed.
+                return fit_output_to_model_output_graph(
+                    atomic_ret,
+                    definition,
+                    graph,
+                    do_atomic_virial=do_atomic_virial,
+                    create_graph=self.training,
+                    hvp_probes=hvp_probes,
+                    hessian_layout=hessian_layout,
+                    compute_virial=compute_virial,
+                    mask=atomic_ret["mask"] if "mask" in atomic_ret else None,
+                    spin_leaf=spin if magnetic else None,
+                    compute_force=compute_force,
+                    # Assemble force / virial in the INPUT (edge leaf) precision,
+                    # consistent with the dpmodel backend's graph path and free
+                    # of any assumption about the atomic model's internals.
+                    force_precision=edge_vec.dtype,
+                    # Bound the per-node scatter by the INPUT node axis (the symbol
+                    # ``edge_index`` indexes into), not the re-derived fitting-output
+                    # shape -- avoids a CUDA out-of-bounds device-assert under
+                    # dynamic-edge torch.export. See fit_output_to_model_output_graph.
+                    node_capacity=atype.shape[0],
+                    n_local=n_local,
+                    topologies=topologies,
+                )
 
         def _resolve_graph_method(
             self, neighbor_graph_method: str | None
@@ -1194,14 +890,16 @@ def make_model(
             # CSR pre-sort serves the compressed-DPA1 fused kernels only,
             # which run for plain models alone; probe via the atomic model's
             # own descriptor, which a composition does not have.
+            aod = self.atomic_output_def()
+            hessian = any(v.r_hessian for v in aod.get_data().values())
             _desc = getattr(self.atomic_model, "descriptor", None)
             with_csr = (
                 not self.training
+                and not hessian
                 and fused_operators_enabled()
                 and _desc is not None
                 and _desc.get_geo_compress()
             )
-            pair_excl = self.atomic_model.pair_excl
             batch = forward_batch_graph(
                 self, method, cc, atype, bb, None, with_csr=with_csr
             )
@@ -1236,6 +934,7 @@ def make_model(
                 spin=spin_flat,
                 charge_spin=charge_spin,
                 topologies=topologies,
+                hessian_layout=(node_index, nloc) if hessian else None,
             )
             # ``forward_common_lower_graph`` returns flat ``(N, *)`` per-atom
             # outputs over the real atoms. Scatter them back onto the padded
@@ -1245,11 +944,11 @@ def make_model(
             # masked-out atom contributed there before.
             # Only the rectangular entry reaches this scatter; the ragged
             # one keeps the flat axis its caller handed over.
-            aod = self.atomic_output_def()
             node_fields = {
                 k
                 for k, field in self.model_output_def().var_defs.items()
                 if field.atomic
+                and field.category != OutputVariableCategory.DERV_R_DERV_R
             }
             # A direct backbone call can supply moments without the public
             # spin wrapper. Its moment derivatives share the local node axis.
@@ -1264,33 +963,6 @@ def make_model(
                     model_predict[k] = expand_node_values(
                         v, node_index, n_padded
                     ).reshape(nf, nloc, *v.shape[1:])
-            # Graph-native Hessian (parallel to the dense ``forward_common_atomic``
-            # loop): differentiate the reduced output w.r.t. the compact LOCAL
-            # coordinates by rebuilding the graph inside the wrapper, then restore
-            # phantom rows and columns at the public rectangular boundary. Added
-            # AFTER the unravel so its ``(nf, *def, nloc, 3, nloc, 3)`` shape is
-            # returned as-is.
-            # Eager-only, like the dense Hessian (autograd.functional.hessian
-            # does not export/compile).
-            for kk in aod.keys():
-                vdef = aod[kk]
-                if vdef.reducible and vdef.r_hessian:
-                    model_predict[get_hessian_name(kk)] = _cal_hessian_ext_graph(
-                        model=self,
-                        kk=kk,
-                        vdef=vdef,
-                        coord=cc,
-                        atype=atype,
-                        box=bb,
-                        fparam=fp,
-                        aparam=ap,
-                        spin=spin,
-                        charge_spin=charge_spin,
-                        method=method,
-                        pair_excl=pair_excl,
-                        rcut=self.get_rcut(),
-                        create_graph=self.training,
-                    )
             return model_predict
 
         def forward_common_atomic(
@@ -1306,46 +978,50 @@ def make_model(
             comm_dict: dict | None = None,
             charge_spin: torch.Tensor | None = None,
         ) -> dict[str, torch.Tensor]:
-            atomic_ret = self.atomic_model.forward_common_atomic(
-                extended_coord,
-                extended_atype,
-                nlist,
-                mapping=mapping,
-                fparam=fparam,
-                aparam=aparam,
-                comm_dict=comm_dict,
-                charge_spin=charge_spin,
-            )
-            model_ret = fit_output_to_model_output(
-                atomic_ret,
-                self.atomic_output_def(),
-                extended_coord,
-                do_atomic_virial=do_atomic_virial,
-                create_graph=self.training,
-                mask=atomic_ret.get("mask"),
-                extended_coord_corr=extended_coord_corr,
-            )
-            # Hessian computation (mirrors JAX's forward_common_atomic).
-            # Produces hessian on extended coords [nf, *def, nall, 3, nall, 3],
-            # then communicate_extended_output maps it to nloc x nloc.
-            aod = self.atomic_output_def()
-            for kk in aod.keys():
-                vdef = aod[kk]
-                if vdef.reducible and vdef.r_hessian:
-                    kk_hess = get_hessian_name(kk)
-                    model_ret[kk_hess] = _cal_hessian_ext(
-                        self,
-                        kk,
-                        vdef,
-                        extended_coord,
-                        extended_atype,
-                        nlist,
-                        mapping,
-                        fparam,
-                        aparam,
-                        charge_spin=charge_spin,
-                        create_graph=self.training,
+            definition = self.atomic_output_def()
+            hessian = any(v.r_hessian for v in definition.get_data().values())
+            with (
+                MatmulPrecisionPolicy(enable_tf32=False).projected("exact")
+                if hessian
+                else nullcontext()
+            ):
+                atomic_ret = self.atomic_model.forward_common_atomic(
+                    extended_coord,
+                    extended_atype,
+                    nlist,
+                    mapping=mapping,
+                    fparam=fparam,
+                    aparam=aparam,
+                    comm_dict=comm_dict,
+                    charge_spin=charge_spin,
+                )
+                model_ret = fit_output_to_model_output(
+                    atomic_ret,
+                    definition,
+                    extended_coord,
+                    do_atomic_virial=do_atomic_virial,
+                    create_graph=self.training or hvp_method() == "exact",
+                    mask=atomic_ret.get("mask"),
+                    extended_coord_corr=extended_coord_corr,
+                )
+                # The public dense lower returns both extended axes. The
+                # caller folds periodic images onto their local owners.
+                for key, field in definition.get_data().items():
+                    if not field.reducible or not field.r_hessian:
+                        continue
+                    nf, nall = extended_coord.shape[:2]
+                    forces = model_ret[get_deriv_name(key)[0]].reshape(
+                        nf, nall, math.prod(field.shape), 3
                     )
+                    components = [
+                        cartesian_hessian(
+                            force, extended_coord, create_graph=self.training
+                        )
+                        for force in forces.unbind(2)
+                    ]
+                    model_ret[get_hessian_name(key)] = torch.stack(
+                        components, dim=1
+                    ).reshape(nf, *field.shape, nall, 3, nall, 3)
             return model_ret
 
         def forward_common_lower_exportable(

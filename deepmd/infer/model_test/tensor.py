@@ -11,7 +11,6 @@ from deepmd.infer.model_test.base import (
     ChunkContext,
     ModelTester,
     _detail_output_path,
-    save_txt_file,
 )
 from deepmd.utils.data import (
     DeepmdData,
@@ -94,7 +93,7 @@ class TensorTester(ModelTester):
 
         if context.detail_path is not None:
             width = self.ndof * (sel_natoms if self.atomic else 1)
-            save_txt_file(
+            context.write_detail(
                 _detail_output_path(context, ".out"),
                 np.concatenate(
                     (
@@ -104,7 +103,6 @@ class TensorTester(ModelTester):
                     axis=1,
                 ),
                 header=self._detail_header(sel_natoms),
-                append=context.append_detail,
             )
 
         return errors

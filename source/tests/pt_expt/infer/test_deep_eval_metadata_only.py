@@ -135,6 +135,10 @@ class TestDeepEvalMetadataOnlyPte(unittest.TestCase):
 
     def test_metadata_level_accessors_match(self) -> None:
         """All metadata-level queries agree between the two archives."""
+        for dp in (self.dp_full, self.dp_meta):
+            self.assertFalse(dp.supports_hessian)
+            with self.assertRaisesRegex(NotImplementedError, "Hessian"):
+                dp.eval(self.coord, self.cell, self.atype, hessian=True)
         full = self.dp_full.deep_eval
         meta = self.dp_meta.deep_eval
         self.assertEqual(full.get_rcut(), meta.get_rcut())

@@ -5,14 +5,14 @@
 > {{ jax_icon }}
 
 Hessian supervision uses the second derivatives of energy with respect to Cartesian coordinates as labels.
-PyTorch-Exportable trains on [Hessian-vector products](#hessian-vector-products).
-PyTorch-TorchScript and JAX train on the full matrix.
+PyTorch-Exportable, PyTorch-TorchScript and JAX support full-matrix training.
+PyTorch-Exportable also supports [Hessian-vector products](#hessian-vector-products).
 
 ## Energy Hessian Loss
 
 Set {ref}`start_pref_h <loss[ener]/start_pref_h>` and {ref}`limit_pref_h <loss[ener]/limit_pref_h>` in the energy loss.
-For PyTorch-Exportable, include `"hvp": {}` to use one exact projection per frame.
-For full-matrix training with PyTorch-TorchScript or JAX, omit `hvp`.
+Omit `hvp` to train on all matrix entries. The full-matrix loss supports `"loss_func": "mse"` and `"loss_func": "mae"`.
+For PyTorch-Exportable, supply a Hessian for every training and validation frame of the supervised task. Other tasks may use ordinary energy and force labels.
 
 ```json
 {
@@ -25,8 +25,7 @@ For full-matrix training with PyTorch-TorchScript or JAX, omit `hvp`.
     "start_pref_v": 0,
     "limit_pref_v": 0,
     "start_pref_h": 10,
-    "limit_pref_h": 1,
-    "hvp": {}
+    "limit_pref_h": 1
   }
 }
 ```
@@ -72,8 +71,7 @@ The projected term always uses squared errors, even with MAE or Huber loss on ot
 
 ## Hessian Data Format
 
-In the PyTorch-TorchScript and JAX backends, Hessian matrices are listed in
-`hessian.npy` files, and the data format may contain the following files:
+For full-matrix training, store the matrices in `hessian.npy`. PyTorch-Exportable also accepts the flattened `hessian` field in LMDB, including systems of different sizes. Both formats use row-major order and the same atom order as the coordinates.
 
 ```
 type.raw
@@ -94,9 +92,16 @@ Note that the `hessian.npy` should contain the **full** Hessian matrices with sh
 
 ## Train the Model
 
-There are two approaches to training a Hessian model. The first method involves training the model from scratch using the same command as in the `ener` mode:
+Use the same training command as for an energy model. For PyTorch-Exportable, `training.enable_compile` applies to the Hessian calculation as well.
 
 ::::{tab-set}
+
+:::{tab-item} PyTorch-Exportable {{ pytorch_icon }}
+
+```bash
+dp --pt-expt train input.json
+```
+:::
 
 :::{tab-item} PyTorch-TorchScript {{ pytorch_icon }}
 
@@ -114,9 +119,16 @@ dp --jax train input.json
 
 ::::
 
-The second approach is to train a Hessian model from a pretrained energy model, following the same command as the `finetune` strategy:
+To start from a pretrained energy model, use `--finetune`:
 
 ::::{tab-set}
+
+:::{tab-item} PyTorch-Exportable {{ pytorch_icon }}
+
+```bash
+dp --pt-expt train input.json --finetune pretrained_energy.pt
+```
+:::
 
 :::{tab-item} PyTorch-TorchScript {{ pytorch_icon }}
 
@@ -148,17 +160,29 @@ The detailed loss can be found in `lcurve.out`:
 
 ## Test the Model
 
-> [!WARNING]
-> The PyTorch-TorchScript freeze route does not preserve Hessian output. A
-> PyTorch-TorchScript model frozen with `dp --pt freeze` is treated as a
-> standard energy model. PyTorch-Exportable cannot construct a Hessian model
-> for freezing or inference. The JAX backend can preserve Hessian output in a
-> frozen model with `dp --jax freeze --hessian`.
+A differentiable PyTorch-Exportable energy checkpoint (`.pt`) can calculate a Hessian without Hessian training. Request it for one evaluation with `hessian=True`:
 
-The PyTorch-TorchScript tab below tests the frozen model as a standard energy
-model, while the JAX tab preserves and tests the Hessian output:
+```python
+from deepmd.infer import DeepPot
+
+dp = DeepPot("model.pt")
+energy, force, virial, hessian = dp.eval(coords, cells, atom_types, hessian=True)
+```
+
+The Hessian is the last result, including when `atomic=True`. It has shape `(nframes, 3 * natoms, 3 * natoms)` in eV/Å², with x, y and z consecutive for each atom. Padded rows and columns are zero.
+Set `DP_COMPILE_INFER=1` to compile this evaluation. Compilation requires a traceable model. For two-sided `se_e2_a` embeddings, use eager execution.
+Frozen `.pt2` and `.pte` models do not support on-demand Hessians.
+
+`dp test` evaluates Hessians for labeled frames when the model supports them. The PyTorch-TorchScript frozen model exposes ordinary energy outputs. For JAX, freeze with `--hessian`.
 
 ::::{tab-set}
+
+:::{tab-item} PyTorch-Exportable {{ pytorch_icon }}
+
+```bash
+dp --pt-expt test -m model.pt -s test_system -d ${output_prefix}
+```
+:::
 
 :::{tab-item} PyTorch-TorchScript {{ pytorch_icon }}
 
@@ -202,13 +226,13 @@ The JAX training checkpoint (`.jax`) cannot be tested directly: the JAX
 JAX Hessian model must be frozen with `dp --jax freeze --hessian` (as shown
 above) before testing.
 
-When either backend tests a Hessian-capable checkpoint with `-d ${output_prefix} -a`, the predicted Hessian for each frame is written to an additional file in the working directory:
+With `-d ${output_prefix}`, reference and predicted Hessians for labeled frames are written to:
 
 ```
 ${output_prefix}.h.out
 ```
 
-For `*.h.out.*`, it contains matrix with shape of `(2, n_hess)`:
+Each row contains a reference entry followed by the corresponding prediction:
 
 ```
 # frame - 0: data_h pred_h (3Na*3Na matrix in row-major order)

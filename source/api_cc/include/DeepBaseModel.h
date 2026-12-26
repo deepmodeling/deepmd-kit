@@ -8,6 +8,24 @@
 #include "neighbor_list.h"
 
 namespace deepmd {
+
+/**
+ * @brief Optional archive metadata shared by citation-aware backends.
+ *
+ * The independent base keeps the plugin interface unchanged. A backend
+ * without citation metadata contributes no method keys.
+ */
+class ModelCitations {
+ public:
+  const std::vector<std::string>& get_citation_keys() const {
+    return citation_keys_;
+  }
+
+ protected:
+  ~ModelCitations() = default;
+  std::vector<std::string> citation_keys_;
+};
+
 /**
  * @brief Deep Potential Base Model.
  **/
@@ -146,6 +164,9 @@ class DeepBaseModel {
    * @param[out] type_map The type map of this model.
    **/
   void get_type_map(std::string& type_map);
+
+  /** Method citation keys in archive order, empty when unspecified. */
+  const std::vector<std::string>& get_citation_keys() const;
 
   /**
    * @brief Get whether the atom dimension of aparam is nall instead of fparam.

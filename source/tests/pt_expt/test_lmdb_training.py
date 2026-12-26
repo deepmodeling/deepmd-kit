@@ -49,6 +49,9 @@ from deepmd.pt_expt.entrypoints.main import (
     _build_data_system,
     get_trainer,
 )
+from deepmd.pt_expt.execution.model import (
+    CompiledModel,
+)
 from deepmd.pt_expt.loss import (
     EnergyLoss,
 )
@@ -1455,14 +1458,16 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
 
     def test_loss_layout_and_hessian_contract(self) -> None:
-        """Generalized forces need padding and projections require real Hessians."""
+        """Generalized forces need padding and both Hessian losses require labels."""
         cwd = os.getcwd()
         os.chdir(self.tmpdir)
         try:
             config = self._config(self._dpa1())
             config["loss"].update(start_pref_h=2.0, limit_pref_h=2.0)
-            with self.assertRaisesRegex(ValueError, r'"hvp": \{\}'):
-                get_trainer(config)
+            with self.assertRaisesRegex(RuntimeError, "Required LMDB field 'hessian'"):
+                trainer = get_trainer(config)
+                self.addCleanup(trainer._close_data_systems)
+                trainer.training_data.get_batch()
             config = self._config(self._dpa1())
             config["loss"].update(start_pref_h=1.0, hvp={})
             with self.assertRaisesRegex(ValueError, "requires a Hessian"):
@@ -1507,9 +1512,7 @@ class TestRaggedTrainingBatches(unittest.TestCase):
         as independent symbols.
         """
         trainer, batch = self._run(self._dpa1(), compile=True)
-        self.assertEqual(
-            type(trainer.wrapper.model["Default"]).__name__, "_CompiledModel"
-        )
+        self.assertIsInstance(trainer.wrapper.model["Default"], CompiledModel)
         self.assertTrue((batch["atype"] >= 0).all())
         self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
 

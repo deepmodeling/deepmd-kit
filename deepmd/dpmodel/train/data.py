@@ -219,12 +219,14 @@ def register_task_data(
     validation_data: Mapping[str, Any | None],
     *,
     requirements: Mapping[str, list[DataRequirementItem]] | None = None,
+    mandatory_labels: frozenset[str] = frozenset(),
 ) -> dict[str, bool]:
     """Bind each task's model inputs, labels and transforms to its data.
 
     A trainer that resolves labels before model setup can supply those lists
     in ``requirements``. Model inputs extend them in place without replacing
-    label policies. Only training groups receive pair-clearance filters.
+    label policies. Labels in ``mandatory_labels`` must exist on every frame
+    of tasks requesting them. Only training groups receive pair-clearance filters.
     The return value records which tasks use such a filter.
     """
     filters: dict[str, bool] = {}
@@ -234,6 +236,8 @@ def register_task_data(
             list(loss.label_requirement) if requirements is None else requirements[key]
         )
         by_key = {field.key: field for field in items}
+        for name in mandatory_labels.intersection(by_key):
+            by_key[name] = DataRequirementItem(**(by_key[name].dict | {"must": True}))
         for field in get_additional_data_requirement(model):
             by_key.setdefault(field.key, field)
         items[:] = by_key.values()

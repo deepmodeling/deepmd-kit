@@ -5,6 +5,9 @@ import warnings
 from contextlib import (
     nullcontext,
 )
+from functools import (
+    cached_property,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -430,6 +433,27 @@ class DeepEval(GraphEvaluator):
         """Check if the model has spin atom types."""
         return self._is_spin
 
+    def get_supports_hessian(self) -> bool:
+        """Only live energy models with coordinate gradients can differentiate forces."""
+        return (
+            self.eager
+            and self.model_type is DeepPot
+            and self._model.do_grad_r("energy")
+        )
+
+    @cached_property
+    def _compiled_hessian_model(self) -> torch.nn.Module:
+        """Share the selected live weights and cache traces across Hessian requests."""
+        from deepmd.pt.utils.compile_compat import (
+            check_compile_torch_version,
+        )
+        from deepmd.pt_expt.execution.model import (
+            CompiledModel,
+        )
+
+        check_compile_torch_version()
+        return CompiledModel(self._model, compile_eval=True).eval()
+
     def get_use_spin(self) -> list[bool]:
         """Get the per-type spin usage of this model."""
         if not self._is_spin:
@@ -451,6 +475,7 @@ class DeepEval(GraphEvaluator):
         fparam: np.ndarray | None = None,
         aparam: np.ndarray | None = None,
         charge_spin: np.ndarray | None = None,
+        hessian: bool = False,
         **kwargs: Any,
     ) -> dict[str, np.ndarray]:
         """Evaluate the energy, force and virial by using this DP.
@@ -487,6 +512,8 @@ class DeepEval(GraphEvaluator):
             add_chg_spin_ebd=True and no default_chg_spin is set, this parameter is
             required. If default_chg_spin is configured, this parameter is optional
             and will override the default.
+        hessian
+            Include the coordinate Hessian of the live energy model.
         **kwargs
             Other parameters
 
@@ -500,6 +527,13 @@ class DeepEval(GraphEvaluator):
             self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
         request_defs = self._get_request_defs(atomic)
+        if hessian:
+            if not self.get_supports_hessian():
+                raise NotImplementedError(
+                    "A Hessian requires a differentiable live pt_expt energy model."
+                )
+            definition = DeepPot._energy_output_def(hessian=True)
+            request_defs = [*request_defs, definition["energy_derv_r_derv_r"]]
         spins = kwargs.get("spin")
         if self._is_spin and spins is None:
             raise ValueError(
@@ -524,12 +558,92 @@ class DeepEval(GraphEvaluator):
             spins,
         )
         function = self._eval_model
-        if self.metadata.get("lower_input_kind") in ("graph", CANONICAL_LOWER_KIND):
+        if hessian:
+            function = self._eval_model_hessian
+        elif self.metadata.get("lower_input_kind") in ("graph", CANONICAL_LOWER_KIND):
             function = self._eval_model_graph
             args = (*args, kwargs.get("_input_versions", (None, None)))
         with nullcontext() if self.eager else torch.inference_mode():
             out = self._eval_func(function, numb_test, natoms)(*args)
         return self._named_outputs(request_defs, out)
+
+    def _eval_model_hessian(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None,
+        aparam: np.ndarray | None,
+        request_defs: list[OutputVariableDef],
+        charge_spin: np.ndarray | None,
+        spins: np.ndarray | None,
+    ) -> tuple[np.ndarray, ...]:
+        """Keep the rectangular local atom axes through the derivative calculation."""
+        from deepmd.dpmodel.train.inference import (
+            infer_compile_enabled,
+        )
+        from deepmd.pt_expt.utils.amp import (
+            MatmulPrecisionPolicy,
+        )
+
+        atomic = self._needs_atomic_virial(request_defs)
+        nframes, natoms = coords.shape[:2]
+        compiled = self._compiled_hessian_model if infer_compile_enabled() else None
+        with (
+            torch.inference_mode(False),
+            torch.enable_grad(),
+            MatmulPrecisionPolicy(False).projected("exact"),
+        ):
+            if self.metadata["lower_input_kind"] == "graph":
+                result = self._graph_hessian(
+                    compiled,
+                    coords,
+                    cells,
+                    atom_types,
+                    fparam,
+                    aparam,
+                    charge_spin,
+                    spins,
+                    atomic,
+                )
+            else:
+                from deepmd.pt_expt.execution.graph import (
+                    evaluate_nlist,
+                    fold_extended_outputs,
+                )
+
+                inputs, mapping, _, _ = self._prepare_nlist_inputs(
+                    coords, cells, atom_types, fparam, aparam, charge_spin
+                )
+                ext_spin = None
+                if spins is not None:
+                    spin = torch.as_tensor(
+                        spins, dtype=torch.float64, device=self._device
+                    )
+                    ext_spin = torch.gather(
+                        spin, 1, mapping[..., None].expand(-1, -1, 3)
+                    )
+                if compiled is not None:
+                    result = compiled.compiled_nlist_lower(
+                        *inputs,
+                        ext_spin=ext_spin,
+                        compute_hessian=True,
+                        do_atomic_virial=atomic,
+                    )
+                else:
+                    raw = evaluate_nlist(
+                        self._model,
+                        inputs[0].detach().requires_grad_(True),
+                        *inputs[1:],
+                        ext_spin=ext_spin,
+                        hessian_width=natoms,
+                        do_atomic_virial=atomic,
+                    )
+                    result = fold_extended_outputs(raw, mapping, natoms)
+        if result.get("hessian") is None:
+            raise RuntimeError("The energy model did not return the requested Hessian.")
+        keys = tuple(type(self)._OUTDEF_DP2BACKEND[d.name] for d in request_defs)
+        return self._collect_outputs(result, request_defs, keys, nframes, natoms)
 
     def _eval_model(
         self,

@@ -49,6 +49,9 @@ from deepmd.dpmodel.output_def import (
 from deepmd.utils.batch_size import (
     AutoBatchSize,
 )
+from deepmd.utils.bibliography import (
+    log_citations,
+)
 
 if TYPE_CHECKING:
     import ase.neighborlist
@@ -58,12 +61,13 @@ _LoadedT = TypeVar("_LoadedT")
 
 def freeze_single_artifact(
     source: Any,
-    freezer: Callable[[Any, str], None],
+    freezer: Callable[[Any, str], list[str]],
     loader: Callable[[str], _LoadedT],
     *,
     owner: Callable[[_LoadedT], object] | None = None,
     publish_path: Path | None = None,
     prefix: str = ".dp-freeze-",
+    report_citations: bool = True,
 ) -> _LoadedT:
     """Export a single-domain artifact into a private directory and optionally publish a copy.
 
@@ -71,7 +75,7 @@ def freeze_single_artifact(
     it so atomic replacement stays on the same filesystem. The loaded object
     retains its private inode until ``owner(loaded)`` (or ``loaded`` itself) is
     garbage-collected; any failure removes the temporary directory and leaves an
-    existing ``publish_path`` intact.
+    existing ``publish_path`` intact. Device rebinds omit the citation report.
     """
     with ExitStack() as cleanup:
         if publish_path is not None:
@@ -82,7 +86,7 @@ def freeze_single_artifact(
             name = "model.pt2"
         cleanup.callback(temporary.cleanup)
         private = Path(temporary.name) / name
-        freezer(source, str(private))
+        keys = freezer(source, str(private))
         loaded = loader(str(private))
         if publish_path is not None:
             # A separate inode keeps later writes to the public artifact
@@ -93,6 +97,8 @@ def freeze_single_artifact(
         target = loaded if owner is None else owner(loaded)
         weakref.finalize(target, temporary.cleanup)
         cleanup.pop_all()
+        if report_citations:
+            log_citations(keys)
         return loaded
 
 
@@ -294,6 +300,7 @@ class DeepEvalBackend(_InputLayout, ABC):
                 OutputVariableCategory.REDU,
                 OutputVariableCategory.DERV_R,
                 OutputVariableCategory.DERV_C_REDU,
+                OutputVariableCategory.DERV_R_DERV_R,
             )
             or (
                 x.category == OutputVariableCategory.OUT
@@ -738,8 +745,12 @@ class DeepEvalBackend(_InputLayout, ABC):
         return []
 
     def get_has_hessian(self) -> bool:
-        """Check if the model has hessian."""
+        """Whether the model returns the energy Hessian by default."""
         return False
+
+    def get_supports_hessian(self) -> bool:
+        """Whether a request for the energy Hessian can be satisfied."""
+        return self.get_has_hessian()
 
     def get_var_name(self) -> str:
         """Get the name of the fitting property (property models only)."""
@@ -1391,8 +1402,13 @@ class DeepEval(_InputLayout, ABC):
 
     @property
     def has_hessian(self) -> bool:
-        """Check if the model has hessian."""
+        """Whether the model returns the energy Hessian by default."""
         return self.deep_eval.get_has_hessian()
+
+    @property
+    def supports_hessian(self) -> bool:
+        """Whether the model can return the energy Hessian on request."""
+        return self.deep_eval.get_supports_hessian()
 
     def get_ntypes_spin(self) -> int:
         """Get the number of spin atom types of this model. Only used in old implement."""

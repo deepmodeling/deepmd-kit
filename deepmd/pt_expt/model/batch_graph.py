@@ -33,6 +33,15 @@ class BatchGraph(NamedTuple):
     atype: torch.Tensor
     node_index: torch.Tensor | None
 
+    @classmethod
+    def from_rectangular(
+        cls, graph: NeighborGraph, atype: torch.Tensor
+    ) -> "BatchGraph":
+        """Compact padded frames once for all geometry and per-atom fields."""
+        flat = atype.reshape(-1)
+        compact, index = compact_nodes(graph, flat >= 0)
+        return cls(compact, flat[index], index)
+
     def topologies(
         self, atomic: torch.nn.Module, coord: torch.Tensor, box: torch.Tensor | None
     ) -> dict[str, Any]:
@@ -91,11 +100,7 @@ def build_batch_graph(
     graph = graph_builder.build_neighbor_graph_for_method(
         method, coord, atype, box, rcut, pair_excl, with_csr=with_csr
     )
-    # Padded slots (type < 0) participate in no edge. Their real neighbors
-    # keep a single flat numbering across the graph and every node input.
-    flat = atype.reshape(-1)
-    graph, index = compact_nodes(graph, flat >= 0)
-    return BatchGraph(graph, flat[index], index)
+    return BatchGraph.from_rectangular(graph, atype)
 
 
 def forward_batch_graph(

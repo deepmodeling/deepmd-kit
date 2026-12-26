@@ -40,11 +40,11 @@ from deepmd.pt.optimizer import (
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
+from deepmd.pt_expt.execution import compiler as compile_module
 from deepmd.pt_expt.infer.deep_eval import DeepEval as PtExptDeepEval
 from deepmd.pt_expt.model import (
     get_model,
 )
-from deepmd.pt_expt.train import compiled as compile_module
 from deepmd.pt_expt.train import training as training_module
 from deepmd.pt_expt.train.wrapper import (
     ModelWrapper,
@@ -1909,7 +1909,7 @@ class TestCompiledVaryingNframesWithParams(unittest.TestCase):
     ``numb_aparam=3``) are deliberately chosen so the runtime ``nframes``
     collides with the per-frame / per-atom feature dims — this is the
     exact pattern that previously caused PyTorch's symbolic tracer to
-    specialise the batch dim (see _trace_and_compile in training.py).
+    specialise the batch dim (see compile_nlist in execution/tracing.py).
 
     ``dp_random.choice`` is mocked to alternate between the two systems
     so both are guaranteed to be sampled across ``nsteps``.

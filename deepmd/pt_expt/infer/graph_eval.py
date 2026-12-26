@@ -562,6 +562,62 @@ class GraphEvaluator(LoadedModel):
             )
         return bool(self.metadata.get("graph_source_csr", True))
 
+    def _graph_hessian(
+        self,
+        compiled: torch.nn.Module | None,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None,
+        aparam: np.ndarray | None,
+        charge_spin: np.ndarray | None,
+        spins: np.ndarray | None,
+        atomic: bool,
+    ) -> dict[str, torch.Tensor]:
+        """Use the inference neighborhood and the live model's coordinate pullback."""
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            NeighborGraph,
+        )
+        from deepmd.pt_expt.execution.graph import (
+            forward_graph,
+        )
+        from deepmd.pt_expt.model.batch_graph import (
+            BatchGraph,
+            use_batch_graph,
+        )
+
+        def tensor(value: np.ndarray) -> torch.Tensor:
+            return torch.as_tensor(value, dtype=torch.float64, device=self._device)
+
+        positions = tensor(coords)
+        graph, types, nf, nloc = self._build_device_graph(
+            coords, cells, atom_types, canonical=False, device_coords=positions
+        )
+        # Each frame is complete. Only the local geometry enters autograd.
+        local = NeighborGraph(
+            n_node=graph.n_node,
+            edge_vec=graph.edge_vec,
+            edge_index=graph.edge_index,
+            edge_mask=graph.edge_mask,
+        )
+        batch = BatchGraph.from_rectangular(local, types)
+        fp, ap = self._prepare_optional_lower_inputs(
+            fparam, aparam, nf, nloc, self._device
+        )
+        with use_batch_graph(self._model, batch):
+            return forward_graph(
+                self._model if compiled is None else compiled,
+                positions,
+                types.reshape(nf, nloc),
+                tensor(cells) if cells is not None else None,
+                fp,
+                ap,
+                self._make_charge_spin_input(nf, charge_spin),
+                tensor(spins) if spins is not None else None,
+                compute_hessian=True,
+                do_atomic_virial=atomic,
+            )
+
     def _prepare_graph_inputs(
         self,
         coords: np.ndarray,

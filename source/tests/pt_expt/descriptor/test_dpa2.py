@@ -21,6 +21,9 @@ from deepmd.pt_expt.utils import (
 from deepmd.pt_expt.utils.env import (
     PRECISION_DICT,
 )
+from deepmd.utils.citation import (
+    model_citation_keys,
+)
 
 from ...common.test_mixins import (
     TestCaseSingleFrameWithNlist,
@@ -318,11 +321,13 @@ class TestDescrptDPA2(TestCaseSingleFrameWithNlist):
         nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
         mapping = torch.tensor(self.mapping, dtype=int, device=self.device)
 
-        # uncompressed forward
         rd0_out, _, _, _, _ = dd0(coord_ext, atype_ext, nlist, mapping)
-        # enable compression and forward again
+        references = model_citation_keys({"descriptor": dd0.serialize()})
+        assert references == ["Zhang_npjComputMater_2024_v10_p293"]
+
         dd0.enable_compression(0.5)
         rd1_out, _, _, _, _ = dd0(coord_ext, atype_ext, nlist, mapping)
+        assert model_citation_keys({"descriptor": dd0.serialize()}) == references
 
         assert rd0_out.shape == rd1_out.shape
         np.testing.assert_allclose(

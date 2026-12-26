@@ -13,6 +13,9 @@ from deepmd.pt_expt.utils.serialization import (
     deserialize_to_file,
     serialize_from_file,
 )
+from deepmd.utils.bibliography import (
+    log_citations,
+)
 
 if TYPE_CHECKING:
     from deepmd.pt_expt.model.model import (
@@ -151,7 +154,7 @@ def enable_compression(
         log.info(
             f"Minimal neighbor distance read from {source}: {saved_min_nbor_dist:f}"
         )
-    compress_model(
+    keys = compress_model(
         model,
         output,
         stride=stride,
@@ -162,6 +165,7 @@ def enable_compression(
         model_def_script=model_dict.get("model_def_script"),
         recompute_min_nbor_dist=recompute_min_nbor_dist,
     )
+    log_citations(keys)
 
 
 def compress_model(
@@ -176,7 +180,7 @@ def compress_model(
     model_def_script: dict | None = None,
     with_comm: bool = True,
     recompute_min_nbor_dist: bool = False,
-) -> None:
+) -> list[str]:
     """Compress a loaded model and export its inference artifact.
 
     Parameters
@@ -205,6 +209,11 @@ def compress_model(
         Requires ``training_script``. Only applies to a model whose
         compression consumes the statistic; it is ignored, with a warning,
         for one that tabulates over an analytically bounded domain.
+
+    Returns
+    -------
+    list[str]
+        Method citation keys of the compressed model.
     """
     # === Step 1. Resolve the domain required by the compression tables. ===
     # Branch on whether compression consumes the statistic: measuring it is a
@@ -307,7 +316,7 @@ def compress_model(
     measured = {} if min_nbor_dist is None else {"min_nbor_dist": float(min_nbor_dist)}
     if output.endswith(".pt2") and model_exports_graph_lower(model):
         log.info("Re-exporting compressed graph...")
-        deserialize_to_file(
+        keys = deserialize_to_file(
             output,
             {
                 "model": compressed_model_dict,
@@ -319,7 +328,7 @@ def compress_model(
         )
     else:
         log.info("Re-exporting compressed model...")
-        deserialize_to_file(
+        keys = deserialize_to_file(
             output,
             {"model": uncompressed_model_dict, "model_def_script": model_def_script},
             model_json_override={
@@ -330,3 +339,4 @@ def compress_model(
             with_comm=with_comm,
         )
     log.info("Compressed model saved to %s", output)
+    return keys

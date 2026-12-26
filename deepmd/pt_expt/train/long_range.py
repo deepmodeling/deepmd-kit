@@ -26,6 +26,10 @@ from deepmd.dpmodel.utils.neighbor_graph import (
 from deepmd.pt.utils.compile_compat import (
     next_safe_prime,
 )
+from deepmd.pt_expt.execution.compiler import (
+    pme_mesh_regime,
+    topology_inputs,
+)
 from deepmd.pt_expt.model.edge_transform_output import (
     active_topology_leaves,
     releaf_topologies,
@@ -33,8 +37,6 @@ from deepmd.pt_expt.model.edge_transform_output import (
 )
 from deepmd.pt_expt.train.compiled import (
     CompiledRegion,
-    pme_mesh_regime,
-    topology_inputs,
 )
 
 if TYPE_CHECKING:

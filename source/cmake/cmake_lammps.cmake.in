@@ -1,4 +1,6 @@
 set (LMP_INSTALL_PREFIX "@CMAKE_BINARY_DIR@/USER-DEEPMD")
+include("@CMAKE_CURRENT_SOURCE_DIR@/lmp/citations.cmake")
+deepmd_citation_header("@CMAKE_BINARY_DIR@/lmp/deepmd_citations.h")
 file(READ "@CMAKE_BINARY_DIR@/lmp/lammps_install_list.txt" files)
 string(REGEX REPLACE "\n" "" files "${files}")
 
@@ -21,4 +23,5 @@ file (
   INSTALL DESTINATION "${LMP_INSTALL_PREFIX}"
   TYPE FILE
   FILES "@CMAKE_BINARY_DIR@/lmp/deepmd_version.h"
+        "@CMAKE_BINARY_DIR@/lmp/deepmd_citations.h"
 )

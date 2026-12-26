@@ -462,11 +462,9 @@ def forbidden_dims_from_model(
     Collects every ``> 1`` dim of the model's parameters/buffers (so
     :func:`next_safe_prime` never aliases an internal dim like ``g2_dim`` /
     ``axis_neuron`` / ``attn_head`` without a hardcoded list), plus
-    ``dim_fparam``/``dim_aparam`` and the task-buffer dims.  Shared by the
-    compiled-training traces (``_trace_and_compile`` /
-    ``_trace_and_compile_graph``) and the graph ``.pt2`` export trace
-    (``_trace_and_export``); each caller adds its path-specific dims
-    (nall/nloc/nsel for dense, charge_spin for both) on top of this base set.
+    ``dim_fparam``/``dim_aparam`` and the task-buffer dimensions. Live model
+    compilation and graph export add their own neighborhood and conditioning
+    widths to this set.
 
     Parameters
     ----------

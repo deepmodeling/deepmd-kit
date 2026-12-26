@@ -116,6 +116,9 @@ class ModelDeviation : protected Pointers {
   std::ofstream fp;
 };
 
+// CiteMe deduplicates references across models, pair styles and runs.
+void cite_model(CiteMe* citeme, const std::vector<std::string>& keys);
+
 // Load the models of an ensemble, named by ``paths``: the first into
 // ``first``, which drives the dynamics, and the others into ``others``.
 // ``init(model, path)`` loads one model. Every model reads the same frame and
@@ -128,7 +131,7 @@ double load_ensemble(const std::vector<std::string>& paths,
                      std::deque<Model>& others,
                      Init init,
                      const std::string& style,
-                     Error* error) {
+                     LAMMPS* lmp) {
   init(first, paths[0]);
   others.clear();
   for (std::size_t ii = 1; ii < paths.size(); ++ii) {
@@ -139,11 +142,18 @@ double load_ensemble(const std::vector<std::string>& paths,
   for (Model& model : others) {
     if (model.dim_fparam() != first.dim_fparam() ||
         model.dim_aparam() != first.dim_aparam()) {
-      error->all(FLERR, "pair style " + style +
-                            ": ensemble models must have the same frame and "
-                            "atomic parameter dimensions.");
+      lmp->error->all(FLERR,
+                      "pair style " + style +
+                          ": ensemble models must have the same frame and "
+                          "atomic parameter dimensions.");
     }
     cutoff = std::max(cutoff, model.cutoff());
+  }
+  if (lmp->citeme) {
+    cite_model(lmp->citeme, first.get_citation_keys());
+    for (const Model& model : others) {
+      cite_model(lmp->citeme, model.get_citation_keys());
+    }
   }
   return cutoff;
 }

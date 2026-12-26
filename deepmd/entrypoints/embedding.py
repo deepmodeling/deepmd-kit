@@ -21,6 +21,7 @@ from deepmd.infer.deep_eval import (
 )
 from deepmd.utils.data import (
     DeepmdData,
+    test_chunk_atoms,
 )
 
 __all__ = ["embedding"]
@@ -61,6 +62,46 @@ def _unique_group_name(system_path: str, used_names: set[str]) -> str:
         idx += 1
     used_names.add(name)
     return name
+
+
+def _write_embeddings(
+    group: h5py.Group, dp: DeepEval, data: DeepmdData, dtype: str
+) -> None:
+    """Write contiguous frame batches with uniform input availability."""
+    datasets: dict[str, h5py.Dataset] = {}
+    start = 0
+    for batch in data.iter_test(chunk_atoms=test_chunk_atoms()):
+        types = batch["type"]
+        nframes = len(types)
+        params = {
+            key: batch[key] if batch.get(f"find_{key}") else None
+            for key in ("fparam", "aparam", "charge_spin")
+        }
+        descriptor, atomic, structural = dp.eval_embedding(
+            batch["coord"].reshape(nframes, -1),
+            batch["box"] if data.pbc else None,
+            types if data.mixed_type else types[0],
+            mixed_type=data.mixed_type,
+            dtype=dtype,
+            **params,
+        )
+        for key, values in (
+            ("descriptor", descriptor),
+            ("atomic_feature", atomic),
+            ("structural_feature", structural),
+            ("atom_types", np.asarray(types, dtype=np.int32)),
+        ):
+            if start == 0:
+                datasets[key] = group.create_dataset(
+                    key,
+                    shape=(data.nframes, *values.shape[1:]),
+                    dtype=values.dtype,
+                    **_HDF5_DATASET_KWARGS,
+                )
+            datasets[key][start : start + nframes] = values
+        del descriptor, atomic, structural
+        start += nframes
+    group.attrs["nframes"] = start
 
 
 def embedding(
@@ -183,60 +224,11 @@ def embedding(
                     high_prec=False,
                 )
 
-            test_data = data.get_test()
-            mixed_type = data.mixed_type
-            nframes = test_data["box"].shape[0]
-
-            coord = test_data["coord"].reshape([nframes, -1])
-            box = test_data["box"]
-            if not data.pbc:
-                box = None
-            if mixed_type:
-                atype = test_data["type"].reshape([nframes, -1])
-            else:
-                atype = test_data["type"][0]
-
-            fparam, aparam, charge_spin = (
-                test_data[key] if test_data.get(f"find_{key}", 0.0) != 0.0 else None
-                for key in ("fparam", "aparam", "charge_spin")
-            )
-
-            log.info(f"# evaluating embeddings for {nframes} frames")
-            descriptor, atomic_feature, structural_feature = dp.eval_embedding(
-                coord,
-                box,
-                atype,
-                fparam=fparam,
-                aparam=aparam,
-                charge_spin=charge_spin,
-                mixed_type=mixed_type,
-                dtype=dtype,
-            )
-
             group_name = _unique_group_name(system_path, used_names)
             group = h5file.create_group(group_name)
-            group.create_dataset("descriptor", data=descriptor, **_HDF5_DATASET_KWARGS)
-            group.create_dataset(
-                "atomic_feature", data=atomic_feature, **_HDF5_DATASET_KWARGS
-            )
-            group.create_dataset(
-                "structural_feature",
-                data=structural_feature,
-                **_HDF5_DATASET_KWARGS,
-            )
-            atom_types = np.asarray(atype, dtype=np.int32)
-            if atom_types.ndim == 1:
-                atom_types = np.tile(atom_types, (nframes, 1))
-            group.create_dataset("atom_types", data=atom_types, **_HDF5_DATASET_KWARGS)
-            group.attrs["nframes"] = int(nframes)
             group.attrs["system"] = str(system_path)
-
-            log.info(
-                f"# stored group '{group_name}': "
-                f"descriptor {descriptor.shape}, "
-                f"atomic_feature {atomic_feature.shape}, "
-                f"structural_feature {structural_feature.shape}"
-            )
+            _write_embeddings(group, dp, data, dtype)
+            log.info(f"# stored group '{group_name}' with {data.nframes} frames")
             log.info("# ----------------------------------- ")
 
     log.info(f"# embeddings saved to {output_path}")

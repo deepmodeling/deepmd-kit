@@ -162,6 +162,7 @@ class PTExptAdapter:
         self._source = model.serialize() if snapshot else model
         self._head = head
         self._freeze = freeze
+        self._evaluator: DeepEval | None = None
         self._open(device)
 
     @torch.inference_mode(False)
@@ -207,6 +208,7 @@ class PTExptAdapter:
                 lambda path: _load(path, None, target_device),
                 publish_path=publish_path,
                 prefix=prefix,
+                report_citations=self._evaluator is None,
             )
         elif freezer is not None and model.model_path is not None:
             warn_unfrozen_checkpoint(

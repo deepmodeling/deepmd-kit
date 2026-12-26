@@ -39,6 +39,9 @@ from deepmd.infer import (
     DeepEval,
     DeepPot,
 )
+from deepmd.infer.model_test import (
+    build_tester,
+)
 from deepmd.pt_expt.descriptor.se_e2_a import (
     DescrptSeA,
 )
@@ -58,6 +61,9 @@ from deepmd.pt_expt.train.wrapper import (
 )
 from deepmd.pt_expt.utils.env import (
     DEVICE,
+)
+from deepmd.utils.data import (
+    DeepmdData,
 )
 from deepmd.utils.model_preset import (
     expand_model_preset,
@@ -177,16 +183,10 @@ def _save_pt_checkpoint_compiled(
     model_params: dict,
     path: str,
 ) -> None:
-    """Save a checkpoint with the `_CompiledModel`-wrapped layout.
+    """Build a checkpoint with wrapped weights and cached graph constants.
 
-    Mirrors what ``deepmd.pt_expt.train.training`` writes after compilation
-    (training.py:996): each head's model is wrapped in ``_CompiledModel``,
-    so state-dict keys gain an ``original_model.`` infix and pick up extra
-    ``compiled_forward_lower._orig_mod._param_constant*`` / ``_tensor_constant*``
-    entries (graph constants baked into the compiled ``forward_lower``).
-
-    We synthesise that layout directly so the test does not pay the cost of
-    a real ``torch.compile`` invocation.
+    Each head stores the real weights under ``original_model`` and the
+    graph-specific constants under ``compiled_forward_lower._orig_mod``.
     """
     base_wrapper = ModelWrapper(model, model_params=model_params)
     base_state = base_wrapper.state_dict()
@@ -720,6 +720,90 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
             if os.path.exists(path):
                 os.unlink(path)
 
+    def test_hessian_is_requested_per_call(self) -> None:
+        """A padded batch differentiates each frame without changing later requests."""
+        dp = DeepPot(self.pt_paths["compiled"])
+        self.assertFalse(dp.has_hessian)
+        self.assertTrue(dp.supports_hessian)
+        coords = np.array(
+            [
+                [[0.0, 0.0, 0.0], [4.5, 7.5, 0.0], [1.0, 1.0, 0.0]],
+                [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.5, 1.0, 0.0]],
+            ]
+        )
+        types = np.array([[0, -1, 1], [0, 1, 1]])
+        ordinary = dp.eval(coords, None, types, mixed_type=True)
+        with torch.no_grad():
+            *results, hessian = dp.eval(
+                coords, None, types, mixed_type=True, hessian=True
+            )
+        self.assertEqual(hessian.shape, (2, 9, 9))
+        np.testing.assert_array_equal(hessian[0, 3:6], 0)
+        np.testing.assert_array_equal(hessian[0, :, 3:6], 0)
+        np.testing.assert_allclose(hessian, hessian.swapaxes(1, 2), atol=1e-10)
+        for actual, expected in zip(results, ordinary, strict=True):
+            np.testing.assert_allclose(actual, expected, atol=1e-10)
+        delta = np.zeros_like(coords)
+        delta[:, 0, 0] = 1e-5
+        _, minus, _ = dp.eval(coords - delta, None, types, mixed_type=True)
+        _, plus, _ = dp.eval(coords + delta, None, types, mixed_type=True)
+        np.testing.assert_allclose(
+            hessian[:, :, 0], (minus - plus).reshape(2, 9) / 2e-5, atol=1e-7
+        )
+
+    def test_dp_test_optional_hessian(self) -> None:
+        """Test only selected labels and preserve the atom order on both axes."""
+        dp = DeepPot(self.pt_paths["plain"])
+        types = np.array([1, 0, 1])
+        with tempfile.TemporaryDirectory() as directory:
+            system = Path(directory)
+            (system / "nopbc").touch()
+            np.savetxt(system / "type.raw", types, fmt="%d")
+            # Consecutive Hessians can have different force availability.
+            # A second labeled run checks detail ordering across missing frames.
+            offsets = [None, 1, 2, 3, None, 4, 5]
+            for index, offset in enumerate(offsets):
+                folder = system / f"set.{index:03d}"
+                folder.mkdir()
+                coords = np.array(
+                    [[0.0, 0.0, 0.0, 1.0, 0.2 * index, 0.0, -0.4, 1.3, 0.1]]
+                )
+                np.save(folder / "coord.npy", coords)
+                if offset is not None:
+                    _, force, _, matrix = dp.eval(coords, None, types, hessian=True)
+                    np.save(folder / "hessian.npy", matrix + offset)
+                    if offset in (1, 3):
+                        np.save(folder / "force.npy", force + offset)
+
+            detail = system / "test.h.out"
+            tester = build_tester(dp, atomic=False)
+            for budget in (81, 1_000_000):
+                detail.write_text("stale\n")
+                data = DeepmdData(directory, shuffle_test=False)
+                with (
+                    mock.patch.dict(os.environ, {"DP_TEST_CHUNK_ATOMS": str(budget)}),
+                    mock.patch.object(dp, "eval", wraps=dp.eval) as evaluate,
+                ):
+                    errors = tester.run(
+                        data, directory, len(offsets), str(system / "test")
+                    )
+                self.assertEqual(
+                    [
+                        call.kwargs["hessian"]
+                        for call in evaluate.call_args_list
+                        for _ in call.args[0]
+                    ],
+                    [offset is not None for offset in offsets],
+                )
+                np.testing.assert_allclose(errors["mae_f"], (2.0, 18))
+                np.testing.assert_allclose(errors["rmse_f"], (np.sqrt(5), 18))
+                np.testing.assert_allclose(errors["mae_h"], (3.0, 405))
+                np.testing.assert_allclose(errors["rmse_h"], (np.sqrt(11), 405))
+                reference, prediction = np.loadtxt(detail).T
+                np.testing.assert_allclose(
+                    reference - prediction, np.repeat([1, 2, 3, 4, 5], 81)
+                )
+
     def test_eval_matches_public_forward(self) -> None:
         self.assertTrue(model_uses_graph_lower(self.model))
 
@@ -830,7 +914,7 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
 
 
 class TestPtExptLoadPtCompiledLayout(unittest.TestCase):
-    """`.pt` saved after pt_expt training compilation (`_CompiledModel` wrap).
+    """`.pt` saved after pt_expt training compilation (`CompiledModel` layout).
 
     Real training-produced checkpoints have ``model.Default.original_model.X``
     for the trained weights plus ``model.Default.compiled_forward_lower.*``
@@ -1256,6 +1340,18 @@ class TestPtExptLoadPtNativeSpinDPA4(unittest.TestCase):
     def tearDownClass(cls) -> None:
         if os.path.exists(cls.pt_path):
             os.unlink(cls.pt_path)
+
+    def test_hessian_follows_atomic_and_magnetic_outputs(self) -> None:
+        """The magnetic mask and both atomic outputs keep their public positions."""
+        dp = DeepPot(self.pt_path, neighbor_graph_method="dense")
+        inputs = (self.COORD, self.BOX, self.ATYPE)
+        ordinary = dp.eval(*inputs, spin=self.SPIN, atomic=True)
+        *outputs, hessian = dp.eval(*inputs, spin=self.SPIN, atomic=True, hessian=True)
+        for actual, expected in zip(outputs, ordinary, strict=True):
+            np.testing.assert_allclose(actual, expected, atol=1e-9, equal_nan=False)
+        width = np.size(self.COORD)
+        self.assertEqual(hessian.shape, (1, width, width))
+        self.assertGreater(np.linalg.norm(hessian), 0)
 
     def test_auto_dispatch_and_eval_match_eager(self) -> None:
         backend = Backend.detect_backend_by_model(self.pt_path)

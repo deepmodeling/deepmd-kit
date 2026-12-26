@@ -81,7 +81,7 @@ struct CanonicalGraphTensorPack;
  * ghost nodes before each block through the halo exchange that either ABI
  * takes as an input.
  **/
-class NativeSpinPTExpt : public DeepSpinBackend {
+class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
  public:
   NativeSpinPTExpt();
   ~NativeSpinPTExpt() override;

@@ -77,13 +77,13 @@ def _export_graph(
     device: torch.device,
     head: str | None,
     compress: bool,
-) -> None:
+) -> list[str]:
     """Export a training checkpoint or a snapshot of live weights without modifying them."""
     from deepmd.pt_expt.entrypoints.compress import (
         compress_model,
     )
     from deepmd.pt_expt.entrypoints.main import (
-        freeze,
+        export_checkpoint,
     )
     from deepmd.pt_expt.model.model import (
         BaseModel,
@@ -94,7 +94,7 @@ def _export_graph(
 
     with _export_target(device):
         if isinstance(source, str):
-            freeze(
+            return export_checkpoint(
                 source,
                 output,
                 head=head,
@@ -102,18 +102,17 @@ def _export_graph(
                 with_comm=False,
                 compress=compress,
             )
-        elif compress:
-            compress_model(
+        if compress:
+            return compress_model(
                 BaseModel.deserialize(source.serialize()), output, with_comm=False
             )
-        else:
-            deserialize_to_file(
-                output,
-                {"model": source.serialize()},
-                lower_kind="auto",
-                with_comm=False,
-                do_atomic_virial=True,
-            )
+        return deserialize_to_file(
+            output,
+            {"model": source.serialize()},
+            lower_kind="auto",
+            with_comm=False,
+            do_atomic_virial=True,
+        )
 
 
 class BoxedGraph:
@@ -173,7 +172,7 @@ class LoadedModel(FeatureEvaluator):
         """Live models compute derivatives through autograd during evaluation."""
         return self.model_path is None or self.model_path.endswith(".pt")
 
-    def graph_freezer(self, compress: bool) -> Callable[..., None] | None:
+    def graph_freezer(self, compress: bool) -> Callable[..., list[str]] | None:
         """Bind a single-domain export without retaining the eager evaluator."""
         from deepmd.pt_expt.entrypoints.compress import (
             can_auto_compress,
@@ -524,7 +523,7 @@ class LoadedModel(FeatureEvaluator):
                 "use a `.pte` or `.pt2` artifact."
             )
 
-        # Strip the `_CompiledModel` wrapper that pt_expt training applies
+        # Strip the `CompiledModel` wrapper that pt_expt training applies
         # after compilation.  The saved state_dict has
         # `model.Default.original_model.X` keys (the real weights).  Some
         # checkpoints additionally carry
@@ -534,7 +533,7 @@ class LoadedModel(FeatureEvaluator):
         # inference).  Drop the latter and unwrap the former.
         cleaned: dict[str, Any] = {}
         compiled_marker = ".compiled_forward_lower."
-        # Per-task buffer copies registered on _CompiledModel (bias_atom_e,
+        # Per-task buffer copies registered on CompiledModel (bias_atom_e,
         # case_embd) — real values live on the original model's fitting net.
         task_buf_marker = "._task_"
         wrapper_infix = ".original_model."

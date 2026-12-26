@@ -14,6 +14,7 @@ import numpy as np
 
 from deepmd.dpmodel.utils.lmdb_data import (
     SampledFrameTransform,
+    compact_hessian,
 )
 from deepmd.dpmodel.utils.seed import (
     stream_entropy,
@@ -60,19 +61,8 @@ class HVPFrameTransform(SampledFrameTransform):
 
         present = frame["atype"] >= 0
         n = len(present)
-        d = 3 * int(present.sum())
-        h = np.asarray(hessian)
-        if h.size not in (d * d, (3 * n) ** 2):
-            raise ValueError(
-                f"Invalid Hessian in frame {frame_index} of {dataset}: "
-                f"expected a {d} by {d} matrix for the real atoms, got {h.shape}"
-            )
-        # A stored padded Hessian has phantom rows and columns interleaved
-        # with the real Cartesian indices. A compact Hessian needs no gather.
-        if h.size != d * d:
-            keep = np.repeat(present, 3)
-            h = h.reshape(3 * n, 3 * n)[np.ix_(keep, keep)]
-        h = h.reshape(d, d)
+        h = compact_hessian(hessian, present, frame_index, dataset)
+        d = h.shape[0]
         if self.stream.endswith("/validation"):
             draw = ()
         rng = np.random.default_rng([self._seed, frame_index, *draw])

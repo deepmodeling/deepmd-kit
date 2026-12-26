@@ -1145,6 +1145,17 @@ class DeepBaseModel {
     type_map.assign(type_map_c);
     DP_DeleteChar(type_map_c);
   };
+
+  /** Method citation keys in archive order, empty when unspecified. */
+  std::vector<std::string> get_citation_keys() const {
+    std::vector<std::string> keys;
+    while (const char* key =
+               DP_DeepBaseModelGetCitationKey(dpbase, keys.size())) {
+      keys.emplace_back(key);
+    }
+    return keys;
+  }
+
   /**
    * @brief Print the summary of DeePMD-kit, including the version and the build
    * information.

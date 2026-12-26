@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #include "canonical_graph.h"
@@ -2792,6 +2793,17 @@ void DP_DeepBaseModelSetGlobalNatoms(DP_DeepBaseModel* dpbase, int64_t count);
  * @since API version 24
  */
 const char* DP_DeepBaseModelGetTypeMap(DP_DeepBaseModel* dpbase);
+
+/**
+ * @brief Get one method citation key supplied by the model.
+ * @param[in] dpbase The model to query.
+ * @param[in] index Zero-based index in archive order.
+ * @return A borrowed key valid for the lifetime of the model, or NULL at
+ * the end of the list. The caller must not free the key.
+ * @since API version 33
+ */
+const char* DP_DeepBaseModelGetCitationKey(const DP_DeepBaseModel* dpbase,
+                                           size_t index);
 
 /**
  * @brief Check if there is any exceptions throw.
