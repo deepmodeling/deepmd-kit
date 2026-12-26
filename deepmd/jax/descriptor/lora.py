@@ -25,12 +25,10 @@ from deepmd.dpmodel.descriptor.dpa4_nn.lora import (
     _UNFREEZE_LEAF_NAMES,
     _UNFREEZE_PER_BLOCK_SUBPATHS,
     _UNFREEZE_SUBMODULE_PATHS,
+    _leaf_name,
 )
 from deepmd.dpmodel.descriptor.dpa4_nn.lora import LoRASO2 as LoRASO2DP
 from deepmd.dpmodel.descriptor.dpa4_nn.lora import LoRASO3 as LoRASO3DP
-from deepmd.dpmodel.descriptor.dpa4_nn.lora import (
-    _leaf_name,
-)
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     SO2Linear,
 )

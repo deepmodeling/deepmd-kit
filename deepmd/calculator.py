@@ -41,7 +41,9 @@ try:
 except ModuleNotFoundError as exc:
     if exc.name != "ase.filters":
         raise
-    from ase.constraints import Filter
+    from ase.constraints import (
+        Filter,
+    )
 
 from deepmd.infer import (
     DeepPot,
