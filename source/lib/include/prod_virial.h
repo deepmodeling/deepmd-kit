@@ -25,7 +25,7 @@ void prod_virial_r_cpu(FPTYPE* virial,
                        const int nall,
                        const int nnei);
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM || defined(DP_USE_MUSA)
 template <typename FPTYPE>
 void prod_virial_a_gpu(FPTYPE* virial,
                        FPTYPE* atom_virial,
@@ -47,6 +47,6 @@ void prod_virial_r_gpu(FPTYPE* virial,
                        const int nloc,
                        const int nall,
                        const int nnei);
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif
 
 }  // namespace deepmd

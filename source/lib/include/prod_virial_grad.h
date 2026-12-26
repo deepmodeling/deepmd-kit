@@ -21,7 +21,7 @@ void prod_virial_grad_r_cpu(FPTYPE* grad_net,
                             const int nloc,
                             const int nnei);
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM || defined(DP_USE_MUSA)
 template <typename FPTYPE>
 void prod_virial_grad_a_gpu(FPTYPE* grad_net,
                             const FPTYPE* grad,
@@ -39,6 +39,6 @@ void prod_virial_grad_r_gpu(FPTYPE* grad_net,
                             const int* nlist,
                             const int nloc,
                             const int nnei);
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif
 
 }  // namespace deepmd
