@@ -275,6 +275,20 @@ class DeepPotBackend : public DeepBaseModelBackend {
     }
   }
 
+  virtual bool has_ele_entropy() const { return false; }
+  virtual const std::vector<double>& get_ele_entropy() const {
+    static const std::vector<double> empty;
+    return empty;
+  }
+  virtual const std::vector<double>& get_free_energy() const {
+    static const std::vector<double> empty;
+    return empty;
+  }
+  virtual const std::vector<double>& get_internal_energy() const {
+    static const std::vector<double> empty;
+    return empty;
+  }
+
   // charge_spin-aware computew overloads.  Default implementations call the
   // existing pure-virtual overloads (ignoring charge_spin) so that backends
   // that do not support charge/spin do not need any changes.  DeepPotPTExpt
@@ -1049,6 +1063,11 @@ class DeepPot : public DeepBaseModel {
    **/
   void set_charge_spin(const std::vector<double>& charge_spin);
 
+  bool has_ele_entropy() const;
+  const std::vector<double>& get_ele_entropy() const;
+  const std::vector<double>& get_free_energy() const;
+  const std::vector<double>& get_internal_energy() const;
+
  protected:
   std::shared_ptr<deepmd::DeepPotBackend> dp;
 };
@@ -1098,9 +1117,10 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
    * DeepPot::has_long_range().
    **/
   bool has_long_range() const {
-    return std::any_of(dps.begin(), dps.end(), [](const auto& model) {
-      return model->has_long_range();
-    });
+    return std::any_of(dps.begin(), dps.end(),
+                       [](const std::shared_ptr<DeepPot>& model) {
+                         return model->has_long_range();
+                       });
   };
 
   /**

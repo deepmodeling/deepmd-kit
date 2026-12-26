@@ -273,6 +273,24 @@ class DeepPotPT : public DeepPotBackend {
   void get_type_map(std::string& type_map);
 
   /**
+   * @brief Get the electronic entropy computed in the last call.
+   * @return The electronic entropy (empty if not computed).
+   **/
+  const std::vector<double>& get_ele_entropy() const override {
+    return ele_entropy_;
+  }
+
+  bool has_ele_entropy() const override { return !ele_entropy_.empty(); }
+
+  const std::vector<double>& get_free_energy() const override {
+    return free_energy_;
+  }
+
+  const std::vector<double>& get_internal_energy() const override {
+    return internal_energy_;
+  }
+
+  /**
    * @brief Get whether the atom dimension of aparam is nall instead of fparam.
    * @param[out] aparam_nall whether the atom dimension of aparam is nall
    *instead of fparam.
@@ -301,7 +319,7 @@ class DeepPotPT : public DeepPotBackend {
                 const std::vector<double>& box,
                 const std::vector<double>& fparam,
                 const std::vector<double>& aparam,
-                const bool atomic);
+                const bool atomic) override;
   void computew(std::vector<double>& ener,
                 std::vector<float>& force,
                 std::vector<float>& virial,
@@ -312,7 +330,7 @@ class DeepPotPT : public DeepPotBackend {
                 const std::vector<float>& box,
                 const std::vector<float>& fparam,
                 const std::vector<float>& aparam,
-                const bool atomic);
+                const bool atomic) override;
   void computew(std::vector<double>& ener,
                 std::vector<double>& force,
                 std::vector<double>& virial,
@@ -326,7 +344,7 @@ class DeepPotPT : public DeepPotBackend {
                 const int& ago,
                 const std::vector<double>& fparam,
                 const std::vector<double>& aparam,
-                const bool atomic);
+                const bool atomic) override;
   void computew(std::vector<double>& ener,
                 std::vector<float>& force,
                 std::vector<float>& virial,
@@ -340,7 +358,7 @@ class DeepPotPT : public DeepPotBackend {
                 const int& ago,
                 const std::vector<float>& fparam,
                 const std::vector<float>& aparam,
-                const bool atomic);
+                const bool atomic) override;
   // Keep the base charge_spin-aware computew / computew_mixed_type overloads
   // visible: the non-charge_spin declarations below would otherwise hide them
   // for callers using the static type DeepPotPT.
@@ -357,7 +375,7 @@ class DeepPotPT : public DeepPotBackend {
                            const std::vector<double>& box,
                            const std::vector<double>& fparam,
                            const std::vector<double>& aparam,
-                           const bool atomic);
+                           const bool atomic) override;
   void computew_mixed_type(std::vector<double>& ener,
                            std::vector<float>& force,
                            std::vector<float>& virial,
@@ -369,7 +387,7 @@ class DeepPotPT : public DeepPotBackend {
                            const std::vector<float>& box,
                            const std::vector<float>& fparam,
                            const std::vector<float>& aparam,
-                           const bool atomic);
+                           const bool atomic) override;
 
   // charge_spin overloads — pass runtime charge/spin per call
   void computew(std::vector<double>& ener,
@@ -428,6 +446,8 @@ class DeepPotPT : public DeepPotBackend {
                 const bool atomic) override;
 
  private:
+  void update_electronic_thermo(const c10::impl::GenericDict& outputs,
+                                const std::vector<double>& free_energy);
   int num_intra_nthreads, num_inter_nthreads;
   bool inited;
   int ntypes;
@@ -438,6 +458,9 @@ class DeepPotPT : public DeepPotBackend {
   bool aparam_nall;
   bool has_default_fparam_;
   std::vector<double> default_chg_spin_;
+  std::vector<double> ele_entropy_;
+  std::vector<double> free_energy_;
+  std::vector<double> internal_energy_;
   // copy neighbor list info from host
   torch::jit::script::Module module;
   double rcut;
