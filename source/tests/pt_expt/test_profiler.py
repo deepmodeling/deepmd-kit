@@ -212,14 +212,24 @@ def test_trace_rejects_training_outputs(tmp_path, monkeypatch, name):
 
 
 @pytest.mark.parametrize("key", ["disp_file", "full_val_file"])
-def test_log_rejects_checkpoint_workspace(tmp_path, monkeypatch, key):
+@pytest.mark.parametrize(
+    "name",
+    [
+        "models/.deepmd-checkpoints/model.ckpt.pt.alias.previous",
+        "models/checkpoint",
+        "models/model.ckpt-1.pt",
+        "model.ckpt.pt",
+        "models/model.ckpt.pt",
+    ],
+)
+def test_log_rejects_checkpoint_outputs(tmp_path, monkeypatch, key, name):
     monkeypatch.chdir(tmp_path)
     _write_directory(tmp_path / "data")
     config = _config(tmp_path / "data", mode="directory", multitask=False)
     config["training"].update(numb_steps=3, save_dir="models", profiling=False)
     config["validating"] = {"full_validation": True, "full_val_start": 3}
     section = "training" if key == "disp_file" else "validating"
-    config[section][key] = "models/.deepmd-checkpoints/model.ckpt.pt.alias.previous"
+    config[section][key] = name
     with pytest.raises(ValueError, match="Training log conflicts"):
         get_trainer(config)
 

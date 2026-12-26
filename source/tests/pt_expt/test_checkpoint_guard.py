@@ -613,7 +613,7 @@ def test_copied_checkpoint_alias(tmp_path):
         {"save_dir": str(tmp_path), "save_ckpt": str(tmp_path / "model.ckpt")},
         3,
         0,
-        restarting=True,
+        restart_model=tmp_path / "model.ckpt-1.pt",
     )
     store = manager.regular
     store.path_for(1).write_bytes(b"checkpoint")
@@ -624,3 +624,39 @@ def test_copied_checkpoint_alias(tmp_path):
     store.latest.write_bytes(store.path_for(1).read_bytes())
     manager.save({"step": 2}, 2, ema=False)
     assert torch.load(store.latest, weights_only=True)["step"] == 2
+
+
+@pytest.mark.parametrize("foreign", ["models/other-1.pt", "jax-1"])
+def test_foreign_checkpoint_pointer(tmp_path, monkeypatch, foreign):
+    monkeypatch.chdir(tmp_path)
+    manager = TorchCheckpointManager({"save_dir": "models"}, 3, 0)
+    pointer = Path("models/checkpoint")
+    pointer.parent.mkdir(exist_ok=True)
+    pointer.write_text(foreign)
+    with (
+        patch("torch.save") as write,
+        pytest.raises(ValueError, match="Checkpoint pointer"),
+    ):
+        manager.save({}, 2, ema=False)
+    write.assert_not_called()
+    assert pointer.read_text() == foreign
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_restart_into_prefix_directory(tmp_path, monkeypatch, copied):
+    monkeypatch.chdir(tmp_path)
+    config = {"save_ckpt": "run/model.ckpt", "save_dir": "models"}
+    first = TorchCheckpointManager(config, 3, 0)
+    for ema, store in enumerate((first.regular, first.ema)):
+        first.save({"step": 1}, 1, ema=bool(ema))
+        if copied:
+            for alias in store.aliases:
+                alias.unlink()
+                alias.write_bytes(store.path_for(1).read_bytes())
+    config["save_dir"] = "run"
+    resumed = TorchCheckpointManager(config, 3, 0, restart_model=first.regular.latest)
+    for ema, store in enumerate((resumed.regular, resumed.ema)):
+        resumed.save({"step": 2}, 2, ema=bool(ema))
+        assert torch.load(store.latest, weights_only=True)["step"] == 2
+    for store in (first.regular, first.ema):
+        assert torch.load(store.latest, weights_only=True)["step"] == 1

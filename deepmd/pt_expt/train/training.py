@@ -2265,7 +2265,7 @@ class Trainer(AbstractTrainer):
         # num_steps is final here, so a retention ratio can be converted into an
         # absolute keep count once.
         self.checkpoints = TorchCheckpointManager(
-            training_params, self.num_steps, self.rank, restarting=self.restart_training
+            training_params, self.num_steps, self.rank, restart_model=restart_model
         )
 
         self.default_best_dir = self.checkpoints.best_dir
@@ -2783,35 +2783,32 @@ class Trainer(AbstractTrainer):
         ]
         directories = [v.checkpoint_dir for v in validators]
         logs = [Path(self.disp_file), *(v.full_val_file for v in validators)]
-        for log_path in logs:
-            if self.checkpoints.in_workspace(log_path.resolve(), *directories):
-                raise ValueError(
-                    f"Training log conflicts with checkpoint workspace {log_path}"
-                )
-        target = self.trace_output.destination
-        if target is None:
-            return
-        path = target.resolve()
-        if self.checkpoints.in_workspace(path, *directories):
-            raise ValueError(
-                f"profiling_file conflicts with checkpoint workspace {target}"
-            )
-        outputs = [*logs, *(Path(p) for p in sources if p)]
-        for store in (self.checkpoints.regular, self.checkpoints.ema):
-            outputs.extend(store.aliases)
-            if store.pointer_file is not None:
-                outputs.append(store.pointer_file)
-            if store.holds(path):
-                raise ValueError(f"profiling_file conflicts with checkpoint {target}")
-        for validator in validators:
+        stores = (self.checkpoints.regular, self.checkpoints.ema)
+        reserved = {alias.resolve() for store in stores for alias in store.aliases}
+        pointer = self.checkpoints.regular.pointer_file
+        if pointer is not None:
+            reserved.add(pointer.resolve())
+
+        def check_output(target: Path, label: str) -> None:
+            path = target.resolve()
             if (
-                path.parent == validator.checkpoint_dir.resolve()
-                and validator.best_checkpoint_pattern.fullmatch(path.name)
-            ):
-                raise ValueError(
-                    f"profiling_file conflicts with best checkpoint {target}"
+                path in reserved
+                or self.checkpoints.in_workspace(path, *directories)
+                or any(store.holds(path) for store in stores)
+                or any(
+                    path.parent == v.checkpoint_dir.resolve()
+                    and v.best_checkpoint_pattern.fullmatch(path.name)
+                    for v in validators
                 )
-        self.trace_output.check_paths(*outputs)
+            ):
+                raise ValueError(f"{label} conflicts with checkpoint output {target}")
+
+        for log in logs:
+            check_output(log, "Training log")
+        target = self.trace_output.destination
+        if target is not None:
+            check_output(target, "profiling_file")
+            self.trace_output.check_paths(*logs, *(Path(p) for p in sources if p))
 
     def _create_full_validators(
         self,

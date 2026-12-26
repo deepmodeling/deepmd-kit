@@ -1273,6 +1273,7 @@ def test_two_rank_restart_preserves_each_rank(
     tmp_path, monkeypatch, mode, sampling, seed
 ) -> None:
     """Chief-only statistics/display do not desynchronize saved rank cursors."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DEVICE", "cpu")
     monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
     if mode == "directory":
@@ -1513,15 +1514,18 @@ def test_tensorboard_close_preserves_training_error(tmp_path, monkeypatch, caplo
 
 
 @pytest.mark.parametrize("name", ["model.ckpt.pt", "model.ckpt-3.pt"])
-def test_save_dir_restart(tmp_path, monkeypatch, name):
+@pytest.mark.parametrize("destination", ["models", "run"])
+def test_save_dir_restart(tmp_path, monkeypatch, name, destination):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
-    config["training"].update(numb_steps=3, save_freq=3, save_dir="models")
+    config["training"].update(
+        numb_steps=3, save_freq=3, save_dir="models", save_ckpt="run/model.ckpt"
+    )
     _record_training(get_trainer(deepcopy(config)))
-    config["training"]["numb_steps"] = 6
+    config["training"].update(numb_steps=6, save_dir=destination)
     restarted = get_trainer(config, restart_model=str(Path("models") / name))
     assert restarted.start_step == 3
     _record_training(restarted)
-    assert Path("models/model.ckpt-6.pt").is_file()
+    assert (Path(destination) / "model.ckpt-6.pt").is_file()

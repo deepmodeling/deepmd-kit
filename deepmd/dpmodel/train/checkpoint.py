@@ -198,13 +198,20 @@ class CheckpointStore:
         if not alias.exists():
             return True
         # Copying a checkpoint directory can dereference the restart links.
-        return alias.is_file() and any(
-            self.step_of(path) is not None
-            and not path.is_symlink()
-            and path.is_file()
-            and filecmp.cmp(alias, path, shallow=False)
-            for path in self.directory.iterdir()
-        )
+        return self.matching_checkpoint(alias, self.directory) is not None
+
+    def matching_checkpoint(self, alias: Path, directory: Path) -> Path | None:
+        """Identify a numbered checkpoint copied to an alias."""
+        if alias.is_file():
+            for path in directory.iterdir():
+                if (
+                    self.step_of(path) is not None
+                    and not path.is_symlink()
+                    and path.is_file()
+                    and filecmp.cmp(alias, path, shallow=False)
+                ):
+                    return path
+        return None
 
     def validate_family(self) -> None:
         """Reserve numbered names for steps, including copied aliases on Windows."""
@@ -215,14 +222,37 @@ class CheckpointStore:
             )
 
     @contextmanager
-    def publication(self, step: int, *, restarting: bool = False) -> Iterator[Path]:
+    def publication(
+        self, step: int, *, restart_model: Path | None = None
+    ) -> Iterator[Path]:
         """Stage a single-file checkpoint and restore prior references on failure."""
         self.validate_family()
+        pointer = self.pointer_file
+        if pointer is not None and (pointer.exists() or pointer.is_symlink()):
+            if (
+                pointer.is_symlink()
+                or not pointer.is_file()
+                or not self.holds(Path(pointer.read_text().strip()))
+            ):
+                raise ValueError(
+                    f"Checkpoint pointer {pointer} belongs to another checkpoint family"
+                )
         aliases = []
         for alias in self.aliases:
-            if self._owns_alias(alias):
+            if self._owns_alias(alias) or (
+                restart_model is not None
+                and alias == self.latest
+                and self.step_of(restart_model) is not None
+                and restart_model.is_file()
+                and (
+                    alias.resolve() == restart_model
+                    if alias.is_symlink()
+                    else alias.is_file()
+                    and filecmp.cmp(alias, restart_model, shallow=False)
+                )
+            ):
                 aliases.append(alias)
-            elif not restarting or alias == self.latest:
+            elif restart_model is None or alias == self.latest:
                 raise ValueError(
                     f"Checkpoint alias {alias} belongs to another checkpoint family"
                 )

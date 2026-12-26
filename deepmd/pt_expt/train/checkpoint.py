@@ -33,10 +33,15 @@ class TorchCheckpointManager:
     """Own periodic, EMA and validation checkpoint publication."""
 
     def __init__(
-        self, training: dict, num_steps: int, rank: int, *, restarting: bool = False
+        self,
+        training: dict,
+        num_steps: int,
+        rank: int,
+        *,
+        restart_model: str | Path | None = None,
     ) -> None:
         self.rank = rank
-        self.restarting = restarting
+        self.restart_model = Path(restart_model).resolve() if restart_model else None
         self.regular, self.ema = build_checkpoint_stores(
             training,
             num_steps=num_steps,
@@ -48,6 +53,17 @@ class TorchCheckpointManager:
         )
         for store in (self.regular, self.ema):
             store.validate_family()
+        source = self.restart_model
+        self.ema_restart_model = source
+        if source is not None:
+            if source.name == self.regular.latest.name:
+                source = (
+                    self.regular.matching_checkpoint(source, source.parent) or source
+                )
+                self.restart_model = source
+            step = self.regular.step_of(source)
+            if step is not None:
+                self.ema_restart_model = source.with_name(self.ema.path_for(step).name)
         self.best_dir = (
             self.regular.directory / (self.regular.prefix.name + ".best")
             if training.get("save_dir")
@@ -79,7 +95,10 @@ class TorchCheckpointManager:
             return
         store = self.ema if ema else self.regular
         publication = (
-            store.publication(step, restarting=self.restarting)
+            store.publication(
+                step,
+                restart_model=self.ema_restart_model if ema else self.restart_model,
+            )
             if destination is None
             else staged_checkpoint(destination, family=store.latest.name)
         )
