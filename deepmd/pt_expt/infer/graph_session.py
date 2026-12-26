@@ -152,6 +152,7 @@ class GraphSession:
             else False
         )
         self._inputs: dict[str, torch.Tensor] = {}
+        self._bindings: tuple[GraphSource, tuple] | None = None
         self._stream: torch.cuda.Stream | None = None
         self._types: np.ndarray | None = None
         self._types_version: object | None = None
@@ -171,6 +172,12 @@ class GraphSession:
         stream = torch.cuda.current_stream(self.device)
         if self._stream is not None and self._stream != stream:
             stream.wait_stream(self._stream)
+            # The wait orders writes; the allocator also needs to know which
+            # stream may still be using a buffer when the session releases it.
+            for buffer in self._inputs.values():
+                buffer.record_stream(stream)
+            if self._condition_tensor is not None:
+                self._condition_tensor.record_stream(stream)
         self._stream = stream
         self.types = self.upload("types", types)
         return self.types
@@ -188,10 +195,20 @@ class GraphSession:
 
     @torch.no_grad()
     def upload(
-        self, name: str, value: torch.Tensor, *, dtype: torch.dtype | None = None
+        self,
+        name: str,
+        value: torch.Tensor,
+        *,
+        dtype: torch.dtype | None = None,
+        borrow: bool = False,
     ) -> torch.Tensor:
-        """Update a mutable input without replacing its captured address."""
+        """Stage a mutable input, optionally borrowing a native contiguous buffer."""
         dtype = dtype or value.dtype
+        if self._stream is not None and value.is_cuda:
+            value.record_stream(self._stream)
+            if borrow and value.dtype == dtype and value.is_contiguous():
+                self._inputs.pop(name, None)
+                return value
         buffer = self._inputs.get(name)
         if buffer is None or buffer.shape != value.shape or buffer.dtype != dtype:
             buffer = torch.empty_like(
@@ -207,6 +224,7 @@ class GraphSession:
     def invalidate(self) -> None:
         """Retire captured constants and compact species tables before refolding."""
         self._engine = None
+        self._bindings = None
         self._outputs.clear()
         self._layout = None
 
@@ -307,6 +325,10 @@ class GraphSession:
             self._layout = None
 
         def submit(checkpoint: bool) -> None:
+            # The engine retires the previous graph before invoking this
+            # callback. Retain its inputs until then, even across a resize.
+            if self._replayable:
+                self._bindings = (pairs, tail)
             graph = pairs.compact(
                 source_csr,
                 canonical=self._canonical,
@@ -334,7 +356,8 @@ class GraphSession:
                         self._capacity,
                     )
                     if layout != self._layout:
-                        self._outputs.clear()
+                        if not self.device_outputs:
+                            self._outputs.clear()
                         self._epoch += 1
                         self._layout = layout
                     self._engine.run(
@@ -357,9 +380,12 @@ class GraphSession:
         finally:
             _submission.reset(token)
         if self.device_outputs:
-            return {
-                key: self._outputs[key].clone() for key in keys if key in self._outputs
-            }
+            # The replay event covers the launch, not subsequent reads of its
+            # output storage. Clones can outlive both the layout and the graph.
+            stream = torch.cuda.current_stream(self.device)
+            for value in self._outputs.values():
+                value.record_stream(stream)
+            return {key: value.clone() for key, value in self._outputs.items()}
         return {
             key: self._outputs[key].numpy().copy()
             for key in keys

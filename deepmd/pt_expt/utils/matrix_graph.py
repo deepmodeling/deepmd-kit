@@ -39,10 +39,12 @@ class MatrixGraph:
         keep: torch.Tensor | None,
         session: GraphSession | None = None,
     ) -> None:
-        def stage(name: str, value: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        def stage(
+            name: str, value: torch.Tensor, dtype: torch.dtype, *, borrow: bool = False
+        ) -> torch.Tensor:
             if session is None:
                 return value.to(dtype).contiguous()
-            return session.upload(name, value, dtype=dtype)
+            return session.upload(name, value, dtype=dtype, borrow=borrow)
 
         self.types = session.stage_device_types(batch.types) if session else batch.types
         self.positions = stage("positions", batch.positions, torch.float64)
@@ -50,30 +52,30 @@ class MatrixGraph:
         cell = (
             stage("cell", batch.cell, torch.float64) if batch.cell is not None else None
         )
-        # The toolkit owns the matrix through submission. Its neighbor hook
-        # updates these contiguous buffers in place. Replacing or resizing one
-        # changes the replay key before any captured address can be reused.
-        matrix = batch.matrix.int().contiguous()
+        # Borrow persistent neighbor buffers: both scale with the number
+        # of slots rather than the number of atoms.
+        borrow = not batch.transient_neighbors
+        matrix = stage("matrix", batch.matrix, torch.int32, borrow=borrow)
         shifts = (
-            batch.shifts.int().contiguous()
+            stage("shifts", batch.shifts, torch.int32, borrow=borrow)
             if cell is not None and batch.shifts is not None
             else None
         )
         pbc = (
-            batch.pbc.bool().contiguous()
+            stage("pbc", batch.pbc, torch.bool)
             if cell is not None and batch.pbc is not None
             else None
         )
         self.args = (
             self.positions,
-            batch.batch_idx.int().contiguous(),
+            stage("batch_idx", batch.batch_idx, torch.int32),
             matrix,
-            batch.counts.int().contiguous(),
+            stage("counts", batch.counts, torch.int32),
             shifts,
             cell,
             pbc,
             self.types,
-            keep,
+            stage("keep", keep, torch.bool, borrow=True) if keep is not None else None,
             cutoff,
         )
         self.capacity = max(2, matrix.numel())

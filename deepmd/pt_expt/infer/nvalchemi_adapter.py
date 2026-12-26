@@ -132,6 +132,7 @@ def _subset(
             take(batch.fparam, rows),
             take(batch.aparam, nodes),
             take(batch.moments, nodes),
+            transient_neighbors=True,
         ),
         rows,
         nodes,

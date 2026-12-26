@@ -35,6 +35,8 @@ class GraphBatch:
     fparam: torch.Tensor | None
     aparam: torch.Tensor | None
     moments: torch.Tensor | None = None
+    # Packed single systems and regrouped frames rebuild their matrices per call.
+    transient_neighbors: bool = False
 
     @property
     def frames(self) -> int:

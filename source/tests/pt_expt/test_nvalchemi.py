@@ -10,6 +10,9 @@ import gc
 import json
 import logging
 import zipfile
+from dataclasses import (
+    replace,
+)
 from itertools import (
     pairwise,
 )
@@ -57,14 +60,26 @@ from deepmd.infer import (
 from deepmd.nvalchemi import (
     DeePMDModelWrapper,
 )
+from deepmd.nvalchemi.adapter import (
+    GraphBatch,
+)
 from deepmd.pt.utils.nv_nlist import (
     is_nv_available,
+)
+from deepmd.pt_expt.infer.graph_session import (
+    GraphSession,
+)
+from deepmd.pt_expt.infer.loader import (
+    BoxedGraph,
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
 from deepmd.pt_expt.utils import (
     env,
+)
+from deepmd.pt_expt.utils.matrix_graph import (
+    MatrixGraph,
 )
 from deepmd.pt_expt.utils.serialization import (
     deserialize_to_file,
@@ -224,6 +239,58 @@ def test_live_models(tmp_path: Path) -> None:
                     torch.testing.assert_close(out[key], expected[key])
 
 
+@_CUDA
+def test_matrix_replay() -> None:
+    """A captured matrix reads current values and returns independent device tensors."""
+
+    class Edges(BoxedGraph):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self, *args: torch.Tensor) -> dict[str, torch.Tensor]:
+            self.calls += 1
+            return {"vectors": args[4]}
+
+    device = env.DEVICE
+    runner = Edges()
+    session = GraphSession(
+        runner, {"lower_input_kind": "graph"}, device, device_outputs=True
+    )
+    streams = [torch.cuda.Stream(device) for _ in range(2)]
+    with torch.cuda.stream(streams[0]):
+        nodes = torch.zeros(2, device=device, dtype=torch.long)
+        x = torch.tensor([[0.0, 0, 0], [3.0, 0, 0]], device=device, dtype=torch.float64)
+        shifts = nodes.new_tensor([[[-1, 0, 0]], [[1, 0, 0]]], dtype=torch.int32)
+        batch = GraphBatch(
+            positions=x,
+            types=nodes,
+            batch_idx=nodes,
+            ptr=nodes.new_tensor([0, 2]),
+            matrix=nodes.new_tensor([[1], [0]], dtype=torch.int32),
+            counts=nodes + 1,
+            shifts=shifts.expand(-1, 2, -1).contiguous()[:, :1],
+            cell=4 * torch.eye(3, device=device, dtype=x.dtype)[None],
+            pbc=None,
+            charge_spin=None,
+            fparam=None,
+            aparam=None,
+        )
+    streams[1].wait_stream(streams[0])
+    results = []
+    for i in range(4):
+        with torch.cuda.stream(streams[i % 2]):
+            pbc = nodes.new_full((1, 3), i % 2, dtype=torch.uint8)
+            data = replace(batch, pbc=pbc, matrix=batch.matrix[:])
+            source = MatrixGraph(data, 5.0, None, session)
+            result = session.run(source, (), x.dtype, False, False, ("vectors",))
+            results.append(result["vectors"])
+    session.release()
+    streams[1].synchronize()
+    assert runner.calls == 2  # Eager warmup and capture; two device replays.
+    for result, delta in zip(results, (3, -1, 3, -1), strict=True):
+        assert result[:, 0].tolist() == [delta, -delta]
+
+
 @pytest.mark.parametrize("kind", ["dpa1", "dpa2", "dpa4c", "duo", "periodic"])
 def test_packed_archive(tmp_path: Path, kind: str) -> None:
     config = None
@@ -323,6 +390,36 @@ def test_packed_archive(tmp_path: Path, kind: str) -> None:
                 assert session._capacity == max(2, batch.neighbor_matrix.numel())
 
 
+def test_periodic_matrix_images(tmp_path: Path) -> None:
+    """A boundary-crossing pair and a self-image both require lattice shifts."""
+    path = _write_checkpoint(tmp_path / "model.pt", "dpa1")
+    reference = DeepPot(str(path))
+    with DeePMDModelWrapper(path, device=_TEST_DEVICE, compute_stress=True) as model:
+        # Only the x axis admits images within the cutoff, so the full-cell
+        # reference search also represents the partially periodic systems.
+        for atoms in (
+            Atoms("OH", positions=[[0, 0, 0], [7, 0, 0]], cell=[8, 12, 12]),
+            Atoms("O", cell=[2.25, 12, 12]),
+        ):
+            atoms.pbc[0] = True
+            data = AtomicData.from_atoms(
+                atoms, device=model.device, dtype=torch.float64
+            )
+            batch = Batch.from_data_list([data])
+            compute_neighbors(batch, config=model.model_config.neighbor_config)
+            _compare(model, batch, reference)
+
+            del batch["neighbor_matrix_shifts"]
+            batch.pbc.zero_()
+            _compare(model, batch, reference)
+            batch.pbc[0, 0] = True
+            with pytest.raises(ValueError, match="neighbor_matrix_shifts"):
+                model(batch)
+            del batch["pbc"]
+            with pytest.raises(ValueError, match="neighbor_matrix_shifts"):
+                model(batch)
+
+
 def test_magnetic_batch() -> None:
     """Native moments remain differentiable inside an inference context."""
     with DeePMDModelWrapper(
@@ -399,6 +496,15 @@ def test_stress_and_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             ]
         )
         compute_neighbors(b, config=model.model_config.neighbor_config)
+        with pytest.raises(ValueError, match="cell"):
+            model(b)
+        model.model_config.active_outputs.remove("stress")
+        assert "stress" not in model(b)
+        b.add_key(
+            "pbc",
+            [torch.ones((1, 3), dtype=torch.bool, device=model.device)],
+            level="system",
+        )
         with pytest.raises(ValueError, match="cell"):
             model(b)
 

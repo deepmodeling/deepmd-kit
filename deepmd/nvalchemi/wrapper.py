@@ -388,6 +388,15 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             )
         cell = _field(batch, "cell", nf)
         pbc = _field(batch, "pbc", nf)
+        shifts = _field(batch, "neighbor_matrix_shifts", n)
+        # A cell defaults to full periodicity. Read device flags only when
+        # an occupied matrix lacks the information needed to resolve images.
+        if matrix.numel() and (cell is None or shifts is None):
+            periodic = cell is not None if pbc is None else pbc.any().item()
+            if periodic:
+                raise ValueError(
+                    "Periodic MATRIX neighbor lists require cell and neighbor_matrix_shifts."
+                )
         if cell is None and "stress" in self.model_config.active_outputs:
             raise ValueError("stress requires a cell")
         moments = None
@@ -409,13 +418,14 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             _prefix(batch.batch_ptr, nf + 1),
             matrix,
             counts,
-            _field(batch, "neighbor_matrix_shifts", n),
+            shifts,
             cell,
             pbc,
             self._charge_spin(batch, nf),
             self._parameters_for(batch, "fparam", nf),
             self._parameters_for(batch, "aparam", n),
             moments,
+            transient_neighbors=isinstance(data, AtomicData),
         )
 
     @torch.no_grad()
