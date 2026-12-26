@@ -145,9 +145,11 @@ def fused_atom_bias(atomic_model: Any, learned: Any) -> torch.Tensor:
     # Tracing and autograd require tensor operations on the live parameters.
     if not static and fitting.vacuum_ref and fitting.uniform_conditioning():
         descriptor, site_energy = learned._vacuum_descriptor_and_energy()
+        onsite_energy = learned._vacuum_onsite_spin_energy(bias.dtype, bias.device)
         atom_bias = atom_bias - fitting.vacuum_property(descriptor)[:, 0]
-        if site_energy is not None:
-            atom_bias = atom_bias - site_energy[:, 0].to(atom_bias)
+        for energy in (site_energy, onsite_energy):
+            if energy is not None:
+                atom_bias = atom_bias - energy[:, 0].to(atom_bias)
     return atom_bias
 
 

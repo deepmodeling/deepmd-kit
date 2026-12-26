@@ -807,8 +807,10 @@ class DPAtomicModel(BaseAtomicModel):
         dtype: Any,
         device: Any,
         xp: Any | None = None,
-    ) -> Array:
+    ) -> Array | None:
         """Evaluate the descriptor's additive on-site spin energy on vacuum reference atoms."""
+        if not self.descriptor.has_onsite_spin_energy():
+            return None
         if xp is None:
             xp = array_api_compat.array_namespace(self.fitting_net.bias_atom_e)
         ntypes = self.get_ntypes()
@@ -842,30 +844,31 @@ class DPAtomicModel(BaseAtomicModel):
             atype,
         )
         fit_out = ret["energy"]
-        if self.descriptor.has_onsite_spin_energy():
-            vac_onsite = self._vacuum_onsite_spin_energy(
-                bias.dtype, array_api_compat.device(bias)
-            )
-            self._apply_additive_energy(
-                ret, xp.reshape(vac_onsite, (ntypes, 1, -1)), atype
-            )
-        if vac_site_e is not None:
-            self._apply_additive_energy(
-                ret, xp.reshape(vac_site_e, (ntypes, 1, -1)), atype
-            )
+        vac_onsite = self._vacuum_onsite_spin_energy(
+            bias.dtype, array_api_compat.device(bias)
+        )
+        for energy in (vac_site_e, vac_onsite):
+            if energy is not None:
+                self._apply_additive_energy(
+                    ret, xp.reshape(energy, (ntypes, 1, -1)), atype
+                )
         total = to_numpy_array(xp.reshape(ret["energy"], (ntypes, -1))).astype(
             np.float64
         )
         active = to_numpy_array(
             xp.reshape(self._live_atom_mask(atype, vac_desc.dtype), (ntypes, 1))
         ).astype(np.float64)
+        # Direct fitting evaluation applies fitting exclusions but bypasses
+        # the atomic model's final mask.
+        if self.atom_excl is not None:
+            total *= to_numpy_array(self.atom_excl.build_type_exclude_mask(atype))
         expected = orig_bias * active
         residual = float(np.max(np.abs(total - expected)))
         # vac_desc and bias sit in GLOBAL_NP_FLOAT_PRECISION (float64) even when
         # fitting/descriptor internals run in narrower precision (e.g. float32).
         dtypes = {
             np.dtype(to_numpy_array(arr).dtype)
-            for arr in (vac_desc, bias, fit_out, vac_site_e)
+            for arr in (vac_desc, bias, fit_out, vac_site_e, vac_onsite)
             if arr is not None
         }
         for module in (fitting, self.descriptor):
@@ -916,9 +919,7 @@ class DPAtomicModel(BaseAtomicModel):
                 fitting.bias_atom_e.dtype,
                 array_api_compat.device(fitting.bias_atom_e),
             )
-            if had_vacuum_ref
-            and has_energy
-            and self.descriptor.has_onsite_spin_energy()
+            if had_vacuum_ref and has_energy
             else None
         )
         fitting.fold_vacuum_reference(vac_desc)
@@ -934,14 +935,11 @@ class DPAtomicModel(BaseAtomicModel):
                 )
             ).astype(GLOBAL_NP_FLOAT_PRECISION)
             delta_bias = np.zeros_like(to_numpy_array(fitting.bias_atom_e))
-            if vac_onsite is not None:
-                delta_bias = delta_bias + to_numpy_array(vac_onsite).astype(
-                    GLOBAL_NP_FLOAT_PRECISION
-                )
-            if vac_site_e is not None:
-                delta_bias = delta_bias + to_numpy_array(vac_site_e).astype(
-                    GLOBAL_NP_FLOAT_PRECISION
-                )
+            for energy in (vac_site_e, vac_onsite):
+                if energy is not None:
+                    delta_bias = delta_bias + to_numpy_array(energy).astype(
+                        GLOBAL_NP_FLOAT_PRECISION
+                    )
             delta_bias = delta_bias * active
             if np.any(delta_bias):
                 fitting["bias_atom_e"] = (

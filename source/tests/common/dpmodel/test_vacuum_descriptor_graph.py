@@ -28,6 +28,7 @@ from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
 from deepmd.dpmodel.utils.neighbor_graph import (
+    NeighborGraph,
     graph_from_dense_quartet,
 )
 
@@ -318,6 +319,85 @@ def test_disabled_graph_lower_keeps_dense_reference() -> None:
         actual = model.vacuum_descriptor()
     call.assert_called_once()
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("spin,numb_fparam", [(False, 0), (True, 0), (True, 1)])
+def test_additive_reference(
+    monkeypatch: pytest.MonkeyPatch, spin: bool, numb_fparam: int
+) -> None:
+    """The fitted, site and on-site terms each lose their own isolated value."""
+    model = make_model("dpa4", spin=spin, numb_fparam=numb_fparam)
+    model.fitting_net["bias_atom_e"] = np.asarray(BIAS)
+    descriptor = model.descriptor
+
+    def site_features(
+        graph: NeighborGraph, atype: np.ndarray, **kwargs: object
+    ) -> tuple[np.ndarray, None, np.ndarray]:
+        # Constant features cancel the fitting except for its type bias.
+        degree = np.bincount(graph.edge_index[1, graph.edge_mask], minlength=len(atype))
+        site = (atype + 2.0) * (degree + 1)
+        return np.zeros((len(atype), descriptor.get_dim_out())), None, site[:, None]
+
+    monkeypatch.setattr(descriptor, "_run_graph", site_features)
+    monkeypatch.setattr(descriptor, "has_additive_energy", lambda: True)
+    coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]])
+    atype = np.array([[1, 0, -1]])
+    nlist = np.array([[[1], [0], [-1]]])
+    graph, types = graph_from_dense_quartet(coord, atype, nlist, None)
+    fparam = np.array([[0.7]]) if numb_fparam else None
+    moments = None
+    expected = np.array([BIAS[1][0] + 3, BIAS[0][0] + 2, 0.0])
+    if spin:
+        if numb_fparam:
+            model.fitting_net.reinit_exclude([1])
+        else:
+            model.reinit_atom_exclude([1])
+        monkeypatch.setattr(descriptor, "has_onsite_spin_energy", lambda: True)
+        monkeypatch.setattr(
+            descriptor,
+            "onsite_spin_energy",
+            lambda spin, atype: np.sum(spin**2, axis=-1, keepdims=True),
+        )
+        moments = np.array([[1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
+        expected[0] = 0.0
+        expected[1] += 3**2 - 2**2  # Oxygen's reference moment is two.
+    else:
+        descriptor.disable_graph_lower()
+
+    def check() -> None:
+        result = model.forward_common_atomic_graph(
+            graph, types, fparam=fparam, spin=moments
+        )
+        np.testing.assert_allclose(
+            result["energy"][:, 0], expected, rtol=1e-12, atol=1e-12
+        )
+        if not spin:
+            dense = model.forward_common_atomic(coord, atype, nlist)
+            np.testing.assert_allclose(
+                dense["energy"][0, :, 0], expected, rtol=1e-12, atol=1e-12
+            )
+
+    check()
+    model.fold_vacuum_reference()
+    assert not model.fitting_net.needs_vacuum_descriptor()
+    check()
+
+
+def test_advertised_energy_requires_its_evaluator() -> None:
+    """Optional hooks may be absent until a descriptor advertises their energy."""
+    model = make_model("dpa1")
+    descriptor = model.descriptor
+    with (
+        mock.patch.object(descriptor, "has_additive_energy", return_value=True),
+        pytest.raises(NotImplementedError, match="call_with_energy"),
+    ):
+        model.vacuum_descriptor()
+    with mock.patch.object(descriptor, "has_onsite_spin_energy", return_value=True):
+        with pytest.raises(NotImplementedError, match="onsite_spin_energy"):
+            model.fold_vacuum_reference()
+        # Implemented hooks may contribute nothing at the reference moment.
+        with mock.patch.object(descriptor, "onsite_spin_energy", return_value=None):
+            model.fold_vacuum_reference()
 
 
 @pytest.mark.parametrize(

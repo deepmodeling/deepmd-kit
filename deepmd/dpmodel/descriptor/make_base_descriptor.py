@@ -43,6 +43,8 @@ class GraphFeatures(NamedTuple):
 
     The optional Cartesian vectors have shape (N, 3, C1). The rotation
     matrix belongs to the fitting and is independent of the vector channels.
+    The optional site energy has shape (N, 1) and excludes any separate
+    on-site spin energy supplied by ``onsite_spin_energy``.
     """
 
     invariant: Array
@@ -252,7 +254,10 @@ def make_base_descriptor(
 
         def onsite_spin_energy(self, spin: Any, atype: Any) -> Any | None:
             """Return additive per-atom on-site spin energy with shape ``(N, 1)``, or ``None``."""
-            del spin, atype
+            if self.has_onsite_spin_energy():
+                raise NotImplementedError(
+                    "A descriptor with on-site spin energy must implement onsite_spin_energy"
+                )
             return None
 
         def has_additive_energy(self) -> bool:
@@ -269,6 +274,10 @@ def make_base_descriptor(
             **kwargs: Any,
         ) -> tuple[Any, Any, Any, Any, Any, Any]:
             """Evaluate ``call`` and return ``(descriptor, rot_mat, g2, h2, sw, site_energy)``."""
+            if self.has_additive_energy():
+                raise NotImplementedError(
+                    "A descriptor with additive energy on the dense path must implement call_with_energy"
+                )
             return (
                 *self(
                     coord_ext,

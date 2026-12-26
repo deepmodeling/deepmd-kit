@@ -13,7 +13,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.make_base_descriptor import (
+    GraphFeatures,
+)
 from deepmd.dpmodel.utils.neighbor_graph import (
+    NeighborGraph,
     build_neighbor_graph,
 )
 from deepmd.infer import (
@@ -27,6 +31,9 @@ from deepmd.pt_expt.model import (
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
+)
+from deepmd.pt_expt.model.make_model import (
+    fused_atom_bias,
 )
 from deepmd.pt_expt.utils import (
     env,
@@ -176,6 +183,36 @@ def test_isolated_atoms_and_reference_subtraction() -> None:
         np.zeros((2, 1, 3)),
     )
     assert np.abs(other[0, 0] - BIAS[0, 0]) > 1e-8
+
+
+def test_additive_bias_matches_folded_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fused evaluation subtracts independent site and on-site terms exactly once."""
+    atomic = make_model(True).atomic_model
+    descriptor = atomic.descriptor
+    original = fused_atom_bias(atomic, atomic)
+    call_graph = descriptor.call_graph
+
+    def with_energy(
+        graph: NeighborGraph, atype: torch.Tensor, **kwargs: object
+    ) -> GraphFeatures:
+        features = call_graph(graph, atype, **kwargs)
+        return features._replace(
+            site_energy=(atype[:, None] + 2).to(features.invariant)
+        )
+
+    monkeypatch.setattr(descriptor, "call_graph", with_energy)
+    monkeypatch.setattr(descriptor, "has_onsite_spin_energy", lambda: True)
+    monkeypatch.setattr(
+        descriptor,
+        "onsite_spin_energy",
+        lambda spin, atype: spin.square().sum(dim=-1, keepdim=True),
+    )
+    expected = original - original.new_tensor([2 + 2**2, 3 + 1**2])
+    torch.testing.assert_close(fused_atom_bias(atomic, atomic), expected)
+    atomic.fold_vacuum_reference()
+    torch.testing.assert_close(fused_atom_bias(atomic, atomic), expected)
 
 
 def test_reference_atom_takes_the_spin_moment_of_the_preset() -> None:
