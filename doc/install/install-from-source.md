@@ -183,7 +183,7 @@ The script checks the toolkit version, keeps the installed PyTorch build, and se
 To run the commands manually from the source directory, select the active Python before changing `PATH`:
 
 ```sh
-python=$(command -v python)
+python=$(python -c 'import sys; print(sys.executable)')
 case "$python" in
 /*) ;;
 *) python="$PWD/$python" ;;
