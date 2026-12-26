@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Build-option regressions that do not require either neural-network backend."""
 
+import os
+import subprocess
+import sys
 from pathlib import (
     Path,
 )
@@ -72,3 +75,58 @@ def test_cpp_interface_respects_tensorflow_selection(
         assert "-DBUILD_CPP_IF:BOOL=FALSE" in args
         assert "-DUSE_TF_PYTHON_LIBS:BOOL=TRUE" not in args
     assert ("dp_ipi" in scripts) == (interface == "ipi")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The CUDA installer targets Linux")
+@pytest.mark.parametrize(
+    ("toolkit", "version", "cuda", "error"),
+    [
+        ("12.8", "2.11.0", "12.8", None),
+        ("12.8", "2.11.0+cu128", "12.8", None),
+        ("12.6", "2.11.0+cu128", "12.8", "matching PyTorch"),
+        (None, "2.11.0+cu128", "12.8", "CUDA compiler"),
+        ("12.8", "2.11.0+cpu", "", "CUDA support"),
+    ],
+)
+def test_cuda_installer(tmp_path, toolkit, version, cuda, error):
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    nvcc = binary / "nvcc"
+    if toolkit:
+        nvcc.write_text(f"#!/bin/sh\necho 'release {toolkit},'\n")
+        nvcc.chmod(0o755)
+    toolkit_python = binary / "python"
+    toolkit_python.write_text("#!/bin/sh\nexit 99\n")
+    toolkit_python.chmod(0o755)
+    caller = tmp_path / ".venv" / "bin"
+    caller.mkdir(parents=True)
+    (caller / "python").symlink_to(sys.executable)
+    (tmp_path / "torch.py").write_text(
+        f"from types import SimpleNamespace\nversion = SimpleNamespace(cuda={cuda or None!r})\n__path__ = ['/opt/torch']\n"
+    )
+    metadata = tmp_path / f"torch-{version}.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(f"Name: torch\nVersion: {version}\n")
+    (tmp_path / "pip.py").write_text("import sys\nprint(*sys.argv[1:])\n")
+    script = Path(__file__).parents[1] / "install" / "build_pytorch_cuda.sh"
+    result = subprocess.run(
+        ["sh", str(script), "--force-reinstall"],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f".venv/bin{os.pathsep}{os.environ['PATH']}",
+            "CUDA_HOME": str(tmp_path),
+            "PYTHONPATH": str(tmp_path),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if error is None:
+        assert result.returncode == 0, result.stderr
+        assert f"torch==={version}" in result.stdout.split()
+        assert "--force-reinstall" in result.stdout.split()
+    else:
+        assert result.returncode != 0
+        assert error in result.stderr
+        assert not result.stdout
