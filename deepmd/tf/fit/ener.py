@@ -1049,7 +1049,6 @@ def change_energy_bias_lower(
     subtract_vacuum = (
         bias_adjust_mode == "change-by-statistic"
         and fixed is not None
-        and np.isnan(fixed).any()
         and not dp.get_model_def_script()["fitting_net"].get("atom_ener")
     )
     mixed_type = data.mixed_type

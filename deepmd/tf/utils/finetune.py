@@ -81,13 +81,16 @@ def replace_model_params_with_pretrained_model(
                 "Fine-tuning requires the same set_davg_zero as the pretrained descriptor."
             )
         fitting = jdata["model"].get("fitting_net", {})
-        if pretrained_jdata["model"]["fitting_net"].get(
-            "atom_ener"
-        ) and not fitting.get("atom_ener"):
+        pretrained_energies = pretrained_jdata["model"]["fitting_net"].get("atom_ener")
+        if pretrained_energies and not fitting.get("atom_ener"):
             raise ValueError(
                 "Keep atom_ener when fine-tuning this model. Use null for each atomic energy to fit freely."
             )
-        if fitting.get("atom_ener") and not _set_davg_zero(descriptor):
+        if (
+            not pretrained_energies
+            and fitting.get("atom_ener")
+            and not _set_davg_zero(descriptor)
+        ):
             raise ValueError("Fine-tuning with atom_ener requires set_davg_zero=true.")
         if cur_type_map and cur_type_map != pretrained_type_map:
             if descriptor.get("exclude_types"):

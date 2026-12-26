@@ -37,6 +37,10 @@ To use your own network settings, provide a complete model configuration compati
 dp --tf train input.json --finetune pretrained.pb --no-use-pretrain-script
 ```
 
+With `--no-use-pretrain-script`, keep the pretrained value of `set_davg_zero`.
+If the pretrained model uses `atom_ener`, keep the list and set each energy you want to refit to `null`.
+Adding `atom_ener` requires `set_davg_zero: true`.
+
 With the default settings, the following model configuration is sufficient:
 
 ```json

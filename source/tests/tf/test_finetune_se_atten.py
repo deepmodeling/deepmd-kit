@@ -415,6 +415,11 @@ def test_finetune_descriptor_default(monkeypatch, kind, default):
     finetune.replace_model_params_with_pretrained_model(
         {"model": model}, "pre.pb", use_pretrain_script=False
     )
+    model["fitting_net"] = {"type": "ener", "atom_ener": [None]}
+    pretrained["model"]["fitting_net"]["atom_ener"] = [1.0]
+    finetune.replace_model_params_with_pretrained_model(
+        {"model": model}, "pre.pb", use_pretrain_script=False
+    )
     pretrained["model"]["descriptor"]["set_davg_zero"] = not default
     with pytest.raises(ValueError, match="set_davg_zero"):
         finetune.replace_model_params_with_pretrained_model(
@@ -423,7 +428,8 @@ def test_finetune_descriptor_default(monkeypatch, kind, default):
 
 
 @pytest.mark.parametrize("inherited", [True, False])
-def test_partial_atomic_energy_assignment(inherited):
+@pytest.mark.parametrize("oxygen", [np.nan, 5.0])
+def test_atomic_energy_assignment(inherited, oxygen, monkeypatch):
     from unittest.mock import (
         Mock,
     )
@@ -432,6 +438,8 @@ def test_partial_atomic_energy_assignment(inherited):
         change_energy_bias_lower,
     )
 
+    info = Mock()
+    monkeypatch.setattr("deepmd.tf.fit.ener.log.info", info)
     system = Mock(pbc=False)
     system.get_test.return_value = {
         "box": np.zeros((1, 9)),
@@ -452,7 +460,10 @@ def test_partial_atomic_energy_assignment(inherited):
         ["O", "H"],
         ["H", "X", "O"],
         np.array([2.0, 8.0, 3.0]),
-        assigned_bias=np.array([4.0, 6.0, np.nan]),
+        assigned_bias=np.array([4.0, 6.0, oxygen]),
+    )
+    info.assert_any_call(
+        "RMSE of atomic energy after linear regression is: 0.0 eV/atom."
     )
     assert model.eval.call_count == (1 if inherited else 2)
     np.testing.assert_allclose(bias, [4.0, 6.0, 5.0])
