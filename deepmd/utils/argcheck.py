@@ -7506,7 +7506,13 @@ def validate_full_validation_config(
     profile = _full_validation_profile_for_loss(loss_type)
 
     metric = str(validating.get("validation_metric", "E:MAE"))
-    if normalize_full_validation_metric(metric) not in profile.metric_key_map:
+    normalized_metric = normalize_full_validation_metric(metric)
+    fitting_type = data.get("model", {}).get("fitting_net", {}).get("type")
+    if fitting_type == "direct_force" and not normalized_metric.startswith("f:"):
+        raise ValueError(
+            "For direct_force, set validating.validation_metric to F:MAE or F:RMSE."
+        )
+    if normalized_metric not in profile.metric_key_map:
         valid_metrics = ", ".join(item.upper() for item in profile.metric_key_map)
         raise ValueError(
             "validating.validation_metric must be one of "

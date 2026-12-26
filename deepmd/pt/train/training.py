@@ -423,6 +423,10 @@ class Trainer:
             raise ValueError(
                 "training.zero_stage is currently only supported in single-task training."
             )
+        if self.multi_task and self.opt_type == "LKF":
+            raise ValueError(
+                "Multi-task training does not support LKF. Use Adam or AdamW."
+            )
         if self.sharding.enabled and self.opt_type == "LKF":
             raise ValueError("training.zero_stage does not support LKF optimizer.")
 

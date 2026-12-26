@@ -475,6 +475,7 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                 self.assertFalse(context.detail_path.with_suffix(".v.out").exists())
                 validator = FullValidator(
                     validating_params={"validation_metric": "F:MAE"},
+                    checkpoint_dir=Path(directory),
                     validation_data=None,
                     model=model,
                     state_store={},
@@ -571,6 +572,33 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
                     message = key
                 with self.assertRaisesRegex(ValueError, message):
                     get_trainer(normalize(config))
+
+    def test_direct_force_validation_metric(self):
+        config = deepcopy(self.config)
+        config["model"]["fitting_net"] = {"type": "direct_force", "neuron": [8]}
+        config["loss"].update(
+            start_pref_v=0, limit_pref_v=0, start_pref_e=0, limit_pref_e=0
+        )
+        config["validating"] = {"full_validation": True}
+        with self.assertRaisesRegex(ValueError, "F:MAE"):
+            normalize(deepcopy(config))
+        config["validating"]["validation_metric"] = "F:MAE"
+        normalize(config)
+
+    def test_multitask_lkf(self):
+        config = json.loads(
+            (Path(__file__).parent / "water/multitask.json").read_text()
+        )
+        for task in config["training"]["data_dict"].values():
+            for key in ("training_data", "validation_data"):
+                task[key]["systems"] = self.config["training"][key]["systems"]
+        config["model"], _ = preprocess_shared_params(config["model"])
+        config = update_deepmd_input(config, warning=False)
+        config["optimizer"] = {"type": "LKF"}
+        with self.assertRaisesRegex(
+            ValueError, "Multi-task training does not support LKF"
+        ):
+            get_trainer(normalize(config, multi_task=True))
 
     def test_direct_force_distributed_lkf(self):
         config = deepcopy(self.config)
