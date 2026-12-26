@@ -19,6 +19,9 @@ from itertools import (
 from pathlib import (
     Path,
 )
+from types import (
+    SimpleNamespace,
+)
 
 import numpy as np
 import pytest
@@ -242,17 +245,24 @@ def test_live_models(tmp_path: Path) -> None:
 @_CUDA
 def test_matrix_replay() -> None:
     """A captured matrix reads current values and returns independent device tensors."""
+    from torch.utils import (
+        _pytree,
+    )
 
-    class Edges(BoxedGraph):
-        def __init__(self) -> None:
-            self.calls = 0
+    class EdgeLoader:
+        calls = 0
 
-        def __call__(self, *args: torch.Tensor) -> dict[str, torch.Tensor]:
+        def get_call_spec(self) -> tuple[str, str]:
+            spec = _pytree.tree_structure({"vectors": 0})
+            return "", _pytree.treespec_dumps(spec)
+
+        def boxed_run(self, args: list[torch.Tensor]) -> list[torch.Tensor]:
             self.calls += 1
-            return {"vectors": args[4]}
+            return [args[4]]
 
     device = env.DEVICE
-    runner = Edges()
+    loader = EdgeLoader()
+    runner = BoxedGraph(SimpleNamespace(loader=loader), device)
     session = GraphSession(
         runner, {"lower_input_kind": "graph"}, device, device_outputs=True
     )
@@ -286,7 +296,7 @@ def test_matrix_replay() -> None:
             results.append(result["vectors"])
     session.release()
     streams[1].synchronize()
-    assert runner.calls == 2  # Eager warmup and capture; two device replays.
+    assert loader.calls == 2  # Eager warmup and capture; two device replays.
     for result, delta in zip(results, (3, -1, 3, -1), strict=True):
         assert result[:, 0].tolist() == [delta, -delta]
 

@@ -209,6 +209,24 @@ def _contiguous(x: torch.Tensor | None) -> torch.Tensor | None:
     return x.contiguous() if x is not None else None
 
 
+def _long_range_forward(
+    long_range: Any,
+    invariant: torch.Tensor,
+    l1: torch.Tensor | None,
+    parameters: tuple[torch.Tensor, ...],
+    *,
+    need_response: bool,
+) -> tuple[tuple[torch.Tensor | None, ...], tuple[torch.Tensor | None, ...]]:
+    """Build the local derivative graph whose leaves meet the outer VJP."""
+    leaves = (
+        invariant.detach().requires_grad_(need_response),
+        l1.detach().requires_grad_(need_response) if l1 is not None else None,
+        *(t.detach().requires_grad_(True) for t in parameters),
+    )
+    with torch.enable_grad():
+        return leaves, long_range.evaluate(*leaves)
+
+
 def _long_range_vjp(
     leaves: tuple[torch.Tensor | None, ...],
     values: tuple[torch.Tensor | None, ...],
@@ -265,35 +283,35 @@ class _TrainingStep(torch.autograd.Function):
             save,
             tf32,
         )
-        force = virial = force_mag = extra = None
+        force = virial = force_mag = None
         leaves = values = ()
         if not outputs.physical:
             raw, invariant, l1, tape, csr = ops.value_fwd(*args, long_range is not None)
+            if long_range is not None:
+                leaves, values = _long_range_forward(
+                    long_range,
+                    invariant,
+                    l1,
+                    parameters[count:],
+                    need_response=train_short,
+                )
         elif long_range is None:
             raw, force, virial, force_mag, tape, csr = ops.energy_force_fwd(*args)
         else:
+            # Only physical derivatives suspend the CUDA traversal until the
+            # long-range response to the node features is available.
             invariant, l1, session = ops.coupled_fwd(*args)
-
-        if long_range is not None:
-            # Each local leaf meets the original parameter at the outer VJP.
-            need_response = outputs.physical or train_short
-            leaves = (
-                invariant.detach().requires_grad_(need_response),
-                l1.detach().requires_grad_(need_response) if l1 is not None else None,
-                *(t.detach().requires_grad_(True) for t in parameters[count:]),
+            leaves, values = _long_range_forward(
+                long_range, invariant, l1, parameters[count:], need_response=True
             )
-            with torch.enable_grad():
-                values = long_range.evaluate(*leaves)
-            energy, scalar_grad, vector_grad, direct_force, direct_virial = values
-            extra = energy.double().contiguous()
-            if outputs.physical:
-                raw, force, virial, force_mag, tape, csr = session.physical(
-                    _contiguous(scalar_grad), _contiguous(vector_grad)
-                )
-                if force is not None:
-                    force.add_(direct_force)
-                if virial is not None:
-                    virial.add_(direct_virial)
+            _, scalar_grad, vector_grad, direct_force, direct_virial = values
+            raw, force, virial, force_mag, tape, csr = session.physical(
+                _contiguous(scalar_grad), _contiguous(vector_grad)
+            )
+            if force is not None:
+                force.add_(direct_force)
+            if virial is not None:
+                virial.add_(direct_virial)
 
         scale = counts = None
         if terms is None:
@@ -310,7 +328,7 @@ class _TrainingStep(torch.autograd.Function):
                 scale,
                 terms.parent,
                 terms.pair,
-                extra,
+                values[0].double().contiguous() if values else None,
                 terms.per_type,
                 terms.intensive,
                 outputs.atomic,
