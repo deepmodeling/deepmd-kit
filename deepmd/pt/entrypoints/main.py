@@ -460,12 +460,8 @@ def freeze(
     output_path = Path(output)
     if is_sezm_checkpoint(model):
         out_pt2 = str(output_path.with_suffix(".pt2"))
+        log.debug("Detected DPA4/SeZM checkpoint %s", model)
         freeze_sezm_to_pt2(model, out_pt2, head=head)
-        log.info(
-            "Detected DPA4 / SeZM checkpoint '%s'; saved AOTInductor archive to %s",
-            model,
-            out_pt2,
-        )
         return
 
     # TorchScript frozen models use the .pth suffix by convention.

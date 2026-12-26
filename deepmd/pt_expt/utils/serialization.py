@@ -2172,7 +2172,8 @@ def deserialize_to_file(
         single-process inference.
     """
     lower_kind = _resolve_target_lower_kind(model_file, data, lower_kind)
-    log.info("Exporting %s with the %s lower", model_file, lower_kind)
+    log.info("Preparing model export to %s...", model_file)
+    log.debug("Exporting %s with the %s lower", model_file, lower_kind)
     aoti = model_file.endswith(".pt2")
     graph = lower_kind in ("graph", CANONICAL_LOWER_KIND)
     if graph:
@@ -2615,6 +2616,8 @@ def _trace_and_export_impl(
             if hasattr(module, "_prepare_canonical_csr"):
                 module._prepare_canonical_csr(target_device)
 
+    graph_name = "multi-rank inference graph" if with_comm_dict else "inference graph"
+
     # Graph-form exports use a dynamic edge axis and an energy-model contract.
     if graph_lower:
         import math
@@ -2685,6 +2688,8 @@ def _trace_and_export_impl(
                 dtype=torch.int64,
                 device="cpu",
             )
+        log.info("Tracing the %s...", graph_name)
+        log.debug("Tracing the lower graph on CPU (make_fx).")
         if canonical:
             # The compact lower of a model with a long-range module reads the
             # node positions and the cells, from which its operator evaluates
@@ -2901,6 +2906,8 @@ def _trace_and_export_impl(
         if mesh_lower is not None:
             traced = mesh_lower
             dynamic_shapes = (dynamic_shapes,)
+        log.info("Exporting the %s...", graph_name)
+        log.debug("Exporting the traced graph (torch.export).")
         exported = torch.export.export(
             traced,
             sample_inputs,
@@ -3035,7 +3042,8 @@ def _trace_and_export_impl(
     # 4. Trace via make_fx on CPU.
     # This decomposes torch.autograd.grad into aten ops so the resulting
     # GraphModule no longer contains autograd calls.
-    log.info("Tracing the lower graph on CPU (make_fx)...")
+    log.info("Tracing the %s...", graph_name)
+    log.debug("Tracing the lower graph on CPU (make_fx).")
     if is_spin:
         if with_comm_dict:
             traced = model.forward_common_lower_exportable_with_comm(
@@ -3104,7 +3112,8 @@ def _trace_and_export_impl(
     # graph.  Exporting on CPU keeps devices consistent; we move the
     # ExportedProgram to the target device afterwards via the official
     # move_to_device_pass (avoids FakeTensor device-propagation errors).
-    log.info("Exporting the traced graph (torch.export)...")
+    log.info("Exporting the %s...", graph_name)
+    log.debug("Exporting the traced graph (torch.export).")
     dynamic_shapes = _build_dynamic_shapes(
         *sample_inputs,
         has_spin=is_spin,
@@ -3426,7 +3435,7 @@ def _compile_charge_state_fold(
         ChargeStateFold,
     )
 
-    log.info("Compiling the charge-state fold...")
+    log.info("Preparing charge-state updates for inference...")
     # The descriptor is evaluated on the host, so the fold traces there and is
     # moved to the target device with the rest of the program below.
     sample = torch.tensor(
@@ -3634,8 +3643,8 @@ def _deserialize_to_file_pt2(
             charge_state_descriptor, lower.program, long_range
         )
     log.info(
-        "Compiling the AOTInductor package for %s (the slowest freeze stage; "
-        "typically several minutes)...",
+        "Compiling and optimizing the model for efficient inference on %s. "
+        "This typically takes several minutes.",
         _env.DEVICE,
     )
     with (
@@ -3718,6 +3727,11 @@ def _deserialize_to_file_pt2(
                 "with-comm artifact output keys diverge from regular: "
                 f"regular={metadata['output_keys']} vs with_comm={comm_lower.metadata['output_keys']}"
             )
+        log.info(
+            "Compiling and optimizing the model for multi-rank inference on %s. "
+            "This may take several more minutes.",
+            _env.DEVICE,
+        )
         with (
             tempfile.TemporaryDirectory() as td,
             _graph_symbolic_shapes(lower_kind, aoti=True),
