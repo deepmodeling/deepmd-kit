@@ -138,7 +138,7 @@ For GPU-resident pair styles, configure LAMMPS and the DeePMD plugin in separate
 For both CMake commands, set `CMAKE_CXX_COMPILER` to the same absolute path to `lib/kokkos/bin/nvcc_wrapper` in the LAMMPS source tree.
 
 1. Use the LAMMPS command above with `-DPKG_PLUGIN=ON` and `-DBUILD_SHARED_LIBS=yes`. Add `-DPKG_KOKKOS=ON`, `-DKokkos_ENABLE_CUDA=ON` and the architecture for your GPU (for example, `-DKokkos_ARCH_AMPERE80=ON` for A100). Build and install LAMMPS into `${deepmd_root}`.
-1. Configure the DeePMD plugin with `-DDEEPMD_LAMMPS_KOKKOS=ON` and set `Kokkos_DIR` to the Kokkos package directory exported by the LAMMPS build. Build and install the plugin to use `deepmd/kk` and `dpa4spin/kk`.
+1. Configure the DeePMD plugin with `-DDEEPMD_LAMMPS_KOKKOS=ON` and set `Kokkos_DIR` to the Kokkos package directory exported by the LAMMPS build. If you build the CUDA PyTorch backend and the plugin together, also set `-DCMAKE_CUDA_HOST_COMPILER="$(command -v g++)"` to use the underlying host compiler with `nvcc`. Build and install the plugin to use `deepmd/kk` and `dpa4spin/kk`.
 
 If everything works fine, you will end up with an executable `${deepmd_root}/bin/lmp`.
 
