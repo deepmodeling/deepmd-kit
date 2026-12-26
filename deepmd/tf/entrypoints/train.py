@@ -125,6 +125,7 @@ def train(
         restart=restart,
         init_frz_model=init_frz_model,
         finetune=finetune,
+        use_pretrain_script=use_pretrain_script is not False,
         log_path=log_path,
         log_level=log_level,
         mpi_log=mpi_log,
@@ -142,7 +143,7 @@ def train(
         jdata, origin_type_map = replace_model_params_with_pretrained_model(
             jdata,
             run_opt.finetune,
-            use_pretrain_script=use_pretrain_script is not False,
+            use_pretrain_script=run_opt.use_pretrain_script,
         )
 
     if (

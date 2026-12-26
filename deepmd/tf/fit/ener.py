@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
 )
@@ -829,14 +832,15 @@ class EnerFitting(Fitting):
     def change_energy_bias(
         self,
         data: DeepmdDataSystem,
-        frozen_model: str,
+        frozen_model: str | None,
         origin_type_map: list,
         full_type_map: list,
         bias_adjust_mode: str = "change-by-statistic",
         ntest: int = 10,
+        predict: Callable[[dict], np.ndarray] | None = None,
     ) -> None:
         dp = None
-        if bias_adjust_mode == "change-by-statistic":
+        if bias_adjust_mode == "change-by-statistic" and predict is None:
             # init model
             dp = DeepPotential(frozen_model)
         self.bias_atom_e = change_energy_bias_lower(
@@ -846,6 +850,7 @@ class EnerFitting(Fitting):
             full_type_map,
             self.bias_atom_e,
             assigned_bias=self._assigned_bias(),
+            predict=predict,
             bias_adjust_mode=bias_adjust_mode,
             ntest=ntest,
         )
@@ -1005,13 +1010,14 @@ class EnerFitting(Fitting):
 
 def change_energy_bias_lower(
     data: DeepmdDataSystem,
-    dp: DeepEval,
+    dp: DeepEval | None,
     origin_type_map: list[str],
     full_type_map: list[str],
     bias_atom_e: np.ndarray,
     bias_adjust_mode: str = "change-by-statistic",
     ntest: int = 10,
     assigned_bias: np.ndarray | None = None,
+    predict: Callable[[dict], np.ndarray] | None = None,
 ) -> np.ndarray:
     """Change the energy bias according to the input data and the pretrained model.
 
@@ -1019,8 +1025,10 @@ def change_energy_bias_lower(
     ----------
     data : DeepmdDataSystem
         The training data.
-    dp : str
-        The DeepEval object.
+    dp : DeepEval, optional
+        Frozen model used for prediction.
+    predict : callable, optional
+        Evaluate a batch with the initialized training graph.
     origin_type_map : list
         The original type_map in dataset, they are targets to change the energy bias.
     full_type_map : str
@@ -1049,15 +1057,14 @@ def change_energy_bias_lower(
     subtract_vacuum = (
         bias_adjust_mode == "change-by-statistic"
         and fixed is not None
+        and dp is not None
         and not dp.get_model_def_script()["fitting_net"].get("atom_ener")
     )
     mixed_type = data.mixed_type
     numb_type = len(full_type_map)
-    for sys in data.data_systems:
-        test_data = sys.get_test()
-        nframes = test_data["box"].shape[0]
-        # ntest <= 0 means using all frames in the system
-        numb_test = nframes if ntest <= 0 else min(nframes, ntest)
+    for index, sys in enumerate(data.data_systems):
+        test_data = sys.get_test(ntests=ntest if ntest > 0 else -1)
+        numb_test = test_data["box"].shape[0]
         if mixed_type:
             atype = test_data["type"][:numb_test].reshape([numb_test, -1])
         else:
@@ -1082,7 +1089,14 @@ def change_energy_bias_lower(
                     (numb_test, 1),
                 )
             )
-        if bias_adjust_mode == "change-by-statistic":
+        if predict is not None:
+            batch = dict(
+                test_data,
+                natoms_vec=data.natoms_vec[index],
+                default_mesh=data.default_mesh[index],
+            )
+            energy_predict.append(predict(batch).reshape(-1, 1))
+        elif bias_adjust_mode == "change-by-statistic":
             coord = test_data["coord"][:numb_test].reshape([numb_test, -1])
             if sys.pbc:
                 box = test_data["box"][:numb_test]

@@ -348,26 +348,29 @@ def test_finetune_input_script(tmp_path, monkeypatch):
         energy, _, _ = tuned.eval(np.zeros((1, 3)), None, [index])
         np.testing.assert_allclose(energy, value, atol=1e-6)
 
-    # The isolated H energy determines the free bias when O is fixed.
-    system = tmp_path / "hydrogen"
+    # A free bias must fit the retained O-H exclusion.
+    system = tmp_path / "oh"
     frames = system / "set.000"
     frames.mkdir(parents=True)
-    (system / "type.raw").write_text("0\n")
-    (system / "type_map.raw").write_text("H\n")
-    np.save(frames / "coord.npy", np.zeros((1, 3)))
-    np.save(frames / "force.npy", np.zeros((1, 3)))
+    (system / "type.raw").write_text("0 1\n")
+    (system / "type_map.raw").write_text("H O\n")
+    coord = np.array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]])
+    np.save(frames / "coord.npy", coord)
+    np.save(frames / "force.npy", np.zeros_like(coord))
     np.save(frames / "box.npy", (30 * np.eye(3)).reshape(1, 9))
     np.save(frames / "energy.npy", np.array([9.0]))
     for key in ("training_data", "validation_data"):
         config["training"][key].update(systems=[str(system)], batch_size=1)
-    model["descriptor"].pop("exclude_types")
+    config["training"]["numb_steps"] = 0
     model["fitting_net"]["atom_ener"] = [-1.0, None]
     script.write_text(json.dumps(config))
     run_dp("dp --tf train input.json --finetune pre.pb --no-use-pretrain-script")
     run_dp("dp --tf freeze -o partial.pb")
     partial = DeepPotential("partial.pb")
-    energy, _, _ = partial.eval(np.zeros((1, 3)), None, [0])
+    energy, _, _ = partial.eval(coord, 30 * np.eye(3), [0, 3])
     np.testing.assert_allclose(energy, 9.0, atol=1e-6)
+    hydrogen, _, _ = partial.eval(np.zeros((1, 3)), None, [0])
+    np.testing.assert_allclose(hydrogen, 10.0, atol=1e-6)
 
 
 def test_finetune_rejects_changed_descriptor_mean(tmp_path, monkeypatch):
