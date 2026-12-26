@@ -9,6 +9,7 @@ from dataclasses import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import numpy as np
@@ -21,6 +22,15 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
     )
+
+
+def energy_outputs(model: Any) -> frozenset[str]:
+    """Return physical predictions, excluding placeholders used by fixed-shape APIs."""
+    outputs = getattr(model, "energy_outputs", None)
+    return frozenset(
+        outputs if isinstance(outputs, (list, tuple)) else ("energy", "force", "virial")
+    )
+
 
 FULL_VALIDATION_WEIGHTED_METRIC_KEYS = {
     "energy_per_atom": ("mae_e_per_atom", "rmse_e_per_atom"),

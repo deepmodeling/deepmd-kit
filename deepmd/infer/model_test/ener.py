@@ -32,6 +32,7 @@ from deepmd.utils.eval_metrics import (
     compute_energy_type_metrics,
     compute_error_stat,
     compute_weighted_error_stat,
+    energy_outputs,
     real_atom_mask,
 )
 from deepmd.utils.loss import (
@@ -155,8 +156,8 @@ def _write_energy_test_details(
     system: str,
     atom_counts: np.ndarray,
     append_detail: bool,
-    reference_energy: np.ndarray,
-    prediction_energy: np.ndarray,
+    reference_energy: np.ndarray | None,
+    prediction_energy: np.ndarray | None,
     reference_force: np.ndarray,
     prediction_force: np.ndarray,
     reference_virial: np.ndarray | None,
@@ -175,27 +176,28 @@ def _write_energy_test_details(
     """Write energy-type detail outputs after arrays have been aligned."""
     if symm_virial:
         system = f"symm_v=1\n{system}"
-    pe = np.concatenate(
-        (
-            np.reshape(reference_energy, [-1, 1]),
-            np.reshape(prediction_energy, [-1, 1]),
-        ),
-        axis=1,
-    )
-    save_txt_file(
-        detail_path.with_suffix(".e.out"),
-        pe,
-        header=f"{system}: data_e pred_e",
-        append=append_detail,
-    )
     denominator = np.where(atom_counts > 0, atom_counts, np.nan)[:, None]
-    pe_atom = pe / denominator
-    save_txt_file(
-        detail_path.with_suffix(".e_peratom.out"),
-        pe_atom,
-        header=f"{system}: data_e pred_e",
-        append=append_detail,
-    )
+    if reference_energy is not None and prediction_energy is not None:
+        pe = np.concatenate(
+            (
+                np.reshape(reference_energy, [-1, 1]),
+                np.reshape(prediction_energy, [-1, 1]),
+            ),
+            axis=1,
+        )
+        save_txt_file(
+            detail_path.with_suffix(".e.out"),
+            pe,
+            header=f"{system}: data_e pred_e",
+            append=append_detail,
+        )
+        pe_atom = pe / denominator
+        save_txt_file(
+            detail_path.with_suffix(".e_peratom.out"),
+            pe_atom,
+            header=f"{system}: data_e pred_e",
+            append=append_detail,
+        )
     if not out_put_spin:
         pf = np.concatenate(
             (
@@ -399,6 +401,9 @@ class EnerTester(ModelTester):
     def __init__(self, dp: Any, *, atomic: bool, symm_virial: bool = False) -> None:
         super().__init__(dp, atomic=atomic)
         self.symm_virial = symm_virial
+        self.outputs = energy_outputs(dp)
+        if atomic and "energy" not in self.outputs:
+            raise ValueError("This model does not predict atomic energies.")
 
     def add_data_requirements(self, data: DeepmdData) -> None:
         """Declare the labels an energy test consumes."""
@@ -446,9 +451,9 @@ class EnerTester(ModelTester):
         """Evaluate one chunk of an energy test."""
         dp = self.dp
         errors: dict[str, tuple[float, float]] = {}
-        find_energy = test_data.get("find_energy")
+        find_energy = test_data.get("find_energy") if "energy" in self.outputs else 0
         find_force = test_data.get("find_force")
-        find_virial = test_data.get("find_virial")
+        find_virial = test_data.get("find_virial") if "virial" in self.outputs else 0
         find_atom_pref = test_data.get("find_atom_pref")
         mixed_type = data.mixed_type
         natoms = len(test_data["type"][0])
@@ -609,12 +614,16 @@ class EnerTester(ModelTester):
                 symm_virial=self.symm_virial,
                 atom_counts=atom_counts,
                 append_detail=context.append_detail,
-                reference_energy=test_data["energy"],
-                prediction_energy=energy,
+                reference_energy=test_data["energy"]
+                if "energy" in self.outputs
+                else None,
+                prediction_energy=energy if "energy" in self.outputs else None,
                 reference_force=test_data["force"],
                 prediction_force=force,
-                reference_virial=test_data["virial"],
-                prediction_virial=virial,
+                reference_virial=test_data["virial"]
+                if "virial" in self.outputs
+                else None,
+                prediction_virial=virial if "virial" in self.outputs else None,
                 reference_stress=reference_stress,
                 prediction_stress=prediction_stress,
                 out_put_spin=not self.reports_plain_force,

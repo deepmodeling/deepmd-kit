@@ -3192,6 +3192,35 @@ def fitting_density() -> list[Argument]:
 
 
 @fitting_args_plugin.register(
+    "direct_force",
+    doc=supported_backends("pt")
+    + "Predict forces directly. Set energy and virial loss weights to zero. Use native Python inference. Energy is a placeholder and virial is unavailable.",
+)
+@fitting_args_plugin.register(
+    "direct_force_ener",
+    doc=supported_backends("pt")
+    + "Predict energy and forces independently. Enable both energy and force losses and set virial loss weights to zero. Use native Python inference. Virial is unavailable.",
+)
+def fitting_direct_force() -> list[Argument]:
+    return [
+        Argument(
+            "neuron",
+            list[int],
+            optional=True,
+            default=[120, 120, 120],
+            doc="Hidden layer widths.",
+        ),
+        Argument(
+            "resnet_dt",
+            bool,
+            optional=True,
+            default=True,
+            doc="Use a time step in residual connections.",
+        ),
+    ]
+
+
+@fitting_args_plugin.register(
     "ener",
     doc=supported_backends("tf", "pt", "jax", "pd", "pt_expt", "tf2") + doc_ener,
 )
@@ -7476,7 +7505,13 @@ def validate_full_validation_config(
     profile = _full_validation_profile_for_loss(loss_type)
 
     metric = str(validating.get("validation_metric", "E:MAE"))
-    if normalize_full_validation_metric(metric) not in profile.metric_key_map:
+    normalized_metric = normalize_full_validation_metric(metric)
+    fitting_type = data.get("model", {}).get("fitting_net", {}).get("type")
+    if fitting_type == "direct_force" and not normalized_metric.startswith("f:"):
+        raise ValueError(
+            "For direct_force, set validating.validation_metric to F:MAE or F:RMSE."
+        )
+    if normalized_metric not in profile.metric_key_map:
         valid_metrics = ", ".join(item.upper() for item in profile.metric_key_map)
         raise ValueError(
             "validating.validation_metric must be one of "

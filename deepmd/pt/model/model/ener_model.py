@@ -37,6 +37,11 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         DPModelCommon.__init__(self)
         DPEnergyModel_.__init__(self, *args, **kwargs)
         self._hessian_enabled = False
+        self.energy_outputs = ["force"]
+        if getattr(self.get_fitting_net(), "return_energy", True):
+            self.energy_outputs.append("energy")
+        if self.do_grad_c("energy"):
+            self.energy_outputs.append("virial")
 
     def enable_hessian(self) -> None:
         """Enable Hessian outputs without changing an already-enabled model."""
@@ -49,13 +54,15 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
 
     def translated_output_def(self) -> dict[str, Any]:
         out_def_data = self.model_output_def().get_data()
-        output_def = {
-            "atom_energy": out_def_data["energy"],
-            "energy": out_def_data["energy_redu"],
-        }
+        output_def = {}
+        if "energy" in self.energy_outputs:
+            output_def["atom_energy"] = out_def_data["energy"]
+            output_def["energy"] = out_def_data["energy_redu"]
         if self.do_grad_r("energy"):
             output_def["force"] = out_def_data["energy_derv_r"]
             output_def["force"].squeeze(-2)
+        elif "dforce" in out_def_data:
+            output_def["force"] = out_def_data["dforce"]
         if self.do_grad_c("energy"):
             output_def["virial"] = out_def_data["energy_derv_c_redu"]
             output_def["virial"].squeeze(-2)
@@ -116,6 +123,10 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         comm_dict: dict[str, torch.Tensor] | None = None,
         charge_spin: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
+        if not self.do_grad_c("energy"):
+            raise ValueError(
+                "Direct force models do not provide virials or extended forces. Use native Python inference."
+            )
         model_ret = self.forward_common_lower(
             extended_coord,
             extended_atype,
@@ -139,9 +150,6 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
                 model_predict["extended_virial"] = model_ret["energy_derv_c"].squeeze(
                     -2
                 )
-        else:
-            assert model_ret["dforce"] is not None
-            model_predict["dforce"] = model_ret["dforce"]
         if "mask" in model_ret:
             model_predict["mask"] = model_ret["mask"]
         return model_predict

@@ -362,6 +362,292 @@ class TestEnergyModelSeA(unittest.TestCase, DPTrainTest):
         self.config["training"]["numb_steps"] = 1
         self.config["training"]["save_freq"] = 1
 
+    def test_direct_force(self) -> None:
+        for kind in ("direct_force", "direct_force_ener"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                config = deepcopy(self.config)
+                config["model"]["fitting_net"] = {"type": kind, "neuron": [8]}
+                config["loss"].update(start_pref_v=0, limit_pref_v=0)
+                if kind == "direct_force":
+                    config["loss"].update(start_pref_e=0, limit_pref_e=0)
+                config["training"]["save_ckpt"] = os.path.join(directory, kind)
+                trainer = get_trainer(normalize(config))
+                trainer.run()
+                self.assertTrue(trainer.latest_model.is_file())
+                model = trainer.model
+                self.assertIn("force", model.translated_output_def())
+                self.assertEqual(
+                    model.get_fitting_net().return_energy, kind == "direct_force_ener"
+                )
+                device = next(model.parameters()).device
+                coord = torch.tensor(
+                    [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+                    dtype=torch.float64,
+                    device=device,
+                )
+                atype = torch.tensor([[0, 1]], device=device)
+                model.zero_grad(set_to_none=True)
+                _, loss, _ = trainer.loss(
+                    {"coord": coord, "atype": atype},
+                    model,
+                    {
+                        "energy": coord.new_zeros((1, 1)),
+                        "force": torch.zeros_like(coord),
+                        "find_energy": 1.0,
+                        "find_force": 1.0,
+                    },
+                    natoms=2,
+                    learning_rate=trainer.loss.starter_learning_rate,
+                )
+                loss.backward()
+                for name, param in model.get_fitting_net().named_parameters():
+                    if param.requires_grad:
+                        self.assertIsNotNone(param.grad, name)
+
+                path = os.path.join(directory, "model.pth")
+                torch.jit.script(model).save(path)
+                frozen = torch.jit.load(path)
+                result = frozen(coord, atype)
+                with self.assertRaisesRegex(torch.jit.Error, "native Python inference"):
+                    frozen.forward_lower(
+                        coord,
+                        atype,
+                        torch.zeros((1, 2, 1), dtype=torch.long, device=device),
+                    )
+                self.assertEqual(result["force"].shape, coord.shape)
+                self.assertTrue(torch.isfinite(result["force"]).all())
+                torch.testing.assert_close(
+                    result["force"], model(coord, atype)["force"]
+                )
+
+                from deepmd.infer import (
+                    DeepPot,
+                )
+
+                box = np.eye(3) * 12
+                xyz = coord.cpu().numpy()
+                for backend in ("native", "auto"):
+                    potential = DeepPot(path, nlist_backend=backend)
+                    _, forces, virial = potential.eval(xyz, box, [0, 1])
+                    np.testing.assert_allclose(
+                        forces, result["force"].detach().cpu().numpy(), atol=1e-6
+                    )
+                    self.assertTrue(np.isnan(virial).all())
+                from types import (
+                    SimpleNamespace,
+                )
+
+                from deepmd.infer.model_test.base import (
+                    ChunkContext,
+                )
+                from deepmd.infer.model_test.ener import (
+                    EnerTester,
+                )
+                from deepmd.pt_expt.train.validation import (
+                    FullValidator,
+                )
+
+                has_energy = kind == "direct_force_ener"
+                self.assertEqual("energy" in model.translated_output_def(), has_energy)
+                labels = {
+                    "coord": xyz,
+                    "box": box.reshape(1, 9),
+                    "type": atype.cpu().numpy(),
+                    "energy": np.array([[2.0]]),
+                    "force": np.zeros_like(xyz),
+                    "virial": np.ones((1, 9)),
+                    "find_force": 1.0,
+                    "find_energy": 1.0,
+                    "find_virial": 1.0,
+                }
+                system = SimpleNamespace(
+                    pbc=True, mixed_type=False, get_test=lambda: labels
+                )
+                context = ChunkContext(
+                    "periodic", os.path.join(directory, "detail"), False, 0
+                )
+                errors = EnerTester(potential, atomic=False).evaluate_chunk(
+                    system, labels, context
+                )
+                self.assertEqual(
+                    context.detail_path.with_suffix(".e.out").exists(), has_energy
+                )
+                self.assertFalse(context.detail_path.with_suffix(".v.out").exists())
+                validator = FullValidator(
+                    validating_params={"validation_metric": "F:MAE"},
+                    checkpoint_dir=Path(directory),
+                    validation_data=None,
+                    model=model,
+                    state_store={},
+                    num_steps=1,
+                    rank=0,
+                    restart_training=False,
+                )
+                self.assertEqual(
+                    set(validator.profile.metric_family_by_key.values()),
+                    {"f", "e"} if has_energy else {"f"},
+                )
+                metrics = validator._evaluate_system(system)
+                for values, key in ((errors, "mae_e"), (metrics, "mae_e_per_atom")):
+                    self.assertIn("mae_f", values)
+                    self.assertEqual(key in values, has_energy)
+                    self.assertFalse(
+                        any(k.startswith(("mae_v", "mae_s")) for k in values)
+                    )
+                from ase import (
+                    Atoms,
+                )
+                from ase.calculators.calculator import (
+                    PropertyNotImplementedError,
+                )
+
+                from deepmd.calculator import (
+                    DP,
+                )
+
+                atoms = Atoms(
+                    "HO",
+                    positions=xyz[0],
+                    cell=box,
+                    pbc=True,
+                    calculator=DP(model=path, type_dict={"H": 0, "O": 1}),
+                )
+                np.testing.assert_allclose(atoms.get_forces(), forces[0], atol=1e-6)
+                with self.assertRaises(PropertyNotImplementedError):
+                    atoms.get_stress()
+                if has_energy:
+                    self.assertAlmostEqual(
+                        atoms.get_potential_energy(), result["energy"].item(), places=5
+                    )
+                else:
+                    with self.assertRaises(PropertyNotImplementedError):
+                        atoms.get_potential_energy()
+                with self.assertRaisesRegex(ValueError, "direct force"):
+                    DeepPot(path, nlist_backend="vesin")
+
+    def test_direct_force_requires_supervised_outputs(self):
+        for term, message in (("e", "energy loss"), ("f", "force loss")):
+            with self.subTest(term=term):
+                config = deepcopy(self.config)
+                config["model"]["fitting_net"] = {
+                    "type": "direct_force_ener",
+                    "neuron": [8],
+                }
+                config["loss"].update(start_pref_v=0, limit_pref_v=0)
+                config["loss"][f"start_pref_{term}"] = 0
+                config["loss"][f"limit_pref_{term}"] = 0
+                with self.assertRaisesRegex(ValueError, message):
+                    get_trainer(normalize(config))
+
+    def test_direct_force_incompatible_inputs(self):
+        for key in (
+            "start_pref_e",
+            "limit_pref_v",
+            "start_pref_h",
+            "se_e3",
+            "se_e3_tebd",
+            "LKF",
+            "LKF_atomic",
+        ):
+            with self.subTest(key=key):
+                config = deepcopy(self.config)
+                config["model"]["fitting_net"] = {"type": "direct_force", "neuron": [8]}
+                config["loss"].update(
+                    start_pref_v=0, limit_pref_v=0, start_pref_e=0, limit_pref_e=0
+                )
+                if key in ("se_e3", "se_e3_tebd"):
+                    config["model"]["descriptor"] = {
+                        "type": key,
+                        "sel": [10, 10] if key == "se_e3" else 20,
+                    }
+                    message = "rotation matrix"
+                elif key in ("LKF", "LKF_atomic"):
+                    config["optimizer"] = {"type": "LKF"}
+                    if key == "LKF_atomic":
+                        config["model"]["fitting_net"]["type"] = "direct_force_ener"
+                        config["loss"].update(start_pref_ae=1, limit_pref_ae=1)
+                    message = "LKF requires total energy"
+                else:
+                    config["loss"][key] = 1.0
+                    message = key
+                with self.assertRaisesRegex(ValueError, message):
+                    get_trainer(normalize(config))
+
+    def test_direct_force_validation_metric(self):
+        config = deepcopy(self.config)
+        config["model"]["fitting_net"] = {"type": "direct_force", "neuron": [8]}
+        config["loss"].update(
+            start_pref_v=0, limit_pref_v=0, start_pref_e=0, limit_pref_e=0
+        )
+        config["validating"] = {"full_validation": True}
+        with self.assertRaisesRegex(ValueError, "F:MAE"):
+            normalize(deepcopy(config))
+        config["validating"]["validation_metric"] = "F:MAE"
+        normalize(config)
+
+    def test_multitask_lkf(self):
+        config = json.loads(
+            (Path(__file__).parent / "water/multitask.json").read_text()
+        )
+        for task in config["training"]["data_dict"].values():
+            for key in ("training_data", "validation_data"):
+                task[key]["systems"] = self.config["training"][key]["systems"]
+        config["model"], _ = preprocess_shared_params(config["model"])
+        config = update_deepmd_input(config, warning=False)
+        config["optimizer"] = {"type": "LKF"}
+        with self.assertRaisesRegex(
+            ValueError, "Multi-task training does not support LKF"
+        ):
+            get_trainer(normalize(config, multi_task=True))
+
+    def test_direct_force_distributed_lkf(self):
+        config = deepcopy(self.config)
+        config["optimizer"] = {"type": "LKF"}
+        config["model"]["fitting_net"] = {"type": "direct_force_ener", "neuron": [8]}
+        config["loss"].update(start_pref_v=0, limit_pref_v=0)
+        with patch("deepmd.pt.train.training.dist") as dist:
+            dist.get_rank.return_value = 0
+            dist.get_world_size.return_value = 2
+            with self.assertRaisesRegex(ValueError, "Distributed LKF"):
+                get_trainer(normalize(config))
+
+    def test_direct_force_incompatible_models(self):
+        from deepmd.pt.model.model import (
+            get_model,
+        )
+
+        for option, value in (
+            ("use_srtab", "table.txt"),
+            ("hessian_mode", True),
+            ("spin", {"use_spin": [True, False], "virtual_scale": [0.2, 0.0]}),
+        ):
+            model = deepcopy(self.config["model"])
+            model["fitting_net"] = {"type": "direct_force_ener"}
+            model[option] = value
+            with self.assertRaisesRegex(ValueError, option):
+                get_model(model)
+
+        model = deepcopy(self.config["model"])
+        with self.assertRaisesRegex(ValueError, "rotation matrix"):
+            get_model(
+                {
+                    **model,
+                    "descriptor": {"type": "dpa4", "sel": 12},
+                    "fitting_net": {"type": "direct_force", "neuron": [8]},
+                }
+            )
+        direct = deepcopy(model)
+        direct["fitting_net"] = {"type": "direct_force", "neuron": [16, 16]}
+        with self.assertRaisesRegex(ValueError, "linear_ener"):
+            get_model(
+                {
+                    "type": "linear_ener",
+                    "type_map": model["type_map"],
+                    "models": [model, direct],
+                    "weights": "sum",
+                }
+            )
+
     def test_yaml_input(self) -> None:
         import yaml
 

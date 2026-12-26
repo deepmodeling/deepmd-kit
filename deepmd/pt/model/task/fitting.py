@@ -246,6 +246,42 @@ class Fitting(torch.nn.Module, BaseFitting):
             StatItem(number=row[0], sum=row[1], squared_sum=row[2]) for row in arr
         ]
 
+    def get_dim_fparam(self) -> int:
+        """Get the number (dimension) of frame parameters of this atomic model."""
+        return self.numb_fparam
+
+    def has_default_fparam(self) -> bool:
+        """Check if the fitting has default frame parameters."""
+        return self.default_fparam is not None
+
+    def get_default_fparam(self) -> torch.Tensor | None:
+        return self.default_fparam_tensor
+
+    def get_dim_aparam(self) -> int:
+        """Get the number (dimension) of atomic parameters of this atomic model."""
+        return self.numb_aparam
+
+    # make jit happy
+    exclude_types: list[int]
+
+    def get_sel_type(self) -> list[int]:
+        """Get the selected atom types of this model.
+
+        Only atoms with selected atom types have atomic contribution
+        to the result of the model.
+        If returning an empty list, all atom types are selected.
+        """
+        # make jit happy
+        sel_type: list[int] = []
+        for ii in range(self.ntypes):
+            if ii not in self.exclude_types:
+                sel_type.append(ii)
+        return sel_type
+
+    def get_type_map(self) -> list[str]:
+        """Get the name to each type of atoms."""
+        return self.type_map
+
     def compute_input_stats(
         self,
         merged: Callable[[], list[dict]] | list[dict],
@@ -651,42 +687,6 @@ class GeneralFitting(Fitting):
             obj[kk] = to_torch_tensor(variables[kk])
         obj.filter_layers = NetworkCollection.deserialize(nets)
         return obj
-
-    def get_dim_fparam(self) -> int:
-        """Get the number (dimension) of frame parameters of this atomic model."""
-        return self.numb_fparam
-
-    def has_default_fparam(self) -> bool:
-        """Check if the fitting has default frame parameters."""
-        return self.default_fparam is not None
-
-    def get_default_fparam(self) -> torch.Tensor | None:
-        return self.default_fparam_tensor
-
-    def get_dim_aparam(self) -> int:
-        """Get the number (dimension) of atomic parameters of this atomic model."""
-        return self.numb_aparam
-
-    # make jit happy
-    exclude_types: list[int]
-
-    def get_sel_type(self) -> list[int]:
-        """Get the selected atom types of this model.
-
-        Only atoms with selected atom types have atomic contribution
-        to the result of the model.
-        If returning an empty list, all atom types are selected.
-        """
-        # make jit happy
-        sel_type: list[int] = []
-        for ii in range(self.ntypes):
-            if ii not in self.exclude_types:
-                sel_type.append(ii)
-        return sel_type
-
-    def get_type_map(self) -> list[str]:
-        """Get the name to each type of atoms."""
-        return self.type_map
 
     def set_case_embd(self, case_idx: int) -> None:
         """

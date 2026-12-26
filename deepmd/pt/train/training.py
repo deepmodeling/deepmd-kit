@@ -423,6 +423,10 @@ class Trainer:
             raise ValueError(
                 "training.zero_stage is currently only supported in single-task training."
             )
+        if self.multi_task and self.opt_type == "LKF":
+            raise ValueError(
+                "Multi-task training does not support LKF. Use Adam or AdamW."
+            )
         if self.sharding.enabled and self.opt_type == "LKF":
             raise ValueError("training.zero_stage does not support LKF optimizer.")
 
@@ -455,6 +459,19 @@ class Trainer:
                 len(model_params["type_map"]),
                 self.model,
             )
+            if self.opt_type == "LKF" and isinstance(self.loss, EnergyStdLoss):
+                if not self.loss.has_e:
+                    raise ValueError(
+                        "LKF requires total energy supervision. Use Adam or AdamW for force-only training."
+                    )
+                if (
+                    self.is_distributed
+                    and model_params.get("fitting_net", {}).get("type")
+                    == "direct_force_ener"
+                ):
+                    raise ValueError(
+                        "Distributed LKF cannot train direct_force_ener. Use Adam or AdamW, or run LKF in a single process."
+                    )
         else:
             self.loss = {}
             for model_key in self.model_keys:
@@ -1042,6 +1059,10 @@ class Trainer:
                 # out of the graph would hang the reducer rather than fail, so
                 # an optional branch added later has to be checked against
                 # this assumption before it ships.
+                # Empty compression slots have no backward path for DDP to reduce.
+                for parameter in self.wrapper.parameters():
+                    if parameter.numel() == 0:
+                        parameter.requires_grad_(False)
                 self.wrapper = DDP(
                     self.wrapper,
                     device_ids=[LOCAL_RANK],
@@ -2469,9 +2490,35 @@ def get_loss(
     loss_params: dict[str, Any], start_lr: float, _ntypes: int, _model: Any
 ) -> TaskLoss:
     loss_type = loss_params.get("type", "ener")
+    from deepmd.pt.model.task.ener import (
+        EnergyFittingNetDirect,
+    )
+
+    fitting = getattr(getattr(_model, "atomic_model", None), "fitting_net", None)
+    if isinstance(fitting, EnergyFittingNetDirect):
+        if loss_type != "ener":
+            raise ValueError("Direct force fitting requires the ener loss")
+        unsupported = ("v", "h") if fitting.return_energy else ("v", "h", "e", "ae")
+        for term in unsupported:
+            if any(
+                loss_params.get(f"{end}_pref_{term}", 0) for end in ("start", "limit")
+            ):
+                raise ValueError(
+                    f"Direct force fitting requires start_pref_{term} and limit_pref_{term} to be zero"
+                )
     if loss_type in {"ener", "ener_hess"}:
         loss_params["starter_learning_rate"] = start_lr
-        return EnergyStdLoss(**loss_params)
+        loss = EnergyStdLoss(**loss_params)
+        if isinstance(fitting, EnergyFittingNetDirect):
+            if not (loss.has_f or loss.has_pf or loss.has_gf):
+                raise ValueError(
+                    "Direct force fitting requires a force loss. Use ener for energy-only training."
+                )
+            if fitting.return_energy and not (loss.has_e or loss.has_ae):
+                raise ValueError(
+                    "direct_force_ener requires an energy loss. Use direct_force for force-only training."
+                )
+        return loss
     elif loss_type == "dens":
         loss_params["starter_learning_rate"] = start_lr
         return DeNSLoss(**loss_params)

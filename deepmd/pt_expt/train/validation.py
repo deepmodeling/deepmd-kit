@@ -68,6 +68,7 @@ from deepmd.utils.eval_metrics import (
     ENERGY_FULL_VALIDATION_PROFILE,
     SPIN_FULL_VALIDATION_PROFILE,
     FullValidationMetricProfile,
+    energy_outputs,
     metric_family_label,
 )
 from deepmd.utils.weight_avg import (
@@ -143,7 +144,18 @@ def select_metric_profile(model: torch.nn.Module) -> FullValidationMetricProfile
     has_spin = getattr(model, "has_spin", False)
     if callable(has_spin):
         has_spin = has_spin()
-    return SPIN_FULL_VALIDATION_PROFILE if has_spin else ENERGY_FULL_VALIDATION_PROFILE
+    if has_spin:
+        return SPIN_FULL_VALIDATION_PROFILE
+    profile = ENERGY_FULL_VALIDATION_PROFILE
+    outputs = energy_outputs(model)
+    if "virial" in outputs:
+        return profile
+    tokens = {"e", "f"} if "energy" in outputs else {"f"}
+    return replace(
+        profile,
+        families=tuple(family for family in profile.families if family.token in tokens),
+        log_header_note="# F uses component-wise force errors.\n",
+    )
 
 
 def parse_validation_metric(
@@ -244,6 +256,7 @@ class FullValidator:
             else MatmulPrecisionPolicy(enable_tf32=False)
         )
         self.profile = select_metric_profile(model)
+        self.outputs = energy_outputs(model)
         self.symm_virial = symm_virial
         record_virial_convention(
             state_store,
@@ -569,7 +582,10 @@ class FullValidator:
         self, data_system: DeepmdData
     ) -> dict[str, tuple[float, float]]:
         """Evaluate one validation system."""
-        test_data = data_system.get_test()
+        test_data = dict(data_system.get_test())
+        for name in ("energy", "virial"):
+            if name not in self.outputs:
+                test_data[f"find_{name}"] = 0.0
         natoms = int(test_data["type"].shape[1])
         nframes = int(test_data["coord"].shape[0])
         include_virial = data_system.pbc and bool(test_data.get("find_virial", 0.0))
@@ -707,13 +723,16 @@ class FullValidator:
                 batch_output = batch_output[0]
 
             prediction = {
-                "energy": batch_output["energy"].detach().cpu().numpy().reshape(-1, 1),
                 "force": batch_output["force"]
                 .detach()
                 .cpu()
                 .numpy()
                 .reshape(-1, natoms * 3),
             }
+            if "energy" in self.outputs:
+                prediction["energy"] = (
+                    batch_output["energy"].detach().cpu().numpy().reshape(-1, 1)
+                )
             if spin_batch is not None:
                 prediction["force_mag"] = (
                     batch_output["force_mag"]
@@ -736,7 +755,7 @@ class FullValidator:
                 )
             return prediction
 
-        batch_prediction = self.auto_batch_size.execute_all(
+        return self.auto_batch_size.execute_all(
             predict_batch,
             nframes,
             natoms,
@@ -748,16 +767,6 @@ class FullValidator:
             charge_spin,
             spin,
         )
-        prediction = {
-            "energy": batch_prediction["energy"],
-            "force": batch_prediction["force"],
-        }
-        if spin is not None:
-            prediction["force_mag"] = batch_prediction["force_mag"]
-            prediction["mask_mag"] = batch_prediction["mask_mag"]
-        if include_virial:
-            prediction["virial"] = batch_prediction["virial"]
-        return prediction
 
     def _propose_best_state(
         self,
