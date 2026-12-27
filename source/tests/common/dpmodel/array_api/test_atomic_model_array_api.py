@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import (
+    Path,
+)
 
 import array_api_strict as xp
 import numpy as np
