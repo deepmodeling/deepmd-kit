@@ -126,30 +126,18 @@ class PairExcludeMask:
             # safely return 1 if nothing is excluded.
             return xp.ones_like(nlist, dtype=xp.int32)
         nf, nloc, nnei = nlist.shape
-        nall = atype_ext.shape[1]
-        # add virtual atom of type ntypes. nf x nall+1
-        ae = xp.concat(
-            [
-                atype_ext,
-                self.ntypes
-                * xp.ones(
-                    [nf, 1],
-                    dtype=atype_ext.dtype,
-                    device=array_api_compat.device(atype_ext),
-                ),
-            ],
-            axis=-1,
-        )
+        nlist_mask = nlist != -1
+        # Clamp -1 padding slots to 0 so we gather directly from atype_ext
+        # without allocating an (nf, nall+1) concatenated virtual-atom buffer.
+        nlist_safe = xp.where(nlist_mask, nlist, xp.zeros_like(nlist))
         type_i = xp.reshape(xp_take_first_n(atype_ext, 1, nloc), (nf, nloc)) * (
             self.ntypes + 1
         )
-        # Map -1 entries to nall (the virtual atom index in ae)
-        nlist_for_type = xp.where(nlist == -1, xp.full_like(nlist, nall), nlist)
         # Gather neighbor types using xp_take_along_axis along axis=1.
-        # This avoids flat (nf*(nall+1),) indexing that creates Ne(nall, nloc)
-        # constraints in torch.export, breaking NoPbc (nall == nloc).
-        nlist_for_gather = xp.reshape(nlist_for_type, (nf, nloc * nnei))
-        type_j = xp_take_along_axis(ae, nlist_for_gather, axis=1)
+        # This avoids flat indexing that creates Ne(nall, nloc) constraints in
+        # torch.export, breaking NoPbc (nall == nloc).
+        nlist_for_gather = xp.reshape(nlist_safe, (nf, nloc * nnei))
+        type_j = xp_take_along_axis(atype_ext, nlist_for_gather, axis=1)
         type_j = xp.reshape(type_j, (nf, nloc, nnei))
         type_ij = type_i[:, :, None] + type_j
         # (nf * nloc * nnei,)
@@ -165,7 +153,9 @@ class PairExcludeMask:
             ),
             (nf, nloc, nnei),
         )
-        return mask
+        # Padding neighbors (nlist == -1) correspond to virtual type `ntypes`,
+        # which is never excluded (mask == 1).
+        return xp.where(nlist_mask, mask, xp.ones_like(mask))
 
     def build_edge_exclude_mask(self, edge_index: Array, atype: Array) -> Array:
         """Graph-native pair exclusion: per-edge keep mask (1 keep, 0 exclude).

@@ -12,6 +12,7 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_asarray_nodetach,
 )
 from deepmd.dpmodel.utils.neighbor_graph import (
     ALL_PAIRS,
@@ -721,13 +722,19 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 self.mixed_types_list, raw_nlists, self.get_model_sels(), strict=True
             )
         ]
+        dev = array_api_compat.device(extended_atype)
+        flat_ext_atype = xp.reshape(extended_atype, (-1,))
         ener_list = []
         for i, model in enumerate(self.models):
-            type_map_model = self.mapping_list[i]
+            type_map_model = xp_asarray_nodetach(xp, self.mapping_list[i], device=dev)
+            mapped_atype = xp.reshape(
+                xp.take(type_map_model, flat_ext_atype, axis=0),
+                extended_atype.shape,
+            )
             ener_list.append(
                 model.forward_atomic(
                     extended_coord,
-                    type_map_model[extended_atype],
+                    mapped_atype,
                     nlists_[i],
                     mapping,
                     fparam,
@@ -1121,24 +1128,26 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
 
         # use the larger rr based on nlist
         nlist_larger = zbl_nlist if zbl_nnei >= dp_nnei else dp_nlist
-        masked_nlist = xp.maximum(nlist_larger, xp.zeros_like(nlist_larger))
+        nlist_mask = nlist_larger != -1
+        masked_nlist = xp.where(nlist_mask, nlist_larger, xp.zeros_like(nlist_larger))
         pairwise_rr = PairTabAtomicModel._get_pairwise_dist(
             extended_coord, masked_nlist
         )
 
+        zeros_rr = xp.zeros_like(pairwise_rr)
         numerator = xp.sum(
             xp.where(
-                nlist_larger != -1,
+                nlist_mask,
                 pairwise_rr * xp.exp(-pairwise_rr / self.smin_alpha),
-                xp.zeros_like(nlist_larger),
+                zeros_rr,
             ),
             axis=-1,
         )  # masked nnei will be zero, no need to handle
         denominator = xp.sum(
             xp.where(
-                nlist_larger != -1,
+                nlist_mask,
                 xp.exp(-pairwise_rr / self.smin_alpha),
-                xp.zeros_like(nlist_larger),
+                zeros_rr,
             ),
             axis=-1,
         )  # handle masked nnei.
