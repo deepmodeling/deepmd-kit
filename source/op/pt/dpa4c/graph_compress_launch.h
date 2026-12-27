@@ -593,10 +593,10 @@ constexpr int edge_resident_blocks() {
   if (SpinMode) {
     return Lmax == 2 && (!Backward || Channels >= 64) ? 24 : 0;
   }
-  // For the 32-channel degree-two scan, retaining the displacement on
-  // SM 120 raised the register count from 80 to 96. Keep the original
-  // 24 resident blocks for the unsplit kernel, whose occupancy also
-  // determines row_split. The split kernels keep their own budgets.
+  // On SM 120 the unsplit 32-channel degree-two backward scan
+  // targets 24 resident blocks per SM. This preserves the occupancy
+  // that row_split uses to select the number of warps per row.
+  // Split kernels retain their own register budgets.
   if (__CUDA_ARCH__ == 1200 && Backward && Split == 1 && !HasModes &&
       Lmax == 2 && Channels == 32) {
     return 24;

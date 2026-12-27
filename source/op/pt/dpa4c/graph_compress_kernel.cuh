@@ -3448,9 +3448,9 @@ __global__ __launch_bounds__(
   // the displacement reload. Keep those products statically indexed.
   // The 128-channel slotted scans also run faster with the reload:
   // they already keep the gradients of several types live per lane.
-  // On SM 120 with CUDA 13.3, reuse raised the unsplit 8-channel scan
-  // from 80 to 85 registers. That also changed row_split for small
-  // systems. Forcing 80 registers instead spilled on the unsplit path.
+  // On SM 120 with CUDA 13+, reloading the displacement keeps the
+  // spin-free, degree-two 8-channel scan at 24 resident blocks per SM
+  // without spilling registers in the unsplit kernel.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && \
     defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
   constexpr bool KeepReload =
